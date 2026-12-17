@@ -61,6 +61,18 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"policies",
 		"events",
 		"idempotency",
+		"policy_proposals",
+		"confirmations",
+		"human_tokens",
+		"nodes",
+		"recipes",
+		"leases",
+		"contracts",
+		"holds",
+		"charges",
+		"endpoint_keys",
+		"ledger_entries",
+		"usage_batches",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -109,6 +121,35 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatalf("refresh scopes default = %v, want [read]", refreshScopes)
 	}
 	mustExec(t, ctx, db, `INSERT INTO events (wallet_id, agent_id, type, payload, created_at) VALUES ('w_1', 'ag_1', 'agent.frozen', '{"reason":"REFRESH_REUSE"}', now())`)
+
+	// A1-01 schema: approvals, nodes, leases and billing constraints.
+	mustExec(t, ctx, db, `INSERT INTO policy_proposals (id, agent_id, body, status, created_at, expires_at) VALUES ('pp_1', 'ag_1', '{}', 'pending', now(), now() + interval '10 minutes')`)
+	mustExec(t, ctx, db, `INSERT INTO confirmations (id, agent_id, kind, subject, subject_hash, status, deadline, created_at) VALUES ('cf_1', 'ag_1', 'create_lease', '{}', '\x00', 'pending', now() + interval '10 minutes', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO confirmations (id, agent_id, kind, subject, subject_hash, status, deadline, created_at) VALUES ('cf_bad', 'ag_1', 'bogus', '{}', '\x00', 'pending', now(), now())`); err == nil {
+		t.Fatal("invalid confirmation kind was accepted, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at) VALUES ('\x10', 'cf_1', 'u_1', now() + interval '15 minutes')`)
+	mustExec(t, ctx, db, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_1', 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-fp', 'active')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_bad', 'cn-gd', 'dgx-spark-128g', 'same_city', 'bogus', 'cert-fp', 'active')`); err == nil {
+		t.Fatal("invalid node trust was accepted, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO recipes (id, model, quant, engine, params, mem_required_gb) VALUES ('rc_1', 'DeepSeek-V4.1-Flash', 'fp8', 'vllm', '{}', 110)`)
+	mustExec(t, ctx, db, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end) VALUES ('ls_1', 'w_1', 'ag_1', 'cn-gd', 'nd_1', 'signed', now(), now() + interval '1 day')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state) VALUES ('ls_bad', 'w_1', 'ag_1', 'cn-gd', 'bogus')`); err == nil {
+		t.Fatal("invalid lease state was accepted, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO contracts (id, lease_id, body, body_hash) VALUES ('ct_1', 'ls_1', '{}', '\x00')`)
+	mustExec(t, ctx, db, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status) VALUES ('hd_1', 'ls_1', 'w_1', 69, 'CNY', now(), now() + interval '1 day', 'open')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status) VALUES ('hd_bad', 'ls_1', 'w_1', 69, 'CNY', now(), now(), 'bogus')`); err == nil {
+		t.Fatal("invalid hold status was accepted, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES ('ch_1', 'ls_1', 'rental_hour', 2.875, 'CNY', now(), now() + interval '1 hour', 1)`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES ('ch_2', 'ls_1', 'rental_hour', 2.875, 'CNY', (SELECT window_start FROM charges WHERE id = 'ch_1'), now() + interval '2 hours', 2)`); err == nil {
+		t.Fatal("duplicate charge for same lease/kind/window was accepted, want UNIQUE violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at) VALUES ('ek_1', 'ls_1', '\x01', 'abcd', now())`)
+	mustExec(t, ctx, db, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at) VALUES ('cn-gd', 1, 'lease.signed', 'ls_1', '{}', '\x00', '\x01', now())`)
+	mustExec(t, ctx, db, `INSERT INTO usage_batches (node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_1', 'b_1', 'ls_1', 10, 20, 0, now(), now() + interval '1 minute')`)
 
 	if err := goose.DownContext(ctx, db, dir); err != nil {
 		t.Fatalf("goose down: %v", err)

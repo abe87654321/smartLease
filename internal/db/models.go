@@ -40,6 +40,39 @@ type AuditLog struct {
 	CreatedAt    pgtype.Timestamptz
 }
 
+type Charge struct {
+	ID          string
+	LeaseID     string
+	Kind        string
+	Amount      pgtype.Numeric
+	Currency    string
+	WindowStart pgtype.Timestamptz
+	WindowEnd   pgtype.Timestamptz
+	LedgerSeq   int64
+}
+
+type Confirmation struct {
+	ID          string
+	AgentID     string
+	Kind        string
+	Subject     []byte
+	SubjectHash []byte
+	Status      string
+	Deadline    pgtype.Timestamptz
+	ApprovedAt  pgtype.Timestamptz
+	CreatedAt   pgtype.Timestamptz
+}
+
+type Contract struct {
+	ID        string
+	LeaseID   string
+	Body      []byte
+	BodyHash  []byte
+	LesseeSig []byte
+	LessorSig []byte
+	LedgerSeq pgtype.Int8
+}
+
 type DeviceRequest struct {
 	DeviceCodeHash []byte
 	UserCode       string
@@ -53,6 +86,17 @@ type DeviceRequest struct {
 	Scopes         []string
 }
 
+type EndpointKey struct {
+	ID        string
+	LeaseID   string
+	KeyHash   []byte
+	Last4     string
+	IpAllow   []netip.Prefix
+	CreatedAt pgtype.Timestamptz
+	ExpiresAt pgtype.Timestamptz
+	RevokedAt pgtype.Timestamptz
+}
+
 type Event struct {
 	ID        int64
 	WalletID  string
@@ -62,6 +106,25 @@ type Event struct {
 	CreatedAt pgtype.Timestamptz
 }
 
+type Hold struct {
+	ID          string
+	LeaseID     string
+	WalletID    string
+	Amount      pgtype.Numeric
+	Currency    string
+	PeriodStart pgtype.Timestamptz
+	PeriodEnd   pgtype.Timestamptz
+	Status      string
+}
+
+type HumanToken struct {
+	TokenHash      []byte
+	ConfirmationID string
+	UserID         string
+	UsedAt         pgtype.Timestamptz
+	ExpiresAt      pgtype.Timestamptz
+}
+
 type Idempotency struct {
 	AgentID        string
 	Key            string
@@ -69,6 +132,42 @@ type Idempotency struct {
 	ResponseStatus pgtype.Int4
 	ResponseBody   []byte
 	CreatedAt      pgtype.Timestamptz
+}
+
+type Lease struct {
+	ID          string
+	WalletID    string
+	AgentID     string
+	RegionID    string
+	NodeID      pgtype.Text
+	ContractID  pgtype.Text
+	State       string
+	SlaStatus   string
+	PeriodStart pgtype.Timestamptz
+	PeriodEnd   pgtype.Timestamptz
+	Version     int32
+}
+
+type LedgerEntry struct {
+	RegionID  string
+	Seq       int64
+	Kind      string
+	RefID     string
+	Body      []byte
+	PrevHash  []byte
+	Hash      []byte
+	CreatedAt pgtype.Timestamptz
+}
+
+type Node struct {
+	ID            string
+	RegionID      string
+	NodeClass     string
+	LocationClass string
+	Trust         string
+	CertFp        string
+	Status        string
+	LastHeartbeat pgtype.Timestamptz
 }
 
 type Passkey struct {
@@ -87,6 +186,24 @@ type Policy struct {
 	Body       []byte
 	BodyHash   []byte
 	ApprovedAt pgtype.Timestamptz
+}
+
+type PolicyProposal struct {
+	ID        string
+	AgentID   string
+	Body      []byte
+	Status    string
+	CreatedAt pgtype.Timestamptz
+	ExpiresAt pgtype.Timestamptz
+}
+
+type Recipe struct {
+	ID            string
+	Model         pgtype.Text
+	Quant         pgtype.Text
+	Engine        pgtype.Text
+	Params        []byte
+	MemRequiredGb pgtype.Numeric
 }
 
 type RefreshToken struct {
@@ -110,6 +227,17 @@ type RequestNonce struct {
 	AgentID string
 	Nonce   string
 	SeenAt  pgtype.Timestamptz
+}
+
+type UsageBatch struct {
+	NodeID      string
+	BatchID     string
+	LeaseID     pgtype.Text
+	TokensIn    pgtype.Int8
+	TokensOut   pgtype.Int8
+	TokensCache pgtype.Int8
+	WindowStart pgtype.Timestamptz
+	WindowEnd   pgtype.Timestamptz
 }
 
 type User struct {
