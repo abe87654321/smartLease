@@ -1,0 +1,104 @@
+package butler
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+)
+
+func TestFileStoreRoundTripAndPermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "butler", "credentials.json")
+	store := NewFileStore(path)
+
+	if _, err := store.Get("current"); !errors.Is(err, ErrSecretNotFound) {
+		t.Fatalf("missing Get error = %v", err)
+	}
+	if err := store.Set("current", "ag_1"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if err := store.Set("agent:ag_1", `{"secret":"value"}`); err != nil {
+		t.Fatalf("Set second: %v", err)
+	}
+	reopened := NewFileStore(path)
+	if got, err := reopened.Get("current"); err != nil || got != "ag_1" {
+		t.Fatalf("Get current = %q err=%v", got, err)
+	}
+	if got, err := reopened.Get("agent:ag_1"); err != nil || got != `{"secret":"value"}` {
+		t.Fatalf("Get agent = %q err=%v", got, err)
+	}
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("credentials file mode = %o, want 0600", info.Mode().Perm())
+		}
+		dirInfo, err := os.Stat(filepath.Dir(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if dirInfo.Mode().Perm() != 0o700 {
+			t.Errorf("config dir mode = %o, want 0700", dirInfo.Mode().Perm())
+		}
+	}
+	if err := reopened.Delete("current"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	if _, err := reopened.Get("current"); !errors.Is(err, ErrSecretNotFound) {
+		t.Fatalf("deleted Get error = %v", err)
+	}
+	if err := reopened.Delete("missing"); err != nil {
+		t.Fatalf("Delete missing: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Get("current"); err == nil || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("corrupt file error = %v", err)
+	}
+}
+
+func TestOpenSecretStoreFileEnv(t *testing.T) {
+	xdg := t.TempDir()
+	env := map[string]string{
+		"XDG_CONFIG_HOME": xdg,
+		"BUTLER_KEYCHAIN": "file",
+	}
+	getenv := func(k string) string { return env[k] }
+	store, err := OpenSecretStore(getenv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("current", "ag_env"); err != nil {
+		t.Fatalf("Set: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(xdg, "butler", "credentials.json")); err != nil {
+		t.Fatalf("expected fallback file: %v", err)
+	}
+}
+
+func TestCredentialsStoreRejectsMissingAndCorrupt(t *testing.T) {
+	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
+	if _, err := loadCurrentCredentials(store); err == nil || !strings.Contains(err.Error(), "not logged in") {
+		t.Fatalf("missing creds error = %v", err)
+	}
+	if err := store.Set("current", "ag_bad"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCurrentCredentials(store); err == nil || !strings.Contains(err.Error(), "not logged in") {
+		t.Fatalf("missing agent creds error = %v", err)
+	}
+	if err := store.Set("agent:ag_bad", "corrupt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Set("current", "ag_bad"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadCurrentCredentials(store); err == nil || !strings.Contains(err.Error(), "corrupt") {
+		t.Fatalf("corrupt creds error = %v", err)
+	}
+}

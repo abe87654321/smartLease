@@ -211,11 +211,86 @@ func (s *Store) GetAccessTokenByHash(ctx context.Context, hash []byte) (auth.Tok
 	return auth.TokenRecord{
 		TokenHash:   row.TokenHash,
 		AgentID:     row.AgentID,
+		WalletID:    row.WalletID,
 		Scopes:      append([]string(nil), row.Scopes...),
 		ExpiresAt:   timeFrom(row.ExpiresAt),
 		AgentPubkey: row.AgentPubkey,
 		AgentStatus: row.AgentStatus,
 	}, nil
+}
+
+// ListAgentsByWallet implements auth.Store.
+func (s *Store) ListAgentsByWallet(ctx context.Context, walletID string) ([]auth.AgentSummary, error) {
+	rows, err := s.q.ListAgentsByWallet(ctx, walletID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]auth.AgentSummary, 0, len(rows))
+	for _, row := range rows {
+		item := auth.AgentSummary{
+			ID:          row.ID,
+			WalletID:    row.WalletID,
+			DisplayName: row.DisplayName,
+			KeyFP:       row.KeyFp,
+			Status:      row.Status,
+			Scopes:      append([]string(nil), row.Scopes...),
+			CreatedAt:   timeFrom(row.CreatedAt),
+		}
+		if row.RevokedAt.Valid {
+			t := row.RevokedAt.Time.UTC()
+			item.RevokedAt = &t
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// RevokeAgent implements auth.Store atomically under a row lock.
+func (s *Store) RevokeAgent(ctx context.Context, walletID, agentID string, now time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	row, err := q.GetAgentForWalletForUpdate(ctx, GetAgentForWalletForUpdateParams{ID: agentID, WalletID: walletID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.ErrNotFound
+		}
+		return err
+	}
+	if row.Status == "revoked" {
+		if err := tx.Commit(ctx); err != nil {
+			return err
+		}
+		return nil
+	}
+	if err := q.RevokeAgent(ctx, RevokeAgentParams{
+		ID:        agentID,
+		WalletID:  walletID,
+		RevokedAt: ts(now),
+	}); err != nil {
+		return err
+	}
+	if err := q.RevokeRefreshTokensForAgent(ctx, RevokeRefreshTokensForAgentParams{
+		AgentID: agentID,
+		UsedAt:  ts(now),
+	}); err != nil {
+		return err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(agentID),
+		UserID:       pgtype.Text{},
+		Action:       "agent.revoked",
+		ParamsDigest: nil,
+		Result:       nullableText("revoked"),
+		CreatedAt:    ts(now),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // GetRefreshTokenByHash implements auth.Store.
@@ -255,17 +330,26 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params auth.RotateParams
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.q.WithTx(tx)
 
-	row, err := q.GetRefreshTokenByHashForUpdate(ctx, params.TokenHash)
+	// Lock order is agent then refresh token, matching RevokeAgent, to avoid
+	// ABBA deadlocks between concurrent revoke and refresh transactions.
+	pre, err := q.GetRefreshTokenByHash(ctx, params.TokenHash)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return auth.Completion{}, auth.ErrNotFound
 		}
 		return auth.Completion{}, err
 	}
-	agent, err := q.GetAgentForRefresh(ctx, row.AgentID)
+	agent, err := q.GetAgentForRefresh(ctx, pre.AgentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return auth.Completion{}, auth.ErrAgentRevoked
+		}
+		return auth.Completion{}, err
+	}
+	row, err := q.GetRefreshTokenByHashForUpdate(ctx, params.TokenHash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.Completion{}, auth.ErrNotFound
 		}
 		return auth.Completion{}, err
 	}

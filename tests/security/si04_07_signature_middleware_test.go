@@ -332,6 +332,40 @@ func TestSec_SI06_SkewOver300Rejected(t *testing.T) {
 	}
 }
 
+// A frozen or revoked agent's still-valid access token is rejected immediately
+// by the auth middleware.
+func TestSec_SI07_FrozenOrRevokedAgentTokenRejected(t *testing.T) {
+	now := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)
+	cases := []struct {
+		status     string
+		wantStatus int
+		wantCode   apierr.Code
+	}{
+		{"frozen", http.StatusForbidden, apierr.CodeAgentFrozen},
+		{"revoked", http.StatusUnauthorized, apierr.CodeAgentRevoked},
+	}
+	for _, c := range cases {
+		t.Run(c.status, func(t *testing.T) {
+			f := newSI04Fixture(t, now)
+			hash := sha256.Sum256([]byte(f.token))
+			key := hex.EncodeToString(hash[:])
+			rec := f.store.tokens[key]
+			rec.AgentStatus = c.status
+			f.store.tokens[key] = rec
+			calls := 0
+			h := f.mw.Wrap(si04OKHandler(&calls))
+			recorder := httptest.NewRecorder()
+			h.ServeHTTP(recorder, f.signedRequest(f.priv, f.agent, http.MethodGet, "/v1/wallet", nil, now.Unix()))
+			if recorder.Code != c.wantStatus || si04ErrCode(t, recorder) != c.wantCode {
+				t.Fatalf("status=%d body=%s", recorder.Code, recorder.Body.String())
+			}
+			if calls != 0 {
+				t.Fatalf("handler called for %s agent", c.status)
+			}
+		})
+	}
+}
+
 // SI-7: a valid access token is useless without the agent's private key.
 func TestSec_SI07_TokenWithoutAgentKeyIsUseless(t *testing.T) {
 	now := time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC)

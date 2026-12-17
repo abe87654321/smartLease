@@ -456,6 +456,14 @@ func (f *fakeStore) GetAccessTokenByHash(context.Context, []byte) (TokenRecord, 
 	return TokenRecord{}, ErrNotFound
 }
 
+func (f *fakeStore) ListAgentsByWallet(context.Context, string) ([]AgentSummary, error) {
+	return nil, nil
+}
+
+func (f *fakeStore) RevokeAgent(context.Context, string, string, time.Time) error {
+	return ErrNotFound
+}
+
 func (f *fakeStore) RotateRefreshToken(context.Context, RotateParams) (Completion, error) {
 	return Completion{}, ErrNotFound
 }

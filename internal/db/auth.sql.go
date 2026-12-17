@@ -50,7 +50,7 @@ func (q *Queries) FreezeAgentForRefreshReuse(ctx context.Context, arg FreezeAgen
 
 const getAccessTokenByHash = `-- name: GetAccessTokenByHash :one
 SELECT t.token_hash, t.agent_id, t.scopes, t.expires_at,
-       a.pubkey AS agent_pubkey, a.status AS agent_status
+       a.wallet_id, a.pubkey AS agent_pubkey, a.status AS agent_status
 FROM access_tokens t
 JOIN agents a ON a.id = t.agent_id
 WHERE t.token_hash = $1
@@ -61,6 +61,7 @@ type GetAccessTokenByHashRow struct {
 	AgentID     string
 	Scopes      []string
 	ExpiresAt   pgtype.Timestamptz
+	WalletID    string
 	AgentPubkey []byte
 	AgentStatus string
 }
@@ -73,6 +74,7 @@ func (q *Queries) GetAccessTokenByHash(ctx context.Context, tokenHash []byte) (G
 		&i.AgentID,
 		&i.Scopes,
 		&i.ExpiresAt,
+		&i.WalletID,
 		&i.AgentPubkey,
 		&i.AgentStatus,
 	)
@@ -102,6 +104,31 @@ func (q *Queries) GetAgentForRefresh(ctx context.Context, id string) (GetAgentFo
 		&i.Pubkey,
 		&i.Status,
 	)
+	return i, err
+}
+
+const getAgentForWalletForUpdate = `-- name: GetAgentForWalletForUpdate :one
+SELECT id, wallet_id, status
+FROM agents
+WHERE id = $1 AND wallet_id = $2
+FOR UPDATE
+`
+
+type GetAgentForWalletForUpdateParams struct {
+	ID       string
+	WalletID string
+}
+
+type GetAgentForWalletForUpdateRow struct {
+	ID       string
+	WalletID string
+	Status   string
+}
+
+func (q *Queries) GetAgentForWalletForUpdate(ctx context.Context, arg GetAgentForWalletForUpdateParams) (GetAgentForWalletForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getAgentForWalletForUpdate, arg.ID, arg.WalletID)
+	var i GetAgentForWalletForUpdateRow
+	err := row.Scan(&i.ID, &i.WalletID, &i.Status)
 	return i, err
 }
 
@@ -642,6 +669,62 @@ func (q *Queries) InsertUser(ctx context.Context, arg InsertUserParams) error {
 	return err
 }
 
+const listAgentsByWallet = `-- name: ListAgentsByWallet :many
+SELECT a.id, a.wallet_id, a.display_name, a.key_fp, a.status,
+       a.created_at, a.revoked_at,
+       COALESCE(latest.scopes, ARRAY[]::text[]) AS scopes
+FROM agents a
+LEFT JOIN LATERAL (
+    SELECT rt.scopes
+    FROM refresh_tokens rt
+    WHERE rt.agent_id = a.id
+    ORDER BY rt.expires_at DESC, rt.token_hash DESC
+    LIMIT 1
+) latest ON true
+WHERE a.wallet_id = $1
+ORDER BY a.created_at, a.id
+`
+
+type ListAgentsByWalletRow struct {
+	ID          string
+	WalletID    string
+	DisplayName string
+	KeyFp       string
+	Status      string
+	CreatedAt   pgtype.Timestamptz
+	RevokedAt   pgtype.Timestamptz
+	Scopes      []string
+}
+
+func (q *Queries) ListAgentsByWallet(ctx context.Context, walletID string) ([]ListAgentsByWalletRow, error) {
+	rows, err := q.db.Query(ctx, listAgentsByWallet, walletID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAgentsByWalletRow{}
+	for rows.Next() {
+		var i ListAgentsByWalletRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.DisplayName,
+			&i.KeyFp,
+			&i.Status,
+			&i.CreatedAt,
+			&i.RevokedAt,
+			&i.Scopes,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listPasskeysByUser = `-- name: ListPasskeysByUser :many
 SELECT id, user_id, public_key, sign_count, created_at, credential
 FROM passkeys
@@ -757,6 +840,23 @@ func (q *Queries) MarkRefreshTokenUsed(ctx context.Context, arg MarkRefreshToken
 	return err
 }
 
+const revokeAgent = `-- name: RevokeAgent :exec
+UPDATE agents
+SET status = 'revoked', revoked_at = $3
+WHERE id = $1 AND wallet_id = $2 AND status <> 'revoked'
+`
+
+type RevokeAgentParams struct {
+	ID        string
+	WalletID  string
+	RevokedAt pgtype.Timestamptz
+}
+
+func (q *Queries) RevokeAgent(ctx context.Context, arg RevokeAgentParams) error {
+	_, err := q.db.Exec(ctx, revokeAgent, arg.ID, arg.WalletID, arg.RevokedAt)
+	return err
+}
+
 const revokeRefreshFamily = `-- name: RevokeRefreshFamily :exec
 UPDATE refresh_tokens
 SET used_at = $2
@@ -770,6 +870,22 @@ type RevokeRefreshFamilyParams struct {
 
 func (q *Queries) RevokeRefreshFamily(ctx context.Context, arg RevokeRefreshFamilyParams) error {
 	_, err := q.db.Exec(ctx, revokeRefreshFamily, arg.FamilyID, arg.UsedAt)
+	return err
+}
+
+const revokeRefreshTokensForAgent = `-- name: RevokeRefreshTokensForAgent :exec
+UPDATE refresh_tokens
+SET used_at = $2
+WHERE agent_id = $1 AND used_at IS NULL
+`
+
+type RevokeRefreshTokensForAgentParams struct {
+	AgentID string
+	UsedAt  pgtype.Timestamptz
+}
+
+func (q *Queries) RevokeRefreshTokensForAgent(ctx context.Context, arg RevokeRefreshTokensForAgentParams) error {
+	_, err := q.db.Exec(ctx, revokeRefreshTokensForAgent, arg.AgentID, arg.UsedAt)
 	return err
 }
 

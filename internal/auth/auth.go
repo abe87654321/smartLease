@@ -76,6 +76,18 @@ type RotateParams struct {
 	RefreshExpiresAt time.Time
 }
 
+// AgentSummary is the wallet-scoped agent view returned by GET /v1/auth/agents.
+type AgentSummary struct {
+	ID          string
+	WalletID    string
+	DisplayName string
+	KeyFP       string
+	Status      string
+	Scopes      []string
+	CreatedAt   time.Time
+	RevokedAt   *time.Time
+}
+
 // DeviceRequest is the persisted device authorization record.
 type DeviceRequest struct {
 	DeviceCodeHash []byte
@@ -119,6 +131,8 @@ type Store interface {
 	CompleteDeviceAuthorization(ctx context.Context, params CompleteParams) (Completion, error)
 	GetRefreshTokenByHash(ctx context.Context, hash []byte) (RefreshTokenRecord, error)
 	RotateRefreshToken(ctx context.Context, params RotateParams) (Completion, error)
+	ListAgentsByWallet(ctx context.Context, walletID string) ([]AgentSummary, error)
+	RevokeAgent(ctx context.Context, walletID, agentID string, now time.Time) error
 }
 
 // Config configures the auth service. Zero durations/interval use defaults.
@@ -469,13 +483,14 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string, body []
 		RefreshExpiresAt: now.Add(s.cfg.RefreshTTL),
 	})
 	if err != nil {
+		const rebind = "run `butler auth login` to re-bind this agent"
 		switch {
 		case errors.Is(err, ErrRefreshReuse):
-			return TokenGrant{}, apierr.New(apierr.CodeAgentFrozen, "refresh token reuse detected; agent frozen")
+			return TokenGrant{}, apierr.New(apierr.CodeAgentFrozen, "refresh token reuse detected; agent frozen", rebind)
 		case errors.Is(err, ErrAgentFrozen):
-			return TokenGrant{}, apierr.New(apierr.CodeAgentFrozen, "agent is frozen")
+			return TokenGrant{}, apierr.New(apierr.CodeAgentFrozen, "agent is frozen", rebind)
 		case errors.Is(err, ErrAgentRevoked):
-			return TokenGrant{}, apierr.New(apierr.CodeAgentRevoked, "agent is revoked")
+			return TokenGrant{}, apierr.New(apierr.CodeAgentRevoked, "agent is revoked", rebind)
 		case errors.Is(err, ErrTokenExpired):
 			return TokenGrant{}, apierr.New(apierr.CodeTokenExpired, "refresh token expired")
 		case errors.Is(err, ErrNotFound):
@@ -501,4 +516,36 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string, body []
 		PolicyVersion: completion.PolicyVersion,
 		Policy:        pol,
 	}, nil
+}
+
+// ListAgents returns all agents bound to the wallet.
+func (s *Service) ListAgents(ctx context.Context, walletID string) ([]AgentSummary, error) {
+	if strings.TrimSpace(walletID) == "" {
+		return nil, apierr.New(apierr.CodeUnauthenticated, "wallet not resolved")
+	}
+	agents, err := s.store.ListAgentsByWallet(ctx, walletID)
+	if err != nil {
+		return nil, internalErr()
+	}
+	return agents, nil
+}
+
+// RevokeAgent revokes an agent bound to the wallet. Revocation is immediate
+// and idempotent.
+func (s *Service) RevokeAgent(ctx context.Context, walletID, agentID string) error {
+	if strings.TrimSpace(walletID) == "" {
+		return apierr.New(apierr.CodeUnauthenticated, "wallet not resolved")
+	}
+	if strings.TrimSpace(agentID) == "" || len(agentID) > 128 {
+		return invalid("agent id is required")
+	}
+	if err := s.store.RevokeAgent(ctx, walletID, agentID, s.cfg.Now()); err != nil {
+		if errors.Is(err, ErrNotFound) {
+			e := apierr.New(apierr.CodeInternal, "agent not found")
+			e.HTTP = http.StatusNotFound
+			return e
+		}
+		return internalErr()
+	}
+	return nil
 }

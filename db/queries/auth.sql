@@ -64,10 +64,41 @@ VALUES ($1, $2, $3, $4);
 
 -- name: GetAccessTokenByHash :one
 SELECT t.token_hash, t.agent_id, t.scopes, t.expires_at,
-       a.pubkey AS agent_pubkey, a.status AS agent_status
+       a.wallet_id, a.pubkey AS agent_pubkey, a.status AS agent_status
 FROM access_tokens t
 JOIN agents a ON a.id = t.agent_id
 WHERE t.token_hash = $1;
+
+-- name: ListAgentsByWallet :many
+SELECT a.id, a.wallet_id, a.display_name, a.key_fp, a.status,
+       a.created_at, a.revoked_at,
+       COALESCE(latest.scopes, ARRAY[]::text[]) AS scopes
+FROM agents a
+LEFT JOIN LATERAL (
+    SELECT rt.scopes
+    FROM refresh_tokens rt
+    WHERE rt.agent_id = a.id
+    ORDER BY rt.expires_at DESC, rt.token_hash DESC
+    LIMIT 1
+) latest ON true
+WHERE a.wallet_id = $1
+ORDER BY a.created_at, a.id;
+
+-- name: GetAgentForWalletForUpdate :one
+SELECT id, wallet_id, status
+FROM agents
+WHERE id = $1 AND wallet_id = $2
+FOR UPDATE;
+
+-- name: RevokeAgent :exec
+UPDATE agents
+SET status = 'revoked', revoked_at = $3
+WHERE id = $1 AND wallet_id = $2 AND status <> 'revoked';
+
+-- name: RevokeRefreshTokensForAgent :exec
+UPDATE refresh_tokens
+SET used_at = $2
+WHERE agent_id = $1 AND used_at IS NULL;
 
 -- name: InsertRefreshToken :exec
 INSERT INTO refresh_tokens (token_hash, agent_id, family_id, scopes, expires_at)

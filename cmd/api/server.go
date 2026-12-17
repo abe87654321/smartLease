@@ -142,6 +142,10 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, cfg Config) 
 }
 
 func handleParamError(w http.ResponseWriter, _ *http.Request, err error) {
+	if strings.Contains(err.Error(), "Idempotency-Key") {
+		apierr.Write(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
+		return
+	}
 	apierr.Write(w, badRequest(err.Error()))
 }
 
@@ -293,11 +297,61 @@ func (s *apiServer) notImplemented(w http.ResponseWriter) {
 	apierr.Write(w, e)
 }
 
-// Remaining v1 routes are implemented in later tasks.
-func (s *apiServer) ListAgents(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
-func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.AgentIdPath, params api.RevokeAgentParams) {
-	s.notImplemented(w)
+// ListAgents implements GET /v1/auth/agents.
+func (s *apiServer) ListAgents(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	agents, err := s.auth.ListAgents(r.Context(), p.WalletID)
+	if err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
+	out := make([]api.AgentSummary, 0, len(agents))
+	for _, ag := range agents {
+		item := api.AgentSummary{
+			Id:          ag.ID,
+			WalletId:    ag.WalletID,
+			DisplayName: ag.DisplayName,
+			KeyFp:       ag.KeyFP,
+			Status:      api.AgentSummaryStatus(ag.Status),
+			CreatedAt:   ag.CreatedAt,
+		}
+		if ag.Scopes != nil {
+			scopes := append([]string(nil), ag.Scopes...)
+			item.Scopes = &scopes
+		}
+		if ag.RevokedAt != nil {
+			t := *ag.RevokedAt
+			item.RevokedAt = &t
+		}
+		out = append(out, item)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, api.AgentsResponse{SpecVersion: api.N11, Agents: out})
 }
+
+// RevokeAgent implements DELETE /v1/auth/agents/{id}.
+func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.AgentIdPath, params api.RevokeAgentParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if strings.TrimSpace(string(params.IdempotencyKey)) == "" {
+		apierr.WriteError(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
+		return
+	}
+	if err := s.auth.RevokeAgent(r.Context(), p.WalletID, string(id)); err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// Remaining v1 routes are implemented in later tasks.
 func (s *apiServer) ListCatalogBenchmarks(w http.ResponseWriter, r *http.Request) {
 	s.notImplemented(w)
 }

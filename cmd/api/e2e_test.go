@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
@@ -31,6 +32,7 @@ import (
 
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/butler"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/tests/testauth"
@@ -645,5 +647,240 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 		if strings.Contains(logs, secret) {
 			t.Errorf("SI-10 raw secret leaked in e2e logs")
 		}
+	}
+}
+
+func TestInt_A010CLIEndToEnd(t *testing.T) {
+	ctx := context.Background()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		pg, err := postgres.Run(ctx, "postgres:16",
+			postgres.WithDatabase("compute_lease"),
+			postgres.WithUsername("lease"),
+			postgres.WithPassword("lease"),
+			postgres.BasicWaitStrategies(),
+		)
+		if err != nil {
+			t.Fatalf("start postgres container: %v", err)
+		}
+		testcontainers.CleanupContainer(t, pg)
+		dsn, err = pg.ConnectionString(ctx, "sslmode=disable")
+		if err != nil {
+			t.Fatalf("postgres connection string: %v", err)
+		}
+	}
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer sqlDB.Close()
+	if err := goose.SetDialect("postgres"); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpContext(ctx, sqlDB, filepath.Join("..", "..", "db", "migrations")); err != nil {
+		t.Fatalf("goose up: %v", err)
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	defer pool.Close()
+
+	ts := httptest.NewUnstartedServer(nil)
+	base := "http://" + ts.Listener.Addr().String()
+	handler, err := NewHandler(pool, Config{
+		AppBaseURL:    base,
+		RPID:          "localhost",
+		RPOrigins:     []string{base},
+		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
+		SecureCookies: false,
+		City:          func(string) string { return "Test City" },
+		Logger:        redact.NewLogger(io.Discard, nil),
+	})
+	if err != nil {
+		t.Fatalf("NewHandler: %v", err)
+	}
+	ts.Config.Handler = handler
+	ts.Start()
+	defer ts.Close()
+
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ('u_cli', now())`); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ('w_cli', 'u_cli', 'cn-gd', 'CNY', 100, 0)`); err != nil {
+		t.Fatalf("seed wallet: %v", err)
+	}
+
+	t.Setenv("BUTLER_KEYCHAIN", "file")
+	configHome := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", configHome)
+
+	// --- CLI login: emit prompt, simulated phone approval, receive tokens ---
+	pr, pw := io.Pipe()
+	loginCtx, cancelLogin := context.WithTimeout(ctx, 20*time.Second)
+	defer cancelLogin()
+	loginApp := butler.NewApp()
+	loginApp.Stdout = pw
+	loginApp.Stderr = io.Discard
+	loginApp.PollInterval = 20 * time.Millisecond
+	loginDone := make(chan int, 1)
+	go func() {
+		code := loginApp.Run(loginCtx, []string{"--api", base, "auth", "login", "--name", "cli e2e agent"})
+		_ = pw.Close()
+		loginDone <- code
+	}()
+	reader := bufio.NewReader(pr)
+	firstLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read login prompt: %v", err)
+	}
+	var prompt struct {
+		Status          string `json:"status"`
+		AgentName       string `json:"agent_name"`
+		KeyFingerprint  string `json:"key_fingerprint"`
+		UserCode        string `json:"user_code"`
+		VerificationURI string `json:"verification_uri"`
+		QR              string `json:"qr"`
+	}
+	if err := json.Unmarshal([]byte(firstLine), &prompt); err != nil {
+		t.Fatalf("decode login prompt: %v line=%s", err, firstLine)
+	}
+	if prompt.Status != "pending" || prompt.UserCode == "" || prompt.QR == "" ||
+		prompt.AgentName != "cli e2e agent" || !strings.HasSuffix(prompt.VerificationURI, "/link") {
+		t.Fatalf("login prompt = %+v", prompt)
+	}
+
+	var pubkey []byte
+	if err := pool.QueryRow(ctx, `SELECT agent_pubkey FROM device_requests WHERE user_code = $1`, prompt.UserCode).Scan(&pubkey); err != nil {
+		t.Fatalf("query device request: %v", err)
+	}
+	if auth.KeyFingerprint(pubkey) != prompt.KeyFingerprint {
+		t.Errorf("prompt fingerprint=%q want %q", prompt.KeyFingerprint, auth.KeyFingerprint(pubkey))
+	}
+	const cliAgentID = "ag_cli_e2e"
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, 'w_cli', 'cli e2e agent', $2, $3, 'active', now())`,
+		cliAgentID, pubkey, auth.KeyFingerprint(pubkey)); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	cliPolicy := policy.Policy{
+		Agent: cliAgentID, Version: 1, Currency: "CNY",
+		Caps: policy.Caps{
+			SpendPerLeaseMax: "200.00", SpendPerMonthMax: "3000.00",
+			UsagePerLeasePerDayMax: "50.00", MaxConcurrentLeases: 2,
+		},
+		Renewal: policy.Renewal{Mode: "auto", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
+	}
+	policyBody, policyHash, err := policy.CanonicalBody(cliPolicy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
+		VALUES ('pol_cli', 1, $1, $2::jsonb, $3, now())`, cliAgentID, string(policyBody), policyHash[:]); err != nil {
+		t.Fatalf("seed policy: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE device_requests SET status = 'approved', agent_id = $1, scopes = ARRAY['read','lease'] WHERE user_code = $2`,
+		cliAgentID, prompt.UserCode); err != nil {
+		t.Fatalf("approve device request: %v", err)
+	}
+
+	secondLine, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read login result: %v", err)
+	}
+	var linked struct {
+		Status        string   `json:"status"`
+		AgentID       string   `json:"agent_id"`
+		Scopes        []string `json:"scopes"`
+		PolicyVersion int      `json:"policy_version"`
+	}
+	if err := json.Unmarshal([]byte(secondLine), &linked); err != nil {
+		t.Fatalf("decode login result: %v line=%s", err, secondLine)
+	}
+	if linked.Status != "linked" || linked.AgentID != cliAgentID || len(linked.Scopes) != 2 || linked.PolicyVersion != 1 {
+		t.Fatalf("login result = %+v", linked)
+	}
+	if code := <-loginDone; code != butler.ExitOK {
+		t.Fatalf("login exit=%d", code)
+	}
+	if tokenRe := regexp.MustCompile(`\b(?:qla_|qlr_|qlk_)[A-Za-z0-9_-]{4,}`); tokenRe.MatchString(firstLine + secondLine) {
+		t.Errorf("login output leaked token material")
+	}
+
+	runCLI := func(args ...string) (int, string, string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		app := butler.NewApp()
+		app.Stdout = &out
+		app.Stderr = &errOut
+		code := app.Run(ctx, append([]string{"--api", base}, args...))
+		return code, out.String(), errOut.String()
+	}
+
+	// --- whoami and agents ---
+	code, whoOut, whoErr := runCLI("auth", "whoami")
+	if code != butler.ExitOK {
+		t.Fatalf("whoami exit=%d stdout=%s stderr=%s", code, whoOut, whoErr)
+	}
+	var who butler.WhoAmIResult
+	if err := json.Unmarshal([]byte(whoOut), &who); err != nil {
+		t.Fatalf("decode whoami: %v body=%s", err, whoOut)
+	}
+	if who.AgentID != cliAgentID || who.WalletID != "w_cli" || who.DisplayName != "cli e2e agent" ||
+		who.Status != "active" || len(who.Scopes) != 2 || who.PolicyVersion != 1 {
+		t.Fatalf("whoami = %+v", who)
+	}
+	code, agentsOut, agentsErr := runCLI("auth", "agents")
+	if code != butler.ExitOK {
+		t.Fatalf("agents exit=%d stdout=%s stderr=%s", code, agentsOut, agentsErr)
+	}
+	var agents api.AgentsResponse
+	if err := json.Unmarshal([]byte(agentsOut), &agents); err != nil {
+		t.Fatalf("decode agents: %v", err)
+	}
+	if len(agents.Agents) != 1 || agents.Agents[0].Id != cliAgentID || agents.Agents[0].Status != api.Active {
+		t.Fatalf("agents = %+v", agents)
+	}
+
+	// --- revoke self, then next call returns 401 ---
+	code, revokeOut, revokeErr := runCLI("auth", "revoke", cliAgentID)
+	if code != butler.ExitOK {
+		t.Fatalf("revoke exit=%d stdout=%s stderr=%s", code, revokeOut, revokeErr)
+	}
+	var agentStatus string
+	var revokedAt sql.NullTime
+	if err := pool.QueryRow(ctx, `SELECT status, revoked_at FROM agents WHERE id = $1`, cliAgentID).Scan(&agentStatus, &revokedAt); err != nil {
+		t.Fatalf("query revoked agent: %v", err)
+	}
+	if agentStatus != "revoked" || !revokedAt.Valid {
+		t.Errorf("agent status=%q revoked_at=%v", agentStatus, revokedAt)
+	}
+	var unrevoked int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM refresh_tokens WHERE agent_id = $1 AND used_at IS NULL`, cliAgentID).Scan(&unrevoked); err != nil || unrevoked != 0 {
+		t.Errorf("unrevoked refresh tokens=%d err=%v", unrevoked, err)
+	}
+	var auditCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE agent_id = $1 AND action = 'agent.revoked'`, cliAgentID).Scan(&auditCount); err != nil || auditCount != 1 {
+		t.Errorf("agent.revoked audit count=%d err=%v", auditCount, err)
+	}
+
+	code, afterOut, afterErr := runCLI("auth", "whoami")
+	if code != butler.ExitAPIError {
+		t.Fatalf("whoami after revoke exit=%d stdout=%s stderr=%s", code, afterOut, afterErr)
+	}
+	var apiErr api.ErrorResponse
+	if err := json.Unmarshal([]byte(afterOut), &apiErr); err != nil {
+		t.Fatalf("decode revoked error: %v body=%s", err, afterOut)
+	}
+	if apiErr.Error.Code != api.AGENTREVOKED || apiErr.Error.Http != http.StatusUnauthorized {
+		t.Fatalf("revoked error = %+v", apiErr.Error)
+	}
+	if _, err := os.Stat(filepath.Join(configHome, "butler", "credentials.json")); err != nil {
+		t.Errorf("expected keychain fallback file: %v", err)
 	}
 }

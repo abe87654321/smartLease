@@ -19,6 +19,7 @@ const maxSignedBodyBytes = 1 << 20
 type TokenRecord struct {
 	TokenHash   []byte
 	AgentID     string
+	WalletID    string
 	Scopes      []string
 	ExpiresAt   time.Time
 	AgentPubkey []byte
@@ -33,8 +34,9 @@ type TokenStore interface {
 
 // Principal is the authenticated agent attached to a protected request.
 type Principal struct {
-	AgentID string
-	Scopes  []string
+	AgentID  string
+	WalletID string
+	Scopes   []string
 }
 
 type principalKey struct{}
@@ -132,10 +134,10 @@ func (m *Middleware) authenticate(w http.ResponseWriter, r *http.Request, next h
 	switch rec.AgentStatus {
 	case "active":
 	case "frozen":
-		apierr.WriteError(w, apierr.New(apierr.CodeAgentFrozen, "agent is frozen"))
+		apierr.WriteError(w, apierr.New(apierr.CodeAgentFrozen, "agent is frozen", "run `butler auth login` to re-bind this agent"))
 		return
 	case "revoked":
-		apierr.WriteError(w, apierr.New(apierr.CodeAgentRevoked, "agent is revoked"))
+		apierr.WriteError(w, apierr.New(apierr.CodeAgentRevoked, "agent is revoked", "run `butler auth login` to re-bind this agent"))
 		return
 	default:
 		apierr.WriteError(w, apierr.New(apierr.CodeAgentRevoked, "agent is not active"))
@@ -175,8 +177,9 @@ func (m *Middleware) authenticate(w http.ResponseWriter, r *http.Request, next h
 	}
 
 	ctx := withPrincipal(r.Context(), Principal{
-		AgentID: rec.AgentID,
-		Scopes:  append([]string(nil), rec.Scopes...),
+		AgentID:  rec.AgentID,
+		WalletID: rec.WalletID,
+		Scopes:   append([]string(nil), rec.Scopes...),
 	})
 	next.ServeHTTP(w, r.WithContext(ctx))
 }

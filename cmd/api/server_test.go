@@ -33,6 +33,7 @@ type fakeAuthStore struct {
 	nonces        map[string]bool
 	refreshTokens map[string]auth.RefreshTokenRecord
 	accessTokens  map[string]auth.TokenRecord
+	agents        []auth.AgentSummary
 	policyBody    []byte
 	policyVer     int
 	scopes        []string
@@ -47,6 +48,35 @@ func newFakeAuthStore() *fakeAuthStore {
 		refreshTokens: make(map[string]auth.RefreshTokenRecord),
 		accessTokens:  make(map[string]auth.TokenRecord),
 	}
+}
+
+func (f *fakeAuthStore) ListAgentsByWallet(_ context.Context, walletID string) ([]auth.AgentSummary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]auth.AgentSummary, 0, len(f.agents))
+	for _, ag := range f.agents {
+		if ag.WalletID == walletID {
+			ag.Scopes = append([]string(nil), ag.Scopes...)
+			out = append(out, ag)
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeAuthStore) RevokeAgent(_ context.Context, walletID, agentID string, now time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i := range f.agents {
+		if f.agents[i].ID == agentID && f.agents[i].WalletID == walletID {
+			if f.agents[i].Status != "revoked" {
+				f.agents[i].Status = "revoked"
+				t := now
+				f.agents[i].RevokedAt = &t
+			}
+			return nil
+		}
+	}
+	return auth.ErrNotFound
 }
 
 func (f *fakeAuthStore) GetAccessTokenByHash(_ context.Context, hash []byte) (auth.TokenRecord, error) {
@@ -494,6 +524,98 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 	}
 	if !strings.Contains(rec.Body.String(), `"spec_version":"1.1"`) {
 		t.Errorf("wallet error body = %s", rec.Body.String())
+	}
+}
+
+func TestListAgentsAndRevokeEndpoint(t *testing.T) {
+	now := time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC)
+	store := newFakeAuthStore()
+	created := now.Add(-time.Hour)
+	store.agents = []auth.AgentSummary{
+		{ID: "ag_1", WalletID: "w_1", DisplayName: "agent one", KeyFP: "ed25519:11111111", Status: "active", Scopes: []string{"read", "lease"}, CreatedAt: created},
+		{ID: "ag_2", WalletID: "w_1", DisplayName: "agent two", KeyFP: "ed25519:22222222", Status: "active", Scopes: []string{"read"}, CreatedAt: created},
+		{ID: "ag_other", WalletID: "w_2", DisplayName: "other wallet", KeyFP: "ed25519:33333333", Status: "active", CreatedAt: created},
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const token = "qla_agents_access_token"
+	tokenHash := sha256.Sum256([]byte(token))
+	store.accessTokens[hex.EncodeToString(tokenHash[:])] = auth.TokenRecord{
+		TokenHash: tokenHash[:], AgentID: "ag_1", WalletID: "w_1",
+		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
+	}
+	h, err := newHandler(store, stubApprovalStore{}, Config{
+		AppBaseURL:    "https://app.ql.example",
+		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
+		Now:           func() time.Time { return now },
+		Logger:        redact.NewLogger(io.Discard, nil),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	signed := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
+		t.Helper()
+		var bodyBytes []byte
+		if body != "" {
+			bodyBytes = []byte(body)
+		}
+		nonce := make([]byte, 16)
+		_, _ = rand.Read(nonce)
+		sig := auth.SignRequest(priv, "ag_1", method, path, bodyBytes, token, now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+		req := httptest.NewRequest(method, path, bytes.NewReader(bodyBytes))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("X-QL-Agent-Sig", sig)
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := signed(http.MethodGet, "/v1/auth/agents", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list agents status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var list api.AgentsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatalf("decode agents: %v", err)
+	}
+	if list.SpecVersion != api.N11 || len(list.Agents) != 2 || list.Agents[0].Id != "ag_1" || list.Agents[1].Id != "ag_2" ||
+		list.Agents[0].DisplayName != "agent one" || list.Agents[0].Status != api.Active ||
+		list.Agents[0].Scopes == nil || len(*list.Agents[0].Scopes) != 2 || (*list.Agents[0].Scopes)[0] != "read" {
+		t.Fatalf("agents response = %+v", list)
+	}
+
+	// Revoke requires Idempotency-Key.
+	rec = signed(http.MethodDelete, "/v1/auth/agents/ag_2", "", nil)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "IDEMPOTENCY_KEY_REQUIRED") {
+		t.Fatalf("revoke without key status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = signed(http.MethodDelete, "/v1/auth/agents/ag_2", "", map[string]string{"Idempotency-Key": "   "})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "IDEMPOTENCY_KEY_REQUIRED") {
+		t.Fatalf("revoke whitespace key status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Another wallet's agent is not visible/revocable.
+	rec = signed(http.MethodDelete, "/v1/auth/agents/ag_other", "", map[string]string{"Idempotency-Key": "ag_1:key-1"})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("revoke other wallet status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = signed(http.MethodDelete, "/v1/auth/agents/ag_2", "", map[string]string{"Idempotency-Key": "ag_1:key-2"})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("revoke status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if store.agents[1].Status != "revoked" || store.agents[1].RevokedAt == nil || !store.agents[1].RevokedAt.Equal(now) {
+		t.Errorf("revoked agent = %+v", store.agents[1])
+	}
+	// Revocation is idempotent.
+	rec = signed(http.MethodDelete, "/v1/auth/agents/ag_2", "", map[string]string{"Idempotency-Key": "ag_1:key-2"})
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("repeat revoke status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }
 
