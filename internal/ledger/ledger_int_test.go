@@ -24,6 +24,7 @@ func TestInt_LedgerAppendAndVerify(t *testing.T) {
 	ctx := context.Background()
 	pool := openLedgerTestPool(t)
 	region := fmt.Sprintf("cn-ledger-%d", time.Now().UnixNano())
+	seedLedgerRegion(t, ctx, pool, region)
 	base := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 
 	var prev [32]byte
@@ -69,6 +70,17 @@ func TestInt_LedgerAppendAndVerify(t *testing.T) {
 	if err := VerifyRegion(ctx, pool, region, 4, 4); !errors.Is(err, ErrChainBroken) {
 		t.Fatalf("VerifyRegion missing range err = %v, want ErrChainBroken", err)
 	}
+	if err := VerifyRegion(ctx, pool, region, 1, 5); !errors.Is(err, ErrChainBroken) {
+		t.Fatalf("VerifyRegion range beyond tail err = %v, want ErrChainBroken", err)
+	}
+	if err := VerifyRegion(ctx, pool, region, 2, 5); !errors.Is(err, ErrChainBroken) {
+		t.Fatalf("VerifyRegion anchored range beyond tail err = %v, want ErrChainBroken", err)
+	}
+	emptyRegion := fmt.Sprintf("cn-empty-%d", time.Now().UnixNano())
+	seedLedgerRegion(t, ctx, pool, emptyRegion)
+	if err := VerifyRegion(ctx, pool, emptyRegion, 1, 1); !errors.Is(err, ErrChainBroken) {
+		t.Fatalf("VerifyRegion empty region err = %v, want ErrChainBroken", err)
+	}
 
 	// A direct forged row must fail verification even though the trigger only
 	// blocks UPDATE/DELETE.
@@ -84,6 +96,7 @@ func TestInt_LedgerAppendAndVerify(t *testing.T) {
 
 	// A rolled-back transaction must not consume a seq number.
 	rollbackRegion := fmt.Sprintf("cn-rollback-%d", time.Now().UnixNano())
+	seedLedgerRegion(t, ctx, pool, rollbackRegion)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatalf("begin tx: %v", err)
@@ -132,6 +145,7 @@ func TestInt_LedgerConcurrentAppendsGapless(t *testing.T) {
 	ctx := context.Background()
 	pool := openLedgerTestPool(t)
 	region := fmt.Sprintf("cn-conc-%d", time.Now().UnixNano())
+	seedLedgerRegion(t, ctx, pool, region)
 	const n = 50
 	base := time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)
 
@@ -182,6 +196,73 @@ func TestInt_LedgerConcurrentAppendsGapless(t *testing.T) {
 	}
 	if err := VerifyRegion(ctx, pool, region, 1, n); err != nil {
 		t.Fatalf("VerifyRegion concurrent chain: %v", err)
+	}
+}
+
+func TestInt_LedgerBodyRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	pool := openLedgerTestPool(t)
+	region := fmt.Sprintf("cn-body-%d", time.Now().UnixNano())
+	seedLedgerRegion(t, ctx, pool, region)
+	base := time.Date(2026, 12, 17, 12, 0, 0, 123456000, time.UTC)
+
+	bodies := []json.RawMessage{
+		json.RawMessage(`{"fraction":0.7,"precise":0.1234567890123456,"near":0.30000000000000004}`),
+		json.RawMessage(`{"big":9007199254740993,"int64max":9223372036854775807}`),
+		json.RawMessage(`{"small_exp":1e-7,"huge_exp":1e21,"max":1.7976931348623157e308}`),
+		json.RawMessage(`{"text":"<tag>&\"quote\"\\slash \u0001 \u00e9 \ud83d\ude00","nested":{"b":2,"a":1}}`),
+	}
+	for i, body := range bodies {
+		entry := appendInTx(t, ctx, pool, AppendInput{
+			RegionID:  region,
+			Kind:      "test.body",
+			RefID:     fmt.Sprintf("ref_%d", i+1),
+			Body:      body,
+			CreatedAt: base.Add(time.Duration(i)*time.Second + 123*time.Nanosecond),
+		})
+		wantTime := base.Add(time.Duration(i) * time.Second)
+		if !entry.CreatedAt.Equal(wantTime) {
+			t.Fatalf("entry %d created_at = %v, want truncated %v", i+1, entry.CreatedAt, wantTime)
+		}
+	}
+	if err := VerifyRegion(ctx, pool, region, 1, int64(len(bodies))); err != nil {
+		t.Fatalf("VerifyRegion after JSON number/string/sub-microsecond round-trip: %v", err)
+	}
+}
+
+func TestInt_LedgerAppendRejectsUnknownRegion(t *testing.T) {
+	ctx := context.Background()
+	pool := openLedgerTestPool(t)
+	unknown := fmt.Sprintf("cn-unknown-%d", time.Now().UnixNano())
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tx: %v", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	_, err = Append(ctx, tx, AppendInput{
+		RegionID:  unknown,
+		Kind:      "lease.signed",
+		RefID:     "ls_unknown",
+		Body:      json.RawMessage(`{}`),
+		CreatedAt: time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC),
+	})
+	if !errors.Is(err, ErrUnknownRegion) {
+		t.Fatalf("Append unknown region err = %v, want ErrUnknownRegion", err)
+	}
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE region_id = $1`, unknown).Scan(&count); err != nil {
+		t.Fatalf("count unknown region entries: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("unknown region ledger entries = %d, want 0", count)
+	}
+}
+
+func seedLedgerRegion(t *testing.T, ctx context.Context, pool *pgxpool.Pool, regionID string) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ($1, 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`, regionID); err != nil {
+		t.Fatalf("seed region %s: %v", regionID, err)
 	}
 }
 

@@ -27,6 +27,9 @@ import (
 var (
 	// ErrInvalidInput is returned for malformed append inputs or ranges.
 	ErrInvalidInput = errors.New("ledger: invalid input")
+	// ErrUnknownRegion is returned when appending to a region that does not
+	// exist in the regions table.
+	ErrUnknownRegion = errors.New("ledger: unknown region")
 	// ErrChainBroken is returned when verification detects a gap, a broken
 	// prev_hash link, or a hash mismatch.
 	ErrChainBroken = errors.New("ledger: chain verification failed")
@@ -118,11 +121,16 @@ func ComputeHash(prevHash [32]byte, seq int64, kind, refID string, body json.Raw
 	return sha256.Sum256(buf), nil
 }
 
-// Append appends an entry to the region's ledger inside tx. It serializes
-// appends per region with a transaction-scoped advisory lock (needed for the
-// genesis entry where no row exists to lock), re-reads the tail FOR UPDATE,
-// computes the chained hash and inserts the row. It must run in the same
-// transaction as the state change the entry records.
+// Append appends an entry to the region's ledger inside tx. It verifies the
+// region exists, serializes appends per region with a transaction-scoped
+// advisory lock (needed for the genesis entry where no row exists to lock),
+// re-reads the tail FOR UPDATE, computes the chained hash and inserts the row.
+// It must run in the same transaction as the state change the entry records.
+//
+// Lock ordering contract: callers that also lock wallet or lease rows must
+// acquire those locks before calling Append. Append takes the per-region
+// advisory lock and then locks the ledger tail; never acquire a wallet/lease
+// lock after calling Append in the same transaction.
 func Append(ctx context.Context, tx pgx.Tx, in AppendInput) (Entry, error) {
 	if tx == nil {
 		return Entry{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
@@ -146,6 +154,13 @@ func Append(ctx context.Context, tx pgx.Tx, in AppendInput) (Entry, error) {
 	createdAt := normalizeTime(in.CreatedAt)
 	q := db.New(tx)
 
+	exists, err := q.RegionExists(ctx, in.RegionID)
+	if err != nil {
+		return Entry{}, fmt.Errorf("ledger: check region: %w", err)
+	}
+	if !exists {
+		return Entry{}, fmt.Errorf("%w: %q", ErrUnknownRegion, in.RegionID)
+	}
 	if err := q.LockLedgerRegion(ctx, in.RegionID); err != nil {
 		return Entry{}, fmt.Errorf("ledger: lock region: %w", err)
 	}
@@ -248,8 +263,10 @@ func VerifyRange(entries []Entry, startSeq int64, startPrevHash [32]byte) error 
 }
 
 // VerifyRegion loads and verifies entries in [fromSeq, toSeq] for regionID
-// from the database. For ranges starting after seq 1, the stored predecessor
-// entry (fromSeq-1) provides the anchor prev_hash.
+// from the database. Every seq in the requested range must exist (a range
+// past the chain tail is a chain error, not a vacuously valid sub-chain). For
+// ranges starting after seq 1, the stored predecessor entry (fromSeq-1)
+// provides the anchor prev_hash.
 func VerifyRegion(ctx context.Context, dbx db.DBTX, regionID string, fromSeq, toSeq int64) error {
 	if dbx == nil {
 		return fmt.Errorf("%w: database handle is required", ErrInvalidInput)
@@ -269,8 +286,13 @@ func VerifyRegion(ctx context.Context, dbx db.DBTX, regionID string, fromSeq, to
 	if err != nil {
 		return fmt.Errorf("ledger: list entries: %w", err)
 	}
-	if len(rows) == 0 {
-		return &ChainError{RegionID: regionID, Seq: fromSeq, Reason: "no entries in range"}
+	wantCount := toSeq - fromSeq + 1
+	if int64(len(rows)) != wantCount {
+		return &ChainError{
+			RegionID: regionID,
+			Seq:      fromSeq + int64(len(rows)),
+			Reason:   fmt.Sprintf("chain shorter than requested range: have %d of %d entries", len(rows), wantCount),
+		}
 	}
 	entries := make([]Entry, 0, len(rows))
 	for _, row := range rows {

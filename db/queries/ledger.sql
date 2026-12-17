@@ -1,5 +1,8 @@
 -- Append-only regional ledger queries.
 
+-- name: RegionExists :one
+SELECT EXISTS (SELECT 1 FROM regions WHERE id = $1);
+
 -- Serialize appends per region, including the first (genesis) entry where
 -- there is no existing ledger row to lock.
 -- name: LockLedgerRegion :exec

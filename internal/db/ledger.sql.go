@@ -139,14 +139,25 @@ func (q *Queries) ListLedgerEntries(ctx context.Context, arg ListLedgerEntriesPa
 }
 
 const lockLedgerRegion = `-- name: LockLedgerRegion :exec
-
 SELECT pg_advisory_xact_lock(hashtextextended('ledger:' || $1::text, 0))
 `
 
-// Append-only regional ledger queries.
 // Serialize appends per region, including the first (genesis) entry where
 // there is no existing ledger row to lock.
 func (q *Queries) LockLedgerRegion(ctx context.Context, regionID string) error {
 	_, err := q.db.Exec(ctx, lockLedgerRegion, regionID)
 	return err
+}
+
+const regionExists = `-- name: RegionExists :one
+
+SELECT EXISTS (SELECT 1 FROM regions WHERE id = $1)
+`
+
+// Append-only regional ledger queries.
+func (q *Queries) RegionExists(ctx context.Context, id string) (bool, error) {
+	row := q.db.QueryRow(ctx, regionExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }

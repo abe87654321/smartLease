@@ -124,6 +124,25 @@ func TestComputeHash_RejectsInvalidInput(t *testing.T) {
 	}
 }
 
+func TestComputeHash_SupportsHighPrecisionBodyNumbers(t *testing.T) {
+	body := json.RawMessage(`{
+		"fraction": 0.7,
+		"precise": 0.1234567890123456,
+		"near": 0.30000000000000004,
+		"big": 9007199254740993,
+		"int64max": 9223372036854775807,
+		"small_exp": 1e-7,
+		"huge_exp": 1e21,
+		"max": 1.7976931348623157e308,
+		"text": "<tag>&\"quote\"\\slash \u0001 \u00e9 \ud83d\ude00"
+	}`)
+	prev := [32]byte{7}
+	ts := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	if _, err := ComputeHash(prev, 1, "lease.signed", "ls_nums", body, ts); err != nil {
+		t.Fatalf("ComputeHash high-precision JSON body: %v", err)
+	}
+}
+
 func TestVerifyChain_Valid(t *testing.T) {
 	entries := buildTestChain(t, "cn-gd", 3)
 	if err := VerifyChain(entries); err != nil {
