@@ -1,0 +1,32 @@
+-- Append-only regional ledger queries.
+
+-- Serialize appends per region, including the first (genesis) entry where
+-- there is no existing ledger row to lock.
+-- name: LockLedgerRegion :exec
+SELECT pg_advisory_xact_lock(hashtextextended('ledger:' || sqlc.arg(region_id)::text, 0));
+
+-- name: GetLastLedgerEntryForUpdate :one
+SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+FROM ledger_entries
+WHERE region_id = $1
+ORDER BY seq DESC
+LIMIT 1
+FOR UPDATE;
+
+-- name: GetLedgerEntryBySeq :one
+SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+FROM ledger_entries
+WHERE region_id = $1 AND seq = $2;
+
+-- name: ListLedgerEntries :many
+SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+FROM ledger_entries
+WHERE region_id = $1 AND seq >= $2 AND seq <= $3
+ORDER BY seq ASC;
+
+-- name: InsertLedgerEntry :exec
+INSERT INTO ledger_entries (
+    region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+) VALUES (
+    $1, $2, $3, $4, sqlc.arg(body)::text::jsonb, $5, $6, $7
+);
