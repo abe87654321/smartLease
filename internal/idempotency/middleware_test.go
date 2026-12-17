@@ -483,6 +483,48 @@ func TestMiddlewareConcurrentSameKeyRunsHandlerOnce(t *testing.T) {
 	}
 }
 
+func TestMiddlewareWaiterOfPanickedOwnerGetsRetryableConflict(t *testing.T) {
+	store := newMemStore()
+	mw := newTestMiddleware(t, store, Config{WaitTimeout: 2 * time.Second, PollInterval: 5 * time.Millisecond})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	h := mw.Wrap(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		close(entered)
+		<-release
+		panic("owner panic")
+	}))
+
+	ownerDone := make(chan struct{})
+	go func() {
+		defer close(ownerDone)
+		defer func() { _ = recover() }()
+		h.ServeHTTP(httptest.NewRecorder(), writeReq(http.MethodPost, "/v1/wallet/topup", "ag_1", `{}`, "panic-race"))
+	}()
+
+	<-entered
+	waiterDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, writeReq(http.MethodPost, "/v1/wallet/topup", "ag_1", `{}`, "panic-race"))
+		waiterDone <- rec
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+	<-ownerDone
+
+	rec := <-waiterDone
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("waiter of panicked owner status = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	code, httpStatus := errorCode(t, rec.Body.Bytes())
+	if code != "INTERNAL" || httpStatus != 409 {
+		t.Errorf("waiter error = %s/%d, want INTERNAL/409", code, httpStatus)
+	}
+	if _, ok := store.record("ag_1", "panic-race"); ok {
+		t.Error("pending placeholder survived owner panic")
+	}
+}
+
 func TestMiddlewarePendingRecordTimeout(t *testing.T) {
 	clock := &testClock{t: time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)}
 	store := newMemStore()

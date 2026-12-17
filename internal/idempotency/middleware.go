@@ -91,7 +91,7 @@ const (
 	maxBodyBytes        = 1 << 20
 	maxHandleAttempts   = 5
 	completeAttempts    = 3
-	completeRetryDelay  = 10 * time.Millisecond
+	completeRetryDelay  = 250 * time.Millisecond
 )
 
 // New validates dependencies and builds the idempotency middleware.
@@ -205,7 +205,9 @@ func validationError(detail string) apierr.Error {
 }
 
 func inProgressError() apierr.Error {
-	e := apierr.New(apierr.CodeInternal, "request with this Idempotency-Key is still in progress", "retry shortly with the same Idempotency-Key")
+	e := apierr.New(apierr.CodeInternal,
+		"request with this Idempotency-Key is still in progress or its previous attempt did not complete",
+		"retry with the same Idempotency-Key shortly")
 	e.HTTP = http.StatusConflict
 	return e
 }
@@ -297,7 +299,9 @@ func (m *Middleware) handleExisting(w http.ResponseWriter, r *http.Request, next
 	// complete and replay its response, or fail with 409 if it stalls.
 	completed, err := m.waitForCompletion(r.Context(), agentID, key)
 	if err != nil {
-		if errors.Is(err, ErrInProgress) {
+		// ErrNotFound here means the owner aborted (e.g. panicked) and cleaned
+		// up its placeholder; treat it as a retryable conflict, not a 500.
+		if errors.Is(err, ErrInProgress) || errors.Is(err, ErrNotFound) {
 			apierr.WriteError(w, inProgressError())
 			return
 		}

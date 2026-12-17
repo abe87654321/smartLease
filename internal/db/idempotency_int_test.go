@@ -153,6 +153,51 @@ func TestInt_IdempotencyStore(t *testing.T) {
 		t.Errorf("GetIdempotency after delete error = %v, want ErrNotFound", err)
 	}
 
+	// TTL-boundary race at the DB level: two concurrent CAS deletes of an
+	// expired row let exactly one request remove it and own the fresh
+	// placeholder; the loser cannot insert over the winner.
+	expiredAt := now.Add(-25 * time.Hour)
+	if inserted, err := store.InsertIdempotency(ctx, idempotency.Record{
+		AgentID: agent, Key: "ttl-race-key", RequestHash: hash, CreatedAt: expiredAt,
+	}); err != nil || !inserted {
+		t.Fatalf("InsertIdempotency expired race = %v, %v", inserted, err)
+	}
+	start := make(chan struct{})
+	var raceWG sync.WaitGroup
+	var raceMu sync.Mutex
+	deleteWins := 0
+	for i := 0; i < 2; i++ {
+		raceWG.Add(1)
+		go func() {
+			defer raceWG.Done()
+			<-start
+			deleted, err := store.DeleteIdempotency(ctx, agent, "ttl-race-key", expiredAt)
+			if err != nil {
+				t.Errorf("race DeleteIdempotency: %v", err)
+				return
+			}
+			if deleted {
+				raceMu.Lock()
+				deleteWins++
+				raceMu.Unlock()
+				ok, err := store.InsertIdempotency(ctx, idempotency.Record{
+					AgentID: agent, Key: "ttl-race-key", RequestHash: hash, CreatedAt: now,
+				})
+				if err != nil || !ok {
+					t.Errorf("race InsertIdempotency after delete = %v, %v; want true, nil", ok, err)
+				}
+			}
+		}()
+	}
+	close(start)
+	raceWG.Wait()
+	if deleteWins != 1 {
+		t.Errorf("CAS delete winners = %d, want exactly 1", deleteWins)
+	}
+	if _, err := store.GetIdempotency(ctx, agent, "ttl-race-key"); err != nil {
+		t.Errorf("winner placeholder missing after TTL race: %v", err)
+	}
+
 	// Expired-row cleanup helper for the future worker GC.
 	oldRec := idempotency.Record{AgentID: agent, Key: "expired-key", RequestHash: hash, CreatedAt: now.Add(-25 * time.Hour)}
 	if inserted, err := store.InsertIdempotency(ctx, oldRec); err != nil || !inserted {
