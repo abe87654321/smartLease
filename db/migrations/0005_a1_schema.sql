@@ -146,6 +146,10 @@ CREATE TRIGGER ledger_entries_immutable_trigger
 BEFORE UPDATE OR DELETE ON ledger_entries
 FOR EACH ROW EXECUTE FUNCTION ledger_entries_immutable();
 
+CREATE TRIGGER ledger_entries_no_truncate_trigger
+BEFORE TRUNCATE ON ledger_entries
+FOR EACH STATEMENT EXECUTE FUNCTION ledger_entries_immutable();
+
 CREATE TABLE usage_batches (
     node_id text,
     batch_id text,
@@ -163,6 +167,7 @@ CREATE INDEX usage_batches_lease_id_idx ON usage_batches (lease_id);
 -- +goose Down
 -- +goose StatementBegin
 DROP TABLE IF EXISTS usage_batches;
+DROP TRIGGER IF EXISTS ledger_entries_no_truncate_trigger ON ledger_entries;
 DROP TRIGGER IF EXISTS ledger_entries_immutable_trigger ON ledger_entries;
 DROP FUNCTION IF EXISTS ledger_entries_immutable();
 DROP TABLE IF EXISTS ledger_entries;

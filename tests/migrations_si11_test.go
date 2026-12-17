@@ -74,6 +74,12 @@ func TestInt_SI11_LedgerEntriesImmutable(t *testing.T) {
 		t.Fatalf("DELETE error = %q, want append-only trigger error", err)
 	}
 
+	if _, err := db.ExecContext(ctx, `TRUNCATE ledger_entries`); err == nil {
+		t.Fatal("TRUNCATE on ledger_entries succeeded, want immutability trigger error")
+	} else if !strings.Contains(strings.ToLower(err.Error()), "append-only") {
+		t.Fatalf("TRUNCATE error = %q, want append-only trigger error", err)
+	}
+
 	var kind string
 	if err := db.QueryRowContext(ctx, `SELECT kind FROM ledger_entries WHERE region_id = $1 AND seq = 1`, regionID).Scan(&kind); err != nil {
 		t.Fatalf("read ledger entry after rejected mutations: %v", err)
