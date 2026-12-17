@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approve agent binding — Compute Lease</title>
+<link rel="stylesheet" href="/link/static/link.css">
+<script src="/link/static/link.js" defer></script>
+</head>
+<body data-csrf="{{.CSRF}}">
+<main>
+<h1>Approve agent binding</h1>
+<div class="warning" role="alert">
+Only continue if you asked an agent to connect in the last 10 minutes.
+</div>
+
+<section aria-labelledby="agent-heading">
+<h2 id="agent-heading">Requesting agent</h2>
+<dl>
+<dt>Agent name</dt>
+<dd><span class="agent-name">{{.AgentName}}</span> <span class="label">name chosen by the agent</span></dd>
+<dt>Key fingerprint</dt>
+<dd><code>{{.KeyFingerprint}}</code></dd>
+<dt>Approximate location</dt>
+<dd>{{.City}}</dd>
+<dt>Requested</dt>
+<dd><time datetime="{{.RequestedAt}}">{{.RequestedAt}}</time> ({{.Age}} ago)</dd>
+<dt>Binding code</dt>
+<dd><code>{{.UserCode}}</code></dd>
+</dl>
+</section>
+
+<form id="approve-form">
+<h2>Wallet</h2>
+{{if .Wallets}}
+<label for="wallet_id">Wallet ({{.DefaultCurrency}})</label>
+<select id="wallet_id" name="wallet_id" required>
+{{range .Wallets}}
+<option value="{{.ID}}">{{.ID}} — {{.RegionID}} ({{.Currency}}) balance {{.Balance}}, held {{.Held}}</option>
+{{end}}
+</select>
+{{else}}
+<p class="warning">No wallet is available for this account. Ask the operator to create a wallet before binding an agent.</p>
+{{end}}
+
+<h2>Permissions</h2>
+<label><input type="checkbox" name="scopes" value="read" checked> Read catalog, reports and audit</label>
+<label><input type="checkbox" name="scopes" value="lease" checked> Create, deploy, renew and cancel leases within the caps below</label>
+
+<h2>Spending caps</h2>
+<p class="muted">Amounts are in the selected wallet's currency.</p>
+<label for="spend_per_lease_max">Per-lease cap</label>
+<input id="spend_per_lease_max" name="spend_per_lease_max" type="text" inputmode="decimal" value="{{.SpendPerLeaseMax}}" required>
+<label for="spend_per_month_max">Monthly cap</label>
+<input id="spend_per_month_max" name="spend_per_month_max" type="text" inputmode="decimal" value="{{.SpendPerMonthMax}}" required>
+<label for="usage_per_lease_per_day_max">Daily usage cap per lease</label>
+<input id="usage_per_lease_per_day_max" name="usage_per_lease_per_day_max" type="text" inputmode="decimal" value="{{.UsagePerDayMax}}" required>
+<label for="max_concurrent_leases">Maximum concurrent leases</label>
+<input id="max_concurrent_leases" name="max_concurrent_leases" type="number" min="0" value="{{.MaxConcurrent}}" required>
+
+<h2>Renewal</h2>
+<label for="renewal_mode">Renewal mode</label>
+<select id="renewal_mode" name="renewal_mode" required>
+<option value="off">Off — stop at period end</option>
+<option value="ask" selected>Ask me before renewing</option>
+<option value="auto">Auto — renew within caps</option>
+</select>
+<label for="renew_period_days">Renewal period (days)</label>
+<input id="renew_period_days" name="renew_period_days" type="number" min="1" value="{{.RenewPeriodDays}}" required>
+<label for="max_cost_per_renewal">Maximum cost per renewal</label>
+<input id="max_cost_per_renewal" name="max_cost_per_renewal" type="text" inputmode="decimal" value="{{.MaxCostPerRenew}}" required>
+
+<button type="submit" id="approve-btn">Approve with passkey</button>
+<p id="status" role="status"></p>
+</form>
+</main>
+</body>
+</html>

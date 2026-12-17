@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Verify your passkey — Compute Lease</title>
+<link rel="stylesheet" href="/link/static/link.css">
+<script src="/link/static/link.js" defer></script>
+</head>
+<body data-csrf="{{.CSRF}}">
+<main>
+<h1>Verify your passkey</h1>
+<p>Sign in with your passkey, or create one if this is your first device.</p>
+<button type="button" id="login-btn">Sign in with a passkey</button>
+<button type="button" id="register-btn">Create a passkey</button>
+<p id="status" role="status"></p>
+</main>
+</body>
+</html>

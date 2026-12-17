@@ -1,0 +1,331 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
+
+	"github.com/ql/compute-lease/api"
+	"github.com/ql/compute-lease/internal/approval"
+	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/policy"
+	"github.com/ql/compute-lease/internal/redact"
+)
+
+type fakeAuthStore struct {
+	mu         sync.Mutex
+	device     map[string]auth.DeviceRequest
+	nonces     map[string]bool
+	policyBody []byte
+	policyVer  int
+	scopes     []string
+	completed  int
+}
+
+func newFakeAuthStore() *fakeAuthStore {
+	return &fakeAuthStore{
+		device: make(map[string]auth.DeviceRequest),
+		nonces: make(map[string]bool),
+	}
+}
+
+func (f *fakeAuthStore) InsertDeviceRequest(_ context.Context, req auth.DeviceRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.device[hex.EncodeToString(req.DeviceCodeHash)] = req
+	return nil
+}
+
+func (f *fakeAuthStore) GetDeviceRequestByCodeHash(_ context.Context, hash []byte) (auth.DeviceRequest, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	req, ok := f.device[hex.EncodeToString(hash)]
+	if !ok {
+		return auth.DeviceRequest{}, auth.ErrNotFound
+	}
+	return req, nil
+}
+
+func (f *fakeAuthStore) MarkDeviceRequestExpired(_ context.Context, hash []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := hex.EncodeToString(hash)
+	req, ok := f.device[key]
+	if ok && req.Status == auth.StatusPending {
+		req.Status = auth.StatusExpired
+		f.device[key] = req
+	}
+	return nil
+}
+
+func (f *fakeAuthStore) InsertNonce(_ context.Context, agentKey, nonce string, _ time.Time) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := agentKey + "\x00" + nonce
+	if f.nonces[key] {
+		return false, nil
+	}
+	f.nonces[key] = true
+	return true, nil
+}
+
+func (f *fakeAuthStore) CompleteDeviceAuthorization(_ context.Context, params auth.CompleteParams) (auth.Completion, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := hex.EncodeToString(params.DeviceCodeHash)
+	req, ok := f.device[key]
+	if !ok || req.Status != auth.StatusApproved {
+		return auth.Completion{}, auth.ErrDeviceUnavailable
+	}
+	req.Status = auth.StatusConsumed
+	f.device[key] = req
+	f.completed++
+	return auth.Completion{
+		AgentID:       req.AgentID,
+		Scopes:        f.scopes,
+		PolicyVersion: f.policyVer,
+		PolicyBody:    f.policyBody,
+	}, nil
+}
+
+type stubApprovalStore struct{}
+
+func (stubApprovalStore) CreateUserWithPasskey(context.Context, string, webauthn.Credential, time.Time) error {
+	return errors.New("not implemented")
+}
+func (stubApprovalStore) GetUser(context.Context, string) (*approval.User, error) {
+	return nil, auth.ErrNotFound
+}
+func (stubApprovalStore) UpdatePasskey(context.Context, webauthn.Credential) error {
+	return errors.New("not implemented")
+}
+func (stubApprovalStore) GetDeviceRequestByUserCode(context.Context, string) (auth.DeviceRequest, error) {
+	return auth.DeviceRequest{}, auth.ErrNotFound
+}
+func (stubApprovalStore) ListWalletsByUser(context.Context, string) ([]approval.Wallet, error) {
+	return nil, nil
+}
+func (stubApprovalStore) GetWalletForUser(context.Context, string, string) (approval.Wallet, error) {
+	return approval.Wallet{}, approval.ErrWalletNotFound
+}
+func (stubApprovalStore) ApproveDeviceRequest(context.Context, approval.ApproveParams) error {
+	return errors.New("not implemented")
+}
+
+func TestOauthDeviceAndTokenEndpoints(t *testing.T) {
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	store := newFakeAuthStore()
+	svc, err := auth.NewService(store, auth.Config{AppBaseURL: "https://app.ql.example", Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &apiServer{auth: svc}
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pubB64 := base64.RawURLEncoding.EncodeToString(pub)
+	deviceReq := map[string]string{"agent_name": "agent one", "agent_pubkey": pubB64}
+	body, _ := json.Marshal(deviceReq)
+	req := httptest.NewRequest(http.MethodPost, "/v1/oauth/device", bytes.NewReader(body))
+	req.RemoteAddr = "203.0.113.5:43210"
+	rec := httptest.NewRecorder()
+	srv.OauthDevice(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("device status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q", got)
+	}
+	var devResp api.DeviceAuthorizationResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &devResp); err != nil {
+		t.Fatalf("decode device response: %v", err)
+	}
+	if devResp.SpecVersion != api.N11 || devResp.DeviceCode == "" || devResp.UserCode == "" ||
+		!strings.HasPrefix(devResp.Qr, "data:image/png;base64,") || devResp.Interval != 5 || devResp.ExpiresIn != 600 ||
+		devResp.VerificationUri != "https://app.ql.example/link" {
+		t.Errorf("device response = %+v", devResp)
+	}
+
+	// Malformed request -> structured ErrorResponse.
+	req = httptest.NewRequest(http.MethodPost, "/v1/oauth/device", strings.NewReader("{bad"))
+	rec = httptest.NewRecorder()
+	srv.OauthDevice(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad device request status = %d", rec.Code)
+	}
+	var errResp struct {
+		SpecVersion string `json:"spec_version"`
+		Error       struct {
+			Code string `json:"code"`
+			HTTP int    `json:"http"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &errResp); err != nil || errResp.SpecVersion != "1.1" || errResp.Error.HTTP != 400 {
+		t.Fatalf("bad device error body = %s err=%v", rec.Body.String(), err)
+	}
+
+	// Poll before approval -> 202 pending.
+	tokenBody := []byte(`{"device_code":"` + devResp.DeviceCode + `"}`)
+	nonceBytes := make([]byte, 16)
+	_, _ = rand.Read(nonceBytes)
+	nonce := base64.RawURLEncoding.EncodeToString(nonceBytes)
+	sig := auth.SignRequest(priv, "ag_pending", http.MethodPost, "/v1/oauth/token", tokenBody, "", now.Unix(), nonce)
+	req = httptest.NewRequest(http.MethodPost, "/v1/oauth/token", bytes.NewReader(tokenBody))
+	req.Header.Set("X-QL-Agent-Sig", sig)
+	rec = httptest.NewRecorder()
+	srv.OauthToken(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("pending token status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var pending api.PendingResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &pending); err != nil || pending.Status != api.Pending || pending.SpecVersion != api.N11 ||
+		pending.Interval == nil || *pending.Interval != 5 {
+		t.Fatalf("pending response = %s", rec.Body.String())
+	}
+
+	// Replay -> 401 REPLAYED_REQUEST.
+	req = httptest.NewRequest(http.MethodPost, "/v1/oauth/token", bytes.NewReader(tokenBody))
+	req.Header.Set("X-QL-Agent-Sig", sig)
+	rec = httptest.NewRecorder()
+	srv.OauthToken(rec, req)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "REPLAYED_REQUEST") {
+		t.Fatalf("replay response = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Bad signature -> 401 INVALID_SIGNATURE.
+	_, otherPriv, _ := ed25519.GenerateKey(rand.Reader)
+	nonce2 := make([]byte, 16)
+	_, _ = rand.Read(nonce2)
+	badSig := auth.SignRequest(otherPriv, "ag_pending", http.MethodPost, "/v1/oauth/token", tokenBody, "", now.Unix(), base64.RawURLEncoding.EncodeToString(nonce2))
+	req = httptest.NewRequest(http.MethodPost, "/v1/oauth/token", bytes.NewReader(tokenBody))
+	req.Header.Set("X-QL-Agent-Sig", badSig)
+	rec = httptest.NewRecorder()
+	srv.OauthToken(rec, req)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "INVALID_SIGNATURE") {
+		t.Fatalf("bad sig response = %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Approve the device request and issue tokens.
+	pol := policy.Policy{
+		Agent: "ag_e2e", Version: 1, Currency: "CNY",
+		Caps: policy.Caps{
+			SpendPerLeaseMax: "200.00", SpendPerMonthMax: "3000.00",
+			UsagePerLeasePerDayMax: "50.00", MaxConcurrentLeases: 2,
+		},
+		Renewal: policy.Renewal{Mode: "ask", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
+	}
+	polBody, _, err := policy.CanonicalBody(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.mu.Lock()
+	codeHash := sha256.Sum256([]byte(devResp.DeviceCode))
+	d := store.device[hex.EncodeToString(codeHash[:])]
+	d.Status = auth.StatusApproved
+	d.AgentID = "ag_e2e"
+	store.device[hex.EncodeToString(codeHash[:])] = d
+	store.policyBody = polBody
+	store.policyVer = 1
+	store.scopes = []string{"read", "lease"}
+	store.mu.Unlock()
+
+	nonce3 := make([]byte, 16)
+	_, _ = rand.Read(nonce3)
+	sig3 := auth.SignRequest(priv, "ag_pending", http.MethodPost, "/v1/oauth/token", tokenBody, "", now.Unix(), base64.RawURLEncoding.EncodeToString(nonce3))
+	req = httptest.NewRequest(http.MethodPost, "/v1/oauth/token", bytes.NewReader(tokenBody))
+	req.Header.Set("X-QL-Agent-Sig", sig3)
+	rec = httptest.NewRecorder()
+	srv.OauthToken(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("token status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("token Cache-Control = %q", got)
+	}
+	var tok api.TokenResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &tok); err != nil {
+		t.Fatalf("decode token: %v", err)
+	}
+	if tok.SpecVersion != api.N11 || tok.AgentId != "ag_e2e" || tok.TokenType != api.Bearer ||
+		!strings.HasPrefix(tok.AccessToken, "qla_") || !strings.HasPrefix(tok.RefreshToken, "qlr_") ||
+		tok.ExpiresIn != 3600 || tok.PolicyVersion != 1 || len(tok.Scopes) != 2 {
+		t.Errorf("token response = %+v", tok)
+	}
+	if tok.Caps.SpendPerLeaseMax.Amount != "200.00" || tok.Caps.SpendPerLeaseMax.Currency != "CNY" ||
+		tok.Caps.MaxConcurrentLeases != 2 {
+		t.Errorf("caps = %+v", tok.Caps)
+	}
+}
+
+func TestNewHandlerWiringAndMiddleware(t *testing.T) {
+	cfg := Config{
+		AppBaseURL:    "https://app.ql.example",
+		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
+		SecureCookies: false,
+		Logger:        redact.NewLogger(io.Discard, nil),
+		City:          func(string) string { return "Test City" },
+	}
+	h, err := newHandler(newFakeAuthStore(), stubApprovalStore{}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/link", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /link status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get(requestidHeader) == "" {
+		t.Error("X-Request-ID header missing")
+	}
+	if !strings.Contains(rec.Header().Get("Content-Security-Policy"), "default-src 'self'") {
+		t.Errorf("CSP = %q", rec.Header().Get("Content-Security-Policy"))
+	}
+
+	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	body, _ := json.Marshal(map[string]string{
+		"agent_name":   "agent",
+		"agent_pubkey": base64.RawURLEncoding.EncodeToString(pub),
+	})
+	req = httptest.NewRequest(http.MethodPost, "/v1/oauth/device", bytes.NewReader(body))
+	req.RemoteAddr = "203.0.113.5:43210"
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /v1/oauth/device status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-RateLimit-Limit") == "" {
+		t.Error("rate limit headers missing")
+	}
+
+	// Unimplemented route still returns a spec-versioned API error.
+	req = httptest.NewRequest(http.MethodGet, "/v1/wallet", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotImplemented {
+		t.Fatalf("wallet status = %d, want 501", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `"spec_version":"1.1"`) {
+		t.Errorf("wallet error body = %s", rec.Body.String())
+	}
+}
+
+const requestidHeader = "X-Request-ID"

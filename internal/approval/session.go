@@ -1,0 +1,155 @@
+package approval
+
+import (
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
+
+	"github.com/ql/compute-lease/internal/policy"
+)
+
+// CookieName is the signed approval-web session cookie.
+const CookieName = "ql_session"
+
+// SessionTTL is the lifetime of an approval-web session cookie.
+const SessionTTL = time.Hour
+
+var (
+	// ErrInvalidSession is returned for missing, malformed or tampered cookies.
+	ErrInvalidSession = errors.New("invalid session")
+	// ErrSessionExpired is returned for expired session cookies.
+	ErrSessionExpired = errors.New("session expired")
+)
+
+const (
+	CeremonyRegister = "register"
+	CeremonyLogin    = "login"
+	CeremonyApprove  = "approve"
+)
+
+// Session is the signed stateless state of the approval web flow.
+type Session struct {
+	UserID      string    `json:"u,omitempty"`
+	CSRF        string    `json:"c"`
+	PendingCode string    `json:"p,omitempty"`
+	Ceremony    *Ceremony `json:"y,omitempty"`
+	ExpiresAt   time.Time `json:"e"`
+}
+
+// Ceremony holds a WebAuthn ceremony in progress and any server-side approval
+// choices bound to it.
+type Ceremony struct {
+	Kind     string                `json:"k"`
+	UserID   string                `json:"u,omitempty"`
+	WebAuthn *webauthn.SessionData `json:"w,omitempty"`
+	Approve  *PendingApproval      `json:"a,omitempty"`
+}
+
+// PendingApproval is the server-validated approval form bound to the approval
+// assertion ceremony.
+type PendingApproval struct {
+	UserCode string        `json:"c"`
+	WalletID string        `json:"w"`
+	Scopes   []string      `json:"s"`
+	Policy   policy.Policy `json:"p"`
+}
+
+// SessionCodec signs and verifies session cookies with HMAC-SHA256.
+type SessionCodec struct {
+	secret []byte
+	now    func() time.Time
+}
+
+// NewSessionCodec requires a secret of at least 32 bytes.
+func NewSessionCodec(secret []byte, now func() time.Time) (*SessionCodec, error) {
+	if len(secret) < 32 {
+		return nil, errors.New("approval: session secret must be at least 32 bytes")
+	}
+	if now == nil {
+		now = time.Now
+	}
+	return &SessionCodec{secret: append([]byte(nil), secret...), now: now}, nil
+}
+
+func randomURL(n int) (string, error) {
+	b := make([]byte, n)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+// New creates an anonymous session with a fresh CSRF token.
+func (c *SessionCodec) New() (*Session, error) {
+	csrf, err := randomURL(32)
+	if err != nil {
+		return nil, err
+	}
+	return &Session{
+		CSRF:      csrf,
+		ExpiresAt: c.now().Add(SessionTTL),
+	}, nil
+}
+
+// Encode serializes and signs s as cookie value "payload.mac".
+func (c *SessionCodec) Encode(s *Session) (string, error) {
+	raw, err := json.Marshal(s)
+	if err != nil {
+		return "", err
+	}
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	mac := hmac.New(sha256.New, c.secret)
+	mac.Write([]byte(payload))
+	sig := base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+	return payload + "." + sig, nil
+}
+
+// Decode verifies the MAC, decodes the session and enforces expiry.
+func (c *SessionCodec) Decode(value string) (*Session, error) {
+	payload, sig, ok := strings.Cut(value, ".")
+	if !ok || payload == "" || sig == "" || strings.Contains(sig, ".") {
+		return nil, fmt.Errorf("%w: malformed", ErrInvalidSession)
+	}
+	gotSig, err := base64.RawURLEncoding.DecodeString(sig)
+	if err != nil {
+		return nil, fmt.Errorf("%w: malformed signature", ErrInvalidSession)
+	}
+	mac := hmac.New(sha256.New, c.secret)
+	mac.Write([]byte(payload))
+	wantSig := mac.Sum(nil)
+	if len(gotSig) != len(wantSig) || subtle.ConstantTimeCompare(gotSig, wantSig) != 1 {
+		return nil, fmt.Errorf("%w: bad signature", ErrInvalidSession)
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(payload)
+	if err != nil {
+		return nil, fmt.Errorf("%w: malformed payload", ErrInvalidSession)
+	}
+	var s Session
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return nil, fmt.Errorf("%w: bad json", ErrInvalidSession)
+	}
+	if s.CSRF == "" {
+		return nil, fmt.Errorf("%w: missing csrf", ErrInvalidSession)
+	}
+	if !c.now().Before(s.ExpiresAt) {
+		return nil, ErrSessionExpired
+	}
+	return &s, nil
+}
+
+// CSRFValid compares a submitted token with the session's CSRF token.
+func CSRFValid(s *Session, token string) bool {
+	if s == nil || token == "" || len(token) != len(s.CSRF) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(s.CSRF)) == 1
+}

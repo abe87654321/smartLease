@@ -1,0 +1,386 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/netip"
+	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ql/compute-lease/internal/approval"
+	"github.com/ql/compute-lease/internal/auth"
+)
+
+// Store implements auth.Store and approval.Store on PostgreSQL.
+type Store struct {
+	pool *pgxpool.Pool
+	q    *Queries
+}
+
+// NewStore wraps a pgx pool.
+func NewStore(pool *pgxpool.Pool) *Store {
+	return &Store{pool: pool, q: New(pool)}
+}
+
+func ts(t time.Time) pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: t.UTC(), Valid: !t.IsZero()}
+}
+
+func timeFrom(t pgtype.Timestamptz) time.Time {
+	if !t.Valid {
+		return time.Time{}
+	}
+	return t.Time.UTC()
+}
+
+func nullableText(s string) pgtype.Text {
+	return pgtype.Text{String: s, Valid: s != ""}
+}
+
+func deviceFromFields(
+	hash []byte,
+	userCode, agentName string,
+	agentPubkey []byte,
+	requesterIP, status string,
+	agentID pgtype.Text,
+	expiresAt, createdAt pgtype.Timestamptz,
+	scopes []string,
+) auth.DeviceRequest {
+	agent := ""
+	if agentID.Valid {
+		agent = agentID.String
+	}
+	return auth.DeviceRequest{
+		DeviceCodeHash: hash,
+		UserCode:       userCode,
+		AgentName:      agentName,
+		AgentPubkey:    agentPubkey,
+		RequesterIP:    requesterIP,
+		Status:         status,
+		AgentID:        agent,
+		Scopes:         append([]string(nil), scopes...),
+		ExpiresAt:      timeFrom(expiresAt),
+		CreatedAt:      timeFrom(createdAt),
+	}
+}
+
+// InsertDeviceRequest implements auth.Store.
+func (s *Store) InsertDeviceRequest(ctx context.Context, req auth.DeviceRequest) error {
+	ip, err := netip.ParseAddr(req.RequesterIP)
+	if err != nil {
+		return err
+	}
+	err = s.q.InsertDeviceRequest(ctx, InsertDeviceRequestParams{
+		DeviceCodeHash: req.DeviceCodeHash,
+		UserCode:       req.UserCode,
+		AgentName:      req.AgentName,
+		AgentPubkey:    req.AgentPubkey,
+		RequesterIp:    ip,
+		Status:         req.Status,
+		ExpiresAt:      ts(req.ExpiresAt),
+		CreatedAt:      ts(req.CreatedAt),
+	})
+	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			if pgErr.ConstraintName == "device_requests_user_code_key" {
+				return auth.ErrUserCodeCollision
+			}
+			return auth.ErrUserCodeCollision
+		}
+	}
+	return err
+}
+
+// GetDeviceRequestByCodeHash implements auth.Store.
+func (s *Store) GetDeviceRequestByCodeHash(ctx context.Context, hash []byte) (auth.DeviceRequest, error) {
+	row, err := s.q.GetDeviceRequestByCodeHash(ctx, hash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.DeviceRequest{}, auth.ErrNotFound
+		}
+		return auth.DeviceRequest{}, err
+	}
+	return deviceFromFields(row.DeviceCodeHash, row.UserCode, row.AgentName, row.AgentPubkey,
+		row.RequesterIp, row.Status, row.AgentID, row.ExpiresAt, row.CreatedAt, row.Scopes), nil
+}
+
+// MarkDeviceRequestExpired implements auth.Store.
+func (s *Store) MarkDeviceRequestExpired(ctx context.Context, hash []byte) error {
+	return s.q.MarkDeviceRequestExpired(ctx, hash)
+}
+
+// InsertNonce implements auth.Store.
+func (s *Store) InsertNonce(ctx context.Context, agentKey, nonce string, seenAt time.Time) (bool, error) {
+	rows, err := s.q.InsertNonce(ctx, InsertNonceParams{
+		AgentID: agentKey,
+		Nonce:   nonce,
+		SeenAt:  ts(seenAt),
+	})
+	if err != nil {
+		return false, err
+	}
+	return rows > 0, nil
+}
+
+// CompleteDeviceAuthorization implements auth.Store atomically under a row lock.
+func (s *Store) CompleteDeviceAuthorization(ctx context.Context, params auth.CompleteParams) (auth.Completion, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return auth.Completion{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	row, err := q.GetDeviceRequestByCodeHashForUpdate(ctx, params.DeviceCodeHash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.Completion{}, auth.ErrDeviceUnavailable
+		}
+		return auth.Completion{}, err
+	}
+	expires := timeFrom(row.ExpiresAt)
+	if row.Status != auth.StatusApproved || !row.AgentID.Valid || !params.Now.Before(expires) {
+		return auth.Completion{}, auth.ErrDeviceUnavailable
+	}
+	agentID := row.AgentID.String
+	policyRow, err := q.GetLatestPolicyForAgent(ctx, agentID)
+	if err != nil {
+		return auth.Completion{}, auth.ErrDeviceUnavailable
+	}
+	if err := q.MarkDeviceRequestConsumed(ctx, params.DeviceCodeHash); err != nil {
+		return auth.Completion{}, err
+	}
+	if err := q.InsertAccessToken(ctx, InsertAccessTokenParams{
+		TokenHash: params.AccessTokenHash,
+		AgentID:   agentID,
+		Scopes:    row.Scopes,
+		ExpiresAt: ts(params.AccessExpiresAt),
+	}); err != nil {
+		return auth.Completion{}, err
+	}
+	if err := q.InsertRefreshToken(ctx, InsertRefreshTokenParams{
+		TokenHash: params.RefreshTokenHash,
+		AgentID:   agentID,
+		FamilyID:  params.RefreshFamilyID,
+		ExpiresAt: ts(params.RefreshExpiresAt),
+	}); err != nil {
+		return auth.Completion{}, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(agentID),
+		UserID:       pgtype.Text{},
+		Action:       "oauth.token.issued",
+		ParamsDigest: nil,
+		Result:       nullableText("issued"),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return auth.Completion{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return auth.Completion{}, err
+	}
+	return auth.Completion{
+		AgentID:       agentID,
+		Scopes:        append([]string(nil), row.Scopes...),
+		PolicyVersion: int(policyRow.Version),
+		PolicyBody:    policyRow.Body,
+	}, nil
+}
+
+// CreateUserWithPasskey implements approval.Store.
+func (s *Store) CreateUserWithPasskey(ctx context.Context, userID string, cred webauthn.Credential, createdAt time.Time) error {
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+	if err := q.InsertUser(ctx, InsertUserParams{ID: userID, CreatedAt: ts(createdAt)}); err != nil {
+		return err
+	}
+	if err := q.InsertPasskey(ctx, InsertPasskeyParams{
+		ID:         cred.ID,
+		UserID:     userID,
+		PublicKey:  cred.PublicKey,
+		SignCount:  int64(cred.Authenticator.SignCount),
+		CreatedAt:  ts(createdAt),
+		Credential: credJSON,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// GetUser implements approval.Store.
+func (s *Store) GetUser(ctx context.Context, userID string) (*approval.User, error) {
+	row, err := s.q.GetUser(ctx, userID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, auth.ErrNotFound
+		}
+		return nil, err
+	}
+	rows, err := s.q.ListPasskeysByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	creds := make([]webauthn.Credential, 0, len(rows))
+	for _, pk := range rows {
+		var cred webauthn.Credential
+		if err := json.Unmarshal(pk.Credential, &cred); err != nil || len(cred.ID) == 0 || len(cred.PublicKey) == 0 {
+			cred = webauthn.Credential{
+				ID:        pk.ID,
+				PublicKey: pk.PublicKey,
+				Authenticator: webauthn.Authenticator{
+					SignCount: uint32(pk.SignCount),
+				},
+			}
+		}
+		if len(cred.ID) == 0 {
+			cred.ID = pk.ID
+		}
+		if len(cred.PublicKey) == 0 {
+			cred.PublicKey = pk.PublicKey
+		}
+		creds = append(creds, cred)
+	}
+	return &approval.User{ID: row.ID, Credentials: creds}, nil
+}
+
+// UpdatePasskey implements approval.Store.
+func (s *Store) UpdatePasskey(ctx context.Context, cred webauthn.Credential) error {
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		return err
+	}
+	return s.q.UpdatePasskeyCredential(ctx, UpdatePasskeyCredentialParams{
+		ID:         cred.ID,
+		PublicKey:  cred.PublicKey,
+		SignCount:  int64(cred.Authenticator.SignCount),
+		Credential: credJSON,
+	})
+}
+
+// GetDeviceRequestByUserCode implements approval.Store.
+func (s *Store) GetDeviceRequestByUserCode(ctx context.Context, userCode string) (auth.DeviceRequest, error) {
+	row, err := s.q.GetDeviceRequestByUserCode(ctx, userCode)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.DeviceRequest{}, auth.ErrNotFound
+		}
+		return auth.DeviceRequest{}, err
+	}
+	return deviceFromFields(row.DeviceCodeHash, row.UserCode, row.AgentName, row.AgentPubkey,
+		row.RequesterIp, row.Status, row.AgentID, row.ExpiresAt, row.CreatedAt, row.Scopes), nil
+}
+
+// ListWalletsByUser implements approval.Store.
+func (s *Store) ListWalletsByUser(ctx context.Context, userID string) ([]approval.Wallet, error) {
+	rows, err := s.q.ListWalletsByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]approval.Wallet, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, approval.Wallet{
+			ID: row.ID, RegionID: row.RegionID, Currency: row.Currency,
+			Balance: row.Balance, Held: row.Held,
+		})
+	}
+	return out, nil
+}
+
+// GetWalletForUser implements approval.Store.
+func (s *Store) GetWalletForUser(ctx context.Context, userID, walletID string) (approval.Wallet, error) {
+	row, err := s.q.GetWalletForUser(ctx, GetWalletForUserParams{ID: walletID, UserID: userID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return approval.Wallet{}, approval.ErrWalletNotFound
+		}
+		return approval.Wallet{}, err
+	}
+	return approval.Wallet{
+		ID: row.ID, RegionID: row.RegionID, Currency: row.Currency,
+		Balance: row.Balance, Held: row.Held,
+	}, nil
+}
+
+// ApproveDeviceRequest implements approval.Store atomically under a row lock.
+func (s *Store) ApproveDeviceRequest(ctx context.Context, params approval.ApproveParams) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	row, err := q.GetDeviceRequestByUserCodeForUpdate(ctx, params.UserCode)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.ErrNotFound
+		}
+		return err
+	}
+	if row.Status != auth.StatusPending {
+		return approval.ErrDeviceNotPending
+	}
+	if !params.Now.Before(timeFrom(row.ExpiresAt)) {
+		return approval.ErrDeviceExpired
+	}
+	if _, err := q.GetWalletForUser(ctx, GetWalletForUserParams{ID: params.WalletID, UserID: params.UserID}); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return approval.ErrWalletNotFound
+		}
+		return err
+	}
+	if err := q.InsertAgent(ctx, InsertAgentParams{
+		ID:          params.AgentID,
+		WalletID:    params.WalletID,
+		DisplayName: row.AgentName,
+		Pubkey:      row.AgentPubkey,
+		KeyFp:       auth.KeyFingerprint(row.AgentPubkey),
+		Status:      "active",
+		CreatedAt:   ts(params.Now),
+	}); err != nil {
+		return err
+	}
+	if err := q.InsertPolicy(ctx, InsertPolicyParams{
+		ID:         params.PolicyID,
+		Version:    int32(params.PolicyVersion),
+		AgentID:    params.AgentID,
+		Body:       params.PolicyBody,
+		BodyHash:   params.PolicyHash[:],
+		ApprovedAt: ts(params.Now),
+	}); err != nil {
+		return err
+	}
+	if err := q.ApproveDeviceRequest(ctx, ApproveDeviceRequestParams{
+		UserCode: params.UserCode,
+		AgentID:  nullableText(params.AgentID),
+		Scopes:   params.Scopes,
+	}); err != nil {
+		return err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(params.AgentID),
+		UserID:       nullableText(params.UserID),
+		Action:       "device.approved",
+		ParamsDigest: params.PolicyHash[:],
+		Result:       nullableText("approved"),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}

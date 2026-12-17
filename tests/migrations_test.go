@@ -58,6 +58,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"refresh_tokens",
 		"request_nonces",
 		"audit_log",
+		"policies",
 	}
 
 	if err := goose.UpContext(ctx, db, dir); err != nil {

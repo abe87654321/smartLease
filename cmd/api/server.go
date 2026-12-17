@@ -1,0 +1,307 @@
+// Command api is the control-plane HTTP server.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ql/compute-lease/api"
+	"github.com/ql/compute-lease/internal/apierr"
+	"github.com/ql/compute-lease/internal/approval"
+	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/ratelimit"
+	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/requestid"
+)
+
+// Config configures the API and approval web server.
+type Config struct {
+	AppBaseURL         string
+	RPID               string
+	RPDisplayName      string
+	RPOrigins          []string
+	SessionSecret      []byte
+	SecureCookies      bool
+	Now                func() time.Time
+	City               func(ip string) string
+	Logger             *slog.Logger
+	RateLimitPerMinute int
+	CodeAttemptsPerMin int
+}
+
+// NewHandler builds the full API + /link approval web handler backed by pool.
+func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
+	store := db.NewStore(pool)
+	return newHandler(store, store, cfg)
+}
+
+func normalizeConfig(cfg Config) (Config, error) {
+	u, err := url.Parse(cfg.AppBaseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return Config{}, errors.New("config: AppBaseURL must be an absolute http(s) URL")
+	}
+	cfg.AppBaseURL = strings.TrimRight(cfg.AppBaseURL, "/")
+	if cfg.RPID == "" {
+		cfg.RPID = u.Hostname()
+	}
+	if len(cfg.RPOrigins) == 0 {
+		cfg.RPOrigins = []string{u.Scheme + "://" + u.Host}
+	}
+	if len(cfg.SessionSecret) < 32 {
+		return Config{}, errors.New("config: SessionSecret must be at least 32 bytes")
+	}
+	if cfg.RPDisplayName == "" {
+		cfg.RPDisplayName = "Compute Lease"
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	if cfg.City == nil {
+		cfg.City = func(string) string { return "unknown" }
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.Default()
+	}
+	if cfg.RateLimitPerMinute <= 0 {
+		cfg.RateLimitPerMinute = 240
+	}
+	if cfg.CodeAttemptsPerMin <= 0 {
+		cfg.CodeAttemptsPerMin = 10
+	}
+	return cfg, nil
+}
+
+func newHandler(authStore auth.Store, approvalStore approval.Store, cfg Config) (http.Handler, error) {
+	cfg, err := normalizeConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	authSvc, err := auth.NewService(authStore, auth.Config{
+		AppBaseURL: cfg.AppBaseURL,
+		Now:        cfg.Now,
+	})
+	if err != nil {
+		return nil, err
+	}
+	approvalSvc, err := approval.NewService(approvalStore, approval.Config{
+		RPID:          cfg.RPID,
+		RPDisplayName: cfg.RPDisplayName,
+		RPOrigins:     cfg.RPOrigins,
+		Now:           cfg.Now,
+		City:          cfg.City,
+	})
+	if err != nil {
+		return nil, err
+	}
+	codec, err := approval.NewSessionCodec(cfg.SessionSecret, cfg.Now)
+	if err != nil {
+		return nil, err
+	}
+	codeLimiter, err := ratelimit.New(cfg.CodeAttemptsPerMin, time.Minute)
+	if err != nil {
+		return nil, err
+	}
+	linkHandler, err := approval.NewHandler(approval.HandlerConfig{
+		Service:       approvalSvc,
+		Codec:         codec,
+		SecureCookies: cfg.SecureCookies,
+		CodeLimiter:   codeLimiter,
+	})
+	if err != nil {
+		return nil, err
+	}
+	limiter, err := ratelimit.New(cfg.RateLimitPerMinute, time.Minute)
+	if err != nil {
+		return nil, err
+	}
+
+	mux := http.NewServeMux()
+	apiSrv := &apiServer{auth: authSvc}
+	api.HandlerWithOptions(apiSrv, api.StdHTTPServerOptions{
+		BaseRouter:       mux,
+		ErrorHandlerFunc: handleParamError,
+	})
+	linkHandler.Register(mux)
+
+	return requestid.Middleware(redact.Middleware(cfg.Logger)(limiter.Middleware(mux))), nil
+}
+
+func handleParamError(w http.ResponseWriter, _ *http.Request, err error) {
+	apierr.Write(w, badRequest(err.Error()))
+}
+
+func badRequest(detail string) apierr.Error {
+	e := apierr.New(apierr.CodeInternal, detail)
+	e.HTTP = http.StatusBadRequest
+	return e
+}
+
+type apiServer struct {
+	auth *auth.Service
+}
+
+func requesterIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err != nil {
+		host = strings.TrimSpace(r.RemoteAddr)
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
+}
+
+func decodeJSON(r *http.Request, dst any) error {
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// OauthDevice implements POST /v1/oauth/device.
+func (s *apiServer) OauthDevice(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var req api.DeviceAuthorizationRequest
+	if err := decodeJSON(r, &req); err != nil {
+		apierr.Write(w, badRequest("invalid JSON request body"))
+		return
+	}
+	res, err := s.auth.StartDevice(r.Context(), req.AgentName, req.AgentPubkey, requesterIP(r))
+	if err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, api.DeviceAuthorizationResponse{
+		SpecVersion:     api.N11,
+		DeviceCode:      res.DeviceCode,
+		UserCode:        res.UserCode,
+		VerificationUri: res.VerificationURI,
+		Qr:              res.QR,
+		Interval:        res.Interval,
+		ExpiresIn:       res.ExpiresIn,
+	})
+}
+
+// OauthToken implements POST /v1/oauth/token.
+func (s *apiServer) OauthToken(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		apierr.Write(w, badRequest("request body too large or unreadable"))
+		return
+	}
+	// Parse without consuming the raw bytes used for signature verification.
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var req api.TokenRequest
+	if err := decodeJSON(r, &req); err != nil {
+		apierr.Write(w, badRequest("invalid JSON request body"))
+		return
+	}
+	res, err := s.auth.PollToken(r.Context(), req.DeviceCode, body, r.Header.Get("X-QL-Agent-Sig"))
+	if err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	if res.Pending {
+		interval := res.Interval
+		writeJSON(w, http.StatusAccepted, api.PendingResponse{
+			SpecVersion: api.N11,
+			Status:      api.Pending,
+			Interval:    &interval,
+		})
+		return
+	}
+	tok := res.Token
+	cur := tok.Policy.Currency
+	writeJSON(w, http.StatusOK, api.TokenResponse{
+		SpecVersion:   api.N11,
+		AgentId:       tok.AgentID,
+		AccessToken:   tok.AccessToken,
+		RefreshToken:  tok.RefreshToken,
+		TokenType:     api.Bearer,
+		ExpiresIn:     tok.ExpiresIn,
+		Scopes:        tok.Scopes,
+		PolicyVersion: tok.PolicyVersion,
+		Caps: api.Caps{
+			MaxConcurrentLeases:    tok.Policy.Caps.MaxConcurrentLeases,
+			SpendPerLeaseMax:       api.Money{Amount: tok.Policy.Caps.SpendPerLeaseMax, Currency: cur},
+			SpendPerMonthMax:       api.Money{Amount: tok.Policy.Caps.SpendPerMonthMax, Currency: cur},
+			UsagePerLeasePerDayMax: api.Money{Amount: tok.Policy.Caps.UsagePerLeasePerDayMax, Currency: cur},
+		},
+	})
+}
+
+func (s *apiServer) notImplemented(w http.ResponseWriter) {
+	e := apierr.New(apierr.CodeInternal, "not implemented")
+	e.HTTP = http.StatusNotImplemented
+	apierr.Write(w, e)
+}
+
+// Remaining v1 routes are implemented in later tasks.
+func (s *apiServer) ListAgents(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
+func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.AgentIdPath, params api.RevokeAgentParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) OauthRefresh(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
+func (s *apiServer) ListCatalogBenchmarks(w http.ResponseWriter, r *http.Request) {
+	s.notImplemented(w)
+}
+func (s *apiServer) ListCatalogMachines(w http.ResponseWriter, r *http.Request, params api.ListCatalogMachinesParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) ListCatalogModels(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
+func (s *apiServer) ListCatalogRecipes(w http.ResponseWriter, r *http.Request, params api.ListCatalogRecipesParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) GetTokenMarketCatalog(w http.ResponseWriter, r *http.Request, params api.GetTokenMarketCatalogParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) QuoteDeploy(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
+func (s *apiServer) QuoteLease(w http.ResponseWriter, r *http.Request)  { s.notImplemented(w) }
+func (s *apiServer) GetWallet(w http.ResponseWriter, r *http.Request)   { s.notImplemented(w) }
+func (s *apiServer) ListWalletTransactions(w http.ResponseWriter, r *http.Request, params api.ListWalletTransactionsParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) GetReportAnomalies(w http.ResponseWriter, r *http.Request, params api.GetReportAnomaliesParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) GetReportCost(w http.ResponseWriter, r *http.Request, params api.GetReportCostParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) GetReportPerformance(w http.ResponseWriter, r *http.Request, params api.GetReportPerformanceParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) GetReportSLA(w http.ResponseWriter, r *http.Request, params api.GetReportSLAParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) GetReportSummary(w http.ResponseWriter, r *http.Request, params api.GetReportSummaryParams) {
+	s.notImplemented(w)
+}
+func (s *apiServer) GetReportUsage(w http.ResponseWriter, r *http.Request, params api.GetReportUsageParams) {
+	s.notImplemented(w)
+}
