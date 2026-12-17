@@ -324,7 +324,7 @@ func (c *Client) authedCall(ctx context.Context, creds *Credentials, call func(a
 // rotated the pair, it adopts the new credentials instead of reusing the old
 // single-use refresh token (which would freeze the agent).
 func (c *Client) refreshIfNeeded(ctx context.Context, creds *Credentials, staleAccessToken string) error {
-	unlock, err := acquireRefreshLock(ctx, c.lockPath)
+	unlock, err := acquireFileLock(ctx, c.lockPath)
 	if err != nil {
 		return err
 	}

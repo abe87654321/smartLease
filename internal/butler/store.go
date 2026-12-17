@@ -1,7 +1,6 @@
 package butler
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -9,7 +8,6 @@ import (
 	"runtime"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/zalando/go-keyring"
 )
@@ -191,52 +189,31 @@ func defaultConfigDir(getenv func(string) string) string {
 
 // OpenSecretStore selects the OS keychain unless unavailable or
 // BUTLER_KEYCHAIN=file is set, in which case the 0600 fallback file is used.
+// The chosen backend is persisted in store-mode so a flaky/unavailable
+// keychain cannot make two concurrent processes use different stores (and
+// therefore different refresh locks).
 func OpenSecretStore(getenv func(string) string) (SecretStore, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
 	dir := defaultConfigDir(getenv)
 	path := filepath.Join(dir, "credentials.json")
+	markerPath := filepath.Join(dir, "store-mode")
 	if strings.EqualFold(strings.TrimSpace(getenv("BUTLER_KEYCHAIN")), "file") {
+		return NewFileStore(path), nil
+	}
+	if marker, err := os.ReadFile(markerPath); err == nil && strings.TrimSpace(string(marker)) == "file" {
 		return NewFileStore(path), nil
 	}
 	kr := KeyringStore{Service: keyringService, LockPathValue: filepath.Join(dir, "refresh.lock")}
 	if _, err := kr.Get("current"); err == nil || errors.Is(err, ErrSecretNotFound) {
+		if os.MkdirAll(dir, 0o700) == nil {
+			_ = os.WriteFile(markerPath, []byte("keyring"), 0o600)
+		}
 		return kr, nil
 	}
+	if os.MkdirAll(dir, 0o700) == nil {
+		_ = os.WriteFile(markerPath, []byte("file"), 0o600)
+	}
 	return NewFileStore(path), nil
-}
-
-// acquireRefreshLock serializes token refresh across concurrent CLI processes
-// using an atomic lock directory (portable across OSes). Stale locks older
-// than two minutes are reclaimed.
-func acquireRefreshLock(ctx context.Context, path string) (func(), error) {
-	if path == "" {
-		return func() {}, nil
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return nil, err
-	}
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		err := os.Mkdir(path, 0o700)
-		if err == nil {
-			return func() { _ = os.Remove(path) }, nil
-		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, err
-		}
-		if info, statErr := os.Stat(path); statErr == nil && time.Since(info.ModTime()) > 2*time.Minute {
-			_ = os.Remove(path)
-			continue
-		}
-		if time.Now().After(deadline) {
-			return nil, errors.New("timed out waiting for credential refresh lock")
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(15 * time.Millisecond):
-		}
-	}
 }

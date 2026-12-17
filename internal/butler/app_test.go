@@ -56,6 +56,7 @@ type fakeAPI struct {
 	refreshDelay    time.Duration
 	lastIdem        string
 	listCalls       int
+	omitCurrent     bool
 }
 
 func newFakeAPI(t *testing.T, clock *fakeClock) *fakeAPI {
@@ -234,6 +235,7 @@ func (f *fakeAPI) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	f.listCalls++
 	revoked := f.revoked["ag_1"]
 	name := f.agentName
+	omit := f.omitCurrent
 	f.mu.Unlock()
 	if name == "" {
 		name = "butler test"
@@ -244,16 +246,17 @@ func (f *fakeAPI) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	scopes := []string{"read", "lease"}
 	agentScopes := []string{"read"}
-	agents := []api.AgentSummary{
-		{
+	agents := []api.AgentSummary{}
+	if !omit {
+		agents = append(agents, api.AgentSummary{
 			Id: f.agentID, WalletId: "w_1", DisplayName: name, KeyFp: "ed25519:11111111",
 			Status: status, Scopes: &scopes, CreatedAt: time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC),
-		},
-		{
-			Id: "ag_2", WalletId: "w_1", DisplayName: "second", KeyFp: "ed25519:22222222",
-			Status: api.Active, Scopes: &agentScopes, CreatedAt: time.Date(2026, 12, 17, 10, 5, 0, 0, time.UTC),
-		},
+		})
 	}
+	agents = append(agents, api.AgentSummary{
+		Id: "ag_2", WalletId: "w_1", DisplayName: "second", KeyFp: "ed25519:22222222",
+		Status: api.Active, Scopes: &agentScopes, CreatedAt: time.Date(2026, 12, 17, 10, 5, 0, 0, time.UTC),
+	})
 	writeTestJSON(w, http.StatusOK, api.AgentsResponse{SpecVersion: api.N11, Agents: agents})
 }
 
@@ -618,6 +621,30 @@ func TestCLIMDOutputsEscapedAndFormatted(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "# Link this agent") || !strings.Contains(out.String(), `a \| b`) || !strings.Contains(out.String(), "ABCD-2345") {
 		t.Fatalf("login prompt md output = %s", out.String())
+	}
+}
+
+func TestCLIWhoAmIMissingCurrentAgentIsAPIError(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)}
+	apiSrv := newFakeAPI(t, clock)
+	defer apiSrv.Close()
+	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
+	var out, errOut bytes.Buffer
+	app := newTestApp(t, store, clock, &out, &errOut)
+	if code := app.Run(context.Background(), []string{"--api", apiSrv.URL(), "auth", "login", "--name", "missing"}); code != ExitOK {
+		t.Fatalf("login exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	apiSrv.mu.Lock()
+	apiSrv.omitCurrent = true
+	apiSrv.mu.Unlock()
+	out.Reset()
+	errOut.Reset()
+	code := app.Run(context.Background(), []string{"--api", apiSrv.URL(), "auth", "whoami"})
+	if code != ExitAPIError {
+		t.Fatalf("missing agent whoami exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), `"http":404`) || !strings.Contains(out.String(), "butler auth login") {
+		t.Fatalf("missing agent error output = %s", out.String())
 	}
 }
 

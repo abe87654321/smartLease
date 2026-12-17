@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -83,6 +84,11 @@ func TestServiceListAndRevokeAgents(t *testing.T) {
 	}
 	if err := svc.RevokeAgent(ctx, "w_1", ""); err == nil {
 		t.Fatal("blank agent id accepted")
+	} else {
+		wantCode(t, err, apierr.CodeInternal, 400)
+	}
+	if err := svc.RevokeAgent(ctx, "w_1", strings.Repeat("a", 129)); err == nil {
+		t.Fatal("overlong agent id accepted")
 	} else {
 		wantCode(t, err, apierr.CodeInternal, 400)
 	}

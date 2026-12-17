@@ -79,6 +79,24 @@ func TestOpenSecretStoreFileEnv(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(xdg, "butler", "credentials.json")); err != nil {
 		t.Fatalf("expected fallback file: %v", err)
 	}
+
+	// A persisted store-mode=file keeps choosing the file store even without
+	// the env override, so concurrent processes never use different locks.
+	if err := os.WriteFile(filepath.Join(xdg, "butler", "store-mode"), []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err = OpenSecretStore(func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return xdg
+		}
+		return ""
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := store.(*FileStore); !ok {
+		t.Fatalf("store mode marker not honored, got %T", store)
+	}
 }
 
 func TestCredentialsStoreRejectsMissingAndCorrupt(t *testing.T) {
