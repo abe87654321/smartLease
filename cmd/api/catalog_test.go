@@ -13,7 +13,8 @@ import (
 
 func newCatalogTestHandler(t *testing.T) http.Handler {
 	t.Helper()
-	h, err := newHandler(newFakeAuthStore(), stubApprovalStore{}, Config{
+	store := newFakeAuthStore()
+	h, err := newHandler(store, stubApprovalStore{}, store, Config{
 		AppBaseURL:    "https://app.ql.example",
 		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
 		SecureCookies: false,

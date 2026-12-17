@@ -25,6 +25,7 @@ import (
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/wallet"
 )
 
 type fakeAuthStore struct {
@@ -39,6 +40,9 @@ type fakeAuthStore struct {
 	scopes        []string
 	completed     int
 	rotated       int
+	wallet        *wallet.Wallet
+	topupCalls    int
+	topupParams   []wallet.TopupParams
 }
 
 func newFakeAuthStore() *fakeAuthStore {
@@ -457,7 +461,7 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 		City:          func(string) string { return "Test City" },
 	}
 	store := newFakeAuthStore()
-	h, err := newHandler(store, stubApprovalStore{}, cfg)
+	h, err := newHandler(store, stubApprovalStore{}, store, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -502,7 +506,7 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 		t.Fatalf("unauthenticated wallet status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// The same unimplemented route, once authenticated and signed, still
+	// An unimplemented protected route, once authenticated and signed, still
 	// returns a spec-versioned API error (501).
 	const token = "qla_wiring_access_token_value"
 	now := time.Now()
@@ -513,17 +517,17 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 	}
 	nonce := make([]byte, 16)
 	_, _ = rand.Read(nonce)
-	sig := auth.SignRequest(priv, "ag_wire", http.MethodGet, "/v1/wallet", nil, token, now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
-	req = httptest.NewRequest(http.MethodGet, "/v1/wallet", nil)
+	sig := auth.SignRequest(priv, "ag_wire", http.MethodGet, "/v1/wallet/transactions", nil, token, now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	req = httptest.NewRequest(http.MethodGet, "/v1/wallet/transactions", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("X-QL-Agent-Sig", sig)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("wallet status = %d, want 501 body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("wallet transactions status = %d, want 501 body=%s", rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), `"spec_version":"1.1"`) {
-		t.Errorf("wallet error body = %s", rec.Body.String())
+		t.Errorf("wallet transactions error body = %s", rec.Body.String())
 	}
 }
 
@@ -546,7 +550,7 @@ func TestListAgentsAndRevokeEndpoint(t *testing.T) {
 		TokenHash: tokenHash[:], AgentID: "ag_1", WalletID: "w_1",
 		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
 	}
-	h, err := newHandler(store, stubApprovalStore{}, Config{
+	h, err := newHandler(store, stubApprovalStore{}, store, Config{
 		AppBaseURL:    "https://app.ql.example",
 		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
 		Now:           func() time.Time { return now },

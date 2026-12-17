@@ -21,10 +21,12 @@ import (
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/payments"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/ratelimit"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/requestid"
+	"github.com/ql/compute-lease/internal/wallet"
 )
 
 // Config configures the API and approval web server.
@@ -40,12 +42,15 @@ type Config struct {
 	Logger             *slog.Logger
 	RateLimitPerMinute int
 	CodeAttemptsPerMin int
+	// DevFakePayments enables the dev-only Fake payment rail for wallet
+	// top-ups. It must stay false outside development.
+	DevFakePayments bool
 }
 
 // NewHandler builds the full API + /link approval web handler backed by pool.
 func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	store := db.NewStore(pool)
-	return newHandler(store, store, cfg)
+	return newHandler(store, store, store, cfg)
 }
 
 func normalizeConfig(cfg Config) (Config, error) {
@@ -84,10 +89,13 @@ func normalizeConfig(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
-func newHandler(authStore auth.Store, approvalStore approval.Store, cfg Config) (http.Handler, error) {
+func newHandler(authStore auth.Store, approvalStore approval.Store, walletStore wallet.Store, cfg Config) (http.Handler, error) {
 	cfg, err := normalizeConfig(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if walletStore == nil {
+		return nil, errors.New("wallet store is required")
 	}
 	authSvc, err := auth.NewService(authStore, auth.Config{
 		AppBaseURL: cfg.AppBaseURL,
@@ -135,9 +143,19 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, cfg Config) 
 	if err != nil {
 		return nil, fmt.Errorf("catalog seed: %w", err)
 	}
+	walletSvc, err := wallet.NewService(walletStore, payments.NewFake(cfg.Now), cfg.Now)
+	if err != nil {
+		return nil, err
+	}
 
 	mux := http.NewServeMux()
-	apiSrv := &apiServer{auth: authSvc, catalog: catalog, now: cfg.Now}
+	apiSrv := &apiServer{
+		auth:            authSvc,
+		catalog:         catalog,
+		wallets:         walletSvc,
+		devFakePayments: cfg.DevFakePayments,
+		now:             cfg.Now,
+	}
 	api.HandlerWithOptions(apiSrv, api.StdHTTPServerOptions{
 		BaseRouter:       mux,
 		ErrorHandlerFunc: handleParamError,
@@ -162,9 +180,11 @@ func badRequest(detail string) apierr.Error {
 }
 
 type apiServer struct {
-	auth    *auth.Service
-	catalog *pricing.Catalog
-	now     func() time.Time
+	auth            *auth.Service
+	catalog         *pricing.Catalog
+	wallets         *wallet.Service
+	devFakePayments bool
+	now             func() time.Time
 }
 
 func (s *apiServer) clock() time.Time {
@@ -367,7 +387,6 @@ func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.A
 }
 
 // Remaining v1 routes are implemented in later tasks.
-func (s *apiServer) GetWallet(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
 func (s *apiServer) ListWalletTransactions(w http.ResponseWriter, r *http.Request, params api.ListWalletTransactionsParams) {
 	s.notImplemented(w)
 }

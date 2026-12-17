@@ -1,0 +1,355 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ql/compute-lease/api"
+	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/wallet"
+)
+
+func (f *fakeAuthStore) GetWalletByID(_ context.Context, walletID string) (wallet.Wallet, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.wallet == nil || f.wallet.ID != walletID {
+		return wallet.Wallet{}, wallet.ErrNotFound
+	}
+	return *f.wallet, nil
+}
+
+func (f *fakeAuthStore) TopupWallet(_ context.Context, params wallet.TopupParams) (wallet.Wallet, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.topupCalls++
+	f.topupParams = append(f.topupParams, params)
+	if f.wallet == nil || f.wallet.ID != params.WalletID {
+		return wallet.Wallet{}, wallet.ErrNotFound
+	}
+	bal, err := money.Parse(f.wallet.Balance, f.wallet.Currency)
+	if err != nil {
+		return wallet.Wallet{}, err
+	}
+	newBal, err := bal.Add(params.Amount)
+	if err != nil {
+		return wallet.Wallet{}, err
+	}
+	updated := *f.wallet
+	updated.Balance = newBal.ValueString()
+	f.wallet = &updated
+	return updated, nil
+}
+
+type walletTestEnv struct {
+	handler http.Handler
+	store   *fakeAuthStore
+	priv    ed25519.PrivateKey
+	token   string
+	now     time.Time
+}
+
+func newWalletTestEnv(t *testing.T, devFakePayments bool) *walletTestEnv {
+	t.Helper()
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newFakeAuthStore()
+	store.wallet = &wallet.Wallet{
+		ID: "w_1", UserID: "u_1", RegionID: "cn-gd", Currency: "CNY",
+		Balance: "100.000000", Held: "0.000000",
+	}
+	const token = "qla_wallet_access_token_value"
+	hash := sha256.Sum256([]byte(token))
+	store.accessTokens[hex.EncodeToString(hash[:])] = auth.TokenRecord{
+		TokenHash: hash[:], AgentID: "ag_wallet", WalletID: "w_1",
+		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
+	}
+	h, err := newHandler(store, stubApprovalStore{}, store, Config{
+		AppBaseURL:      "https://app.ql.example",
+		SessionSecret:   []byte("0123456789abcdef0123456789abcdef"),
+		Now:             func() time.Time { return now },
+		DevFakePayments: devFakePayments,
+		Logger:          redact.NewLogger(io.Discard, nil),
+	})
+	if err != nil {
+		t.Fatalf("newHandler: %v", err)
+	}
+	return &walletTestEnv{handler: h, store: store, priv: priv, token: token, now: now}
+}
+
+func (e *walletTestEnv) do(t *testing.T, method, path string, raw []byte, headers map[string]string) (int, []byte) {
+	t.Helper()
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	sig := auth.SignRequest(e.priv, "ag_wallet", method, path, raw, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	var body io.Reader
+	if raw != nil {
+		body = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, body)
+	if raw != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	req.Header.Set("X-QL-Agent-Sig", sig)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	return rec.Code, rec.Body.Bytes()
+}
+
+func assertAPIMoney(t *testing.T, name string, got api.Money, wantAmount, wantCurrency string) {
+	t.Helper()
+	if got.Amount != wantAmount || got.Currency != wantCurrency {
+		t.Errorf("%s = %+v, want %s %s", name, got, wantAmount, wantCurrency)
+	}
+}
+
+func TestWalletGetEndpoint(t *testing.T) {
+	env := newWalletTestEnv(t, false)
+
+	status, body := env.do(t, http.MethodGet, "/v1/wallet", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/wallet status = %d body=%s", status, body)
+	}
+	var w api.Wallet
+	if err := json.Unmarshal(body, &w); err != nil {
+		t.Fatalf("decode wallet: %v (%s)", err, body)
+	}
+	if w.SpecVersion != api.N11 || w.Id != "w_1" || w.Region != "cn-gd" || w.Currency != "CNY" {
+		t.Errorf("wallet identity = %+v", w)
+	}
+	assertAPIMoney(t, "balance", w.Balance, "100.00", "CNY")
+	assertAPIMoney(t, "held", w.Held, "0.00", "CNY")
+	assertAPIMoney(t, "available", w.Available, "100.00", "CNY")
+
+	// API balance is total funds; available excludes holds (DB balance).
+	env.store.wallet.Balance = "31.000000"
+	env.store.wallet.Held = "69.000000"
+	status, body = env.do(t, http.MethodGet, "/v1/wallet", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /v1/wallet (held) status = %d body=%s", status, body)
+	}
+	w = api.Wallet{}
+	if err := json.Unmarshal(body, &w); err != nil {
+		t.Fatal(err)
+	}
+	assertAPIMoney(t, "balance", w.Balance, "100.00", "CNY")
+	assertAPIMoney(t, "held", w.Held, "69.00", "CNY")
+	assertAPIMoney(t, "available", w.Available, "31.00", "CNY")
+
+	// Wallet lookup is scoped to the token principal's wallet, never others.
+	env.store.wallet = &wallet.Wallet{ID: "w_other", RegionID: "cn-gd", Currency: "CNY", Balance: "999.00", Held: "0.00"}
+	status, body = env.do(t, http.MethodGet, "/v1/wallet", nil, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("missing principal wallet status = %d body=%s, want 404", status, body)
+	}
+	envErr := decodeQuoteError(t, body)
+	if envErr.Error.Code != "INTERNAL" || envErr.Error.HTTP != 404 {
+		t.Errorf("missing wallet error = %+v", envErr)
+	}
+
+	// Unsigned read is rejected.
+	req := httptest.NewRequest(http.MethodGet, "/v1/wallet", nil)
+	rec := httptest.NewRecorder()
+	env.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "UNAUTHENTICATED") {
+		t.Errorf("unsigned GET /v1/wallet status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestWalletTopupEndpoint(t *testing.T) {
+	env := newWalletTestEnv(t, true)
+
+	topupBody := func(amount, currency string) []byte {
+		raw, _ := json.Marshal(map[string]any{"amount": map[string]string{"amount": amount, "currency": currency}})
+		return raw
+	}
+	idem := map[string]string{"Idempotency-Key": "ag_wallet:key-1"}
+
+	status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody("50.00", "CNY"), idem)
+	if status != http.StatusOK {
+		t.Fatalf("topup status = %d body=%s", status, body)
+	}
+	var w api.Wallet
+	if err := json.Unmarshal(body, &w); err != nil {
+		t.Fatalf("decode topup wallet: %v (%s)", err, body)
+	}
+	if w.SpecVersion != api.N11 || w.Id != "w_1" || w.Currency != "CNY" {
+		t.Errorf("topup wallet = %+v", w)
+	}
+	assertAPIMoney(t, "balance", w.Balance, "150.00", "CNY")
+	assertAPIMoney(t, "held", w.Held, "0.00", "CNY")
+	assertAPIMoney(t, "available", w.Available, "150.00", "CNY")
+
+	env.store.mu.Lock()
+	calls := env.store.topupCalls
+	params := append([]wallet.TopupParams(nil), env.store.topupParams...)
+	env.store.mu.Unlock()
+	if calls != 1 || len(params) != 1 {
+		t.Fatalf("topup store calls = %d params = %+v", calls, params)
+	}
+	p := params[0]
+	if p.WalletID != "w_1" || p.AgentID != "ag_wallet" || p.Amount.Currency() != "CNY" ||
+		p.Amount.ValueString() != "50.00" || p.Rail != "fake" || !strings.HasPrefix(p.PaymentRef, "fake_") ||
+		!p.At.Equal(env.now) || p.At.Location() != time.UTC {
+		t.Errorf("topup params = %+v", p)
+	}
+
+	// Top-up preserves held funds and credits available balance.
+	env.store.wallet.Balance = "31.000000"
+	env.store.wallet.Held = "69.000000"
+	status, body = env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody("50.00", "CNY"), map[string]string{"Idempotency-Key": "ag_wallet:key-2"})
+	if status != http.StatusOK {
+		t.Fatalf("topup with holds status = %d body=%s", status, body)
+	}
+	w = api.Wallet{}
+	if err := json.Unmarshal(body, &w); err != nil {
+		t.Fatal(err)
+	}
+	assertAPIMoney(t, "balance", w.Balance, "150.00", "CNY")
+	assertAPIMoney(t, "held", w.Held, "69.00", "CNY")
+	assertAPIMoney(t, "available", w.Available, "81.00", "CNY")
+}
+
+func TestWalletTopupEndpointErrors(t *testing.T) {
+	topupBody := func(amount, currency string) []byte {
+		raw, _ := json.Marshal(map[string]any{"amount": map[string]string{"amount": amount, "currency": currency}})
+		return raw
+	}
+	idem := map[string]string{"Idempotency-Key": "ag_wallet:key-1"}
+
+	t.Run("dev fake disabled requires human approval", func(t *testing.T) {
+		env := newWalletTestEnv(t, false)
+		status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody("50.00", "CNY"), idem)
+		if status != http.StatusForbidden {
+			t.Fatalf("disabled topup status = %d body=%s, want 403", status, body)
+		}
+		envErr := decodeQuoteError(t, body)
+		if envErr.Error.Code != "HUMAN_APPROVAL_REQUIRED" || envErr.Error.HTTP != 403 {
+			t.Errorf("disabled topup error = %+v", envErr)
+		}
+		if env.store.topupCalls != 0 || env.store.wallet.Balance != "100.000000" {
+			t.Errorf("disabled topup credited wallet: calls=%d balance=%s", env.store.topupCalls, env.store.wallet.Balance)
+		}
+	})
+
+	t.Run("idempotency key required", func(t *testing.T) {
+		env := newWalletTestEnv(t, true)
+		status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody("50.00", "CNY"), nil)
+		if status != http.StatusBadRequest {
+			t.Fatalf("missing idempotency status = %d body=%s, want 400", status, body)
+		}
+		envErr := decodeQuoteError(t, body)
+		if envErr.Error.Code != "IDEMPOTENCY_KEY_REQUIRED" || envErr.Error.HTTP != 400 {
+			t.Errorf("missing idempotency error = %+v", envErr)
+		}
+
+		status, body = env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody("50.00", "CNY"), map[string]string{"Idempotency-Key": "   "})
+		if status != http.StatusBadRequest {
+			t.Fatalf("blank idempotency status = %d body=%s, want 400", status, body)
+		}
+		envErr = decodeQuoteError(t, body)
+		if envErr.Error.Code != "IDEMPOTENCY_KEY_REQUIRED" || envErr.Error.HTTP != 400 {
+			t.Errorf("blank idempotency error = %+v", envErr)
+		}
+		if env.store.topupCalls != 0 {
+			t.Errorf("missing idempotency credited wallet")
+		}
+	})
+
+	t.Run("invalid amounts", func(t *testing.T) {
+		env := newWalletTestEnv(t, true)
+		for _, tc := range []struct {
+			name string
+			body []byte
+		}{
+			{"malformed JSON", []byte("{bad")},
+			{"missing amount", []byte(`{}`)},
+			{"zero amount", topupBody("0.00", "CNY")},
+			{"negative amount", topupBody("-5.00", "CNY")},
+			{"non-decimal amount", topupBody("abc", "CNY")},
+			{"bad currency", topupBody("10.00", "ZZZ")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", tc.body, idem)
+				if status != http.StatusBadRequest {
+					t.Fatalf("status = %d body=%s, want 400", status, body)
+				}
+				envErr := decodeQuoteError(t, body)
+				if envErr.Error.Code != "INTERNAL" || envErr.Error.HTTP != 400 {
+					t.Errorf("error = %+v", envErr)
+				}
+			})
+		}
+		if env.store.topupCalls != 0 || env.store.wallet.Balance != "100.000000" {
+			t.Errorf("invalid amounts credited wallet: calls=%d balance=%s", env.store.topupCalls, env.store.wallet.Balance)
+		}
+	})
+
+	t.Run("currency mismatch REGION_MISMATCH", func(t *testing.T) {
+		env := newWalletTestEnv(t, true)
+		status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody("50.00", "USD"), idem)
+		if status != http.StatusUnprocessableEntity {
+			t.Fatalf("currency mismatch status = %d body=%s, want 422", status, body)
+		}
+		envErr := decodeQuoteError(t, body)
+		if envErr.Error.Code != "REGION_MISMATCH" || envErr.Error.HTTP != 422 {
+			t.Errorf("currency mismatch error = %+v", envErr)
+		}
+		if env.store.topupCalls != 0 || env.store.wallet.Balance != "100.000000" {
+			t.Errorf("currency mismatch credited wallet: calls=%d balance=%s", env.store.topupCalls, env.store.wallet.Balance)
+		}
+	})
+
+	t.Run("missing wallet", func(t *testing.T) {
+		env := newWalletTestEnv(t, true)
+		env.store.wallet = &wallet.Wallet{ID: "w_other", Currency: "CNY", Balance: "1", Held: "0"}
+		status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody("50.00", "CNY"), idem)
+		if status != http.StatusNotFound {
+			t.Fatalf("missing wallet status = %d body=%s, want 404", status, body)
+		}
+		envErr := decodeQuoteError(t, body)
+		if envErr.Error.Code != "INTERNAL" || envErr.Error.HTTP != 404 {
+			t.Errorf("missing wallet error = %+v", envErr)
+		}
+		if env.store.topupCalls != 0 {
+			t.Errorf("missing wallet credited")
+		}
+	})
+
+	t.Run("unsigned topup rejected", func(t *testing.T) {
+		env := newWalletTestEnv(t, true)
+		req := httptest.NewRequest(http.MethodPost, "/v1/wallet/topup", bytes.NewReader(topupBody("50.00", "CNY")))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Idempotency-Key", "ag_wallet:key-1")
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "UNAUTHENTICATED") {
+			t.Errorf("unsigned topup status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if env.store.topupCalls != 0 {
+			t.Errorf("unsigned topup credited")
+		}
+	})
+}

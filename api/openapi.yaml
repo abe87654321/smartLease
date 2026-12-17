@@ -351,6 +351,42 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/wallet/topup:
+    post:
+      tags: [wallet]
+      operationId: topupWallet
+      summary: Top up wallet balance
+      description: |
+        Credits the wallet through the configured payment rail. Top-up requires
+        human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+        rail must be explicitly enabled server-side.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WalletTopupRequest'
+      responses:
+        '200':
+          description: Updated wallet after top-up
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Wallet'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/wallet/transactions:
     get:
       tags: [wallet]
@@ -1230,6 +1266,13 @@ components:
           $ref: '#/components/schemas/Money'
         status:
           type: string
+    WalletTopupRequest:
+      type: object
+      additionalProperties: false
+      required: [amount]
+      properties:
+        amount:
+          $ref: '#/components/schemas/Money'
     WalletTransaction:
       type: object
       additionalProperties: false

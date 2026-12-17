@@ -104,13 +104,14 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	ts := httptest.NewUnstartedServer(nil)
 	base := "http://" + ts.Listener.Addr().String()
 	handler, err := NewHandler(pool, Config{
-		AppBaseURL:    base,
-		RPID:          "localhost",
-		RPOrigins:     []string{base},
-		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
-		SecureCookies: false,
-		City:          func(string) string { return "Test City" },
-		Logger:        redact.NewLogger(&logBuf, nil),
+		AppBaseURL:      base,
+		RPID:            "localhost",
+		RPOrigins:       []string{base},
+		SessionSecret:   []byte("0123456789abcdef0123456789abcdef"),
+		SecureCookies:   false,
+		City:            func(string) string { return "Test City" },
+		Logger:          redact.NewLogger(&logBuf, nil),
+		DevFakePayments: true,
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
@@ -459,8 +460,17 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	}
 	walletBody, _ := io.ReadAll(res.Body)
 	res.Body.Close()
-	if res.StatusCode != http.StatusNotImplemented {
-		t.Fatalf("signed GET /v1/wallet status=%d body=%s (want 501 after successful auth)", res.StatusCode, walletBody)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("signed GET /v1/wallet status=%d body=%s", res.StatusCode, walletBody)
+	}
+	var walletResp api.Wallet
+	if err := json.Unmarshal(walletBody, &walletResp); err != nil {
+		t.Fatalf("decode wallet: %v body=%s", err, walletBody)
+	}
+	if walletResp.SpecVersion != api.N11 || walletResp.Id != walletID || walletResp.Region != "cn-gd" ||
+		walletResp.Currency != "CNY" || walletResp.Balance.Amount != "100.00" ||
+		walletResp.Held.Amount != "0.00" || walletResp.Available.Amount != "100.00" {
+		t.Fatalf("wallet response = %+v", walletResp)
 	}
 	replayReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/wallet", nil)
 	replayReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
@@ -508,7 +518,7 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 			t.Fatalf("concurrent duplicate GET: %v", r.err)
 		}
 		switch {
-		case r.status == http.StatusNotImplemented:
+		case r.status == http.StatusOK:
 			dupOK++
 		case r.status == http.StatusUnauthorized && strings.Contains(r.body, "REPLAYED_REQUEST"):
 			dupReplay++
@@ -518,6 +528,46 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	}
 	if dupOK != 1 || dupReplay != 1 {
 		t.Errorf("concurrent duplicate results ok=%d replay=%d, want 1/1", dupOK, dupReplay)
+	}
+
+	// --- A0-13: signed top-up through the dev-only Fake rail ---
+	topupBody := []byte(`{"amount":{"amount":"50.00","currency":"CNY"}}`)
+	topupNonce := make([]byte, 16)
+	_, _ = rand.Read(topupNonce)
+	topupSig := auth.SignRequest(priv, tok.AgentId, http.MethodPost, "/v1/wallet/topup", topupBody, tok.AccessToken, time.Now().Unix(), base64.RawURLEncoding.EncodeToString(topupNonce))
+	topupReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/wallet/topup", bytes.NewReader(topupBody))
+	topupReq.Header.Set("Content-Type", "application/json")
+	topupReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	topupReq.Header.Set("X-QL-Agent-Sig", topupSig)
+	topupReq.Header.Set("Idempotency-Key", tok.AgentId+":topup-e2e")
+	res, err = http.DefaultClient.Do(topupReq)
+	if err != nil {
+		t.Fatalf("POST /v1/wallet/topup: %v", err)
+	}
+	topupRespBody, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("topup status=%d body=%s", res.StatusCode, topupRespBody)
+	}
+	var topupWallet api.Wallet
+	if err := json.Unmarshal(topupRespBody, &topupWallet); err != nil {
+		t.Fatalf("decode topup wallet: %v body=%s", err, topupRespBody)
+	}
+	if topupWallet.Balance.Amount != "150.00" || topupWallet.Available.Amount != "150.00" || topupWallet.Held.Amount != "0.00" {
+		t.Fatalf("topup wallet = %+v", topupWallet)
+	}
+	var storedBalance string
+	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, walletID).Scan(&storedBalance); err != nil || storedBalance != "150.000000" {
+		t.Errorf("stored wallet balance=%q err=%v, want 150.000000", storedBalance, err)
+	}
+	var topupAuditCount int
+	var topupAuditUser, topupAuditResult string
+	if err := pool.QueryRow(ctx, `SELECT count(*),
+		COALESCE(max(user_id), ''), COALESCE(max(result), '')
+		FROM audit_log WHERE agent_id = $1 AND action = 'wallet.topup'`, tok.AgentId).Scan(&topupAuditCount, &topupAuditUser, &topupAuditResult); err != nil || topupAuditCount != 1 {
+		t.Errorf("wallet.topup audit count=%d err=%v", topupAuditCount, err)
+	} else if topupAuditUser != userID || !strings.Contains(topupAuditResult, "topup 50.00 CNY via fake:fake_") {
+		t.Errorf("wallet.topup audit user=%q result=%q", topupAuditUser, topupAuditResult)
 	}
 
 	// The same nonce value is scoped per agent: a second active agent can use it.

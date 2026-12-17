@@ -783,6 +783,11 @@ type Wallet struct {
 	Status      *string     `json:"status,omitempty"`
 }
 
+// WalletTopupRequest defines model for WalletTopupRequest.
+type WalletTopupRequest struct {
+	Amount Money `json:"amount"`
+}
+
 // WalletTransaction defines model for WalletTransaction.
 type WalletTransaction struct {
 	Amount    Money                 `json:"amount"`
@@ -959,6 +964,12 @@ type GetTokenMarketCatalogParams struct {
 	Region *RegionQuery `form:"region,omitempty" json:"region,omitempty"`
 }
 
+// TopupWalletParams defines parameters for TopupWallet.
+type TopupWalletParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // ListWalletTransactionsParams defines parameters for ListWalletTransactions.
 type ListWalletTransactionsParams struct {
 	// From Start of the reporting window (RFC 3339 timestamp or relative duration)
@@ -985,6 +996,9 @@ type QuoteDeployJSONRequestBody = QuoteDeployRequest
 
 // QuoteLeaseJSONRequestBody defines body for QuoteLease for application/json ContentType.
 type QuoteLeaseJSONRequestBody = QuoteLeaseRequest
+
+// TopupWalletJSONRequestBody defines body for TopupWallet for application/json ContentType.
+type TopupWalletJSONRequestBody = WalletTopupRequest
 
 // RequestEditorFn is the function signature for the RequestEditor callback function
 type RequestEditorFn func(ctx context.Context, req *http.Request) error
@@ -1253,6 +1267,28 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /v1/wallet (the `GetWallet` operationId).
 	GetWallet(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// TopupWalletWithBody Top up wallet balance
+	//
+	// Credits the wallet through the configured payment rail. Top-up requires
+	// human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+	// rail must be explicitly enabled server-side.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/wallet/topup (the `TopupWallet` operationId).
+	TopupWalletWithBody(ctx context.Context, params *TopupWalletParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// TopupWallet Top up wallet balance
+	//
+	// Credits the wallet through the configured payment rail. Top-up requires
+	// human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+	// rail must be explicitly enabled server-side.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/wallet/topup (the `TopupWallet` operationId).
+	TopupWallet(ctx context.Context, params *TopupWalletParams, body TopupWalletJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ListWalletTransactions List wallet ledger transactions
 	//
@@ -1684,6 +1720,48 @@ func (c *Client) GetTokenMarketCatalog(ctx context.Context, params *GetTokenMark
 // Corresponds with GET /v1/wallet (the `GetWallet` operationId).
 func (c *Client) GetWallet(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetWalletRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// TopupWalletWithBody Top up wallet balance
+//
+// Credits the wallet through the configured payment rail. Top-up requires
+// human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+// rail must be explicitly enabled server-side.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/wallet/topup (the `TopupWallet` operationId).
+func (c *Client) TopupWalletWithBody(ctx context.Context, params *TopupWalletParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewTopupWalletRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// TopupWallet Top up wallet balance
+//
+// Credits the wallet through the configured payment rail. Top-up requires
+// human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+// rail must be explicitly enabled server-side.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/wallet/topup (the `TopupWallet` operationId).
+func (c *Client) TopupWallet(ctx context.Context, params *TopupWalletParams, body TopupWalletJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewTopupWalletRequest(c.Server, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -2670,6 +2748,59 @@ func NewGetWalletRequest(server string) (*http.Request, error) {
 	return req, nil
 }
 
+// NewTopupWalletRequest calls the generic TopupWallet builder with application/json body
+func NewTopupWalletRequest(server string, params *TopupWalletParams, body TopupWalletJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewTopupWalletRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewTopupWalletRequestWithBody constructs an http.Request for the TopupWallet method, with any body, and a specified content type
+func NewTopupWalletRequestWithBody(server string, params *TopupWalletParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/wallet/topup"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
 // NewListWalletTransactionsRequest constructs an http.Request for the ListWalletTransactions method
 func NewListWalletTransactionsRequest(server string, params *ListWalletTransactionsParams) (*http.Request, error) {
 	var err error
@@ -3013,6 +3144,28 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with GET /v1/wallet (the `GetWallet` operationId).
 	GetWalletWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetWalletResponse, error)
+
+	// TopupWalletWithBodyWithResponse Top up wallet balance
+	//
+	// Credits the wallet through the configured payment rail. Top-up requires
+	// human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+	// rail must be explicitly enabled server-side.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/wallet/topup (the `TopupWallet` operationId).
+	TopupWalletWithBodyWithResponse(ctx context.Context, params *TopupWalletParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*TopupWalletResponse, error)
+
+	// TopupWalletWithResponse Top up wallet balance
+	//
+	// Credits the wallet through the configured payment rail. Top-up requires
+	// human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+	// rail must be explicitly enabled server-side.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/wallet/topup (the `TopupWallet` operationId).
+	TopupWalletWithResponse(ctx context.Context, params *TopupWalletParams, body TopupWalletJSONRequestBody, reqEditors ...RequestEditorFn) (*TopupWalletResponse, error)
 
 	// ListWalletTransactionsWithResponse List wallet ledger transactions
 	//
@@ -4515,6 +4668,98 @@ func (r GetWalletResponse) ContentType() string {
 	return ""
 }
 
+// TopupWalletResponse429Headers the declared response headers of an HTTP 429 response for TopupWallet
+type TopupWalletResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type TopupWalletResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *Wallet
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *UnprocessableEntity
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *TopupWalletResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r TopupWalletResponse) GetJSON200() *Wallet {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r TopupWalletResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r TopupWalletResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r TopupWalletResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r TopupWalletResponse) GetJSON422() *UnprocessableEntity {
+	return r.JSON422
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r TopupWalletResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r TopupWalletResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r TopupWalletResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r TopupWalletResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r TopupWalletResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r TopupWalletResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // ListWalletTransactionsResponse429Headers the declared response headers of an HTTP 429 response for ListWalletTransactions
 type ListWalletTransactionsResponse429Headers struct {
 	RetryAfter          *int
@@ -4964,6 +5209,40 @@ func (c *ClientWithResponses) GetWalletWithResponse(ctx context.Context, reqEdit
 		return nil, err
 	}
 	return ParseGetWalletResponse(rsp)
+}
+
+// TopupWalletWithBodyWithResponse Top up wallet balance
+//
+// Credits the wallet through the configured payment rail. Top-up requires
+// human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+// rail must be explicitly enabled server-side.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/wallet/topup (the `TopupWallet` operationId).
+func (c *ClientWithResponses) TopupWalletWithBodyWithResponse(ctx context.Context, params *TopupWalletParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*TopupWalletResponse, error) {
+	rsp, err := c.TopupWalletWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseTopupWalletResponse(rsp)
+}
+
+// TopupWalletWithResponse Top up wallet balance
+//
+// Credits the wallet through the configured payment rail. Top-up requires
+// human approval by default (DESIGN.md §5.2); the dev-only Fake payment
+// rail must be explicitly enabled server-side.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/wallet/topup (the `TopupWallet` operationId).
+func (c *ClientWithResponses) TopupWalletWithResponse(ctx context.Context, params *TopupWalletParams, body TopupWalletJSONRequestBody, reqEditors ...RequestEditorFn) (*TopupWalletResponse, error) {
+	rsp, err := c.TopupWallet(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseTopupWalletResponse(rsp)
 }
 
 // ListWalletTransactionsWithResponse List wallet ledger transactions
@@ -6478,6 +6757,101 @@ func ParseGetWalletResponse(rsp *http.Response) (*GetWalletResponse, error) {
 	return response, nil
 }
 
+// ParseTopupWalletResponse parses an HTTP response from a TopupWalletWithResponse call
+func ParseTopupWalletResponse(rsp *http.Response) (*TopupWalletResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &TopupWalletResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest Wallet
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest UnprocessableEntity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers TopupWalletResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
 // ParseListWalletTransactionsResponse parses an HTTP response from a ListWalletTransactionsWithResponse call
 func ParseListWalletTransactionsResponse(rsp *http.Response) (*ListWalletTransactionsResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -6625,6 +6999,9 @@ type ServerInterface interface {
 	// GetWallet Get wallet balance
 	// (GET /v1/wallet)
 	GetWallet(w http.ResponseWriter, r *http.Request)
+	// TopupWallet Top up wallet balance
+	// (POST /v1/wallet/topup)
+	TopupWallet(w http.ResponseWriter, r *http.Request, params TopupWalletParams)
 	// ListWalletTransactions List wallet ledger transactions
 	// (GET /v1/wallet/transactions)
 	ListWalletTransactions(w http.ResponseWriter, r *http.Request, params ListWalletTransactionsParams)
@@ -7246,6 +7623,51 @@ func (siw *ServerInterfaceWrapper) GetWallet(w http.ResponseWriter, r *http.Requ
 	handler.ServeHTTP(w, r)
 }
 
+// TopupWallet operation middleware
+func (siw *ServerInterfaceWrapper) TopupWallet(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params TopupWalletParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.TopupWallet(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // ListWalletTransactions operation middleware
 func (siw *ServerInterfaceWrapper) ListWalletTransactions(w http.ResponseWriter, r *http.Request) {
 
@@ -7438,6 +7860,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/quotes/deploy", wrapper.QuoteDeploy)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/quotes/lease", wrapper.QuoteLease)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/wallet", wrapper.GetWallet)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/wallet/topup", wrapper.TopupWallet)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/wallet/transactions", wrapper.ListWalletTransactions)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/reports/summary", wrapper.GetReportSummary)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/reports/usage", wrapper.GetReportUsage)
@@ -7454,104 +7877,107 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"hEQi4xNsbFfxI8DGnXn4/PB/AQAA//8=",
+	"7F39cts4kn8VFG//sG8o+SOZuY1TW1OKLSfa2LJHkudjkxwLIlsS1iTAAKBtjcvPc+9xT3aFD1IkBcqS",
+	"JvbmdvJPKpZIoNH960ajP6B7L2RJyihQKbyjey/FHCcggeu/OlOgshddYjlTf0YgQk5SSRj1jsyXiERA",
+	"JZkQ4GgHT4N2u73r+R5RD6TqNd+jOAHvyCOR53scPmeEQ+QdSZ6B74lwBgk2E0sJXL3233gafOi0/oFb",
+	"v++3Xn367i+e78l5qsYQkhM69R4efO+U8QTLnzLg82XSBiBSRgWgiX7qNUowv47YLUVEIEIl0Agi9SWa",
+	"ZQmmrQknQKN4jrBek8iSBHMCop0v5bOep1iLGdYr0x/BBGex9I68fwpGPd8DmiXe0Yf8zyTyPjnXwVnS",
+	"sIqhxFwiNkFyBohDyrgkdIpuCY3YLdoZnB6jFy9evEKSJCAkTlLEOOIQY0luAEUZx2qg3aY1cJZUVrBM",
+	"Wy+CJGUSaDh/Dw4CL4G3cI6C/El0DfPXSOAE1P/Qdygikwlw9dSYRXPEQWacCvRy/xXqnXTPLy9G3f7x",
+	"b8H77m/BoHs17J4UXJ8BjoAvSC7R01IErcJTgu/OgE4VcA/3930vITT/+8AlhzOSkCY4neM7kmQJolky",
+	"Bq4kQiQkAklmV9PA4liN6UbJ94okM6x3dGAJtH8V5CmkToFr+gYwJYw24l19WdJFH0F72kYhbU0jhYpM",
+	"tAAL2UAn1697Der4Abd+/3R/+LDz41HrQ66Uu//pVssRayCxS6NNoNyEWslWYvZBQcLovjZgb3A0gM8Z",
+	"CKn+CplSff1fnKYxCbWC7GkNPbovDfsXDhPvyPuPvYVx3DPfir0u54znBsZMWUdLrOwDRIibqZUAbnBM",
+	"Ij0dAjWAZ0zYmEQR0Oej7ZiDxgiOlSXURKFxJlGMw2thhWM0ComQpYByE4lwmnJ2g2NFeI8qbOBYT/d8",
+	"xOfTIgH8BviCkX0mT1lGo+cjZQCCZTwERJlEEz231lEF7C9GhRmuRIbvSbiTe/lmVh3JoQp1mtVwiKvN",
+	"TwkYC/T34UUf7VijtKuEfZ6P7Vvrq9WoO8JTl0pLIudI4qneSsMZ4BSlLI4VASu1VBsKdo7p3GqneEbR",
+	"YQlIW2aIqqscgOTzVmcigTs2YwgZjbTNv8VEojFMGFfqIvm8vt7ClO87TfmvLUWD3nBa+l+XQTeW43PG",
+	"JNbcVbppzKWLtU3DDyDBhCr6HFPYr3IzpTyjtadRE11RnMkZ4+R3eEbVOydCKKoZR4QaCxYWVk34SJAp",
+	"xTLj4CPKaAh+1T+S7Bqop6lPOQtBCDyOwUD5Oe2HkS8R6BbiuGU3DGWKQ0yVURkDmmTxhMQxRGhH7+a/",
+	"XAzen110ToKTi+4w6F+MgtPeaFfL3E5c+OxD7cHqBeEoImpWHF9ylgKXRG2NExwL8L209NG9F3LAEqIA",
+	"6+VbJ/fIi7CElmLi8o7vexERaYzngdmf75cfIJHz42uYB5PU+RWHG3a9IRl6t9KL0K6Zc1z7AeYcz/U7",
+	"EstMP5r76jhUrrPnK+f4d6BeQYvDd/e9WxzHIAPnAh/KvukHc/hZPF9jW8GNgia/LIvF3Gz8TwilmltL",
+	"WRQQ20zO2mevMmsVmiuIcvExhTC4AS6I0ZFVYw1TCH+2j9aZVBnHz6l0rj4lhe+xCb5ZBGVxX/U7V6N3",
+	"3f6od9wZdU883+v1f+6c9U6CYe9tvzO6GnQ93xt0L886v3VPgkH3p6vucOT53vHZxfH7YPi++4vne6OL",
+	"991+0P31sjfQY3Tedvuj4HRw8Y9uv/hz0P354r3++vRi8KZ3ctLtB8Pji0s1wbur804/6FxeDi5+7pzp",
+	"aexQxxf9097gvDPqXZRnqHx83hued0bH7xT1S8epYiT3SUuveHh1eto77ikq33TOOv1jRdPFz91BcNkd",
+	"BGfdzrAbHHcu8w/PL/qjd2e/2Y/OO78Gxxf946vBQA2gnx4qEjuXwaDbOX6nJxl039ZItZ+c9IadN2f6",
+	"Gad183yvf6Gm6hz3Rr+VBTTqjLrBaNDpD3uKDYYro0HneLQQXmCf9nzvZNA5HZVY+Ev3zbuLi/fB1UAx",
+	"/O/dYyP/gRr1rHfey+Ew6g76nTOn+kcgMYmdlmYmZWoPocYR+P7Vq9IJ7+W+wzHwPcokPKY/ffWM1psE",
+	"IoLlGio3KD1aVzmtEZbeYkXV0V369wZoOFNu6IYKOM7fCxp2hVDeBYRWfKgDF6siUJQHkl0HosHjMod1",
+	"9XACWGR8ww2FqvHDGAvRsEeFJIWmZUg5kUHyGGU1WVSYUyGgPF3BoxoTFpNWF+wS3zFOxYaSS/BdEDIa",
+	"ZpwDlUEM2J6wV/m6emugUZACN28ECb57DK7njMK8+m7CqJxt9G4m8BRK86r/RXi+wRjLe9PSQtwkrp7c",
+	"b+CkW0wSx2xaKNu2230BrPW3/IWCP99+XyJzBTfOcTgjFLblRWJfX5sTdr5n5ENB4iousAjirXmgX16f",
+	"A+rx51y/IW/F6gfaGm67fGNL11+/me0ZGZAT6OLACaQxm/+UWVdhGyvwGKV68IoBMLYqnNcDw53WPz7d",
+	"v3j4i2v/BCFJok8wIRMyt4FrG/CJiYo8Sucp0WzRmHFuxdV9vHoK77MIkP4OCYghlDYpJGegIy8QoUjz",
+	"OwEq224vYX2XLQVOWKS4IB53cFIOKZ4HMxZHa/NstU9ig/yur7bGse9JlgXqqyiLIdCv1Zk8Igm02KSV",
+	"CUD5kygTJVYXUEEKKigFjiI8bzvzCyvVZloyIDWnqcz8EqAbcVqVgMFjaYtq0M0bEkLHxsS091xKPmx6",
+	"Pi8iKo6sayucMQEU2SgCUo/6SMzYLUUgQpxChDCNUIzHoANIzET28iA+SvEU2sYZKbJih49lyeyRPEiz",
+	"8bUrHTjGAn54mfG4BVR5phHi+BZ1o8Pvvz94hdJsHJNQ5wR3Xhyi8VyC2FU01CyKyTAFrU/3L52mpQaC",
+	"Eq9q9K0toq12kUiPFOQhhWX7d5cSDmKt04z6L7/B8eNPfnZEpn8aIEUFirDE6Gpw5gyPba/hmQBeLLMm",
+	"q/3Wq0/3Lx9apf87N4Mb4GRiQ6lBxknlGKb+3lDVy8wvU+iYSfOsxOKKZFwQqcZuNwMF5EGpleG0PHj1",
+	"dB6EocO1ujN13Ph/4D5suP9POCg4ZCZwv/pMOgUKfOM4d0yEDNRrG7syj0QSvrkQDhdiaXx7puZK7d3P",
+	"rOkclLb+xghL1VlYlvw2zkF+jtx0lylZegdbNsF9zKxZLLCYx8EZTTnoYiCcQBASOc//X7CNQ6Iw6IqD",
+	"JpAwPg+m48ch+agqRBBInhmHKacujbFUOqqEx5Iko4o+FyGN8KxBo0SFU1L5WWKjzAKVcCfX2u3zZ1km",
+	"1wl0rgbAo+m3ppNRjSfmMTc7KGyaSMRJDslaxcAdDiWKICQJjpF5CmGBMDJk+YjCDXCE0SRmWBI6baWM",
+	"UGkrr9p698ZJGqtpPng/vGrv7yuiS7tK68cPukBp58ejjx/b+v/3B/4PD7s/OveZ8t5UqzYZXqCXhwf/",
+	"hXCczvAYJAlR/rR2uOrUHPd/q9GyYoere7GGYSV6XKLob75tF5ud42DGM0C3M6BIwRERgc7OzlvFC6Xz",
+	"15ixGLAx1nAn3QaaasVdbyI5IzxqpZjLOWIcMTkDfksEoGIU7c26SKgxbjGtpc3Ft0ugEaHTLZ269b3z",
+	"P7AJLueiU0O0u2p0xU5nR3LxoeaafeHczUY5mS+RIWnIfzSu3MTOtjuSr5uYUs+tZdjXjVgtfb2RD7il",
+	"P1fj+1JkpUxDI7tPycZxjxtMYjyOIXD7FC4gTYgs86lkqmopUsfqzQrXnqzGFT1z4+r1QesrwdpXjKi1",
+	"fHAXk21U/l/MWaBT69S73OKggNgaQG42CJ8zTOXGWeglji94m6uxGbhYhZvNEw5ith2QuXk5MDV3a5BY",
+	"ftxNTUWlt/WDlm0F076KI0UwzKZT0A5JyZwgdQ7BNBLaeTGvvrauK9xBmKnncSZZgiUJcRzrYPb6hWkV",
+	"X2oDByhfhZt1lWLiDfVmiwiOcuCapzHtGq4C5ZYaCSmnhkxIiFI8jxmOitpUXUO3cMR1lJuFONZVnr8z",
+	"CiWncbH67WI+mxXkTJs3GrWuwHy+cPCEraizwQ19vNUtGilwTR8N1Ycixp7vYcoSHJNKVrAUfdHF6AGH",
+	"yYq6DqfLVm1cSBGb2PYMiNCETDMOuuR5MQG6wXEGAu3EEE2BIwGffZSA5CTM2zkYR2VPbdcpkSfLnS54",
+	"XRO7OwikYepSmPKkzQ1mhkRkCUAh5pxAhMZzpKzBHHUueyjvSGmXusIO2gdOSY6U7TvH/Bpkkeze7tSS",
+	"W5u1ctylaXsSkmdMdhvyXAKo07RFkUOTuxMcJEGIwxmsHRi1LxG66RvWjVgz+jptQJtu77qdMQEl05em",
+	"yiAo9ZQzUIdnZUaQjpGKemJtkx6u5bhQef2VlTXKbTuHYXVSrUZa+eEVdGxXIR2GIMTCcak5BTrRymgI",
+	"ZlsioqLjJb5/jnFQSWp+59wrTd6yqSbSVuutgpCu6Nsw65iymITzsko/5vnXvLm1mfIaCUKnMegaALVj",
+	"cyZ1vp9RZEdd4htfh29bVf3/kUzFNdClffwNYA584zhNIXO/irY6oyvTViRcrN9iZEmkLq34RTtQ2x7M",
+	"1zZlYxxr/2Xd57fxMGewQWbrWVNai2jeRpCwLfLLTkrOTbtmvySQZhmPWJqlWxagFPH7zStl7bsr6OKY",
+	"ChxucYjbiCx/q3ampm4lYrpLc52XirdaWFTiOJixjJf9eA4RMQ7nJKO6y9AkCjnocl+n52f86UDA5zUC",
+	"zYU7vmbrkabfL6UZFqypzLyW1LYtvKRwJ4Mw48LUSPyh49YfseKllaztIC9Dd2lrWa3blVmX2ayWBGHG",
+	"iZwP1ZSlQrBh3tDoyKfZ2qq80bzofTxCNwevzW0WfzO3crxGUvztY7a//yLMKLnT/4PXpkXSfl7Ub6GD",
+	"H97kDwgyrX9tvmp/pMdMrU+d/mYs8lGK5ew73a/vo+G7Tuvw+x92xiya75ZaMG1TpvYC8mfM9mc6M3fb",
+	"H2nT9Q+/tn46a5n6tyGZLrQXp+S93XX0VtzJzHUl5q/TXO9Zij9n4NVPvRf6Y1QmAu0ov63dbu+imLFr",
+	"iFCW2qbzliARvEYHSKk8iskE1NLaebOsjtQYf6AgTzfX6B5QQiesqaKvb27tOGZJmklAOnyMLm3qWx8j",
+	"d24OFHc6cYwSZeLyk7hyquQMkJouQtr6IQMrdEvkDOEi4WpUzeZdP1IlA0xRkejMN5w20vVJQp9m5wgj",
+	"W5He4oAjtemYejNMo4+0FBVrI8V4oJKE2rkzN4NwlkkQ+bUCaMwURRQZYSDjO32kFe5buqriXsa4QUpM",
+	"QrCmaHH9hXfknZnPBzBpKcPECUhcvkii/KFSZSKVd+NV+d+57JmaMmNm1Km9vW/ihUBxSrwj74X+SDuv",
+	"M62zezcHeziTs71Fl+XUOFzKFmpO9SJNoJCmi9OrXVpxuL//xTqRa32ijlbkNyyjVlj6CPFy/6Bp0ILK",
+	"vUrrt37pxeMvLe67UG8cvnr8jfolAQ++971hzur3qhdUaOOaN0RrvtvlorFeuzlA29Ci0ls81Ql9tUTv",
+	"k3q7JtO9exI9GEWOQYLrwH5ji22QxNcgEEwmSh9JYrQFYhO5tA3sWGkIkcKqzDWYb7U26JN8FTkD3ZOs",
+	"JauBt7ix6YObMYtH9so3Oj34jz5euwHo4dMSVF82XQyVd04/I6QMMavfKO4K+Vdi0EhQGTlspejGXGhC",
+	"gHvVDi5rTmp3MZnyamWi1a6e32SVG0tEChsctVFXxyZLcWYUxpgkKCQKibgSvl3Gn9Kgpd60pzRizY1w",
+	"rvshbPMjKjFNg2MNmZWuC/oDYrZ+nHf04dOS4Ukc1C2kb+W9DIBy29ofFv8qgebtdRsblvL9VA4z8cXB",
+	"sNQH6LrtyDyKCu59PTigReuRUrj8NK9bYnjVIjRjomjje1pEmGmeQaLVnsZV8jQkfUVanfPoUaGVmg+f",
+	"VGq2RfKrV+N6K+cKqees+3rEvmgOLIhbAQGmPUiTtdBhTiaaATAmuvoPAY10BWwbjWZg0ZBnNYVyIPIQ",
+	"wDXMU0y4SYbHc3O6E0Aj41mWuq/yQ2Gpd8yMnvMBKQFjQgXCH6mhV5/4fITLgfxMAC8+L/fdoKtBTzuw",
+	"Pw1MGac+qFWheqGYYbqx7DWOIOQbFn25O5hWdOM9VGM1kmfw8IRQX9V05sC7eRzh8vNISMxl7hhvDP7n",
+	"dnQblMZcaDo4PUZ//eHwryhyLLTRFTbaY1MjzeozXOBTJ5nM/Wb6JXOeep3bT4FSztgEsQlKmdqGdQLf",
+	"XFH5kRYnsTYagBqNTXTYIo6qw6EJB/gdzN2J+qVGtNtSqieCe61Q65khXs21ui48sxk/wzRtqYgQ2faI",
+	"/veMUiwUZzn4++HTQ0WbDEtLwbQKMB9RpCKJ27ALMd02PJ4vcJ3vG0txOKVHN0rPHGrEYUqENNdNljXK",
+	"XAF8uH+IbmckNvFLvZ/MsNB3appOZQUYNYzdDX29qxzu7xtaWDlyu1dZvTCJ6HyURp0cFSnXL6+RlTqI",
+	"r00fR4ZLCx083D/8YrPX+y0c83dquxuJY5R3PHyzCFtaBKW1zl1V602odDqUVkEa7YO++ELsGd+22ULk",
+	"OjwhEoUzCK99XXmk8wu0FN5QVgk40BBEG12WIk55dSGOb/F8kWtYHXoq9XE8kdY6OkWe3V1cXPHidA+L",
+	"Q8fnzGZDv2Z1OVxnmuWrWP+V4VnNe503K1g9YRxhlFfD5ZpjBFBXHZPjb9Qcm2ISKFZnSHWQM/nR/JKU",
+	"/EYSpVCQ4jmaKa9TKZVpVNEqZ+gxtSINaqJTWE+pJZUWl2dWktI9Bg4dMdm7b+rxtOoRW4A1aIMpxRZ7",
+	"i9L1pqDXSWZgACicYT4F4aMJJsoBzS+sEX4lWxFxlgqtEhnNRIZjHdjQ5TfLyvAWpOks6BSEbBoVW/xI",
+	"xxo5s/wnENZ4tPwjJk3RttVyslfOf3OZXEAtBG57GkpYteBcRmtobbYTqANd7uUbpPnI1HkJH5k6L4PI",
+	"MRYQEwpIkYs5EYya40pI1AHYlG7tRViuguqx7QT5htJ/f5QqWW8A0HJ3UBNOz7BO2ftIzjjLprM0kxqb",
+	"YOp6xnNju33j0OivTL/lCkheVrqSviHzT4DM8nFtfYCKGDcC8ypVnq6PYgNQhKeYUCGRVNu+9FF+14s5",
+	"sMZEud4pZ2PlEow54HAGxspa07sCr8Ozzjec/jlwOjzrbILPxW9jODHa0T8CYSykUCaSyllLslakHVQm",
+	"ZMUX9dHwrOOjwsnV6BSma5gwuhKhRQPohij9hqYnRZP53waIMnX/TXjSoVbbnLdD6B7L5J5uPtT1tNWz",
+	"v0hjIneLm1Ht0R0i21q7AkxXtvfgm8H7E0C0DKnHYaoDvq1Ed9LmhShPU4DyFuRyA/PXW4Oyotm6KWVi",
+	"2YhyNn49xSiyhAnTA7yqGOW2aAN0Fqe/BflLXg79ZOy3MzhYbb5Btu1N1C5/MFHPvaI/7k+g8G9B5qtf",
+	"9ALmwrWyrMl2z/SoNYehjQddZqw9LeqPQkZNhiZCKbY1TpjEbTRiaStLiyqKj7T6+5DqcGl/UBDtnHSH",
+	"vbf9dhKh//2f79uHu6/10BHctBiN5+gUX0M++keqhkdJJvRvn8GdQhWR8RwBxeMYonIDjiufq9sdC9Bu",
+	"ZnGcZe5fPmru6Mt85rB5s8pdpZEu0LBQwBMJHEkt628h9CfYwFOUpZurdK11sbGxaLln86txDUs/tPyk",
+	"m/uKttXmHafC4G++Z2P/lAWuvQNIVnG2DOLHCxmqvZu2sEEbfAPWmpPKWZTp+UxnJInjTEhuWihnTMhd",
+	"z/cyHtvuS3G0t4dT0v4ct+2FrRp6ls57d/1lXoGL8+640s+M6sbPcB7GsGgo1FUUCv9Of1oHWv28E8G3",
+	"9cJ+qU6i6PiquZjaFReLeRae5zJXFvUXE2J/PDYXin07z4ner/S4DDELqdZpsJJdHmZQ/LS3GUHt5iLj",
+	"E2zc0eL3xs0J5eHTw/8FAAD//w==",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

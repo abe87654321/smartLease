@@ -150,6 +150,7 @@ func (a *App) newRootCommand() *cobra.Command {
 	root.AddCommand(a.newAuthCommand(opts))
 	root.AddCommand(a.newCatalogCommand(opts))
 	root.AddCommand(a.newQuoteCommand(opts))
+	root.AddCommand(a.newWalletCommand(opts))
 	return root
 }
 

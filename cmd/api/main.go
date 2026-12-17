@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -32,6 +33,9 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 	cfg.Logger = logger
+	if cfg.DevFakePayments {
+		logger.Warn("DEV_FAKE_PAYMENTS is enabled: using the dev-only Fake payment rail; never enable this in production")
+	}
 
 	dsn := os.Getenv("DATABASE_URL")
 	if strings.TrimSpace(dsn) == "" {
@@ -110,6 +114,13 @@ func configFromEnv() (Config, error) {
 				cfg.RPOrigins = append(cfg.RPOrigins, o)
 			}
 		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("DEV_FAKE_PAYMENTS")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, errors.New("DEV_FAKE_PAYMENTS must be true or false")
+		}
+		cfg.DevFakePayments = enabled
 	}
 	return cfg, nil
 }
