@@ -452,6 +452,10 @@ func (f *fakeStore) GetRefreshTokenByHash(context.Context, []byte) (RefreshToken
 	return RefreshTokenRecord{}, ErrNotFound
 }
 
+func (f *fakeStore) GetAccessTokenByHash(context.Context, []byte) (TokenRecord, error) {
+	return TokenRecord{}, ErrNotFound
+}
+
 func (f *fakeStore) RotateRefreshToken(context.Context, RotateParams) (Completion, error) {
 	return Completion{}, ErrNotFound
 }

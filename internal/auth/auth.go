@@ -112,10 +112,10 @@ type Completion struct {
 
 // Store is the persistence contract used by the service.
 type Store interface {
+	TokenStore
 	InsertDeviceRequest(ctx context.Context, req DeviceRequest) error
 	GetDeviceRequestByCodeHash(ctx context.Context, hash []byte) (DeviceRequest, error)
 	MarkDeviceRequestExpired(ctx context.Context, hash []byte) error
-	InsertNonce(ctx context.Context, agentKey, nonce string, seenAt time.Time) (bool, error)
 	CompleteDeviceAuthorization(ctx context.Context, params CompleteParams) (Completion, error)
 	GetRefreshTokenByHash(ctx context.Context, hash []byte) (RefreshTokenRecord, error)
 	RotateRefreshToken(ctx context.Context, params RotateParams) (Completion, error)

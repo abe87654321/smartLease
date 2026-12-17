@@ -32,6 +32,7 @@ type fakeAuthStore struct {
 	device        map[string]auth.DeviceRequest
 	nonces        map[string]bool
 	refreshTokens map[string]auth.RefreshTokenRecord
+	accessTokens  map[string]auth.TokenRecord
 	policyBody    []byte
 	policyVer     int
 	scopes        []string
@@ -44,7 +45,18 @@ func newFakeAuthStore() *fakeAuthStore {
 		device:        make(map[string]auth.DeviceRequest),
 		nonces:        make(map[string]bool),
 		refreshTokens: make(map[string]auth.RefreshTokenRecord),
+		accessTokens:  make(map[string]auth.TokenRecord),
 	}
+}
+
+func (f *fakeAuthStore) GetAccessTokenByHash(_ context.Context, hash []byte) (auth.TokenRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.accessTokens[hex.EncodeToString(hash)]
+	if !ok {
+		return auth.TokenRecord{}, auth.ErrNotFound
+	}
+	return rec, nil
 }
 
 func (f *fakeAuthStore) InsertDeviceRequest(_ context.Context, req auth.DeviceRequest) error {
@@ -405,7 +417,8 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 		Logger:        redact.NewLogger(io.Discard, nil),
 		City:          func(string) string { return "Test City" },
 	}
-	h, err := newHandler(newFakeAuthStore(), stubApprovalStore{}, cfg)
+	store := newFakeAuthStore()
+	h, err := newHandler(store, stubApprovalStore{}, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -423,7 +436,10 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 		t.Errorf("CSP = %q", rec.Header().Get("Content-Security-Policy"))
 	}
 
-	pub, _, _ := ed25519.GenerateKey(rand.Reader)
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
 	body, _ := json.Marshal(map[string]string{
 		"agent_name":   "agent",
 		"agent_pubkey": base64.RawURLEncoding.EncodeToString(pub),
@@ -439,12 +455,33 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 		t.Error("rate limit headers missing")
 	}
 
-	// Unimplemented route still returns a spec-versioned API error.
+	// A protected /v1 route without credentials is rejected by auth middleware.
 	req = httptest.NewRequest(http.MethodGet, "/v1/wallet", nil)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), `"code":"UNAUTHENTICATED"`) {
+		t.Fatalf("unauthenticated wallet status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// The same unimplemented route, once authenticated and signed, still
+	// returns a spec-versioned API error (501).
+	const token = "qla_wiring_access_token_value"
+	now := time.Now()
+	tokenHash := sha256.Sum256([]byte(token))
+	store.accessTokens[hex.EncodeToString(tokenHash[:])] = auth.TokenRecord{
+		TokenHash: tokenHash[:], AgentID: "ag_wire", Scopes: []string{"read"},
+		ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
+	}
+	nonce := make([]byte, 16)
+	_, _ = rand.Read(nonce)
+	sig := auth.SignRequest(priv, "ag_wire", http.MethodGet, "/v1/wallet", nil, token, now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	req = httptest.NewRequest(http.MethodGet, "/v1/wallet", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("X-QL-Agent-Sig", sig)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("wallet status = %d, want 501", rec.Code)
+		t.Fatalf("wallet status = %d, want 501 body=%s", rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), `"spec_version":"1.1"`) {
 		t.Errorf("wallet error body = %s", rec.Body.String())

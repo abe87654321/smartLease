@@ -62,6 +62,13 @@ ON CONFLICT (agent_id, nonce) DO NOTHING;
 INSERT INTO access_tokens (token_hash, agent_id, scopes, expires_at)
 VALUES ($1, $2, $3, $4);
 
+-- name: GetAccessTokenByHash :one
+SELECT t.token_hash, t.agent_id, t.scopes, t.expires_at,
+       a.pubkey AS agent_pubkey, a.status AS agent_status
+FROM access_tokens t
+JOIN agents a ON a.id = t.agent_id
+WHERE t.token_hash = $1;
+
 -- name: InsertRefreshToken :exec
 INSERT INTO refresh_tokens (token_hash, agent_id, family_id, scopes, expires_at)
 VALUES ($1, $2, $3, $4, $5);

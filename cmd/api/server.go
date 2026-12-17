@@ -94,6 +94,10 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, cfg Config) 
 	if err != nil {
 		return nil, err
 	}
+	authMW, err := auth.NewMiddleware(authStore, cfg.Now)
+	if err != nil {
+		return nil, err
+	}
 	approvalSvc, err := approval.NewService(approvalStore, approval.Config{
 		RPID:          cfg.RPID,
 		RPDisplayName: cfg.RPDisplayName,
@@ -134,7 +138,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, cfg Config) 
 	})
 	linkHandler.Register(mux)
 
-	return requestid.Middleware(redact.Middleware(cfg.Logger)(limiter.Middleware(mux))), nil
+	return requestid.Middleware(redact.Middleware(cfg.Logger)(limiter.Middleware(authMW.Wrap(mux)))), nil
 }
 
 func handleParamError(w http.ResponseWriter, _ *http.Request, err error) {

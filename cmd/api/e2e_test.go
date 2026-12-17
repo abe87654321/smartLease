@@ -395,6 +395,40 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 		t.Errorf("rotated access token row count=%d err=%v", tokenCount, err)
 	}
 
+	// --- A0-09: authenticated middleware, nonce replay and frozen-agent rejection ---
+	signedGet := func(accessToken string) (*http.Request, string) {
+		t.Helper()
+		nonce := make([]byte, 16)
+		_, _ = rand.Read(nonce)
+		sig := auth.SignRequest(priv, tok.AgentId, http.MethodGet, "/v1/wallet", nil, accessToken, time.Now().Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/wallet", nil)
+		req.Header.Set("Authorization", "Bearer "+accessToken)
+		req.Header.Set("X-QL-Agent-Sig", sig)
+		return req, sig
+	}
+	walletReq, walletSig := signedGet(tok.AccessToken)
+	res, err = http.DefaultClient.Do(walletReq)
+	if err != nil {
+		t.Fatalf("signed GET /v1/wallet: %v", err)
+	}
+	walletBody, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("signed GET /v1/wallet status=%d body=%s (want 501 after successful auth)", res.StatusCode, walletBody)
+	}
+	replayReq, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/wallet", nil)
+	replayReq.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+	replayReq.Header.Set("X-QL-Agent-Sig", walletSig)
+	res, err = http.DefaultClient.Do(replayReq)
+	if err != nil {
+		t.Fatalf("replayed GET /v1/wallet: %v", err)
+	}
+	replayBody, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusUnauthorized || !strings.Contains(string(replayBody), "REPLAYED_REQUEST") {
+		t.Fatalf("replayed GET status=%d body=%s", res.StatusCode, replayBody)
+	}
+
 	// Reusing the old refresh token must freeze the agent and revoke the family.
 	res, raw = doRefresh(tok.RefreshToken)
 	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "AGENT_FROZEN") {
@@ -417,5 +451,17 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE agent_id = $1 AND action = 'agent.frozen' AND result = 'REFRESH_REUSE'`, tok.AgentId).Scan(&auditCount); err != nil || auditCount != 1 {
 		t.Errorf("agent.frozen audit count=%d err=%v", auditCount, err)
+	}
+
+	// The frozen agent's access token is rejected by the auth middleware.
+	frozenReq, _ := signedGet(tok.AccessToken)
+	res, err = http.DefaultClient.Do(frozenReq)
+	if err != nil {
+		t.Fatalf("frozen GET /v1/wallet: %v", err)
+	}
+	frozenBody, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(frozenBody), "AGENT_FROZEN") {
+		t.Fatalf("frozen GET status=%d body=%s", res.StatusCode, frozenBody)
 	}
 }

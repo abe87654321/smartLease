@@ -195,6 +195,25 @@ func (s *Store) CompleteDeviceAuthorization(ctx context.Context, params auth.Com
 	}, nil
 }
 
+// GetAccessTokenByHash implements auth.Store.
+func (s *Store) GetAccessTokenByHash(ctx context.Context, hash []byte) (auth.TokenRecord, error) {
+	row, err := s.q.GetAccessTokenByHash(ctx, hash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.TokenRecord{}, auth.ErrNotFound
+		}
+		return auth.TokenRecord{}, err
+	}
+	return auth.TokenRecord{
+		TokenHash:   row.TokenHash,
+		AgentID:     row.AgentID,
+		Scopes:      append([]string(nil), row.Scopes...),
+		ExpiresAt:   timeFrom(row.ExpiresAt),
+		AgentPubkey: row.AgentPubkey,
+		AgentStatus: row.AgentStatus,
+	}, nil
+}
+
 // GetRefreshTokenByHash implements auth.Store.
 func (s *Store) GetRefreshTokenByHash(ctx context.Context, hash []byte) (auth.RefreshTokenRecord, error) {
 	row, err := s.q.GetRefreshTokenByHash(ctx, hash)

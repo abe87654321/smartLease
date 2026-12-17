@@ -110,17 +110,31 @@ func VerifyRequestSignature(pubkey []byte, method, path string, body []byte, acc
 	if err != nil {
 		return ParsedSignature{}, err
 	}
-	if len(pubkey) != ed25519.PublicKeySize {
-		return ParsedSignature{}, invalidSignature("invalid agent public key")
+	if err := checkSignatureSkew(sig, now); err != nil {
+		return ParsedSignature{}, err
 	}
+	if err := verifyParsedSignature(pubkey, method, path, body, accessToken, sig); err != nil {
+		return ParsedSignature{}, err
+	}
+	return sig, nil
+}
+
+func checkSignatureSkew(sig ParsedSignature, now time.Time) error {
 	nowUnix := now.Unix()
 	if sig.Timestamp < nowUnix-300 || sig.Timestamp > nowUnix+300 {
-		return ParsedSignature{}, apierr.New(apierr.CodeClockSkew, "timestamp skew exceeds 300 seconds")
+		return apierr.New(apierr.CodeClockSkew, "timestamp skew exceeds 300 seconds")
+	}
+	return nil
+}
+
+func verifyParsedSignature(pubkey []byte, method, path string, body []byte, accessToken string, sig ParsedSignature) error {
+	if len(pubkey) != ed25519.PublicKeySize {
+		return invalidSignature("invalid agent public key")
 	}
 	bodyHash := sha256.Sum256(body)
 	signed := signedString(method, path, bodyHash[:], sig.Timestamp, sig.Nonce, accessToken)
 	if !ed25519.Verify(ed25519.PublicKey(pubkey), []byte(signed), sig.Signature) {
-		return ParsedSignature{}, invalidSignature("signature verification failed")
+		return invalidSignature("signature verification failed")
 	}
-	return sig, nil
+	return nil
 }

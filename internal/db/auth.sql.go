@@ -45,6 +45,37 @@ func (q *Queries) FreezeAgentForRefreshReuse(ctx context.Context, arg FreezeAgen
 	return err
 }
 
+const getAccessTokenByHash = `-- name: GetAccessTokenByHash :one
+SELECT t.token_hash, t.agent_id, t.scopes, t.expires_at,
+       a.pubkey AS agent_pubkey, a.status AS agent_status
+FROM access_tokens t
+JOIN agents a ON a.id = t.agent_id
+WHERE t.token_hash = $1
+`
+
+type GetAccessTokenByHashRow struct {
+	TokenHash   []byte
+	AgentID     string
+	Scopes      []string
+	ExpiresAt   pgtype.Timestamptz
+	AgentPubkey []byte
+	AgentStatus string
+}
+
+func (q *Queries) GetAccessTokenByHash(ctx context.Context, tokenHash []byte) (GetAccessTokenByHashRow, error) {
+	row := q.db.QueryRow(ctx, getAccessTokenByHash, tokenHash)
+	var i GetAccessTokenByHashRow
+	err := row.Scan(
+		&i.TokenHash,
+		&i.AgentID,
+		&i.Scopes,
+		&i.ExpiresAt,
+		&i.AgentPubkey,
+		&i.AgentStatus,
+	)
+	return i, err
+}
+
 const getAgentForRefresh = `-- name: GetAgentForRefresh :one
 SELECT id, wallet_id, pubkey, status
 FROM agents
