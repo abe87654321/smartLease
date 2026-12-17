@@ -23,6 +23,7 @@ import (
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/wallet"
@@ -43,6 +44,7 @@ type fakeAuthStore struct {
 	wallet        *wallet.Wallet
 	topupCalls    int
 	topupParams   []wallet.TopupParams
+	idem          map[string]idempotency.Record
 }
 
 func newFakeAuthStore() *fakeAuthStore {
@@ -51,6 +53,7 @@ func newFakeAuthStore() *fakeAuthStore {
 		nonces:        make(map[string]bool),
 		refreshTokens: make(map[string]auth.RefreshTokenRecord),
 		accessTokens:  make(map[string]auth.TokenRecord),
+		idem:          make(map[string]idempotency.Record),
 	}
 }
 
@@ -461,7 +464,7 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 		City:          func(string) string { return "Test City" },
 	}
 	store := newFakeAuthStore()
-	h, err := newHandler(store, stubApprovalStore{}, store, cfg)
+	h, err := newHandler(store, stubApprovalStore{}, store, store, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -550,7 +553,7 @@ func TestListAgentsAndRevokeEndpoint(t *testing.T) {
 		TokenHash: tokenHash[:], AgentID: "ag_1", WalletID: "w_1",
 		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
 	}
-	h, err := newHandler(store, stubApprovalStore{}, store, Config{
+	h, err := newHandler(store, stubApprovalStore{}, store, store, Config{
 		AppBaseURL:    "https://app.ql.example",
 		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
 		Now:           func() time.Time { return now },

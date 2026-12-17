@@ -21,6 +21,7 @@ import (
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/payments"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/ratelimit"
@@ -50,7 +51,7 @@ type Config struct {
 // NewHandler builds the full API + /link approval web handler backed by pool.
 func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	store := db.NewStore(pool)
-	return newHandler(store, store, store, cfg)
+	return newHandler(store, store, store, db.NewIdempotencyStore(store), cfg)
 }
 
 func normalizeConfig(cfg Config) (Config, error) {
@@ -89,13 +90,16 @@ func normalizeConfig(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
-func newHandler(authStore auth.Store, approvalStore approval.Store, walletStore wallet.Store, cfg Config) (http.Handler, error) {
+func newHandler(authStore auth.Store, approvalStore approval.Store, walletStore wallet.Store, idemStore idempotency.Store, cfg Config) (http.Handler, error) {
 	cfg, err := normalizeConfig(cfg)
 	if err != nil {
 		return nil, err
 	}
 	if walletStore == nil {
 		return nil, errors.New("wallet store is required")
+	}
+	if idemStore == nil {
+		return nil, errors.New("idempotency store is required")
 	}
 	authSvc, err := auth.NewService(authStore, auth.Config{
 		AppBaseURL: cfg.AppBaseURL,
@@ -147,6 +151,10 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, walletStore 
 	if err != nil {
 		return nil, err
 	}
+	idemMW, err := idempotency.New(idemStore, idempotency.Config{Now: cfg.Now})
+	if err != nil {
+		return nil, err
+	}
 
 	mux := http.NewServeMux()
 	apiSrv := &apiServer{
@@ -162,7 +170,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, walletStore 
 	})
 	linkHandler.Register(mux)
 
-	return requestid.Middleware(redact.Middleware(cfg.Logger)(limiter.Middleware(authMW.Wrap(mux)))), nil
+	return requestid.Middleware(redact.Middleware(cfg.Logger)(limiter.Middleware(authMW.Wrap(idemMW.Wrap(mux))))), nil
 }
 
 func handleParamError(w http.ResponseWriter, _ *http.Request, err error) {

@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -59,6 +60,7 @@ type walletTestEnv struct {
 	store   *fakeAuthStore
 	priv    ed25519.PrivateKey
 	token   string
+	agent   string
 	now     time.Time
 }
 
@@ -80,7 +82,7 @@ func newWalletTestEnv(t *testing.T, devFakePayments bool) *walletTestEnv {
 		TokenHash: hash[:], AgentID: "ag_wallet", WalletID: "w_1",
 		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
 	}
-	h, err := newHandler(store, stubApprovalStore{}, store, Config{
+	h, err := newHandler(store, stubApprovalStore{}, store, store, Config{
 		AppBaseURL:      "https://app.ql.example",
 		SessionSecret:   []byte("0123456789abcdef0123456789abcdef"),
 		Now:             func() time.Time { return now },
@@ -90,7 +92,7 @@ func newWalletTestEnv(t *testing.T, devFakePayments bool) *walletTestEnv {
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
 	}
-	return &walletTestEnv{handler: h, store: store, priv: priv, token: token, now: now}
+	return &walletTestEnv{handler: h, store: store, priv: priv, token: token, agent: "ag_wallet", now: now}
 }
 
 func (e *walletTestEnv) do(t *testing.T, method, path string, raw []byte, headers map[string]string) (int, []byte) {
@@ -99,7 +101,7 @@ func (e *walletTestEnv) do(t *testing.T, method, path string, raw []byte, header
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	sig := auth.SignRequest(e.priv, "ag_wallet", method, path, raw, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	sig := auth.SignRequest(e.priv, e.agent, method, path, raw, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 	var body io.Reader
 	if raw != nil {
 		body = bytes.NewReader(raw)
@@ -280,7 +282,7 @@ func TestWalletTopupEndpointErrors(t *testing.T) {
 
 	t.Run("invalid amounts", func(t *testing.T) {
 		env := newWalletTestEnv(t, true)
-		for _, tc := range []struct {
+		for i, tc := range []struct {
 			name string
 			body []byte
 		}{
@@ -292,7 +294,8 @@ func TestWalletTopupEndpointErrors(t *testing.T) {
 			{"bad currency", topupBody("10.00", "ZZZ")},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", tc.body, idem)
+				headers := map[string]string{"Idempotency-Key": fmt.Sprintf("ag_wallet:invalid-%d", i)}
+				status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", tc.body, headers)
 				if status != http.StatusBadRequest {
 					t.Fatalf("status = %d body=%s, want 400", status, body)
 				}

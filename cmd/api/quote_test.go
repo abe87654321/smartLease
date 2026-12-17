@@ -41,7 +41,7 @@ func newQuoteTestEnv(t *testing.T) *quoteTestEnv {
 		TokenHash: hash[:], AgentID: "ag_quote", WalletID: "w_quote",
 		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
 	}
-	h, err := newHandler(store, stubApprovalStore{}, store, Config{
+	h, err := newHandler(store, stubApprovalStore{}, store, store, Config{
 		AppBaseURL:    "https://app.ql.example",
 		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
 		Now:           func() time.Time { return now },

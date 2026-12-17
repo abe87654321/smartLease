@@ -62,6 +62,15 @@ type Event struct {
 	CreatedAt pgtype.Timestamptz
 }
 
+type Idempotency struct {
+	AgentID        string
+	Key            string
+	RequestHash    []byte
+	ResponseStatus pgtype.Int4
+	ResponseBody   []byte
+	CreatedAt      pgtype.Timestamptz
+}
+
 type Passkey struct {
 	ID         []byte
 	UserID     string

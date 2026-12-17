@@ -60,6 +60,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"audit_log",
 		"policies",
 		"events",
+		"idempotency",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
