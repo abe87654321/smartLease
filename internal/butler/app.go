@@ -148,6 +148,7 @@ func (a *App) newRootCommand() *cobra.Command {
 	root.PersistentFlags().StringVar(&opts.format, "format", "json", "output format: json or md")
 	root.PersistentFlags().BoolVar(&opts.md, "md", false, "shorthand for --format md")
 	root.AddCommand(a.newAuthCommand(opts))
+	root.AddCommand(a.newCatalogCommand(opts))
 	return root
 }
 

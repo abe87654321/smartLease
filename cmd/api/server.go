@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net"
@@ -20,6 +21,7 @@ import (
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/ratelimit"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/requestid"
@@ -129,9 +131,13 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, cfg Config) 
 	if err != nil {
 		return nil, err
 	}
+	catalog, err := pricing.NewDefaultCatalog()
+	if err != nil {
+		return nil, fmt.Errorf("catalog seed: %w", err)
+	}
 
 	mux := http.NewServeMux()
-	apiSrv := &apiServer{auth: authSvc}
+	apiSrv := &apiServer{auth: authSvc, catalog: catalog}
 	api.HandlerWithOptions(apiSrv, api.StdHTTPServerOptions{
 		BaseRouter:       mux,
 		ErrorHandlerFunc: handleParamError,
@@ -156,7 +162,8 @@ func badRequest(detail string) apierr.Error {
 }
 
 type apiServer struct {
-	auth *auth.Service
+	auth    *auth.Service
+	catalog *pricing.Catalog
 }
 
 func requesterIP(r *http.Request) string {
@@ -352,19 +359,6 @@ func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.A
 }
 
 // Remaining v1 routes are implemented in later tasks.
-func (s *apiServer) ListCatalogBenchmarks(w http.ResponseWriter, r *http.Request) {
-	s.notImplemented(w)
-}
-func (s *apiServer) ListCatalogMachines(w http.ResponseWriter, r *http.Request, params api.ListCatalogMachinesParams) {
-	s.notImplemented(w)
-}
-func (s *apiServer) ListCatalogModels(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
-func (s *apiServer) ListCatalogRecipes(w http.ResponseWriter, r *http.Request, params api.ListCatalogRecipesParams) {
-	s.notImplemented(w)
-}
-func (s *apiServer) GetTokenMarketCatalog(w http.ResponseWriter, r *http.Request, params api.GetTokenMarketCatalogParams) {
-	s.notImplemented(w)
-}
 func (s *apiServer) QuoteDeploy(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
 func (s *apiServer) QuoteLease(w http.ResponseWriter, r *http.Request)  { s.notImplemented(w) }
 func (s *apiServer) GetWallet(w http.ResponseWriter, r *http.Request)   { s.notImplemented(w) }

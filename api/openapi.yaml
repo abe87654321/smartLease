@@ -1043,6 +1043,10 @@ components:
       properties:
         model:
           type: string
+        region:
+          type: string
+          pattern: '^[a-z]{2}(?:-[a-z0-9]+)*$'
+          description: Region whose currency applies to these usage prices.
         per_1m_in:
           $ref: '#/components/schemas/Money'
         per_1m_out:
