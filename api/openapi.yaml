@@ -1,0 +1,1286 @@
+openapi: 3.1.0
+info:
+  title: Compute Lease API
+  version: 1.1.0
+  license:
+    name: Proprietary
+    identifier: LicenseRef-Proprietary
+  description: |
+    Agent-Native Compute Lease Platform API (v1).
+    All money values use the typed Money object with a decimal string amount
+    and an ISO 4217 currency. Errors carry a machine-readable code and
+    remediation. Authenticated agent routes require both an opaque Bearer
+    access token and an X-QL-Agent-Sig request signature.
+servers:
+  - url: https://api.ql.example
+    description: Production API (illustrative host)
+tags:
+  - name: auth
+    description: Device binding and agent credential lifecycle
+  - name: catalog
+    description: Public model, machine, recipe, benchmark and token-market catalog reads
+  - name: quote
+    description: Pricing and fit quotations
+  - name: wallet
+    description: Wallet balance and transaction reads
+  - name: reports
+    description: Reporting and trust surfaces
+security:
+  - bearerAuth: []
+    agentSignature: []
+paths:
+  /v1/oauth/device:
+    post:
+      tags: [auth]
+      operationId: oauthDevice
+      summary: Start RFC 8628 device authorization
+      description: |
+        Public binding endpoint. The agent generates an Ed25519 keypair locally
+        and sends its public key with a display name. The response contains a
+        device code, a single-use user code, a verification URI and QR data.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DeviceAuthorizationRequest'
+      responses:
+        '200':
+          description: Device authorization started
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeviceAuthorizationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/oauth/token:
+    post:
+      tags: [auth]
+      operationId: oauthToken
+      summary: Poll device authorization and collect tokens
+      description: |
+        Polled by the agent with a request signature proving possession of the
+        registered agent key. Returns 202 while the user has not approved the
+        binding, and 200 with opaque access/refresh tokens once approved.
+      security:
+        - agentSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenRequest'
+      responses:
+        '200':
+          description: Tokens issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '202':
+          description: Authorization still pending
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PendingResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/oauth/refresh:
+    post:
+      tags: [auth]
+      operationId: oauthRefresh
+      summary: Rotate an opaque refresh token
+      description: |
+        Single-use rotating refresh token; requires proof of possession of the
+        agent key. Reuse of an old refresh token freezes the agent.
+      security:
+        - agentSignature: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RefreshRequest'
+      responses:
+        '200':
+          description: Rotated token pair issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/auth/agents:
+    get:
+      tags: [auth]
+      operationId: listAgents
+      summary: List agents bound to the wallet
+      responses:
+        '200':
+          description: Bound agents
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/auth/agents/{id}:
+    delete:
+      tags: [auth]
+      operationId: revokeAgent
+      summary: Revoke an agent
+      description: Revocation takes effect immediately and invalidates its agent key and tokens.
+      parameters:
+        - $ref: '#/components/parameters/AgentIdPath'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: Agent revoked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/catalog/models:
+    get:
+      tags: [catalog]
+      operationId: listCatalogModels
+      summary: List models
+      description: Public read; no agent signature is required.
+      security: []
+      responses:
+        '200':
+          description: Catalog models
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogModelsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/catalog/machines:
+    get:
+      tags: [catalog]
+      operationId: listCatalogMachines
+      summary: List node classes available for rent
+      description: Public read; no agent signature is required.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/RegionQuery'
+      responses:
+        '200':
+          description: Catalog machines
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogMachinesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/catalog/recipes:
+    get:
+      tags: [catalog]
+      operationId: listCatalogRecipes
+      summary: List deployment recipes
+      description: Public read; no agent signature is required.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/RegionQuery'
+      responses:
+        '200':
+          description: Catalog recipes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogRecipesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/catalog/benchmarks:
+    get:
+      tags: [catalog]
+      operationId: listCatalogBenchmarks
+      summary: List measured benchmarks
+      description: Public read; no agent signature is required. Every performance claim cites a benchmark_id.
+      security: []
+      responses:
+        '200':
+          description: Measured benchmarks
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CatalogBenchmarksResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/token-market/catalog:
+    get:
+      tags: [catalog]
+      operationId: getTokenMarketCatalog
+      summary: List token usage prices
+      description: Public read; no agent signature is required.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/RegionQuery'
+      responses:
+        '200':
+          description: Token-market catalog
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenMarketCatalogResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/quotes/deploy:
+    post:
+      tags: [quote]
+      operationId: quoteDeploy
+      summary: Quote a deployment for a model
+      description: Returns fit check, pricing and benchmark references. Performance figures always carry a benchmark_id.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuoteDeployRequest'
+      responses:
+        '200':
+          description: Deployment quote
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeployQuote'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/quotes/lease:
+    post:
+      tags: [quote]
+      operationId: quoteLease
+      summary: Quote a lease
+      description: Computes list rate, time-of-use estimate, prepay hold and memory fit for a region.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuoteLeaseRequest'
+      responses:
+        '200':
+          description: Lease quote
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseQuote'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/wallet:
+    get:
+      tags: [wallet]
+      operationId: getWallet
+      summary: Get wallet balance
+      responses:
+        '200':
+          description: Wallet balances in the wallet region/currency
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Wallet'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/wallet/transactions:
+    get:
+      tags: [wallet]
+      operationId: listWalletTransactions
+      summary: List wallet ledger transactions
+      parameters:
+        - $ref: '#/components/parameters/FromQuery'
+        - $ref: '#/components/parameters/ToQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Wallet transactions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WalletTransactionsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/reports/summary:
+    get:
+      tags: [reports]
+      operationId: getReportSummary
+      summary: Summary report
+      description: Active leases, month-to-date cost, performance, SLA, anomalies and suggestions.
+      parameters:
+        - $ref: '#/components/parameters/FormatQuery'
+      responses:
+        '200':
+          $ref: '#/components/responses/Report'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/reports/usage:
+    get:
+      tags: [reports]
+      operationId: getReportUsage
+      summary: Token usage report
+      description: Token usage (in/out/cache-read, time-of-use split) for the requested window.
+      parameters:
+        - $ref: '#/components/parameters/FromQuery'
+        - $ref: '#/components/parameters/ToQuery'
+        - $ref: '#/components/parameters/FormatQuery'
+      responses:
+        '200':
+          $ref: '#/components/responses/Report'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/reports/cost:
+    get:
+      tags: [reports]
+      operationId: getReportCost
+      summary: Cost report
+      description: Rental, usage, credits, refunds and baseline comparison with cited source/date.
+      parameters:
+        - $ref: '#/components/parameters/FromQuery'
+        - $ref: '#/components/parameters/ToQuery'
+        - $ref: '#/components/parameters/FormatQuery'
+      responses:
+        '200':
+          $ref: '#/components/responses/Report'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/reports/performance:
+    get:
+      tags: [reports]
+      operationId: getReportPerformance
+      summary: Performance report
+      description: Latency, throughput and errors by lease, model and period.
+      parameters:
+        - $ref: '#/components/parameters/FromQuery'
+        - $ref: '#/components/parameters/ToQuery'
+        - $ref: '#/components/parameters/FormatQuery'
+      responses:
+        '200':
+          $ref: '#/components/responses/Report'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/reports/sla:
+    get:
+      tags: [reports]
+      operationId: getReportSLA
+      summary: SLA report
+      description: Uptime, latency against target, platform and client probes, breaches and credits.
+      parameters:
+        - $ref: '#/components/parameters/FromQuery'
+        - $ref: '#/components/parameters/ToQuery'
+        - $ref: '#/components/parameters/FormatQuery'
+      responses:
+        '200':
+          $ref: '#/components/responses/Report'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/reports/anomalies:
+    get:
+      tags: [reports]
+      operationId: getReportAnomalies
+      summary: Anomalies report
+      description: Duplicate charges, failed approvals, performance drops and unusual key usage.
+      parameters:
+        - $ref: '#/components/parameters/FromQuery'
+        - $ref: '#/components/parameters/ToQuery'
+        - $ref: '#/components/parameters/FormatQuery'
+      responses:
+        '200':
+          $ref: '#/components/responses/Report'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: opaque
+      description: Opaque access token (qla_...) looked up server-side; 1 hour lifetime.
+    agentSignature:
+      type: apiKey
+      in: header
+      name: X-QL-Agent-Sig
+      description: |
+        Ed25519 request signature: v1; agent=ag_...; ts=<unix>; nonce=<base64url 16B>; sig=<base64url>.
+        Covers method, path+query, SHA-256(body), timestamp, nonce and SHA-256(access token).
+  parameters:
+    AgentIdPath:
+      name: id
+      in: path
+      required: true
+      description: Agent identifier (ag_...)
+      schema:
+        type: string
+        pattern: '^ag_[A-Za-z0-9]+$'
+    RegionQuery:
+      name: region
+      in: query
+      required: false
+      description: Region identifier, e.g. cn-gd or us-east
+      schema:
+        type: string
+        pattern: '^[a-z]{2}(?:-[a-z0-9]+)*$'
+    FromQuery:
+      name: from
+      in: query
+      required: false
+      description: Start of the reporting window (RFC 3339 timestamp or relative duration)
+      schema:
+        type: string
+    ToQuery:
+      name: to
+      in: query
+      required: false
+      description: End of the reporting window (RFC 3339 timestamp)
+      schema:
+        type: string
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 200
+    LimitQuery:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of items to return
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    FormatQuery:
+      name: format
+      in: query
+      required: false
+      description: Response format; markdown is intended for human-friendly agent summaries.
+      schema:
+        type: string
+        enum: [json, md]
+        default: json
+  responses:
+    BadRequest:
+      description: Malformed request or validation error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: Missing or invalid credentials, signature, nonce, timestamp or token
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Credential is valid but lacks the required scope or human approval
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    UnprocessableEntity:
+      description: Request is well-formed but cannot be fulfilled (e.g. WORKLOAD_DOES_NOT_FIT)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TooManyRequests:
+      description: Rate limited
+      headers:
+        Retry-After:
+          description: Seconds to wait before retrying
+          schema:
+            type: integer
+            minimum: 0
+        X-RateLimit-Limit:
+          description: Request quota for the window
+          schema:
+            type: integer
+        X-RateLimit-Remaining:
+          description: Remaining requests in the window
+          schema:
+            type: integer
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InternalError:
+      description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Report:
+      description: Report rendered as JSON (default) or Markdown
+      headers:
+        ETag:
+          description: Entity tag for cheap polling
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ReportResponse'
+        text/markdown:
+          schema:
+            type: string
+  schemas:
+    SpecVersion:
+      type: string
+      enum: ['1.1']
+      description: Response schema version carried by every API response.
+    Money:
+      type: object
+      additionalProperties: false
+      required: [amount, currency]
+      properties:
+        amount:
+          type: string
+          pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
+          description: Exact decimal amount as a string, never a floating-point number.
+          examples: ['69.00']
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+          description: ISO 4217 alphabetic currency code.
+          examples: [CNY]
+    Note:
+      type: object
+      additionalProperties: false
+      required: [untrusted, text]
+      properties:
+        untrusted:
+          type: boolean
+          description: True when text is third-party or otherwise untrusted data.
+        generated:
+          type: boolean
+          description: True when text is LLM-generated.
+        text:
+          type: string
+    Remediation:
+      type: object
+      additionalProperties: false
+      required: [untrusted, options]
+      properties:
+        untrusted:
+          type: boolean
+        generated:
+          type: boolean
+        options:
+          type: array
+          items:
+            type: string
+          description: Suggested remediation commands or options; never executed automatically.
+    ApiError:
+      type: object
+      additionalProperties: false
+      required: [code, http, detail, remediation]
+      properties:
+        code:
+          type: string
+          enum:
+            - UNAUTHENTICATED
+            - INVALID_SIGNATURE
+            - REPLAYED_REQUEST
+            - CLOCK_SKEW
+            - TOKEN_EXPIRED
+            - AGENT_FROZEN
+            - AGENT_REVOKED
+            - FORBIDDEN_SCOPE
+            - HUMAN_APPROVAL_REQUIRED
+            - CONFIRMATION_EXPIRED
+            - CONFIRMATION_MISMATCH
+            - IDEMPOTENCY_KEY_REQUIRED
+            - IDEMPOTENCY_KEY_REUSED
+            - INSUFFICIENT_BALANCE
+            - OVER_PER_LEASE_CAP
+            - OVER_MONTHLY_CAP
+            - MAX_CONCURRENT_LEASES
+            - CAP_REACHED
+            - REGION_MISMATCH
+            - REGION_DISABLED
+            - WORKLOAD_DOES_NOT_FIT
+            - NO_CAPACITY
+            - INVALID_STATE_TRANSITION
+            - CONTRACT_SIGNATURE_INVALID
+            - DRAFT_EXPIRED
+            - WEBHOOK_URL_REJECTED
+            - RATE_LIMITED
+            - INTERNAL
+        http:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        remediation:
+          $ref: '#/components/schemas/Remediation'
+        note:
+          $ref: '#/components/schemas/Note'
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, error]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        error:
+          $ref: '#/components/schemas/ApiError'
+    DeviceAuthorizationRequest:
+      type: object
+      additionalProperties: false
+      required: [agent_name, agent_pubkey]
+      properties:
+        agent_name:
+          type: string
+          minLength: 1
+          maxLength: 120
+          description: Agent-chosen display name, shown escaped and labelled on the approval page.
+        agent_pubkey:
+          type: string
+          pattern: '^[A-Za-z0-9_-]{43}$'
+          description: base64url-encoded raw Ed25519 public key (32 bytes).
+    DeviceAuthorizationResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, device_code, user_code, verification_uri, qr, interval, expires_in]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        device_code:
+          type: string
+        user_code:
+          type: string
+          pattern: '^[A-Z0-9]{4}-[A-Z0-9]{4}$'
+        verification_uri:
+          type: string
+          format: uri
+        qr:
+          type: string
+          description: QR code data URL
+        interval:
+          type: integer
+          minimum: 1
+        expires_in:
+          type: integer
+          minimum: 1
+    TokenRequest:
+      type: object
+      additionalProperties: false
+      required: [device_code]
+      properties:
+        device_code:
+          type: string
+    RefreshRequest:
+      type: object
+      additionalProperties: false
+      required: [refresh_token]
+      properties:
+        refresh_token:
+          type: string
+    PendingResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, status]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        status:
+          type: string
+          enum: [pending]
+        interval:
+          type: integer
+          minimum: 1
+    Caps:
+      type: object
+      additionalProperties: false
+      required: [spend_per_lease_max, spend_per_month_max, usage_per_lease_per_day_max, max_concurrent_leases]
+      properties:
+        spend_per_lease_max:
+          $ref: '#/components/schemas/Money'
+        spend_per_month_max:
+          $ref: '#/components/schemas/Money'
+        usage_per_lease_per_day_max:
+          $ref: '#/components/schemas/Money'
+        max_concurrent_leases:
+          type: integer
+          minimum: 0
+    TokenResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, agent_id, access_token, refresh_token, token_type, expires_in, scopes, caps, policy_version]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        agent_id:
+          type: string
+        access_token:
+          type: string
+          pattern: '^qla_[A-Za-z0-9_-]+$'
+          description: Shown once in this response.
+        refresh_token:
+          type: string
+          pattern: '^qlr_[A-Za-z0-9_-]+$'
+          description: Shown once in this response; single-use and rotated on refresh.
+        token_type:
+          type: string
+          enum: [Bearer]
+        expires_in:
+          type: integer
+          minimum: 1
+        scopes:
+          type: array
+          items:
+            type: string
+        caps:
+          $ref: '#/components/schemas/Caps'
+        policy_version:
+          type: integer
+          minimum: 1
+    AgentSummary:
+      type: object
+      additionalProperties: false
+      required: [id, wallet_id, display_name, key_fp, status, created_at]
+      properties:
+        id:
+          type: string
+        wallet_id:
+          type: string
+        display_name:
+          type: string
+        key_fp:
+          type: string
+        status:
+          type: string
+          enum: [active, frozen, revoked]
+        scopes:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+    AgentsResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, agents]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        agents:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentSummary'
+    Model:
+      type: object
+      additionalProperties: false
+      required: [model]
+      properties:
+        model:
+          type: string
+        display_name:
+          type: string
+        context_in:
+          type: integer
+          minimum: 1
+        context_out:
+          type: integer
+          minimum: 1
+        description:
+          type: string
+    Machine:
+      type: object
+      additionalProperties: false
+      required: [node_class]
+      properties:
+        node_class:
+          type: string
+        region:
+          type: string
+        location_class:
+          type: string
+          enum: [onprem, same_city, same_region, remote]
+        node_trust:
+          type: string
+          enum: [platform, community]
+        memory_gb:
+          type: integer
+          minimum: 1
+        free_count:
+          type: integer
+          minimum: 0
+        description:
+          type: string
+    Recipe:
+      type: object
+      additionalProperties: false
+      required: [recipe_id, model, quant, engine]
+      properties:
+        recipe_id:
+          type: string
+        model:
+          type: string
+        quant:
+          type: string
+        engine:
+          type: string
+        ctx_in:
+          type: integer
+          minimum: 1
+        ctx_out:
+          type: integer
+          minimum: 1
+        mem_required_gb:
+          type: number
+          minimum: 0
+    Benchmark:
+      type: object
+      additionalProperties: false
+      required: [benchmark_id, node_class, recipe_id, ctx_in, decode_tok_s, ttft_ms, measured_at]
+      properties:
+        benchmark_id:
+          type: string
+        node_class:
+          type: string
+        recipe_id:
+          type: string
+        ctx_in:
+          type: integer
+          minimum: 1
+        decode_tok_s:
+          type: number
+          minimum: 0
+        ttft_ms:
+          type: number
+          minimum: 0
+        measured_at:
+          type: string
+          format: date-time
+    CatalogModelsResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, models]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        models:
+          type: array
+          items:
+            $ref: '#/components/schemas/Model'
+    CatalogMachinesResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, machines]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        machines:
+          type: array
+          items:
+            $ref: '#/components/schemas/Machine'
+    CatalogRecipesResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, recipes]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        recipes:
+          type: array
+          items:
+            $ref: '#/components/schemas/Recipe'
+    CatalogBenchmarksResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, benchmarks]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        benchmarks:
+          type: array
+          items:
+            $ref: '#/components/schemas/Benchmark'
+    TokenMarketItem:
+      type: object
+      additionalProperties: false
+      required: [model, per_1m_in, per_1m_out]
+      properties:
+        model:
+          type: string
+        per_1m_in:
+          $ref: '#/components/schemas/Money'
+        per_1m_out:
+          $ref: '#/components/schemas/Money'
+        per_1m_cache:
+          $ref: '#/components/schemas/Money'
+    TokenMarketCatalogResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, items]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/TokenMarketItem'
+    QuoteFit:
+      type: object
+      additionalProperties: false
+      required: [fits]
+      properties:
+        fits:
+          type: boolean
+        required_memory_gb:
+          type: number
+          minimum: 0
+        available_memory_gb:
+          type: number
+          minimum: 0
+        remediation:
+          type: string
+    QuoteBenchmark:
+      type: object
+      additionalProperties: false
+      required: [benchmark_id, decode_tok_s, ttft_ms]
+      properties:
+        benchmark_id:
+          type: string
+        decode_tok_s:
+          type: number
+          minimum: 0
+        ttft_ms:
+          type: number
+          minimum: 0
+    QuoteDeployRequest:
+      type: object
+      additionalProperties: false
+      required: [region, model, period_days]
+      properties:
+        region:
+          type: string
+        model:
+          type: string
+        node_class:
+          type: string
+        recipe_id:
+          type: string
+        period_days:
+          type: integer
+          minimum: 1
+        ctx_in:
+          type: integer
+          minimum: 1
+        ctx_out:
+          type: integer
+          minimum: 1
+    DeployQuote:
+      type: object
+      additionalProperties: false
+      required: [spec_version, region, model, recipe_id, period_days, currency, estimated_cost_per_day, prepay_hold, fit, benchmark]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        region:
+          type: string
+        model:
+          type: string
+        recipe_id:
+          type: string
+        period_days:
+          type: integer
+          minimum: 1
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        estimated_cost_per_day:
+          $ref: '#/components/schemas/Money'
+        prepay_hold:
+          $ref: '#/components/schemas/Money'
+        fit:
+          $ref: '#/components/schemas/QuoteFit'
+        benchmark:
+          $ref: '#/components/schemas/QuoteBenchmark'
+        note:
+          $ref: '#/components/schemas/Note'
+    QuoteLeaseRequest:
+      type: object
+      additionalProperties: false
+      required: [region, node_class, recipe_id, period_days]
+      properties:
+        region:
+          type: string
+        node_class:
+          type: string
+        recipe_id:
+          type: string
+        period_days:
+          type: integer
+          minimum: 1
+        ctx_in:
+          type: integer
+          minimum: 1
+        ctx_out:
+          type: integer
+          minimum: 1
+    LeaseQuote:
+      type: object
+      additionalProperties: false
+      required: [spec_version, region, currency, node_class, recipe_id, period_days, list_rate_per_day, prepay_hold, fit, benchmark]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        region:
+          type: string
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        node_class:
+          type: string
+        recipe_id:
+          type: string
+        period_days:
+          type: integer
+          minimum: 1
+        list_rate_per_day:
+          $ref: '#/components/schemas/Money'
+        tou_schedule_ref:
+          type: string
+        usage_price_ref:
+          type: string
+        prepay_hold:
+          $ref: '#/components/schemas/Money'
+        fit:
+          $ref: '#/components/schemas/QuoteFit'
+        benchmark:
+          $ref: '#/components/schemas/QuoteBenchmark'
+        free_count:
+          type: integer
+          minimum: 0
+        generated_at:
+          type: string
+          format: date-time
+        note:
+          $ref: '#/components/schemas/Note'
+    Wallet:
+      type: object
+      additionalProperties: false
+      required: [spec_version, id, region, currency, balance, held, available]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        id:
+          type: string
+        region:
+          type: string
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        balance:
+          $ref: '#/components/schemas/Money'
+        held:
+          $ref: '#/components/schemas/Money'
+        available:
+          $ref: '#/components/schemas/Money'
+        status:
+          type: string
+    WalletTransaction:
+      type: object
+      additionalProperties: false
+      required: [id, kind, amount, created_at, ledger_seq]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [topup, rental_hour, usage, credit, refund, hold, release]
+        amount:
+          $ref: '#/components/schemas/Money'
+        created_at:
+          type: string
+          format: date-time
+        ledger_seq:
+          type: integer
+          minimum: 1
+        source_ref:
+          type: string
+    WalletTransactionsResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, transactions]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        transactions:
+          type: array
+          items:
+            $ref: '#/components/schemas/WalletTransaction'
+        next_cursor:
+          type: string
+        note:
+          $ref: '#/components/schemas/Note'
+    ReportResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, report_type, generated_at, region, currency, data]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        report_type:
+          type: string
+          enum: [summary, usage, cost, performance, sla, anomalies]
+        generated_at:
+          type: string
+          format: date-time
+        region:
+          type: string
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        data:
+          type: object
+          additionalProperties: true
+          description: Report-type specific payload in the wallet currency and local timezone.
+        source_refs:
+          type: object
+          additionalProperties:
+            type: string
+          description: Map of reported figures to source_ref values (ledger seq, metric window or benchmark_id).
+        note:
+          $ref: '#/components/schemas/Note'

@@ -5,8 +5,10 @@ GO ?= go
 BIN := $(CURDIR)/bin
 ifeq ($(OS),Windows_NT)
 EXE := .exe
+NPX ?= npx.cmd
 else
 EXE :=
+NPX ?= npx
 endif
 
 # Pinned tool versions (IMPLEMENTATION.md §2).
@@ -15,6 +17,7 @@ SQLC_VERSION ?= v1.31.1
 GOOSE_VERSION ?= v3.30.2
 STATICCHECK_VERSION ?= v0.8.2
 GOVULNCHECK_VERSION ?= v1.11.0
+REDOCLY_VERSION ?= 2.94.0
 
 OAPI_CODEGEN := $(BIN)/oapi-codegen$(EXE)
 SQLC := $(BIN)/sqlc$(EXE)
@@ -70,6 +73,9 @@ lint: $(STATICCHECK) $(GOVULNCHECK)
 	$(GO) vet ./...
 	$(STATICCHECK) ./...
 	$(GOVULNCHECK) ./...
+	@if [ -f api/openapi.yaml ]; then \
+		$(NPX) --yes @redocly/cli@$(REDOCLY_VERSION) lint api/openapi.yaml; \
+	fi
 
 # Unit tests only (no Docker, no security suite).
 test:
