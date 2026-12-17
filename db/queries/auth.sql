@@ -63,8 +63,46 @@ INSERT INTO access_tokens (token_hash, agent_id, scopes, expires_at)
 VALUES ($1, $2, $3, $4);
 
 -- name: InsertRefreshToken :exec
-INSERT INTO refresh_tokens (token_hash, agent_id, family_id, expires_at)
-VALUES ($1, $2, $3, $4);
+INSERT INTO refresh_tokens (token_hash, agent_id, family_id, scopes, expires_at)
+VALUES ($1, $2, $3, $4, $5);
+
+-- name: GetRefreshTokenByHash :one
+SELECT rt.token_hash, rt.agent_id, rt.family_id, rt.used_at, rt.expires_at, rt.scopes,
+       a.pubkey AS agent_pubkey, a.status AS agent_status
+FROM refresh_tokens rt
+JOIN agents a ON a.id = rt.agent_id
+WHERE rt.token_hash = $1;
+
+-- name: GetRefreshTokenByHashForUpdate :one
+SELECT rt.token_hash, rt.agent_id, rt.family_id, rt.used_at, rt.expires_at, rt.scopes
+FROM refresh_tokens rt
+WHERE rt.token_hash = $1
+FOR UPDATE;
+
+-- name: GetAgentForRefresh :one
+SELECT id, wallet_id, pubkey, status
+FROM agents
+WHERE id = $1
+FOR UPDATE;
+
+-- name: MarkRefreshTokenUsed :exec
+UPDATE refresh_tokens
+SET used_at = $2
+WHERE token_hash = $1 AND used_at IS NULL;
+
+-- name: RevokeRefreshFamily :exec
+UPDATE refresh_tokens
+SET used_at = $2
+WHERE family_id = $1 AND used_at IS NULL;
+
+-- name: FreezeAgentForRefreshReuse :exec
+UPDATE agents
+SET status = 'frozen', frozen_reason = $2
+WHERE id = $1 AND status = 'active';
+
+-- name: InsertEvent :exec
+INSERT INTO events (wallet_id, agent_id, type, payload, created_at)
+VALUES ($1, sqlc.narg('agent_id'), $2, $3, $4);
 
 -- name: GetLatestPolicyForAgent :one
 SELECT id, version, agent_id, body, body_hash, approved_at

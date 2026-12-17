@@ -59,6 +59,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"request_nonces",
 		"audit_log",
 		"policies",
+		"events",
 	}
 
 	if err := goose.UpContext(ctx, db, dir); err != nil {
@@ -79,6 +80,15 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at) VALUES ('ag_2', 'w_1', 'agent', '\x00', 'ed25519:00000000', 'bogus', now())`); err == nil {
 		t.Fatal("invalid agent status was accepted, want CHECK violation")
 	}
+	mustExec(t, ctx, db, `INSERT INTO refresh_tokens (token_hash, agent_id, family_id, expires_at) VALUES ('\x01', 'ag_1', 'rf_1', now())`)
+	var refreshScopes []string
+	if err := db.QueryRowContext(ctx, `SELECT scopes FROM refresh_tokens WHERE token_hash = '\x01'`).Scan(&refreshScopes); err != nil {
+		t.Fatalf("query refresh scopes: %v", err)
+	}
+	if len(refreshScopes) != 1 || refreshScopes[0] != "read" {
+		t.Fatalf("refresh scopes default = %v, want [read]", refreshScopes)
+	}
+	mustExec(t, ctx, db, `INSERT INTO events (wallet_id, agent_id, type, payload, created_at) VALUES ('w_1', 'ag_1', 'agent.frozen', '{"reason":"REFRESH_REUSE"}', now())`)
 
 	if err := goose.DownContext(ctx, db, dir); err != nil {
 		t.Fatalf("goose down: %v", err)

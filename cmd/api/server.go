@@ -236,9 +236,36 @@ func (s *apiServer) OauthToken(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	tok := res.Token
+	writeJSON(w, http.StatusOK, tokenResponse(*res.Token))
+}
+
+// OauthRefresh implements POST /v1/oauth/refresh.
+func (s *apiServer) OauthRefresh(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	body, err := io.ReadAll(r.Body)
+	if err != nil {
+		apierr.Write(w, badRequest("request body too large or unreadable"))
+		return
+	}
+	// Parse without consuming the raw bytes used for signature verification.
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	var req api.RefreshRequest
+	if err := decodeJSON(r, &req); err != nil {
+		apierr.Write(w, badRequest("invalid JSON request body"))
+		return
+	}
+	tok, err := s.auth.RefreshToken(r.Context(), req.RefreshToken, body, r.Header.Get("X-QL-Agent-Sig"))
+	if err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, tokenResponse(tok))
+}
+
+func tokenResponse(tok auth.TokenGrant) api.TokenResponse {
 	cur := tok.Policy.Currency
-	writeJSON(w, http.StatusOK, api.TokenResponse{
+	return api.TokenResponse{
 		SpecVersion:   api.N11,
 		AgentId:       tok.AgentID,
 		AccessToken:   tok.AccessToken,
@@ -253,7 +280,7 @@ func (s *apiServer) OauthToken(w http.ResponseWriter, r *http.Request) {
 			SpendPerMonthMax:       api.Money{Amount: tok.Policy.Caps.SpendPerMonthMax, Currency: cur},
 			UsagePerLeasePerDayMax: api.Money{Amount: tok.Policy.Caps.UsagePerLeasePerDayMax, Currency: cur},
 		},
-	})
+	}
 }
 
 func (s *apiServer) notImplemented(w http.ResponseWriter) {
@@ -267,7 +294,6 @@ func (s *apiServer) ListAgents(w http.ResponseWriter, r *http.Request) { s.notIm
 func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.AgentIdPath, params api.RevokeAgentParams) {
 	s.notImplemented(w)
 }
-func (s *apiServer) OauthRefresh(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
 func (s *apiServer) ListCatalogBenchmarks(w http.ResponseWriter, r *http.Request) {
 	s.notImplemented(w)
 }

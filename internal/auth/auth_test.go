@@ -448,6 +448,14 @@ func (f *fakeStore) InsertNonce(_ context.Context, agentKey, nonce string, _ tim
 	return true, nil
 }
 
+func (f *fakeStore) GetRefreshTokenByHash(context.Context, []byte) (RefreshTokenRecord, error) {
+	return RefreshTokenRecord{}, ErrNotFound
+}
+
+func (f *fakeStore) RotateRefreshToken(context.Context, RotateParams) (Completion, error) {
+	return Completion{}, ErrNotFound
+}
+
 func (f *fakeStore) CompleteDeviceAuthorization(_ context.Context, params CompleteParams) (Completion, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -29,6 +29,48 @@ func (q *Queries) ApproveDeviceRequest(ctx context.Context, arg ApproveDeviceReq
 	return err
 }
 
+const freezeAgentForRefreshReuse = `-- name: FreezeAgentForRefreshReuse :exec
+UPDATE agents
+SET status = 'frozen', frozen_reason = $2
+WHERE id = $1 AND status = 'active'
+`
+
+type FreezeAgentForRefreshReuseParams struct {
+	ID           string
+	FrozenReason pgtype.Text
+}
+
+func (q *Queries) FreezeAgentForRefreshReuse(ctx context.Context, arg FreezeAgentForRefreshReuseParams) error {
+	_, err := q.db.Exec(ctx, freezeAgentForRefreshReuse, arg.ID, arg.FrozenReason)
+	return err
+}
+
+const getAgentForRefresh = `-- name: GetAgentForRefresh :one
+SELECT id, wallet_id, pubkey, status
+FROM agents
+WHERE id = $1
+FOR UPDATE
+`
+
+type GetAgentForRefreshRow struct {
+	ID       string
+	WalletID string
+	Pubkey   []byte
+	Status   string
+}
+
+func (q *Queries) GetAgentForRefresh(ctx context.Context, id string) (GetAgentForRefreshRow, error) {
+	row := q.db.QueryRow(ctx, getAgentForRefresh, id)
+	var i GetAgentForRefreshRow
+	err := row.Scan(
+		&i.ID,
+		&i.WalletID,
+		&i.Pubkey,
+		&i.Status,
+	)
+	return i, err
+}
+
 const getDeviceRequestByCodeHash = `-- name: GetDeviceRequestByCodeHash :one
 SELECT device_code_hash, user_code, agent_name, agent_pubkey,
        requester_ip::text AS requester_ip, status, agent_id, expires_at,
@@ -209,6 +251,62 @@ func (q *Queries) GetLatestPolicyForAgent(ctx context.Context, agentID string) (
 	return i, err
 }
 
+const getRefreshTokenByHash = `-- name: GetRefreshTokenByHash :one
+SELECT rt.token_hash, rt.agent_id, rt.family_id, rt.used_at, rt.expires_at, rt.scopes,
+       a.pubkey AS agent_pubkey, a.status AS agent_status
+FROM refresh_tokens rt
+JOIN agents a ON a.id = rt.agent_id
+WHERE rt.token_hash = $1
+`
+
+type GetRefreshTokenByHashRow struct {
+	TokenHash   []byte
+	AgentID     string
+	FamilyID    string
+	UsedAt      pgtype.Timestamptz
+	ExpiresAt   pgtype.Timestamptz
+	Scopes      []string
+	AgentPubkey []byte
+	AgentStatus string
+}
+
+func (q *Queries) GetRefreshTokenByHash(ctx context.Context, tokenHash []byte) (GetRefreshTokenByHashRow, error) {
+	row := q.db.QueryRow(ctx, getRefreshTokenByHash, tokenHash)
+	var i GetRefreshTokenByHashRow
+	err := row.Scan(
+		&i.TokenHash,
+		&i.AgentID,
+		&i.FamilyID,
+		&i.UsedAt,
+		&i.ExpiresAt,
+		&i.Scopes,
+		&i.AgentPubkey,
+		&i.AgentStatus,
+	)
+	return i, err
+}
+
+const getRefreshTokenByHashForUpdate = `-- name: GetRefreshTokenByHashForUpdate :one
+SELECT rt.token_hash, rt.agent_id, rt.family_id, rt.used_at, rt.expires_at, rt.scopes
+FROM refresh_tokens rt
+WHERE rt.token_hash = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetRefreshTokenByHashForUpdate(ctx context.Context, tokenHash []byte) (RefreshToken, error) {
+	row := q.db.QueryRow(ctx, getRefreshTokenByHashForUpdate, tokenHash)
+	var i RefreshToken
+	err := row.Scan(
+		&i.TokenHash,
+		&i.AgentID,
+		&i.FamilyID,
+		&i.UsedAt,
+		&i.ExpiresAt,
+		&i.Scopes,
+	)
+	return i, err
+}
+
 const getUser = `-- name: GetUser :one
 SELECT id, created_at
 FROM users
@@ -375,6 +473,30 @@ func (q *Queries) InsertDeviceRequest(ctx context.Context, arg InsertDeviceReque
 	return err
 }
 
+const insertEvent = `-- name: InsertEvent :exec
+INSERT INTO events (wallet_id, agent_id, type, payload, created_at)
+VALUES ($1, $5, $2, $3, $4)
+`
+
+type InsertEventParams struct {
+	WalletID  string
+	Type      string
+	Payload   []byte
+	CreatedAt pgtype.Timestamptz
+	AgentID   pgtype.Text
+}
+
+func (q *Queries) InsertEvent(ctx context.Context, arg InsertEventParams) error {
+	_, err := q.db.Exec(ctx, insertEvent,
+		arg.WalletID,
+		arg.Type,
+		arg.Payload,
+		arg.CreatedAt,
+		arg.AgentID,
+	)
+	return err
+}
+
 const insertNonce = `-- name: InsertNonce :execrows
 INSERT INTO request_nonces (agent_id, nonce, seen_at)
 VALUES ($1, $2, $3)
@@ -448,14 +570,15 @@ func (q *Queries) InsertPolicy(ctx context.Context, arg InsertPolicyParams) erro
 }
 
 const insertRefreshToken = `-- name: InsertRefreshToken :exec
-INSERT INTO refresh_tokens (token_hash, agent_id, family_id, expires_at)
-VALUES ($1, $2, $3, $4)
+INSERT INTO refresh_tokens (token_hash, agent_id, family_id, scopes, expires_at)
+VALUES ($1, $2, $3, $4, $5)
 `
 
 type InsertRefreshTokenParams struct {
 	TokenHash []byte
 	AgentID   string
 	FamilyID  string
+	Scopes    []string
 	ExpiresAt pgtype.Timestamptz
 }
 
@@ -464,6 +587,7 @@ func (q *Queries) InsertRefreshToken(ctx context.Context, arg InsertRefreshToken
 		arg.TokenHash,
 		arg.AgentID,
 		arg.FamilyID,
+		arg.Scopes,
 		arg.ExpiresAt,
 	)
 	return err
@@ -580,6 +704,38 @@ WHERE device_code_hash = $1 AND status = 'pending'
 
 func (q *Queries) MarkDeviceRequestExpired(ctx context.Context, deviceCodeHash []byte) error {
 	_, err := q.db.Exec(ctx, markDeviceRequestExpired, deviceCodeHash)
+	return err
+}
+
+const markRefreshTokenUsed = `-- name: MarkRefreshTokenUsed :exec
+UPDATE refresh_tokens
+SET used_at = $2
+WHERE token_hash = $1 AND used_at IS NULL
+`
+
+type MarkRefreshTokenUsedParams struct {
+	TokenHash []byte
+	UsedAt    pgtype.Timestamptz
+}
+
+func (q *Queries) MarkRefreshTokenUsed(ctx context.Context, arg MarkRefreshTokenUsedParams) error {
+	_, err := q.db.Exec(ctx, markRefreshTokenUsed, arg.TokenHash, arg.UsedAt)
+	return err
+}
+
+const revokeRefreshFamily = `-- name: RevokeRefreshFamily :exec
+UPDATE refresh_tokens
+SET used_at = $2
+WHERE family_id = $1 AND used_at IS NULL
+`
+
+type RevokeRefreshFamilyParams struct {
+	FamilyID string
+	UsedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) RevokeRefreshFamily(ctx context.Context, arg RevokeRefreshFamilyParams) error {
+	_, err := q.db.Exec(ctx, revokeRefreshFamily, arg.FamilyID, arg.UsedAt)
 	return err
 }
 

@@ -340,4 +340,82 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM refresh_tokens WHERE agent_id = $1 AND token_hash = $2`, tok.AgentId, refreshHash[:]).Scan(&tokenCount); err != nil || tokenCount != 1 {
 		t.Errorf("refresh token row count=%d err=%v", tokenCount, err)
 	}
+
+	// --- A0-08: refresh rotation and reuse detection (SI-8) ---
+	doRefresh := func(refreshToken string) (*http.Response, []byte) {
+		t.Helper()
+		body := []byte(`{"refresh_token":"` + refreshToken + `"}`)
+		nonce := make([]byte, 16)
+		_, _ = rand.Read(nonce)
+		sig := auth.SignRequest(priv, tok.AgentId, http.MethodPost, "/v1/oauth/refresh", body, "", time.Now().Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/oauth/refresh", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-QL-Agent-Sig", sig)
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /v1/oauth/refresh: %v", err)
+		}
+		raw, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		return res, raw
+	}
+
+	var oldFamily string
+	if err := pool.QueryRow(ctx, `SELECT family_id FROM refresh_tokens WHERE token_hash = $1`, refreshHash[:]).Scan(&oldFamily); err != nil {
+		t.Fatalf("query refresh family: %v", err)
+	}
+
+	res, raw = doRefresh(tok.RefreshToken)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("refresh status=%d body=%s", res.StatusCode, raw)
+	}
+	var rotated api.TokenResponse
+	if err := json.Unmarshal(raw, &rotated); err != nil {
+		t.Fatalf("decode refresh response: %v", err)
+	}
+	if !strings.HasPrefix(rotated.AccessToken, "qla_") || !strings.HasPrefix(rotated.RefreshToken, "qlr_") ||
+		rotated.RefreshToken == tok.RefreshToken || rotated.AgentId != tok.AgentId || rotated.PolicyVersion != tok.PolicyVersion {
+		t.Fatalf("rotated token response = %+v", rotated)
+	}
+	var oldUsedAt sql.NullTime
+	if err := pool.QueryRow(ctx, `SELECT used_at FROM refresh_tokens WHERE token_hash = $1`, refreshHash[:]).Scan(&oldUsedAt); err != nil || !oldUsedAt.Valid {
+		t.Fatalf("old refresh token used_at=%v err=%v", oldUsedAt, err)
+	}
+	rotatedRefreshHash := sha256.Sum256([]byte(rotated.RefreshToken))
+	rotatedAccessHash := sha256.Sum256([]byte(rotated.AccessToken))
+	var newFamily string
+	var newUsedAt sql.NullTime
+	if err := pool.QueryRow(ctx, `SELECT family_id, used_at FROM refresh_tokens WHERE token_hash = $1`, rotatedRefreshHash[:]).Scan(&newFamily, &newUsedAt); err != nil {
+		t.Fatalf("query rotated refresh token: %v", err)
+	}
+	if newFamily != oldFamily || newUsedAt.Valid {
+		t.Errorf("rotated refresh family=%q used_at=%v (old family %q)", newFamily, newUsedAt, oldFamily)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM access_tokens WHERE agent_id = $1 AND token_hash = $2`, tok.AgentId, rotatedAccessHash[:]).Scan(&tokenCount); err != nil || tokenCount != 1 {
+		t.Errorf("rotated access token row count=%d err=%v", tokenCount, err)
+	}
+
+	// Reusing the old refresh token must freeze the agent and revoke the family.
+	res, raw = doRefresh(tok.RefreshToken)
+	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "AGENT_FROZEN") {
+		t.Fatalf("refresh reuse status=%d body=%s", res.StatusCode, raw)
+	}
+	var agentStatus, frozenReason sql.NullString
+	if err := pool.QueryRow(ctx, `SELECT status, frozen_reason FROM agents WHERE id = $1`, tok.AgentId).Scan(&agentStatus, &frozenReason); err != nil {
+		t.Fatalf("query frozen agent: %v", err)
+	}
+	if agentStatus.String != "frozen" || frozenReason.String != "REFRESH_REUSE" {
+		t.Errorf("agent status=%q reason=%q", agentStatus.String, frozenReason.String)
+	}
+	var unrevoked int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM refresh_tokens WHERE family_id = $1 AND used_at IS NULL`, oldFamily).Scan(&unrevoked); err != nil || unrevoked != 0 {
+		t.Errorf("unrevoked family tokens=%d err=%v", unrevoked, err)
+	}
+	var eventCount, auditCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = $1 AND agent_id = $2 AND type = 'agent.frozen' AND payload->>'reason' = 'REFRESH_REUSE'`, walletID, tok.AgentId).Scan(&eventCount); err != nil || eventCount != 1 {
+		t.Errorf("agent.frozen event count=%d err=%v", eventCount, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE agent_id = $1 AND action = 'agent.frozen' AND result = 'REFRESH_REUSE'`, tok.AgentId).Scan(&auditCount); err != nil || auditCount != 1 {
+		t.Errorf("agent.frozen audit count=%d err=%v", auditCount, err)
+	}
 }

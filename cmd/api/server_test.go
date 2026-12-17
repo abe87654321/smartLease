@@ -28,19 +28,22 @@ import (
 )
 
 type fakeAuthStore struct {
-	mu         sync.Mutex
-	device     map[string]auth.DeviceRequest
-	nonces     map[string]bool
-	policyBody []byte
-	policyVer  int
-	scopes     []string
-	completed  int
+	mu            sync.Mutex
+	device        map[string]auth.DeviceRequest
+	nonces        map[string]bool
+	refreshTokens map[string]auth.RefreshTokenRecord
+	policyBody    []byte
+	policyVer     int
+	scopes        []string
+	completed     int
+	rotated       int
 }
 
 func newFakeAuthStore() *fakeAuthStore {
 	return &fakeAuthStore{
-		device: make(map[string]auth.DeviceRequest),
-		nonces: make(map[string]bool),
+		device:        make(map[string]auth.DeviceRequest),
+		nonces:        make(map[string]bool),
+		refreshTokens: make(map[string]auth.RefreshTokenRecord),
 	}
 }
 
@@ -101,6 +104,126 @@ func (f *fakeAuthStore) CompleteDeviceAuthorization(_ context.Context, params au
 		PolicyVersion: f.policyVer,
 		PolicyBody:    f.policyBody,
 	}, nil
+}
+
+func (f *fakeAuthStore) GetRefreshTokenByHash(_ context.Context, hash []byte) (auth.RefreshTokenRecord, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.refreshTokens[hex.EncodeToString(hash)]
+	if !ok {
+		return auth.RefreshTokenRecord{}, auth.ErrNotFound
+	}
+	return rec, nil
+}
+
+func (f *fakeAuthStore) RotateRefreshToken(_ context.Context, params auth.RotateParams) (auth.Completion, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	key := hex.EncodeToString(params.TokenHash)
+	rec, ok := f.refreshTokens[key]
+	if !ok {
+		return auth.Completion{}, auth.ErrNotFound
+	}
+	if rec.UsedAt != nil {
+		return auth.Completion{}, auth.ErrRefreshReuse
+	}
+	usedAt := params.Now
+	rec.UsedAt = &usedAt
+	f.refreshTokens[key] = rec
+	next := rec
+	next.TokenHash = append([]byte(nil), params.RefreshTokenHash...)
+	next.ExpiresAt = params.RefreshExpiresAt
+	f.refreshTokens[hex.EncodeToString(params.RefreshTokenHash)] = next
+	f.rotated++
+	return auth.Completion{
+		AgentID:       rec.AgentID,
+		Scopes:        rec.Scopes,
+		PolicyVersion: f.policyVer,
+		PolicyBody:    f.policyBody,
+	}, nil
+}
+
+func TestOauthRefreshEndpoint(t *testing.T) {
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	store := newFakeAuthStore()
+	pol := policy.Policy{
+		Agent: "ag_refresh", Version: 1, Currency: "CNY",
+		Caps: policy.Caps{
+			SpendPerLeaseMax: "200.00", SpendPerMonthMax: "3000.00",
+			UsagePerLeasePerDayMax: "50.00", MaxConcurrentLeases: 2,
+		},
+		Renewal: policy.Renewal{Mode: "ask", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
+	}
+	body, _, err := policy.CanonicalBody(pol)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.policyBody = body
+	store.policyVer = 1
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const refreshPlain = "qlr_handler_refresh_token"
+	hash := sha256.Sum256([]byte(refreshPlain))
+	store.refreshTokens[hex.EncodeToString(hash[:])] = auth.RefreshTokenRecord{
+		TokenHash: hash[:], AgentID: "ag_refresh", FamilyID: "rf_handler",
+		ExpiresAt: now.Add(24 * time.Hour), Scopes: []string{"read", "lease"},
+		AgentPubkey: pub, AgentStatus: "active",
+	}
+	svc, err := auth.NewService(store, auth.Config{AppBaseURL: "https://app.ql.example", Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &apiServer{auth: svc}
+
+	signedCall := func(refreshToken string) *httptest.ResponseRecorder {
+		t.Helper()
+		reqBody := []byte(`{"refresh_token":"` + refreshToken + `"}`)
+		nonce := make([]byte, 16)
+		_, _ = rand.Read(nonce)
+		sig := auth.SignRequest(priv, "ag_refresh", http.MethodPost, "/v1/oauth/refresh", reqBody, "", now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+		req := httptest.NewRequest(http.MethodPost, "/v1/oauth/refresh", bytes.NewReader(reqBody))
+		req.Header.Set("X-QL-Agent-Sig", sig)
+		rec := httptest.NewRecorder()
+		srv.OauthRefresh(rec, req)
+		return rec
+	}
+
+	rec := signedCall(refreshPlain)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("refresh status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q", got)
+	}
+	var resp api.TokenResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode refresh response: %v", err)
+	}
+	if resp.SpecVersion != api.N11 || resp.AgentId != "ag_refresh" || resp.TokenType != api.Bearer ||
+		!strings.HasPrefix(resp.AccessToken, "qla_") || !strings.HasPrefix(resp.RefreshToken, "qlr_") ||
+		resp.RefreshToken == refreshPlain || resp.ExpiresIn != 3600 || resp.PolicyVersion != 1 ||
+		len(resp.Scopes) != 2 || resp.Caps.SpendPerLeaseMax.Amount != "200.00" || resp.Caps.SpendPerLeaseMax.Currency != "CNY" {
+		t.Fatalf("refresh response = %+v", resp)
+	}
+	if store.rotated != 1 {
+		t.Errorf("rotated = %d, want 1", store.rotated)
+	}
+
+	// Reusing the old refresh token is rejected with AGENT_FROZEN.
+	reuse := signedCall(refreshPlain)
+	if reuse.Code != http.StatusForbidden || !strings.Contains(reuse.Body.String(), "AGENT_FROZEN") {
+		t.Fatalf("reuse status = %d body=%s", reuse.Code, reuse.Body.String())
+	}
+
+	// Malformed JSON is a 400.
+	badReq := httptest.NewRequest(http.MethodPost, "/v1/oauth/refresh", strings.NewReader("{bad"))
+	badRec := httptest.NewRecorder()
+	srv.OauthRefresh(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("bad refresh status = %d", badRec.Code)
+	}
 }
 
 type stubApprovalStore struct{}

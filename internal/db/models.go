@@ -53,6 +53,15 @@ type DeviceRequest struct {
 	Scopes         []string
 }
 
+type Event struct {
+	ID        int64
+	WalletID  string
+	AgentID   pgtype.Text
+	Type      string
+	Payload   []byte
+	CreatedAt pgtype.Timestamptz
+}
+
 type Passkey struct {
 	ID         []byte
 	UserID     string
@@ -77,6 +86,7 @@ type RefreshToken struct {
 	FamilyID  string
 	UsedAt    pgtype.Timestamptz
 	ExpiresAt pgtype.Timestamptz
+	Scopes    []string
 }
 
 type Region struct {

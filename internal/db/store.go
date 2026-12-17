@@ -169,6 +169,7 @@ func (s *Store) CompleteDeviceAuthorization(ctx context.Context, params auth.Com
 		TokenHash: params.RefreshTokenHash,
 		AgentID:   agentID,
 		FamilyID:  params.RefreshFamilyID,
+		Scopes:    row.Scopes,
 		ExpiresAt: ts(params.RefreshExpiresAt),
 	}); err != nil {
 		return auth.Completion{}, err
@@ -188,6 +189,163 @@ func (s *Store) CompleteDeviceAuthorization(ctx context.Context, params auth.Com
 	}
 	return auth.Completion{
 		AgentID:       agentID,
+		Scopes:        append([]string(nil), row.Scopes...),
+		PolicyVersion: int(policyRow.Version),
+		PolicyBody:    policyRow.Body,
+	}, nil
+}
+
+// GetRefreshTokenByHash implements auth.Store.
+func (s *Store) GetRefreshTokenByHash(ctx context.Context, hash []byte) (auth.RefreshTokenRecord, error) {
+	row, err := s.q.GetRefreshTokenByHash(ctx, hash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.RefreshTokenRecord{}, auth.ErrNotFound
+		}
+		return auth.RefreshTokenRecord{}, err
+	}
+	var usedAt *time.Time
+	if row.UsedAt.Valid {
+		t := row.UsedAt.Time.UTC()
+		usedAt = &t
+	}
+	return auth.RefreshTokenRecord{
+		TokenHash:   row.TokenHash,
+		AgentID:     row.AgentID,
+		FamilyID:    row.FamilyID,
+		UsedAt:      usedAt,
+		ExpiresAt:   timeFrom(row.ExpiresAt),
+		Scopes:      append([]string(nil), row.Scopes...),
+		AgentPubkey: row.AgentPubkey,
+		AgentStatus: row.AgentStatus,
+	}, nil
+}
+
+// RotateRefreshToken implements auth.Store under a row lock. Reuse of an
+// already-used token freezes the agent, revokes the family and emits
+// agent.frozen atomically before returning auth.ErrRefreshReuse.
+func (s *Store) RotateRefreshToken(ctx context.Context, params auth.RotateParams) (auth.Completion, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return auth.Completion{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	row, err := q.GetRefreshTokenByHashForUpdate(ctx, params.TokenHash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.Completion{}, auth.ErrNotFound
+		}
+		return auth.Completion{}, err
+	}
+	agent, err := q.GetAgentForRefresh(ctx, row.AgentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.Completion{}, auth.ErrAgentRevoked
+		}
+		return auth.Completion{}, err
+	}
+	switch agent.Status {
+	case "frozen":
+		return auth.Completion{}, auth.ErrAgentFrozen
+	case "revoked":
+		return auth.Completion{}, auth.ErrAgentRevoked
+	case "active":
+	default:
+		return auth.Completion{}, auth.ErrAgentRevoked
+	}
+
+	if row.UsedAt.Valid {
+		if err := q.FreezeAgentForRefreshReuse(ctx, FreezeAgentForRefreshReuseParams{
+			ID:           agent.ID,
+			FrozenReason: nullableText("REFRESH_REUSE"),
+		}); err != nil {
+			return auth.Completion{}, err
+		}
+		if err := q.RevokeRefreshFamily(ctx, RevokeRefreshFamilyParams{
+			FamilyID: row.FamilyID,
+			UsedAt:   ts(params.Now),
+		}); err != nil {
+			return auth.Completion{}, err
+		}
+		payload, err := json.Marshal(struct {
+			Reason   string `json:"reason"`
+			FamilyID string `json:"family_id"`
+		}{Reason: "REFRESH_REUSE", FamilyID: row.FamilyID})
+		if err != nil {
+			return auth.Completion{}, err
+		}
+		if err := q.InsertEvent(ctx, InsertEventParams{
+			WalletID:  agent.WalletID,
+			AgentID:   nullableText(agent.ID),
+			Type:      "agent.frozen",
+			Payload:   payload,
+			CreatedAt: ts(params.Now),
+		}); err != nil {
+			return auth.Completion{}, err
+		}
+		if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+			AgentID:      nullableText(agent.ID),
+			UserID:       pgtype.Text{},
+			Action:       "agent.frozen",
+			ParamsDigest: nil,
+			Result:       nullableText("REFRESH_REUSE"),
+			CreatedAt:    ts(params.Now),
+		}); err != nil {
+			return auth.Completion{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return auth.Completion{}, err
+		}
+		return auth.Completion{}, auth.ErrRefreshReuse
+	}
+
+	if !params.Now.Before(timeFrom(row.ExpiresAt)) {
+		return auth.Completion{}, auth.ErrTokenExpired
+	}
+	policyRow, err := q.GetLatestPolicyForAgent(ctx, agent.ID)
+	if err != nil {
+		return auth.Completion{}, err
+	}
+	if err := q.MarkRefreshTokenUsed(ctx, MarkRefreshTokenUsedParams{
+		TokenHash: row.TokenHash,
+		UsedAt:    ts(params.Now),
+	}); err != nil {
+		return auth.Completion{}, err
+	}
+	if err := q.InsertAccessToken(ctx, InsertAccessTokenParams{
+		TokenHash: params.AccessTokenHash,
+		AgentID:   agent.ID,
+		Scopes:    row.Scopes,
+		ExpiresAt: ts(params.AccessExpiresAt),
+	}); err != nil {
+		return auth.Completion{}, err
+	}
+	if err := q.InsertRefreshToken(ctx, InsertRefreshTokenParams{
+		TokenHash: params.RefreshTokenHash,
+		AgentID:   agent.ID,
+		FamilyID:  row.FamilyID,
+		Scopes:    row.Scopes,
+		ExpiresAt: ts(params.RefreshExpiresAt),
+	}); err != nil {
+		return auth.Completion{}, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(agent.ID),
+		UserID:       pgtype.Text{},
+		Action:       "oauth.refresh.rotated",
+		ParamsDigest: nil,
+		Result:       nullableText("rotated"),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return auth.Completion{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return auth.Completion{}, err
+	}
+	return auth.Completion{
+		AgentID:       agent.ID,
 		Scopes:        append([]string(nil), row.Scopes...),
 		PolicyVersion: int(policyRow.Version),
 		PolicyBody:    policyRow.Body,

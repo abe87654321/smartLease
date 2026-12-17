@@ -42,7 +42,39 @@ var (
 	// ErrDeviceUnavailable is returned when a device request can no longer be
 	// consumed for token issuance.
 	ErrDeviceUnavailable = errors.New("device unavailable")
+	// ErrRefreshReuse is returned when an already-used refresh token is
+	// presented; the store freezes the agent, revokes the family and emits
+	// the agent.frozen event in the same transaction.
+	ErrRefreshReuse = errors.New("refresh token reuse")
+	// ErrTokenExpired is returned when a refresh token is past its expiry.
+	ErrTokenExpired = errors.New("token expired")
+	// ErrAgentFrozen is returned when the agent is frozen.
+	ErrAgentFrozen = errors.New("agent frozen")
+	// ErrAgentRevoked is returned when the agent is revoked.
+	ErrAgentRevoked = errors.New("agent revoked")
 )
+
+// RefreshTokenRecord is the persisted refresh token joined with its agent.
+type RefreshTokenRecord struct {
+	TokenHash   []byte
+	AgentID     string
+	FamilyID    string
+	UsedAt      *time.Time
+	ExpiresAt   time.Time
+	Scopes      []string
+	AgentPubkey []byte
+	AgentStatus string
+}
+
+// RotateParams carries the hashes and expiries for one refresh rotation.
+type RotateParams struct {
+	TokenHash        []byte
+	Now              time.Time
+	AccessTokenHash  []byte
+	RefreshTokenHash []byte
+	AccessExpiresAt  time.Time
+	RefreshExpiresAt time.Time
+}
 
 // DeviceRequest is the persisted device authorization record.
 type DeviceRequest struct {
@@ -85,6 +117,8 @@ type Store interface {
 	MarkDeviceRequestExpired(ctx context.Context, hash []byte) error
 	InsertNonce(ctx context.Context, agentKey, nonce string, seenAt time.Time) (bool, error)
 	CompleteDeviceAuthorization(ctx context.Context, params CompleteParams) (Completion, error)
+	GetRefreshTokenByHash(ctx context.Context, hash []byte) (RefreshTokenRecord, error)
+	RotateRefreshToken(ctx context.Context, params RotateParams) (Completion, error)
 }
 
 // Config configures the auth service. Zero durations/interval use defaults.
@@ -384,4 +418,97 @@ func (s *Service) PollToken(ctx context.Context, deviceCode string, body []byte,
 	default:
 		return PollResult{}, noLongerValidErr()
 	}
+}
+
+// RefreshToken verifies the agent signature and nonce, then rotates the
+// single-use refresh token. Reuse of an already-used token freezes the agent
+// and revokes the whole token family (SI-8).
+func (s *Service) RefreshToken(ctx context.Context, refreshToken string, body []byte, signatureHeader string) (TokenGrant, error) {
+	if strings.TrimSpace(refreshToken) == "" {
+		return TokenGrant{}, invalid("refresh_token is required")
+	}
+	hash := sha256.Sum256([]byte(refreshToken))
+	rec, err := s.store.GetRefreshTokenByHash(ctx, hash[:])
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return TokenGrant{}, apierr.New(apierr.CodeUnauthenticated, "invalid refresh token")
+		}
+		return TokenGrant{}, internalErr()
+	}
+	now := s.cfg.Now()
+	sig, err := VerifyRequestSignature(rec.AgentPubkey, http.MethodPost, "/v1/oauth/refresh", body, "", signatureHeader, now)
+	if err != nil {
+		return TokenGrant{}, err
+	}
+	if sig.Agent != rec.AgentID {
+		return TokenGrant{}, invalidSignature("signature agent does not match refresh token")
+	}
+	inserted, err := s.store.InsertNonce(ctx, rec.AgentID, sig.Nonce, now)
+	if err != nil {
+		return TokenGrant{}, internalErr()
+	}
+	if !inserted {
+		return TokenGrant{}, apierr.New(apierr.CodeReplayedRequest, "request nonce already used")
+	}
+	switch rec.AgentStatus {
+	case "active":
+	case "frozen":
+		return TokenGrant{}, apierr.New(apierr.CodeAgentFrozen, "agent is frozen")
+	case "revoked":
+		return TokenGrant{}, apierr.New(apierr.CodeAgentRevoked, "agent is revoked")
+	default:
+		return TokenGrant{}, apierr.New(apierr.CodeAgentRevoked, "agent is not active")
+	}
+
+	accessPlain, err := randomToken("qla_", 32)
+	if err != nil {
+		return TokenGrant{}, internalErr()
+	}
+	refreshPlain, err := randomToken("qlr_", 32)
+	if err != nil {
+		return TokenGrant{}, internalErr()
+	}
+	accessHash := sha256.Sum256([]byte(accessPlain))
+	refreshHash := sha256.Sum256([]byte(refreshPlain))
+	completion, err := s.store.RotateRefreshToken(ctx, RotateParams{
+		TokenHash:        hash[:],
+		Now:              now,
+		AccessTokenHash:  accessHash[:],
+		RefreshTokenHash: refreshHash[:],
+		AccessExpiresAt:  now.Add(s.cfg.AccessTTL),
+		RefreshExpiresAt: now.Add(s.cfg.RefreshTTL),
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, ErrRefreshReuse):
+			return TokenGrant{}, apierr.New(apierr.CodeAgentFrozen, "refresh token reuse detected; agent frozen")
+		case errors.Is(err, ErrAgentFrozen):
+			return TokenGrant{}, apierr.New(apierr.CodeAgentFrozen, "agent is frozen")
+		case errors.Is(err, ErrAgentRevoked):
+			return TokenGrant{}, apierr.New(apierr.CodeAgentRevoked, "agent is revoked")
+		case errors.Is(err, ErrTokenExpired):
+			return TokenGrant{}, apierr.New(apierr.CodeTokenExpired, "refresh token expired")
+		case errors.Is(err, ErrNotFound):
+			return TokenGrant{}, apierr.New(apierr.CodeUnauthenticated, "invalid refresh token")
+		default:
+			return TokenGrant{}, internalErr()
+		}
+	}
+	pol, err := policy.Parse(completion.PolicyBody)
+	if err != nil {
+		return TokenGrant{}, internalErr()
+	}
+	scopes := append([]string(nil), completion.Scopes...)
+	if scopes == nil {
+		scopes = []string{}
+	}
+	return TokenGrant{
+		AgentID:       completion.AgentID,
+		AccessToken:   accessPlain,
+		RefreshToken:  refreshPlain,
+		ExpiresIn:     int(s.cfg.AccessTTL / time.Second),
+		Scopes:        scopes,
+		PolicyVersion: completion.PolicyVersion,
+		Policy:        pol,
+	}, nil
 }
