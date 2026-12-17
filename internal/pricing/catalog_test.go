@@ -193,7 +193,9 @@ func TestNewCatalogValidation(t *testing.T) {
 	validModel := Model{Model: "m1", DisplayName: "Model One", ContextIn: 1000, ContextOut: 100}
 	validRecipe := Recipe{
 		RecipeID: "rc-1", Model: "m1", Quant: "fp8", Engine: "vllm",
-		CtxIn: 1000, CtxOut: 100, MemRequiredGB: decimal.NewFromInt(10),
+		CtxIn: 1000, CtxOut: 100,
+		WeightsGB: decimal.NewFromInt(8), KVPerTokenGB: decimal.RequireFromString("0.002"),
+		MemRequiredGB: decimal.NewFromInt(10),
 	}
 	validBench := Benchmark{
 		ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000,
@@ -321,13 +323,13 @@ func TestNewCatalogValidation(t *testing.T) {
 			if nodeCat == nil && tt.name != "nil node catalog" {
 				nodeCat = nodeCatalog
 			}
-			if _, err := NewCatalog(regions, nodeCat, tt.models, tt.recipes, tt.benchmarks, tt.usage); err == nil {
+			if _, err := NewCatalog(regions, nodeCat, tt.models, tt.recipes, tt.benchmarks, tt.usage, nil, nil); err == nil {
 				t.Fatal("NewCatalog succeeded, want validation error")
 			}
 		})
 	}
 
-	cat, err := NewCatalog(regions, nodeCatalog, []Model{validModel}, []Recipe{validRecipe}, []Benchmark{validBench}, []UsagePrice{validUsage})
+	cat, err := NewCatalog(regions, nodeCatalog, []Model{validModel}, []Recipe{validRecipe}, []Benchmark{validBench}, []UsagePrice{validUsage}, nil, nil)
 	if err != nil {
 		t.Fatalf("NewCatalog(valid): %v", err)
 	}

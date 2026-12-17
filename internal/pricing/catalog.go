@@ -27,6 +27,10 @@ var (
 	ErrInvalidBenchmark = errors.New("invalid benchmark")
 	// ErrInvalidUsagePrice is returned for a malformed usage price.
 	ErrInvalidUsagePrice = errors.New("invalid usage price")
+	// ErrInvalidTOUSchedule is returned for a malformed time-of-use schedule.
+	ErrInvalidTOUSchedule = errors.New("invalid TOU schedule")
+	// ErrInvalidListRate is returned for a malformed daily list rate.
+	ErrInvalidListRate = errors.New("invalid list rate")
 	// ErrInvalidCatalog is returned when the catalog cannot be built.
 	ErrInvalidCatalog = errors.New("invalid catalog")
 	// ErrNotFound is returned when a catalog lookup misses.
@@ -55,7 +59,9 @@ func (m Model) Validate() error {
 	return nil
 }
 
-// Recipe is a deployment recipe: model + quant + engine + parameters.
+// Recipe is a deployment recipe: model + quant + engine + parameters. Memory
+// usage is modelled as fixed weights plus KV cache proportional to ctx_in;
+// MemRequiredGB is the sum at the recipe's rated CtxIn.
 type Recipe struct {
 	RecipeID      string
 	Model         string
@@ -63,10 +69,13 @@ type Recipe struct {
 	Engine        string
 	CtxIn         int
 	CtxOut        int
+	WeightsGB     decimal.Decimal
+	KVPerTokenGB  decimal.Decimal
 	MemRequiredGB decimal.Decimal
 }
 
-// Validate checks the recipe fields.
+// Validate checks the recipe fields and that MemRequiredGB equals
+// WeightsGB + KVPerTokenGB * CtxIn.
 func (r Recipe) Validate() error {
 	if !idPattern.MatchString(r.RecipeID) {
 		return fmt.Errorf("%w: bad recipe_id %q", ErrInvalidRecipe, r.RecipeID)
@@ -77,10 +86,22 @@ func (r Recipe) Validate() error {
 	if r.CtxIn <= 0 || r.CtxOut <= 0 {
 		return fmt.Errorf("%w: %q context must be positive", ErrInvalidRecipe, r.RecipeID)
 	}
+	if !r.WeightsGB.IsPositive() || !r.KVPerTokenGB.IsPositive() {
+		return fmt.Errorf("%w: %q weights and KV cache must be positive", ErrInvalidRecipe, r.RecipeID)
+	}
 	if !r.MemRequiredGB.IsPositive() {
 		return fmt.Errorf("%w: %q mem_required_gb must be positive", ErrInvalidRecipe, r.RecipeID)
 	}
+	if !r.RequiredMemoryAt(r.CtxIn).Equal(r.MemRequiredGB) {
+		return fmt.Errorf("%w: %q mem_required_gb %s does not equal weights + KV cache at ctx_in (%s)",
+			ErrInvalidRecipe, r.RecipeID, r.MemRequiredGB, r.RequiredMemoryAt(r.CtxIn))
+	}
 	return nil
+}
+
+// RequiredMemoryAt returns weights plus KV cache for ctxIn tokens.
+func (r Recipe) RequiredMemoryAt(ctxIn int) decimal.Decimal {
+	return r.WeightsGB.Add(r.KVPerTokenGB.Mul(decimal.NewFromInt(int64(ctxIn))))
 }
 
 // Benchmark is a measured performance result for a node class, recipe and
@@ -127,6 +148,33 @@ type UsagePrice struct {
 	ValidFrom  time.Time
 }
 
+// TOUSchedule is an immutable time-of-use multiplier schedule: 24 entries
+// indexed by local hour in the region timezone. Multipliers are in (0, 1] so
+// the list rate remains the upper bound of the hourly charge (DESIGN.md §4.3).
+type TOUSchedule struct {
+	ID        string
+	Region    string
+	Hours     [24]decimal.Decimal
+	ValidFrom time.Time
+}
+
+// AverageMultiplier returns the mean of the 24 local-hour multipliers.
+func (s TOUSchedule) AverageMultiplier() decimal.Decimal {
+	sum := decimal.Zero
+	for _, m := range s.Hours {
+		sum = sum.Add(m)
+	}
+	return sum.Div(decimal.NewFromInt(24))
+}
+
+// ListRate is the list rental price per day for a node class in one region.
+type ListRate struct {
+	Region     string
+	NodeClass  string
+	RatePerDay money.Amount
+	ValidFrom  time.Time
+}
+
 // MachineView joins a machine offering with its node-class memory.
 type MachineView struct {
 	NodeClass     string
@@ -139,12 +187,15 @@ type MachineView struct {
 
 // Catalog is an immutable lookup table of catalog seed data.
 type Catalog struct {
-	regions     *region.Registry
-	nodeCatalog *nodes.Catalog
-	models      map[string]Model
-	recipes     map[string]Recipe
-	benchmarks  map[string]Benchmark
-	usage       []UsagePrice
+	regions         *region.Registry
+	nodeCatalog     *nodes.Catalog
+	models          map[string]Model
+	recipes         map[string]Recipe
+	benchmarks      map[string]Benchmark
+	benchmarkByPair map[string]Benchmark
+	usage           []UsagePrice
+	touByRegion     map[string][]TOUSchedule
+	listRates       map[string]ListRate
 }
 
 // SeedModels returns the illustrative development seed of models.
@@ -177,6 +228,8 @@ func SeedRecipes() []Recipe {
 			Engine:        "vllm",
 			CtxIn:         300000,
 			CtxOut:        32768,
+			WeightsGB:     decimal.NewFromInt(50),
+			KVPerTokenGB:  decimal.RequireFromString("0.0002"),
 			MemRequiredGB: decimal.NewFromInt(110),
 		},
 		{
@@ -186,6 +239,8 @@ func SeedRecipes() []Recipe {
 			Engine:        "vllm",
 			CtxIn:         300000,
 			CtxOut:        32768,
+			WeightsGB:     decimal.NewFromInt(35),
+			KVPerTokenGB:  decimal.RequireFromString("0.00011"),
 			MemRequiredGB: decimal.NewFromInt(68),
 		},
 		{
@@ -195,6 +250,8 @@ func SeedRecipes() []Recipe {
 			Engine:        "vllm",
 			CtxIn:         32768,
 			CtxOut:        8192,
+			WeightsGB:     decimal.NewFromInt(36),
+			KVPerTokenGB:  decimal.RequireFromString("0.0001220703125"),
 			MemRequiredGB: decimal.NewFromInt(40),
 		},
 	}
@@ -299,9 +356,56 @@ func SeedUsagePrices() []UsagePrice {
 	return out
 }
 
+func touHours(valley, flat, peak string) [24]decimal.Decimal {
+	var hours [24]decimal.Decimal
+	for i := range hours {
+		switch {
+		case i < 8:
+			hours[i] = decimal.RequireFromString(valley)
+		case i < 16:
+			hours[i] = decimal.RequireFromString(flat)
+		default:
+			hours[i] = decimal.RequireFromString(peak)
+		}
+	}
+	return hours
+}
+
+// SeedTOUSchedules returns the illustrative development seed of time-of-use
+// schedules, one per region, aligned to local hour blocks (valley 00-07,
+// flat 08-15, peak 16-23). Values are placeholders pending IMPLEMENTATION.md
+// §12.3.
+func SeedTOUSchedules() []TOUSchedule {
+	validFrom := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	return []TOUSchedule{
+		{ID: "tou-cn-gd-2026", Region: "cn-gd", Hours: touHours("0.60", "0.95", "1.00"), ValidFrom: validFrom},
+		{ID: "tou-cn-bj-2026", Region: "cn-bj", Hours: touHours("0.60", "0.95", "1.00"), ValidFrom: validFrom},
+		{ID: "tou-us-east-2026", Region: "us-east", Hours: touHours("0.65", "0.90", "1.00"), ValidFrom: validFrom},
+		{ID: "tou-us-west-2026", Region: "us-west", Hours: touHours("0.65", "0.90", "1.00"), ValidFrom: validFrom},
+		{ID: "tou-sg-2026", Region: "sg", Hours: touHours("0.70", "0.90", "1.00"), ValidFrom: validFrom},
+	}
+}
+
+// SeedListRates returns the illustrative development seed of daily list
+// rates per region and node class. The cn-gd dgx-spark-128g rate follows the
+// DESIGN.md example; other values are placeholders pending IMPLEMENTATION.md
+// §12.3.
+func SeedListRates() []ListRate {
+	validFrom := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	return []ListRate{
+		{Region: "cn-gd", NodeClass: "dgx-spark-128g", RatePerDay: money.MustParse("69.00", "CNY"), ValidFrom: validFrom},
+		{Region: "cn-gd", NodeClass: "l40s-48g", RatePerDay: money.MustParse("29.00", "CNY"), ValidFrom: validFrom},
+		{Region: "cn-bj", NodeClass: "dgx-spark-128g", RatePerDay: money.MustParse("69.00", "CNY"), ValidFrom: validFrom},
+		{Region: "us-east", NodeClass: "dgx-spark-128g", RatePerDay: money.MustParse("19.00", "USD"), ValidFrom: validFrom},
+		{Region: "us-east", NodeClass: "l40s-48g", RatePerDay: money.MustParse("8.00", "USD"), ValidFrom: validFrom},
+		{Region: "us-west", NodeClass: "l40s-48g", RatePerDay: money.MustParse("8.00", "USD"), ValidFrom: validFrom},
+		{Region: "sg", NodeClass: "dgx-spark-128g", RatePerDay: money.MustParse("15.00", "SGD"), ValidFrom: validFrom},
+	}
+}
+
 // NewCatalog validates the catalog seed data against the region registry and
 // node catalog (defaults when nil) and cross-checks all references.
-func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []Model, recipes []Recipe, benchmarks []Benchmark, usage []UsagePrice) (*Catalog, error) {
+func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []Model, recipes []Recipe, benchmarks []Benchmark, usage []UsagePrice, touSchedules []TOUSchedule, listRates []ListRate) (*Catalog, error) {
 	if regions == nil {
 		regions = region.DefaultRegistry()
 	}
@@ -336,6 +440,7 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 
 	benchByID := make(map[string]Benchmark, len(benchmarks))
 	benchKey := make(map[string]struct{}, len(benchmarks))
+	benchByPair := make(map[string]Benchmark, len(benchmarks))
 	for _, b := range benchmarks {
 		if err := b.Validate(); err != nil {
 			return nil, err
@@ -360,6 +465,7 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 		benchKey[key] = struct{}{}
 		b.MeasuredAt = b.MeasuredAt.UTC()
 		benchByID[b.ID] = b
+		benchByPair[b.NodeClass+"\x00"+b.RecipeID] = b
 	}
 
 	usageSeenID := make(map[string]struct{}, len(usage))
@@ -404,19 +510,98 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 		return sortedUsage[i].Model < sortedUsage[j].Model
 	})
 
+	touSeenID := make(map[string]struct{}, len(touSchedules))
+	touSeenRegionFrom := make(map[string]struct{}, len(touSchedules))
+	touByRegion := make(map[string][]TOUSchedule)
+	for _, s := range touSchedules {
+		if !idPattern.MatchString(s.ID) {
+			return nil, fmt.Errorf("%w: bad id %q", ErrInvalidTOUSchedule, s.ID)
+		}
+		if _, err := regions.Get(s.Region); err != nil {
+			return nil, fmt.Errorf("%w: %q: %v", ErrInvalidTOUSchedule, s.ID, err)
+		}
+		if s.ValidFrom.IsZero() {
+			return nil, fmt.Errorf("%w: %q valid_from is required", ErrInvalidTOUSchedule, s.ID)
+		}
+		for hour, mult := range s.Hours {
+			if !mult.IsPositive() || mult.GreaterThan(decimal.NewFromInt(1)) {
+				return nil, fmt.Errorf("%w: %q hour %d multiplier %s must be in (0,1]", ErrInvalidTOUSchedule, s.ID, hour, mult)
+			}
+		}
+		if _, dup := touSeenID[s.ID]; dup {
+			return nil, fmt.Errorf("%w: duplicate id %q", ErrInvalidTOUSchedule, s.ID)
+		}
+		touSeenID[s.ID] = struct{}{}
+		fromKey := s.Region + "\x00" + s.ValidFrom.UTC().Format(time.RFC3339Nano)
+		if _, dup := touSeenRegionFrom[fromKey]; dup {
+			return nil, fmt.Errorf("%w: duplicate schedule for %s valid from %s", ErrInvalidTOUSchedule, s.Region, s.ValidFrom.Format(time.RFC3339))
+		}
+		touSeenRegionFrom[fromKey] = struct{}{}
+		s.ValidFrom = s.ValidFrom.UTC()
+		touByRegion[s.Region] = append(touByRegion[s.Region], s)
+	}
+	for regID := range touByRegion {
+		list := touByRegion[regID]
+		sort.Slice(list, func(i, j int) bool {
+			if !list[i].ValidFrom.Equal(list[j].ValidFrom) {
+				return list[i].ValidFrom.Before(list[j].ValidFrom)
+			}
+			return list[i].ID < list[j].ID
+		})
+	}
+
+	listRateByKey := make(map[string]ListRate, len(listRates))
+	for _, lr := range listRates {
+		reg, err := regions.Get(lr.Region)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidListRate, err)
+		}
+		if _, err := nodeCatalog.NodeClass(lr.NodeClass); err != nil {
+			return nil, fmt.Errorf("%w: region %s: %v", ErrInvalidListRate, lr.Region, err)
+		}
+		offered := false
+		for _, m := range nodeCatalog.Machines(lr.Region) {
+			if m.NodeClass == lr.NodeClass {
+				offered = true
+				break
+			}
+		}
+		if !offered {
+			return nil, fmt.Errorf("%w: node class %q is not offered in region %q", ErrInvalidListRate, lr.NodeClass, lr.Region)
+		}
+		if err := reg.CheckAmount(lr.RatePerDay); err != nil {
+			return nil, fmt.Errorf("%w: %s/%s: %v", ErrInvalidListRate, lr.Region, lr.NodeClass, err)
+		}
+		if !lr.RatePerDay.IsPositive() {
+			return nil, fmt.Errorf("%w: %s/%s rate must be positive", ErrInvalidListRate, lr.Region, lr.NodeClass)
+		}
+		if lr.ValidFrom.IsZero() {
+			return nil, fmt.Errorf("%w: %s/%s valid_from is required", ErrInvalidListRate, lr.Region, lr.NodeClass)
+		}
+		key := lr.Region + "\x00" + lr.NodeClass
+		if _, dup := listRateByKey[key]; dup {
+			return nil, fmt.Errorf("%w: duplicate rate for %s/%s", ErrInvalidListRate, lr.Region, lr.NodeClass)
+		}
+		lr.ValidFrom = lr.ValidFrom.UTC()
+		listRateByKey[key] = lr
+	}
+
 	return &Catalog{
-		regions:     regions,
-		nodeCatalog: nodeCatalog,
-		models:      modelByID,
-		recipes:     recipeByID,
-		benchmarks:  benchByID,
-		usage:       sortedUsage,
+		regions:         regions,
+		nodeCatalog:     nodeCatalog,
+		models:          modelByID,
+		recipes:         recipeByID,
+		benchmarks:      benchByID,
+		benchmarkByPair: benchByPair,
+		usage:           sortedUsage,
+		touByRegion:     touByRegion,
+		listRates:       listRateByKey,
 	}, nil
 }
 
 // NewDefaultCatalog builds the catalog from the built-in seed data.
 func NewDefaultCatalog() (*Catalog, error) {
-	return NewCatalog(region.DefaultRegistry(), nodes.DefaultCatalog(), SeedModels(), SeedRecipes(), SeedBenchmarks(), SeedUsagePrices())
+	return NewCatalog(region.DefaultRegistry(), nodes.DefaultCatalog(), SeedModels(), SeedRecipes(), SeedBenchmarks(), SeedUsagePrices(), SeedTOUSchedules(), SeedListRates())
 }
 
 // DefaultCatalog builds the seed catalog and panics if the seed is invalid.
@@ -585,4 +770,61 @@ func (c *Catalog) TokenMarket(regionID string) ([]UsagePrice, error) {
 		out = append(out, u)
 	}
 	return out, nil
+}
+
+// TOUSchedule returns the latest schedule for regionID that is valid at time
+// at. A zero at selects the latest schedule overall.
+func (c *Catalog) TOUSchedule(regionID string, at time.Time) (TOUSchedule, error) {
+	if c == nil {
+		return TOUSchedule{}, fmt.Errorf("%w: pricing catalog is nil", ErrInvalidQuote)
+	}
+	if _, err := c.regions.Get(regionID); err != nil {
+		return TOUSchedule{}, err
+	}
+	var active *TOUSchedule
+	for i := range c.touByRegion[regionID] {
+		s := c.touByRegion[regionID][i]
+		if !at.IsZero() && s.ValidFrom.After(at) {
+			continue
+		}
+		if active == nil || s.ValidFrom.After(active.ValidFrom) || (s.ValidFrom.Equal(active.ValidFrom) && s.ID > active.ID) {
+			s := s
+			active = &s
+		}
+	}
+	if active == nil {
+		return TOUSchedule{}, fmt.Errorf("%w: no TOU schedule valid for region %q at %s",
+			ErrInvalidQuote, regionID, at.UTC().Format(time.RFC3339))
+	}
+	return *active, nil
+}
+
+// ListRate returns the daily list rate for a node class in a region.
+func (c *Catalog) ListRate(regionID, nodeClass string) (ListRate, error) {
+	if c == nil {
+		return ListRate{}, fmt.Errorf("%w: pricing catalog is nil", ErrInvalidQuote)
+	}
+	if _, err := c.regions.Get(regionID); err != nil {
+		return ListRate{}, err
+	}
+	key := regionID + "\x00" + nodeClass
+	lr, ok := c.listRates[key]
+	if !ok {
+		return ListRate{}, fmt.Errorf("%w: no list rate for node class %q in region %q", ErrInvalidQuote, nodeClass, regionID)
+	}
+	return lr, nil
+}
+
+func (c *Catalog) usageFor(regionID, model string) (UsagePrice, bool) {
+	for _, u := range c.usage {
+		if u.Region == regionID && u.Model == model {
+			return u, true
+		}
+	}
+	return UsagePrice{}, false
+}
+
+func (c *Catalog) benchmarkFor(nodeClass, recipeID string) (Benchmark, bool) {
+	b, ok := c.benchmarkByPair[nodeClass+"\x00"+recipeID]
+	return b, ok
 }

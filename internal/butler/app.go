@@ -149,6 +149,7 @@ func (a *App) newRootCommand() *cobra.Command {
 	root.PersistentFlags().BoolVar(&opts.md, "md", false, "shorthand for --format md")
 	root.AddCommand(a.newAuthCommand(opts))
 	root.AddCommand(a.newCatalogCommand(opts))
+	root.AddCommand(a.newQuoteCommand(opts))
 	return root
 }
 

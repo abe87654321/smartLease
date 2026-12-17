@@ -137,7 +137,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, cfg Config) 
 	}
 
 	mux := http.NewServeMux()
-	apiSrv := &apiServer{auth: authSvc, catalog: catalog}
+	apiSrv := &apiServer{auth: authSvc, catalog: catalog, now: cfg.Now}
 	api.HandlerWithOptions(apiSrv, api.StdHTTPServerOptions{
 		BaseRouter:       mux,
 		ErrorHandlerFunc: handleParamError,
@@ -164,6 +164,14 @@ func badRequest(detail string) apierr.Error {
 type apiServer struct {
 	auth    *auth.Service
 	catalog *pricing.Catalog
+	now     func() time.Time
+}
+
+func (s *apiServer) clock() time.Time {
+	if s.now != nil {
+		return s.now()
+	}
+	return time.Now()
 }
 
 func requesterIP(r *http.Request) string {
@@ -359,9 +367,7 @@ func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.A
 }
 
 // Remaining v1 routes are implemented in later tasks.
-func (s *apiServer) QuoteDeploy(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
-func (s *apiServer) QuoteLease(w http.ResponseWriter, r *http.Request)  { s.notImplemented(w) }
-func (s *apiServer) GetWallet(w http.ResponseWriter, r *http.Request)   { s.notImplemented(w) }
+func (s *apiServer) GetWallet(w http.ResponseWriter, r *http.Request) { s.notImplemented(w) }
 func (s *apiServer) ListWalletTransactions(w http.ResponseWriter, r *http.Request, params api.ListWalletTransactionsParams) {
 	s.notImplemented(w)
 }

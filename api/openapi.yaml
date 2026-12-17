@@ -1125,6 +1125,9 @@ components:
           type: string
         model:
           type: string
+        node_class:
+          type: string
+          description: Node class selected for the quoted deployment.
         recipe_id:
           type: string
         period_days:
@@ -1137,6 +1140,9 @@ components:
           $ref: '#/components/schemas/Money'
         prepay_hold:
           $ref: '#/components/schemas/Money'
+        tou_schedule_ref:
+          type: string
+          description: Time-of-use schedule used for the estimated cost per day.
         fit:
           $ref: '#/components/schemas/QuoteFit'
         benchmark:
