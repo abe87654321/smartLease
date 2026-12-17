@@ -1,0 +1,621 @@
+# Agent-Native Compute Lease API Design — v1.1
+
+> Core thesis: **Bring Your Own Agent (BYOA).** The user's home agent (Claude Code / Codex / Devin / OpenClaw / opencode / pi / hermes / workbuddy…) **is** the front end. The website is demoted from "experience entrance" to a **headless service + trustworthy contract ledger + reporting surface**.
+> What we build is four things: **an MCP server, a CLI, a machine-readable lease contract, and a reporting + trust layer.**
+> Design priority order: **security > correctness of money > agent experience > everything else.**
+> Version v1.1 · 2026-12-16 · Supersedes v1.0 · Prereading: "Compute Butler — Conversational Design", "qlsoulmate Feature Inventory"
+
+---
+
+## 0. Changes from v1.0
+
+| # | Area | v1.0 | v1.1 decision |
+|---|---|---|---|
+| 1 | Auto-renew | renewal could extend up to 30 days silently, conflicting with caps | Renewal is **explicitly chosen by the user** (mode, period, budget). Every renewal counts against caps; anything over cap → `pending_confirmation` (§5.3) |
+| 2 | Renewal source of truth | rules in both contract and policy | **Policy is the source of truth**; contract stores a signed snapshot + `policy_ref`. At renewal time the **stricter** of snapshot and current policy wins; "off" always wins (§5.4) |
+| 3 | Price condition | "price per day" undefined with peak/valley | `last_period_actual_cost_per_day` = actual rental charged in the last period ÷ days (§5.4) |
+| 4 | Usage vs caps | token charges outside caps | Caps cover **rental + usage**. Real-time metering, `cap.warning` at 80%, endpoint throttled at 100% (§5.5) |
+| 5 | `sla_breach` | a dead-end state | Now an **event + `sla_status` flag** on the lease (§4.2) |
+| 6 | Endpoint keys | retrievable any time | **Shown once**, stored hashed, rotatable, revocable (§3.5) |
+| 7 | `commit_amount` | undefined | Replaced by `prepay_hold` + `min_billable_hours` (§4.3) |
+| 8 | Phishing on device/confirm flows | not addressed | Server-rendered approval pages with agent identity + full action details (§3.2, §5.3) |
+| 9 | Token type | 90-day JWT | Opaque, sender-constrained access tokens (1h) + rotating refresh tokens (§3.3) |
+| 10 | Untrusted text | UGC only | Also `reports/ask` answers, `contract.proposed` terms, `note` fields (§7) |
+| 11 | Idempotency | turn id + index | Scoped per agent; body mismatch → 409 (§7) |
+| 12 | Agent signatures | legal basis unclear | Contract carries `authorization` linking to the human-approved policy version (§4.1) |
+| 13 | Region / currency | USD with CN schedule & Feishu | **Region-native**: CN → CNY, US → USD, others → local ISO 4217 currency (§2.2) |
+| 14 | Data location | absent | `data_residency` is a signed contract term (§4.1) |
+| 15 | Community nodes | "zero retention" claimed | Restricted to non-sensitive workloads; honesty about enforcement (§9.3) |
+| 16 | SLA | uptime only | Local latency targets, maintenance windows, site outages, dual measurement, credit tiers (§4.4) |
+| 17 | Network | tailnet | **frp** tunnels to in-region frps, TLS passthrough (§2.3) |
+| 18 | Events delivery | webhooks primary | `butler watch` (SSE) + polling primary; webhooks optional (§6.2) |
+| 19 | Jargon | `gongfa_id` | Renamed `recipe_id` (deployment recipe: model + quant + engine + params) |
+| 20 | Hardware claims | unverified throughput | Quotes must cite a measured `benchmark_id`; v1 = whole-node tenancy (§4.5) |
+
+---
+
+## 1. The Paradigm Shift
+
+| Dimension | Conversational site (previous doc) | Agent-native (this design) |
+|---|---|---|
+| User touchpoint | The site's chat box | The user's own agent |
+| Site's role | Entrance + experience + execution | Headless service + contract ledger + reporting surface |
+| Front-end cost | Self-built | ≈ 0; only the approval pages (§3.2, §5.3) |
+| Our product | A conversational product | **API + contract + trust layer** |
+| Moat | UI experience | API quality, contract trustworthiness, security, agent-ecosystem fit |
+
+---
+
+## 2. Integration Surfaces, Regions, Network
+
+### 2.1 Three surfaces (one backend)
+
+| Surface | Form | Serves | Priority |
+|---|---|---|---|
+| **CLI** `butler` | single binary (Go/Rust), JSON by default, `--md` for humans | any agent with shell access | P0 |
+| **REST + OpenAPI** | `/v1/*`, OpenAPI 3.1 | Devin / bespoke agents / scripts | P0 (the CLI is its client) |
+| **MCP server** `compute-lease` | tools + resources + prompts | Claude Code / opencode / pi / any MCP client | P1 |
+
+An agent needs any **one** of {shell, HTTP, MCP}. CLI and MCP are clients of REST; there is one authorization path.
+
+### 2.2 Regions and currency
+
+Every wallet, node, price schedule and contract belongs to exactly one **region**.
+
+| Field | Rule |
+|---|---|
+| `region` | e.g. `cn-gd`, `cn-bj`, `us-east`, `us-west`, `sg` |
+| currency | derived from region: CN → **CNY**, US → **USD**, others → the region's own ISO 4217 currency (SGD, EUR, JPY…) |
+| wallet | single-currency; a user wanting two regions holds two wallets. **No cross-currency settlement in v1** → `REGION_MISMATCH` error |
+| price schedules | per region, tied to the local electricity time-of-use tariff, e.g. `tou-cn-gd-2026`, `tou-us-east-2026` |
+| billing day / month | boundaries in the region's local timezone; monthly caps reset at local month start |
+| payment rails | per region (CN: WeChat Pay / Alipay / bank transfer + fapiao; US: card / ACH + sales-tax handling) — to be confirmed with finance/legal |
+| notification channels | per region defaults (CN: Feishu / DingTalk / WeCom; elsewhere: Slack / Telegram / email) |
+
+Amounts in this document's examples are illustrative and in the lease's local currency.
+
+### 2.3 Network: frp tunnels
+
+Nodes are often behind NAT (on-prem, home, small data rooms). Every node connects **outbound** to platform-operated frp servers in its own region.
+
+```
+user's agent / app ──HTTPS──▶ <lease>.<region>.ep.ql.example (frps, in-region, ×2)
+                                     │  routed by SNI, TLS NOT terminated here
+                                     ▼
+                              frpc on node ──▶ node gateway (TLS terminates, API key checked) ──▶ vLLM
+```
+
+Rules:
+- **TLS passthrough (SNI routing).** TLS terminates on the node gateway, not on frps, so the tunnel operator never sees prompts in plaintext. Node certificates are issued by the platform per lease.
+- frpc ↔ frps link: TLS on, per-node credentials (not a shared token), credentials revoked when a node is retired.
+- frps runs **in the same region/city as its nodes** to keep latency low; at least **2 frps per region** behind DNS failover — the tunnel must not be a single point of failure.
+- Only the node's inference port is exposed; no SSH or admin ports through frp.
+- `location_class: onprem` may use `lan_direct` (no tunnel) when the user and node share a LAN.
+
+Contract field: `"network": { "mode": "frp", "tunnel_region": "cn-gd", "tls": "passthrough_sni" }` or `{ "mode": "lan_direct" }`.
+
+### 2.4 Why the CLI is P0
+
+- the shell is the greatest common denominator of agent ecosystems;
+- natural for unattended operation (cron);
+- self-documenting `--help`;
+- device-flow login is at home in a CLI (proven by gh/gcloud).
+
+---
+
+## 3. Identity & Credentials
+
+### 3.1 The problem
+
+An unattended agent has no browser, and "agent identity" must be separate from "human identity" (different capabilities, lifecycles, revocation).
+
+### 3.2 Binding: RFC 8628 device authorization + agent key
+
+```
+① agent:     generates an ed25519 keypair locally (private key never leaves the agent host)
+② agent:     POST /v1/oauth/device { agent_name, agent_pubkey }
+③ platform:  { device_code, user_code: "ABCD-1234", verification_uri, qr, interval: 5, expires_in: 600 }
+④ agent tells user: "scan the QR / open the link and enter ABCD-1234"
+⑤ phone:     login (passkey/biometric) → server-rendered approval page (below) → pick wallet → set scopes, caps, renewal policy → confirm
+⑥ agent:     polls POST /v1/oauth/token { device_code } (signed with agent key)
+             → 202 pending / 200 { access_token, refresh_token, scopes, caps, policy_version }
+```
+
+**Anti-phishing on the approval page** (all content rendered by the server, never from text the agent supplied):
+- agent display name, **key fingerprint** (last 8 hex), requesting IP's approximate city, request time;
+- warning banner: "Only continue if *you* asked an agent to connect in the last 10 minutes";
+- user_code is typed or scanned, never pre-filled from a link the agent sent;
+- user_codes are single-use, expire in 10 minutes, and are rate-limited per IP and per account.
+
+### 3.3 Credential model
+
+| Credential | Holder | Nature | Lifetime | Revocation |
+|---|---|---|---|---|
+| **agent key** | agent host | ed25519 keypair; public key registered at binding | until revoked | revoking the agent invalidates it |
+| **access_token** | agent | **opaque** (server-side lookup), **sender-constrained**: every request also carries `X-QL-Agent-Sig` = signature over (method, path, body hash, timestamp, nonce) with the agent key | 1 hour | immediate (server lookup) |
+| **refresh_token** | agent | opaque, **single-use, rotated on every refresh**; reuse of an old refresh token → agent frozen + `agent.frozen` event | 90-day rolling | immediate |
+| **human_token** | user's phone | minted after passkey/biometric; **bound to one action** (one confirmation_id or one policy change) | 15 min, single-use | n/a |
+
+A stolen access token is useless without the agent's private key; a stolen refresh token is detected on first reuse.
+
+> Iron law: **no spend above the agent's caps can ever be completed with agent credentials.** The API returns `pending_confirmation`; only a human_token bound to that confirmation can approve. Enforced server-side.
+
+Storage guidance for agents (published in docs): private key and refresh token in the OS keychain where available, otherwise a 0600 file; never in `.env`, logs, or chat transcripts.
+
+### 3.4 Multi-agent management
+
+One wallet can bind N agents, each with its own key, scopes, caps, renewal policy and revocation. `butler auth agents` / `butler auth revoke <id>`. Revoking from the phone is always available and needs no agent cooperation.
+
+### 3.5 Endpoint API keys (inference access)
+
+| Rule | Detail |
+|---|---|
+| shown once | the key is returned only in the response to `POST /leases/{id}/endpoint/keys` (and the `endpoint.issued` event payload for the subscribing agent). Never retrievable again |
+| stored hashed | server keeps only a hash + last 4 chars |
+| scoped | one key = one lease; optional IP allow-list; optional expiry |
+| rotation | `POST /leases/{id}/endpoint/keys` creates a new key; old key stays valid for an overlap window (default 1h, configurable 0–24h), then dies → `endpoint.key_rotated` |
+| revocation | `DELETE /leases/{id}/endpoint/keys/{key_id}` — immediate |
+| on lease end | all keys revoked automatically |
+| `GET /leases/{id}/endpoint` | returns URL, model, status, key ids and last-4 — **no secrets** |
+
+Lost key → rotate. The agent writes the key into the user's secret store / `.env` once, at creation time.
+
+---
+
+## 4. Machine-Readable Lease Contracts
+
+### 4.1 Contract
+
+Every rental mints a **LeaseContract JSON**, signed by both parties and appended to the region's ledger. Reports, events and disputes all reference it.
+
+```json
+{
+  "contract_id": "ct-0199",
+  "spec_version": "lease-contract/1.1",
+  "region": "cn-gd",
+  "currency": "CNY",
+  "parties": {
+    "lessee": { "wallet": "w_8a3f", "agent": "ag_c3d2", "agent_key_fp": "ed25519:ab12…" },
+    "lessor": { "platform": "ql", "node_class": "dgx-spark-128g", "node_trust": "platform" }
+  },
+  "authorization": {
+    "policy_ref": "pol-ag_c3d2",
+    "policy_version": 3,
+    "policy_hash": "sha256:…",
+    "approved_by": "human_token (passkey) 2026-12-15T21:02:11+08:00"
+  },
+  "node": {
+    "location_class": "same_city",
+    "sla_profile": "standard",
+    "network": { "mode": "frp", "tunnel_region": "cn-gd", "tls": "passthrough_sni" },
+    "tenancy": "whole_node"
+  },
+  "workload": {
+    "model": "DeepSeek-V4.1-Flash",
+    "quant": "fp8", "engine": "vllm", "recipe_id": "rc-12",
+    "ctx_in": 300000, "ctx_out": 32768,
+    "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8"
+  },
+  "term": {
+    "start": "2026-12-18T00:00:00+08:00",
+    "period_days": 1,
+    "renewal": {
+      "mode": "auto",
+      "renew_period_days": 1,
+      "max_cost_per_renewal": 80,
+      "if_last_period_actual_cost_per_day_le": 69,
+      "if_sla_rolling_7d_ge": 0.99,
+      "stop_after": "2027-01-31",
+      "notice_hours_before_expiry": 24
+    }
+  },
+  "pricing": {
+    "rental": { "rate_per_day_list": 69, "time_of_use": { "enabled": true, "schedule_ref": "tou-cn-gd-2026" } },
+    "usage": { "enabled": true, "price_ref": "usage-cn-gd-2026-12", "unit": "per_1M_tokens" },
+    "billing": { "prepay_hold": 69, "proration": "per_hour", "min_billable_hours": 1 }
+  },
+  "sla": {
+    "uptime_target": 0.99,
+    "latency": { "network_rtt_p95_ms": 20, "measured_from": "in-region probe" },
+    "measurement": { "platform_probe_interval_s": 60, "client_probe": "optional" },
+    "maintenance": { "notice_hours": 72, "window_local": "02:00-05:00", "max_hours_per_month": 4 },
+    "site_outage": { "migrate_offer_after_min": 60, "same_region_only": true },
+    "credits": [ { "below": 0.99, "credit": 0.10 }, { "below": 0.98, "credit": 0.25 }, { "below": 0.95, "credit": 0.50 } ],
+    "endpoint_degradation_notice_min": 30
+  },
+  "data_terms": {
+    "data_residency": { "region": "cn-gd", "jurisdiction": "CN", "cross_border_transfer": false },
+    "prompt_retention": "zero",
+    "retention_enforcement": "platform_node_controls",
+    "data_class_allowed": ["public", "internal", "confidential"]
+  },
+  "termination": {
+    "by_lessee": "anytime; unused prepay_hold refunded pro-rata (per hour, min 1 billable hour) within 24h",
+    "by_lessor": ">=24h notice; full refund of unused period; emergency (security/legal) may be immediate with full refund"
+  },
+  "signatures": {
+    "lessee_agent": { "alg": "ed25519", "sig": "…", "ts": "…" },
+    "lessor":       { "alg": "ed25519", "sig": "…", "ts": "…" },
+    "ledger": { "hash": "sha256:…", "seq": 417 }
+  }
+}
+```
+
+Key points:
+- **`authorization` links every agent signature to a human-approved policy version.** The user terms of service state that approving a policy authorizes the bound agent to sign contracts within it. This makes the signed contract usable as evidence.
+- **Pricing references versioned schedules** (`schedule_ref`, `price_ref`); price changes never rewrite historical contracts.
+- **`data_residency` is a signed term**, not marketing copy.
+
+### 4.2 Lease state machine
+
+```
+draft ──agent + platform sign──▶ signed ──scheduling ok──▶ provisioning ──healthcheck pass──▶ active
+  │                               │ scheduling fail          │ weights pull fail
+  └───────────────────────────────┴──────────────────────────┴──────────▶ failed (reason + remediation)
+active ──expiry & renewal allowed (§5.4)──▶ active (new period appended to ledger; event lease.renewed)
+active ──expiry & renewal needs approval──▶ expiring (pending_confirmation issued)
+active ──expiry, renewal off/denied──▶ expiring (24h grace, event) ──▶ terminated
+active ──lessee cancels──▶ terminating ──▶ terminated (pro-rata refund)
+active ──site outage > 60 min──▶ active (migration offered; event lease.migration_offered)
+```
+
+**SLA is not a state.** Each lease carries `sla_status: ok | degraded | breached` (per current period). Changes emit `sla_breach` / `sla_recovered` events; credits are applied automatically. The lease keeps running.
+
+Every transition = one ledger record + one event (§6.3).
+
+### 4.3 Billing model (replaces `commit_amount`)
+
+- **`prepay_hold`**: amount reserved from the wallet at signing = list rate × period (upper bound of time-of-use price). Not yet charged.
+- **Actual charge**: computed per hour using the time-of-use schedule; minimum **1 billable hour**.
+- **At period end**: actual charge captured from the hold; remainder released.
+- **On cancel**: hours used (min 1) charged; remainder released within 24h.
+- **Usage (tokens)** is metered separately and charged daily against the wallet, never against the hold.
+- **SLA credits** are issued as wallet credit in the lease's currency.
+
+### 4.4 Local SLA factors
+
+| Factor | Rule |
+|---|---|
+| Latency targets by `location_class` | `onprem` (LAN): RTT p95 ≤ 5 ms · `same_city`: ≤ 20 ms · `same_region`: ≤ 50 ms · `remote`: best effort, no latency SLA |
+| Maintenance | announced ≥ 72h ahead (`maintenance.scheduled` event), inside local valley hours 02:00–05:00, ≤ 4h/month. Excluded from uptime. **Unannounced maintenance counts as downtime** |
+| Site power / network outage | counts as downtime. Nodes must have UPS for graceful drain (≥ 15 min). Outage > 60 min → offer migration to another node in the same region at no extra cost (data residency preserved) |
+| Force majeure | narrowly defined in terms (regional grid failure declared by the utility, natural disaster, government order); still refunds unused time |
+| Measurement | platform probes from inside the region every 60 s **plus** optional client probes (`butler sla probe`) from the user's side. Disputes compare both; when they disagree by > 1 percentage point, the more favourable to the user applies for that period |
+| Credits | uptime < 99% → 10%, < 98% → 25%, < 95% → 50% of the period's rental |
+| Local calendar | maintenance blackout on major local holidays (region-configured) |
+
+### 4.5 Hardware honesty
+
+- **Tenancy v1: whole node per lease.** No sharing a DGX Spark between tenants until GPU-level isolation is proven.
+- **Quotes cite benchmarks.** Every performance figure in a quote (decode tok/s, TTFT, max context) references a `benchmark_id`: measured on that node class, recipe, quant and context length. No benchmark → no performance claim in the quote.
+- **Fit check before signing.** The quote engine verifies weights + KV cache for the requested `ctx_in` fit in node memory (128 GB unified on DGX Spark); otherwise it returns `WORKLOAD_DOES_NOT_FIT` with a smaller context or a different node class as remediation.
+
+---
+
+## 5. Authorization, Caps, Renewal
+
+### 5.1 Policy object (human-owned; stored server-side; versioned)
+
+```json
+{
+  "agent": "ag_c3d2",
+  "version": 3,
+  "currency": "CNY",
+  "caps": {
+    "spend_per_lease_max": 200,
+    "spend_per_month_max": 3000,
+    "usage_per_lease_per_day_max": 50,
+    "max_concurrent_leases": 2
+  },
+  "renewal": {
+    "mode": "auto",
+    "renew_period_days": 1,
+    "max_cost_per_renewal": 80,
+    "if_last_period_actual_cost_per_day_le": 69,
+    "if_sla_rolling_7d_ge": 0.99,
+    "stop_after": "2027-01-31"
+  },
+  "topup": { "enabled": false, "if_balance_below": 100, "max_topup": 500 },
+  "confirm_required": ["create_lease_over_cap", "renew_over_cap", "recharge", "policy_change", "cap_raise"],
+  "notify": { "channel_ref": "homebot:feishu-xxx", "events": ["lease.*", "sla_breach", "invoice.*", "cap.*"] }
+}
+```
+
+- Changing the policy always requires a human_token (agent_token → 403).
+- The agent may **draft** a policy from natural language ("auto-renew daily while it stays under 69") → submits as `policy.proposed` → user approves on the phone, which shows the **full diff** rendered by the server.
+
+### 5.2 Autonomy vs. confirmation
+
+| Operation | Agent alone? | Condition |
+|---|---|---|
+| read catalog / quotes / reports / audit | ✅ | — |
+| create lease | ✅ if `prepay_hold` ≤ `spend_per_lease_max` and month-to-date + hold ≤ `spend_per_month_max`; else `pending_confirmation` |
+| renew | ✅ if §5.4 conditions pass and within caps; else `pending_confirmation` |
+| deploy / cancel | ✅ | cancel always allowed (it only reduces spend) |
+| rotate / revoke endpoint keys | ✅ | — |
+| top-up | ❌ by default | if `topup.enabled`: ≤ `max_topup` autonomous |
+| change policy / raise caps / revoke agents | ❌ | always human_token |
+
+### 5.3 `pending_confirmation`
+
+```json
+{
+  "status": "pending_confirmation",
+  "reason_code": "OVER_PER_LEASE_CAP",
+  "note": { "untrusted": false, "text": "lease prepay 690 exceeds per-lease cap 200" },
+  "confirmation_id": "cf-77",
+  "qr": "data-url",
+  "verification_uri": "https://app.ql.example/confirm/cf-77",
+  "deadline": "2026-12-18T10:00:00+08:00",
+  "retry_with": "GET /v1/confirmations/cf-77"
+}
+```
+
+**The approval page is the security boundary.** It is server-rendered and shows: requesting agent name + key fingerprint, the exact action (create / renew / top-up), node class, model, period, **amount in local currency**, effect on month-to-date spend, and the contract hash. Nothing on it comes from the agent. The human_token minted on approval works only for `cf-77`.
+
+### 5.4 Renewal — explicit, user-decided
+
+The user chooses at binding (and can change any time on the phone):
+
+| `renewal.mode` | Behaviour |
+|---|---|
+| `off` | lease expires; 24h reminder only |
+| `ask` | 24h before expiry the platform issues a `pending_confirmation`; user approves each renewal |
+| `auto` | platform renews **one `renew_period_days` at a time** when all conditions pass; otherwise falls back to `ask` |
+
+Conditions for `auto`, all required:
+1. `last_period_actual_cost_per_day` ≤ `if_last_period_actual_cost_per_day_le`. Defined as **rental actually charged in the last period (after time-of-use, before SLA credits) ÷ days**. Usage is excluded because it depends on the user's own volume; it is controlled by usage caps instead.
+2. rolling 7-day SLA ≥ `if_sla_rolling_7d_ge`.
+3. new period's `prepay_hold` ≤ `max_cost_per_renewal` **and** ≤ `spend_per_lease_max` **and** month-to-date + hold ≤ `spend_per_month_max`.
+4. now < `stop_after`.
+5. no pending `contract.proposed` (price/term change) — a changed contract always needs re-approval.
+
+**Source of truth:** the policy. The contract stores a signed snapshot + `policy_ref`. At renewal time both are evaluated and **the stricter wins**; if the user set `off` or revoked the agent, renewal never happens.
+
+Every renewal (auto or approved) emits `lease.renewed` with the amount held, so the user sees each one.
+
+### 5.5 Usage caps (tokens)
+
+- Usage is metered in real time per lease.
+- At 80% of any cap (`usage_per_lease_per_day_max` or monthly) → `cap.warning`.
+- At 100% → endpoint returns `429 { code: "CAP_REACHED" }` until the next day/month or until the user raises the cap (human_token). `cap.reached` event.
+- Caps never silently overrun; overage between meter ticks (≤ 60 s) is absorbed by the platform, not charged.
+
+---
+
+## 6. Reporting & Events
+
+### 6.1 Reports (`?format=json|md`)
+
+| Endpoint | Content |
+|---|---|
+| `GET /v1/reports/summary` | active leases, month-to-date cost (rental + usage − credits), performance, SLA, anomalies, suggestions |
+| `GET /v1/reports/usage?from=&to=` | token usage (in/out/cache-read, time-of-use split) |
+| `GET /v1/reports/cost?from=&to=` | rental, usage, credits, refunds; baseline comparison vs. official API prices (baseline source + date cited) |
+| `GET /v1/reports/performance` | latency / throughput / errors by lease, model, period |
+| `GET /v1/reports/sla` | uptime, latency vs. target, platform vs. client probes, breaches, credits |
+| `GET /v1/reports/anomalies` | duplicate charges, failed approvals, performance drops, unusual key usage |
+| `POST /v1/reports/ask { "q": "…" }` | in-house LLM queries **only this wallet's rows**; answer marked `"generated": true, "untrusted": true`, each figure with `source_ref` |
+
+All reports in the wallet's currency and local timezone; ETags for cheap polling.
+
+### 6.2 Delivery
+
+1. **`butler watch`** — server-sent events stream (primary; works behind NAT, no public URL needed).
+2. **Polling** with `GET /v1/events?after=<cursor>` (cursor-based, 7-day retention).
+3. **Webhooks** (optional): `POST /v1/events/subscriptions`; HMAC `X-QL-Signature` + timestamp (reject > 5 min skew) + event ID for dedup; 10 retries with exponential backoff within 24h. Webhook URLs must be HTTPS and are validated against private-network ranges (SSRF protection).
+
+### 6.3 Event catalog
+
+| Event | Trigger |
+|---|---|
+| `lease.created / signed / provisioning / ready / expiring / renewed / terminated` | state transitions |
+| `lease.migration_offered` | site outage > 60 min |
+| `deploy.stage` | scheduling → pulling → healthcheck → ready |
+| `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` | key lifecycle (`issued` carries the secret once, to the subscribing agent only) |
+| `sla_breach / sla_recovered` | SLA flag changes + credit applied |
+| `maintenance.scheduled` | ≥ 72h notice |
+| `cap.warning / cap.reached` | spend or usage caps |
+| `invoice.due / invoice.issued` | billing |
+| `wallet.low` | below policy threshold |
+| `agent.frozen` | risk control (with reason code) |
+| `policy.proposed / policy.changed` | policy lifecycle |
+| `contract.proposed` | platform-side price/term change; requires re-approval |
+| `confirmation.created / approved / expired` | approval lifecycle |
+
+---
+
+## 7. Agent-Readability Contract (hard response rules)
+
+1. **Schema frozen + versioned**: shape changes need `/v2`; every response carries `spec_version`.
+2. **Responses never contain instructions.** Operational copy lives in `note` objects that clients treat as data.
+3. **Untrusted content is explicitly marked** with `"untrusted": true`: community node names, marketplace titles, UGC, **`reports/ask` answers, `contract.proposed` free text**, and anything LLM-generated (also `"generated": true`).
+4. **Errors = machine code + remediation**:
+   ```json
+   { "error": { "code": "INSUFFICIENT_BALANCE", "http": 402,
+     "detail": "need 69, have 51 after holds",
+     "remediation": { "untrusted": false, "options": ["butler wallet topup 100", "butler lease create --period 1d"] } } }
+   ```
+   Remediation is a suggestion the agent may relay; never executed automatically for spend-increasing actions.
+5. **Idempotency**: all writes require `Idempotency-Key`. Keys are **scoped per agent** (`agent_id` + key), retained 24h. Same key + same body → original result; same key + different body → `409 IDEMPOTENCY_KEY_REUSED`.
+6. **Numbers are traceable**: every figure carries `source_ref` (ledger seq / metric window / benchmark_id).
+7. **Rate limits are transparent**: 429 returns `retry_after` + remaining quota.
+8. **Money is typed**: every amount is `{ "amount": "69.00", "currency": "CNY" }` (string decimal), never a bare float.
+
+---
+
+## 8. End-to-End Flows
+
+### 8.1 First binding (< 1 minute)
+
+```
+user → agent: "bind my compute-lease account"
+agent → butler auth login        (generates agent key, starts device flow)
+agent → user: "scan this QR / enter ABCD-1234"
+phone → passkey → sees agent name + fingerprint + city → picks wallet (region cn-gd, CNY)
+      → scopes: read + lease · caps 200/3000 · renewal: auto, 1 day at a time, ≤ 69/day, until 2027-01-31 → confirm
+agent → receives tokens; stores key + refresh token in OS keychain
+```
+
+### 8.2 Rent + deploy
+
+```
+user: "rent me a machine for DeepSeek-V4.1-Flash, under 69/day, try 1 day"
+agent → butler quote lease --model DeepSeek-V4.1-Flash --budget-day 69 --region cn-gd
+      → { dgx-spark-128g, 69/day list, fits ctx 300k (bm-…), decode 52 tok/s (bm-…), 28 free }
+agent → butler lease create --node-class dgx-spark-128g --period 1d --recipe rc-12
+      → hold 69 ≤ cap 200 → signed → provisioning → deploy.stage×3 → lease.ready
+agent → butler endpoint key create   → { url, api_key (shown once) }
+agent → writes api_key into the user's secret store
+agent → user: "ready; ~69 today; key saved to your secrets."
+```
+
+### 8.3 Renewal
+
+```
+T-24h: platform evaluates §5.4
+  all conditions pass  → renew 1 day, hold 69 → lease.renewed → agent: "renewed 1 day, 66.40 last day"
+  cost rose above 69   → pending_confirmation → agent relays QR → user approves or lets it expire
+  user set mode "ask"  → pending_confirmation every time
+  stop_after reached   → expiring → terminated
+```
+
+### 8.4 Daily report
+
+```
+21:00 local: butler reports summary --format md
+ → "1 active lease; month 612 CNY (rental 453 + usage 159);
+    412 below official-API baseline (source: price list 2026-12-01);
+    decode avg 52 tok/s; SLA 100%, RTT p95 11 ms; 0 anomalies"
+ → pushed to the user's IM
+```
+
+### 8.5 Revocation, key loss, audit
+
+```
+"stop it from spending"   → butler auth revoke ag_c3d2 (or one tap on phone; works without the agent)
+"I leaked the api key"    → butler endpoint key rotate --overlap 0
+anytime                   → butler audit --since 7d   (every action: agent, params digest, result, ledger seq)
+```
+
+---
+
+## 9. Trust & Security
+
+### 9.1 Threat → mitigation
+
+| Threat | Mitigation |
+|---|---|
+| Prompt injection via responses / UGC / generated text | §7 rules 2–3; untrusted + generated marking |
+| Device-code / confirmation phishing | server-rendered approval pages with agent fingerprint, city, full action and amount; codes single-use, 10-min expiry, rate-limited (§3.2, §5.3) |
+| Agent self-elevation | policy, caps, top-up and revocation always need a human_token bound to that action |
+| Overspend | holds checked against caps at signing and renewal; usage throttled at cap; all server-side |
+| Stolen access token | sender-constrained (agent-key signature on every request), 1h life |
+| Stolen refresh token | single-use rotation; reuse → freeze + `agent.frozen` |
+| Stolen endpoint key | show-once, hashed storage, rotation, IP allow-list, anomaly alerts on new source IPs |
+| Tunnel operator sees traffic | TLS passthrough on frps; TLS terminates on node (§2.3) |
+| Tunnel outage | ≥ 2 frps per region, DNS failover |
+| Replay of signed requests / webhooks | timestamp + nonce, 5-min skew window |
+| SSRF via webhook URLs | HTTPS only; private ranges blocked; DNS re-checked at delivery |
+| Duplicate billing | per-agent idempotency, unique ledger seq, anomalies report |
+| Platform failure / disputes | signed contracts + ledger hash exportable; prepaid balance withdrawable |
+| Insider access | admin actions on wallets/nodes require two-person approval and are written to the same ledger |
+
+### 9.2 Node security baseline (platform nodes)
+
+- platform-controlled OS image, signed; secure boot where hardware supports it;
+- full-disk encryption; no swap of request data to disk; inference logs disabled (metrics only);
+- node wipe (weights cache kept, everything else erased) between tenants;
+- no inbound ports; only frpc outbound.
+
+### 9.3 Community nodes (decision)
+
+A node owned by a third party can always observe what runs on it; "zero retention" there is a promise, not a technical guarantee. Therefore in v1:
+- community nodes accept only `data_class: public | internal` workloads; **`confidential` and all enterprise traffic run only on platform nodes**;
+- contract shows `node_trust: "community"` and `retention_enforcement: "owner_agreement"` so the user sees the difference before signing;
+- community nodes must run the platform image + disk encryption + frp-only networking, and pass periodic output spot-checks;
+- confidential-compute hardware (attested) may later qualify a community node for `confidential` data — `retention_enforcement: "hardware_attested"`.
+
+### 9.4 Regional compliance gates (to confirm with counsel before launch in each region)
+
+| Region | Items to clear before launch |
+|---|---|
+| CN | generative-AI service / algorithm filing requirements for hosted models; real-name verification of wallet owners; data stays in mainland (`cross_border_transfer: false`); CNY payments + fapiao |
+| US | state privacy laws; sales-tax handling by state; payments provider KYC |
+| Others | decided per region; no region goes live without a completed checklist |
+
+These are open items, not legal conclusions.
+
+---
+
+## 10. API Inventory
+
+### 10.1 REST (`/v1`, opaque Bearer + `X-QL-Agent-Sig`)
+
+| Domain | Operations |
+|---|---|
+| auth | `POST /oauth/device` `POST /oauth/token` `POST /oauth/refresh` `GET /auth/agents` `DELETE /auth/agents/{id}` |
+| policy | `GET /policy` `POST /policy/proposals` · `POST /policy/proposals/{id}/approve` (human_token) |
+| confirmations | `GET /confirmations/{id}` · `POST /confirmations/{id}/approve` (human_token) |
+| catalog | `GET /catalog/models` `GET /catalog/machines?region=` `GET /catalog/recipes` `GET /catalog/benchmarks` `GET /token-market/catalog` |
+| quote | `POST /quotes/deploy` `POST /quotes/lease` |
+| lease | `POST /leases` `GET /leases` `GET /leases/{id}` `GET /leases/{id}/contract` `POST /leases/{id}/renew` `POST /leases/{id}/cancel` `POST /leases/{id}/migrate` |
+| deploy | `POST /leases/{id}/deploy` `GET /leases/{id}/deploy` (streaming) |
+| endpoint | `GET /leases/{id}/endpoint` `POST /leases/{id}/endpoint/keys` `DELETE /leases/{id}/endpoint/keys/{key_id}` |
+| wallet | `GET /wallet` `POST /wallet/topup` `GET /wallet/transactions` |
+| reports | §6.1 |
+| events | `GET /events?after=` `GET /events/stream` (SSE) `POST /events/subscriptions` `GET /events/subscriptions` |
+| sla | `POST /sla/probes` (client probe results) |
+| audit | `GET /audit?since=&agent=` |
+
+### 10.2 MCP server `compute-lease`
+
+tools: `lease.search` `lease.quote` `lease.create` `lease.get` `lease.list` `lease.renew` `lease.cancel` `deploy.trigger` `deploy.status` `endpoint.get` `endpoint.key_create` `endpoint.key_revoke` `wallet.get` `wallet.topup_quote` `policy.get` `policy.propose` `reports.summary` `reports.query` `events.poll` `audit.export`
+
+resources: `contract://{lease_id}` `report://summary` `catalog://models` `catalog://machines` `policy://current`
+
+MCP never exposes a tool that approves anything; approvals happen only on the phone.
+
+### 10.3 CLI
+
+```
+butler auth login|whoami|agents|revoke
+butler policy show|propose
+butler catalog models|machines|recipes|benchmarks [--region]
+butler quote deploy|lease
+butler lease create|list|get|contract|renew|cancel|migrate
+butler deploy run|status
+butler endpoint show
+butler endpoint key create|rotate|revoke
+butler wallet get|topup|tx
+butler reports summary|usage|cost|performance|sla|anomalies [--format md|json]
+butler ask "…"
+butler events poll|subscribe|list
+butler watch                 # SSE stream
+butler sla probe             # client-side latency/uptime probe
+butler audit [--since 7d]
+```
+
+---
+
+## 11. Roadmap
+
+| Phase | Deliverables | Acceptance |
+|---|---|---|
+| **A0 (2 wks)** access + read-only | CLI; device flow with agent key; opaque sender-constrained tokens + refresh rotation; regions & currencies; catalog / quote / benchmarks / wallet read; server-rendered binding page | a fresh agent, given only the CLI, answers "run model X in region Y — what do I rent, at what cost, does it fit" within 10 minutes; token theft test (token without key) fails |
+| **A1 (3 wks)** contract + lease + network | LeaseContract 1.1; signatures + `authorization`; state machine; holds & per-hour billing; caps; renewal modes; `pending_confirmation` + approval page; frp tunnels (2 frps per region, TLS passthrough); show-once endpoint keys + rotation | rent 1 day → deploy → key → renew per user's chosen mode, with zero browser except binding and one approval; frps operator cannot read prompts (verified) |
+| **A2 (2 wks)** reports + events + SLA | 7 reports; SSE / polling / webhooks; event catalog; audit; SLA probes (platform + client), credits, maintenance notices | nightly one-line bill in IM; injected SLA breach produces credit + event |
+| **A3 (2 wks)** MCP + NL | MCP server; `reports/ask` with row isolation + untrusted marking | Claude Code / opencode complete the same loop over MCP |
+| **Gate before any public launch** | external security review + penetration test; regional compliance checklist (§9.4) | no open critical/high findings |
+| **A4+** ecosystem | community nodes under §9.3; multi-region wallets; contract-evidence export; confidential-compute nodes; third-party agent certification | any MCP/shell agent is plug-and-play |
+
+---
+
+## 12. One-Page Summary
+
+- **Paradigm**: BYOA — the user's agent is the front end; we are a headless service + contract ledger.
+- **Surfaces**: CLI (P0) + REST (P0) + MCP (P1), one authorization path.
+- **Local by design**: region-native currency and pricing (CN → CNY, US → USD, others local), data residency in the signed contract, in-region frp tunnels with TLS passthrough, local latency and maintenance SLAs.
+- **Security first**: agent keys + sender-constrained opaque tokens; server-rendered approval pages; human approval for anything over caps, any policy change, any top-up; show-once rotatable endpoint keys; untrusted/generated marking; per-agent idempotency; full audit.
+- **User stays in control of money**: caps cover rental + usage; renewal mode chosen by the user, one period at a time, stricter rule wins.
+- **Pitch**: "Tell your AI one sentence and local compute is rented — safely, within limits you set, and the bill reports itself every night."
