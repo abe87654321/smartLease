@@ -288,11 +288,20 @@ func VerifyRegion(ctx context.Context, dbx db.DBTX, regionID string, fromSeq, to
 	}
 	wantCount := toSeq - fromSeq + 1
 	if int64(len(rows)) != wantCount {
-		return &ChainError{
-			RegionID: regionID,
-			Seq:      fromSeq + int64(len(rows)),
-			Reason:   fmt.Sprintf("chain shorter than requested range: have %d of %d entries", len(rows), wantCount),
+		missingSeq := fromSeq
+		for i, row := range rows {
+			want := fromSeq + int64(i)
+			if row.Seq != want {
+				missingSeq = want
+				break
+			}
+			missingSeq = want + 1
 		}
+		reason := fmt.Sprintf("chain shorter than requested range: have %d of %d entries", len(rows), wantCount)
+		if len(rows) > 0 && rows[0].Seq == fromSeq {
+			reason = fmt.Sprintf("missing entries in requested range: have %d of %d entries", len(rows), wantCount)
+		}
+		return &ChainError{RegionID: regionID, Seq: missingSeq, Reason: reason}
 	}
 	entries := make([]Entry, 0, len(rows))
 	for _, row := range rows {

@@ -230,6 +230,30 @@ func TestInt_LedgerBodyRoundTrip(t *testing.T) {
 	}
 }
 
+func TestInt_LedgerVerifyDetectsMidRangeGap(t *testing.T) {
+	ctx := context.Background()
+	pool := openLedgerTestPool(t)
+	region := fmt.Sprintf("cn-gap-%d", time.Now().UnixNano())
+	seedLedgerRegion(t, ctx, pool, region)
+	hash := make([]byte, 32)
+	prev := make([]byte, 32)
+	for _, seq := range []int64{1, 3} {
+		if _, err := pool.Exec(ctx, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at)
+			VALUES ($1, $2, 'lease.signed', $3, '{}'::jsonb, $4, $5, now())`,
+			region, seq, fmt.Sprintf("ls_%d", seq), prev, hash); err != nil {
+			t.Fatalf("insert forged entry seq %d: %v", seq, err)
+		}
+	}
+	err := VerifyRegion(ctx, pool, region, 1, 3)
+	if !errors.Is(err, ErrChainBroken) {
+		t.Fatalf("VerifyRegion mid-range gap err = %v, want ErrChainBroken", err)
+	}
+	var chainErr *ChainError
+	if !errors.As(err, &chainErr) || chainErr.Seq != 2 {
+		t.Fatalf("mid-range gap error = %#v, want ChainError at missing seq 2", err)
+	}
+}
+
 func TestInt_LedgerAppendRejectsUnknownRegion(t *testing.T) {
 	ctx := context.Background()
 	pool := openLedgerTestPool(t)
