@@ -1,6 +1,7 @@
 ---
 description: Reviews diffs for violations of the platform's security and money invariants. Read-only; use after any change to auth, money, ledger, policy, endpoint keys, approval pages, the node gateway or the OpenAPI spec.
 mode: subagent
+model: vllm111/qwen3.8-27b
 permission:
   edit: deny
 ---
