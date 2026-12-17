@@ -21,6 +21,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 			postgres.WithDatabase("compute_lease"),
 			postgres.WithUsername("lease"),
 			postgres.WithPassword("lease"),
+			postgres.BasicWaitStrategies(),
 		)
 		if err != nil {
 			t.Fatalf("start postgres container: %v", err)
