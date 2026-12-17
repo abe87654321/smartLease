@@ -102,7 +102,7 @@ UPDATE refresh_tokens
 SET used_at = $2
 WHERE family_id = $1 AND used_at IS NULL;
 
--- name: FreezeAgentForRefreshReuse :exec
+-- name: FreezeAgentForRefreshReuse :execrows
 UPDATE agents
 SET status = 'frozen', frozen_reason = $2
 WHERE id = $1 AND status = 'active';

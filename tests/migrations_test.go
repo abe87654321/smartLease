@@ -62,8 +62,27 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"events",
 	}
 
+	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
+	// scopes, then run 0003 to verify the scope backfill.
+	if err := goose.UpToContext(ctx, db, dir, 2); err != nil {
+		t.Fatalf("goose up to 2: %v", err)
+	}
+	mustExec(t, ctx, db, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled) VALUES ('cn-bf', 'CNY', 'Asia/Shanghai', 'CN', true)`)
+	mustExec(t, ctx, db, `INSERT INTO users (id, created_at) VALUES ('u_bf', now())`)
+	mustExec(t, ctx, db, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES ('w_bf', 'u_bf', 'cn-bf', 'CNY', 0, 0)`)
+	mustExec(t, ctx, db, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at) VALUES ('ag_bf', 'w_bf', 'agent', '\x00', 'ed25519:00000000', 'active', now())`)
+	mustExec(t, ctx, db, `INSERT INTO access_tokens (token_hash, agent_id, scopes, expires_at) VALUES ('\x0a', 'ag_bf', ARRAY['read','lease'], now() + interval '1 hour')`)
+	mustExec(t, ctx, db, `INSERT INTO refresh_tokens (token_hash, agent_id, family_id, expires_at) VALUES ('\x0b', 'ag_bf', 'rf_bf', now() + interval '30 days')`)
+
 	if err := goose.UpContext(ctx, db, dir); err != nil {
 		t.Fatalf("goose up: %v", err)
+	}
+	var backfilled []string
+	if err := db.QueryRowContext(ctx, `SELECT scopes FROM refresh_tokens WHERE token_hash = '\x0b'`).Scan(&backfilled); err != nil {
+		t.Fatalf("query backfilled refresh scopes: %v", err)
+	}
+	if len(backfilled) != 2 || backfilled[0] != "read" || backfilled[1] != "lease" {
+		t.Fatalf("backfilled refresh scopes = %v, want [read lease]", backfilled)
 	}
 	for _, table := range expectedTables {
 		assertTableExists(t, ctx, db, table, true)

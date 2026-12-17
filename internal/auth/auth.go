@@ -450,16 +450,6 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string, body []
 	if !inserted {
 		return TokenGrant{}, apierr.New(apierr.CodeReplayedRequest, "request nonce already used")
 	}
-	switch rec.AgentStatus {
-	case "active":
-	case "frozen":
-		return TokenGrant{}, apierr.New(apierr.CodeAgentFrozen, "agent is frozen")
-	case "revoked":
-		return TokenGrant{}, apierr.New(apierr.CodeAgentRevoked, "agent is revoked")
-	default:
-		return TokenGrant{}, apierr.New(apierr.CodeAgentRevoked, "agent is not active")
-	}
-
 	accessPlain, err := randomToken("qla_", 32)
 	if err != nil {
 		return TokenGrant{}, internalErr()

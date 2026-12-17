@@ -82,27 +82,39 @@ func (s *si08Store) RotateRefreshToken(_ context.Context, params auth.RotatePara
 	if agent == nil {
 		return auth.Completion{}, auth.ErrAgentRevoked
 	}
-	switch agent.status {
-	case "frozen":
-		return auth.Completion{}, auth.ErrAgentFrozen
-	case "revoked":
-		return auth.Completion{}, auth.ErrAgentRevoked
-	}
 	if row.usedAt != nil {
-		agent.status = "frozen"
+		wasActive := agent.status == "active"
+		if wasActive {
+			agent.status = "frozen"
+		}
 		revokedAt := params.Now
 		for _, r := range s.tokens {
 			if r.familyID == row.familyID && r.usedAt == nil {
 				r.usedAt = &revokedAt
 			}
 		}
-		s.events = append(s.events, si08Event{
-			walletID: agent.walletID,
-			agentID:  row.agentID,
-			typ:      "agent.frozen",
-			reason:   "REFRESH_REUSE",
-		})
-		return auth.Completion{}, auth.ErrRefreshReuse
+		if wasActive {
+			s.events = append(s.events, si08Event{
+				walletID: agent.walletID,
+				agentID:  row.agentID,
+				typ:      "agent.frozen",
+				reason:   "REFRESH_REUSE",
+			})
+			return auth.Completion{}, auth.ErrRefreshReuse
+		}
+		if agent.status == "frozen" {
+			return auth.Completion{}, auth.ErrAgentFrozen
+		}
+		return auth.Completion{}, auth.ErrAgentRevoked
+	}
+	switch agent.status {
+	case "frozen":
+		return auth.Completion{}, auth.ErrAgentFrozen
+	case "revoked":
+		return auth.Completion{}, auth.ErrAgentRevoked
+	case "active":
+	default:
+		return auth.Completion{}, auth.ErrAgentRevoked
 	}
 	if !params.Now.Before(row.expiresAt) {
 		return auth.Completion{}, auth.ErrTokenExpired

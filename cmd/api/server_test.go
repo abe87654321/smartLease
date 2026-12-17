@@ -229,6 +229,15 @@ func TestOauthRefreshEndpoint(t *testing.T) {
 		t.Fatalf("reuse status = %d body=%s", reuse.Code, reuse.Body.String())
 	}
 
+	// Missing signature is a 401 INVALID_SIGNATURE.
+	unsignedBody := []byte(`{"refresh_token":"` + refreshPlain + `"}`)
+	unsigned := httptest.NewRequest(http.MethodPost, "/v1/oauth/refresh", bytes.NewReader(unsignedBody))
+	unsignedRec := httptest.NewRecorder()
+	srv.OauthRefresh(unsignedRec, unsigned)
+	if unsignedRec.Code != http.StatusUnauthorized || !strings.Contains(unsignedRec.Body.String(), "INVALID_SIGNATURE") {
+		t.Fatalf("unsigned refresh status = %d body=%s", unsignedRec.Code, unsignedRec.Body.String())
+	}
+
 	// Malformed JSON is a 400.
 	badReq := httptest.NewRequest(http.MethodPost, "/v1/oauth/refresh", strings.NewReader("{bad"))
 	badRec := httptest.NewRecorder()

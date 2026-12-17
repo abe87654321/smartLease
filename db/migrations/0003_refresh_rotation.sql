@@ -3,6 +3,17 @@
 ALTER TABLE refresh_tokens
     ADD COLUMN scopes text[] NOT NULL DEFAULT ARRAY['read']::text[];
 
+-- Preserve scopes for tokens issued before this migration by copying the most
+-- recent access token's scopes for the same agent.
+UPDATE refresh_tokens rt
+SET scopes = latest.scopes
+FROM (
+    SELECT DISTINCT ON (agent_id) agent_id, scopes
+    FROM access_tokens
+    ORDER BY agent_id, expires_at DESC, token_hash DESC
+) latest
+WHERE latest.agent_id = rt.agent_id;
+
 CREATE TABLE events (
     id bigserial PRIMARY KEY,
     wallet_id text NOT NULL,

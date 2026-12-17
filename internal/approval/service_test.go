@@ -155,7 +155,10 @@ func TestPasskeyRegistrationLoginAndApproval(t *testing.T) {
 	svc := newTestService(t, store, &now)
 	ctx := context.Background()
 
-	userID := svc.NewUserID()
+	userID, err := svc.NewUserID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if !strings.HasPrefix(userID, "u_") {
 		t.Fatalf("userID = %q", userID)
 	}
@@ -425,7 +428,10 @@ func TestFinishRegistrationRejectsBadResponse(t *testing.T) {
 	store := newFakeApprovalStore()
 	svc := newTestService(t, store, &now)
 	ctx := context.Background()
-	userID := svc.NewUserID()
+	userID, err := svc.NewUserID()
+	if err != nil {
+		t.Fatal(err)
+	}
 	_, sd, err := svc.StartRegistration(userID)
 	if err != nil {
 		t.Fatal(err)

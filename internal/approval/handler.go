@@ -286,7 +286,11 @@ func (h *Handler) handleRegisterBegin(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 400, "no pending device request")
 		return
 	}
-	userID := h.svc.NewUserID()
+	userID, err := h.svc.NewUserID()
+	if err != nil {
+		writeJSONError(w, 500, "internal error")
+		return
+	}
 	creation, sd, err := h.svc.StartRegistration(userID)
 	if err != nil {
 		status := approvalErrorStatus(err)

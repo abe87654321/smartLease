@@ -267,6 +267,16 @@ func TestMiddlewareRejectsInvalidRequests(t *testing.T) {
 			sig := f.signedHeader(f.priv, f.agentID, http.MethodPost, target, body, f.now.Add(301*time.Second).Unix())
 			return f.request(http.MethodPost, target, body, "Bearer "+f.token, sig)
 		}, apierr.CodeClockSkew, http.StatusUnauthorized},
+		{"method tampering", nil, func(_ *testing.T, f *mwFixture) *http.Request {
+			sig := f.signedHeader(f.priv, f.agentID, http.MethodGet, "/v1/wallet", nil, f.now.Unix())
+			return f.request(http.MethodPost, "/v1/wallet", nil, "Bearer "+f.token, sig)
+		}, apierr.CodeInvalidSignature, http.StatusUnauthorized},
+		{"access token binding tampered", nil, func(_ *testing.T, f *mwFixture) *http.Request {
+			nonce := make([]byte, 16)
+			_, _ = rand.Read(nonce)
+			sig := SignRequest(f.priv, f.agentID, http.MethodGet, "/v1/wallet", nil, "qla_different_valid_token", f.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+			return f.request(http.MethodGet, "/v1/wallet", nil, "Bearer "+f.token, sig)
+		}, apierr.CodeInvalidSignature, http.StatusUnauthorized},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -322,6 +332,62 @@ func TestMiddlewareRejectsInvalidRequests(t *testing.T) {
 		}
 		if f.nextCalls != 0 {
 			t.Errorf("handler called on oversized body")
+		}
+	})
+
+	t.Run("bad signature consumes nonce before verification", func(t *testing.T) {
+		f := newMWFixture(t)
+		goodBody := []byte(`{"a":1}`)
+		badBody := []byte(`{"a":2}`)
+		target := "/v1/quotes/lease?x=1"
+		// Header signed over goodBody, first sent with badBody (fails verify
+		// after the nonce was stored), then replayed with goodBody.
+		sig := f.signedHeader(f.priv, f.agentID, http.MethodPost, target, goodBody, f.now.Unix())
+		h := f.mw.Wrap(f.handler())
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, f.request(http.MethodPost, target, badBody, "Bearer "+f.token, sig))
+		if rec.Code != http.StatusUnauthorized || errCodeOf(t, rec) != apierr.CodeInvalidSignature {
+			t.Fatalf("tampered request status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, f.request(http.MethodPost, target, goodBody, "Bearer "+f.token, sig))
+		if rec.Code != http.StatusUnauthorized || errCodeOf(t, rec) != apierr.CodeReplayedRequest {
+			t.Fatalf("reused nonce status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if f.nextCalls != 0 {
+			t.Errorf("handler called %d times", f.nextCalls)
+		}
+	})
+
+	t.Run("nonce is scoped per agent", func(t *testing.T) {
+		f := newMWFixture(t)
+		pub2, priv2, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const token2 = "qla_second_agent_access_token"
+		hash2 := sha256.Sum256([]byte(token2))
+		f.store.tokens[hex.EncodeToString(hash2[:])] = TokenRecord{
+			TokenHash: hash2[:], AgentID: "ag_second", Scopes: []string{"read"},
+			ExpiresAt: f.now.Add(time.Hour), AgentPubkey: pub2, AgentStatus: "active",
+		}
+		nonce := "AAAAAAAAAAAAAAAAAAAAAA"
+		sig1 := SignRequest(f.priv, f.agentID, http.MethodGet, "/v1/wallet", nil, f.token, f.now.Unix(), nonce)
+		sig2 := SignRequest(priv2, "ag_second", http.MethodGet, "/v1/wallet", nil, token2, f.now.Unix(), nonce)
+		h := f.mw.Wrap(f.handler())
+
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, f.request(http.MethodGet, "/v1/wallet", nil, "Bearer "+f.token, sig1))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("first agent status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, f.request(http.MethodGet, "/v1/wallet", nil, "Bearer "+token2, sig2))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("second agent with same nonce status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		if f.nextCalls != 2 {
+			t.Errorf("next calls = %d, want 2", f.nextCalls)
 		}
 	})
 }

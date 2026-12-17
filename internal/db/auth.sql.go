@@ -29,7 +29,7 @@ func (q *Queries) ApproveDeviceRequest(ctx context.Context, arg ApproveDeviceReq
 	return err
 }
 
-const freezeAgentForRefreshReuse = `-- name: FreezeAgentForRefreshReuse :exec
+const freezeAgentForRefreshReuse = `-- name: FreezeAgentForRefreshReuse :execrows
 UPDATE agents
 SET status = 'frozen', frozen_reason = $2
 WHERE id = $1 AND status = 'active'
@@ -40,9 +40,12 @@ type FreezeAgentForRefreshReuseParams struct {
 	FrozenReason pgtype.Text
 }
 
-func (q *Queries) FreezeAgentForRefreshReuse(ctx context.Context, arg FreezeAgentForRefreshReuseParams) error {
-	_, err := q.db.Exec(ctx, freezeAgentForRefreshReuse, arg.ID, arg.FrozenReason)
-	return err
+func (q *Queries) FreezeAgentForRefreshReuse(ctx context.Context, arg FreezeAgentForRefreshReuseParams) (int64, error) {
+	result, err := q.db.Exec(ctx, freezeAgentForRefreshReuse, arg.ID, arg.FrozenReason)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getAccessTokenByHash = `-- name: GetAccessTokenByHash :one

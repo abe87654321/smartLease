@@ -103,27 +103,39 @@ func (f *refreshFakeStore) RotateRefreshToken(_ context.Context, params RotatePa
 	if agent == nil {
 		return Completion{}, ErrAgentRevoked
 	}
-	switch agent.status {
-	case "frozen":
-		return Completion{}, ErrAgentFrozen
-	case "revoked":
-		return Completion{}, ErrAgentRevoked
-	}
 	if row.usedAt != nil {
-		agent.status = "frozen"
+		wasActive := agent.status == "active"
+		if wasActive {
+			agent.status = "frozen"
+		}
 		revokedAt := params.Now
 		for _, r := range f.tokens {
 			if r.familyID == row.familyID && r.usedAt == nil {
 				r.usedAt = &revokedAt
 			}
 		}
-		f.events = append(f.events, fakeRefreshEvent{
-			walletID: agent.walletID,
-			agentID:  row.agentID,
-			typ:      "agent.frozen",
-			reason:   "REFRESH_REUSE",
-		})
-		return Completion{}, ErrRefreshReuse
+		if wasActive {
+			f.events = append(f.events, fakeRefreshEvent{
+				walletID: agent.walletID,
+				agentID:  row.agentID,
+				typ:      "agent.frozen",
+				reason:   "REFRESH_REUSE",
+			})
+			return Completion{}, ErrRefreshReuse
+		}
+		if agent.status == "frozen" {
+			return Completion{}, ErrAgentFrozen
+		}
+		return Completion{}, ErrAgentRevoked
+	}
+	switch agent.status {
+	case "frozen":
+		return Completion{}, ErrAgentFrozen
+	case "revoked":
+		return Completion{}, ErrAgentRevoked
+	case "active":
+	default:
+		return Completion{}, ErrAgentRevoked
 	}
 	if !params.Now.Before(row.expiresAt) {
 		return Completion{}, ErrTokenExpired
@@ -347,6 +359,47 @@ func TestRefreshTokenValidationAndErrors(t *testing.T) {
 			t.Errorf("replayed nonce emitted events: %+v", f.store.events)
 		}
 	})
+}
+
+func TestRefreshTokenReuseWhileInactiveRevokesFamilyWithoutNewEvent(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status string
+		code   apierr.Code
+		http   int
+	}{
+		{"frozen", "frozen", apierr.CodeAgentFrozen, http.StatusForbidden},
+		{"revoked", "revoked", apierr.CodeAgentRevoked, http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRefreshFixture(t)
+			ctx := context.Background()
+			firstBody := f.body(f.initialToken)
+			if _, err := f.svc.RefreshToken(ctx, f.initialToken, firstBody, f.signWithNonce(f.priv, firstBody, f.now.Unix())); err != nil {
+				t.Fatalf("first refresh: %v", err)
+			}
+			// Another control (not REFRESH_REUSE) froze/revoked the agent.
+			f.store.agents["ag_test"].status = tc.status
+
+			reuseBody := f.body(f.initialToken)
+			_, err := f.svc.RefreshToken(ctx, f.initialToken, reuseBody, f.signWithNonce(f.priv, reuseBody, f.now.Add(time.Minute).Unix()))
+			wantCode(t, err, tc.code, tc.http)
+
+			f.store.mu.Lock()
+			for key, row := range f.store.tokens {
+				if row.familyID == f.familyID && row.usedAt == nil {
+					t.Errorf("family token %s was not revoked", key)
+				}
+			}
+			f.store.mu.Unlock()
+			if len(f.store.events) != 0 {
+				t.Errorf("reuse while %s emitted duplicate/new event: %+v", tc.status, f.store.events)
+			}
+			if f.store.rotateCalls != 1 {
+				t.Errorf("rotate calls = %d, want 1", f.store.rotateCalls)
+			}
+		})
+	}
 }
 
 func TestRefreshTokenReuseFreezesAgent(t *testing.T) {

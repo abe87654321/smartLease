@@ -144,22 +144,20 @@ func NewService(store Store, cfg Config) (*Service, error) {
 }
 
 // NewID returns a prefix + 26-char time-sortable random identifier (ULID-like).
-func (s *Service) NewID(prefix string) string {
+func (s *Service) NewID(prefix string) (string, error) {
 	var raw [16]byte
 	var ms [8]byte
 	binary.BigEndian.PutUint64(ms[:], uint64(s.cfg.Now().UnixMilli()))
 	copy(raw[:6], ms[2:])
 	if _, err := rand.Read(raw[6:]); err != nil {
-		// crypto/rand failure is catastrophic; fall back to time-only bytes
-		// which still keeps IDs unique enough for a single process.
-		copy(raw[6:], ms[:])
+		return "", fmt.Errorf("approval: generate random id: %w", err)
 	}
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
-	return prefix + "_" + enc
+	return prefix + "_" + enc, nil
 }
 
 // NewUserID generates a new user identifier.
-func (s *Service) NewUserID() string { return s.NewID("u") }
+func (s *Service) NewUserID() (string, error) { return s.NewID("u") }
 
 // Now returns the configured clock.
 func (s *Service) Now() time.Time { return s.cfg.Now() }
@@ -434,8 +432,14 @@ func (s *Service) ApproveDevice(ctx context.Context, userID string, pa PendingAp
 	if err != nil {
 		return ApproveResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	agentID := s.NewID("ag")
-	policyID := s.NewID("pol")
+	agentID, err := s.NewID("ag")
+	if err != nil {
+		return ApproveResult{}, err
+	}
+	policyID, err := s.NewID("pol")
+	if err != nil {
+		return ApproveResult{}, err
+	}
 	pol := pa.Policy
 	pol.Agent = agentID
 	pol.Version = 1

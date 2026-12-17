@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -36,6 +37,29 @@ import (
 )
 
 var csrfInputRe = regexp.MustCompile(`name="_csrf" value="([^"]+)"`)
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) Len() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Len()
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
 
 func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	ctx := context.Background()
@@ -74,6 +98,7 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	}
 	defer pool.Close()
 
+	var logBuf lockedBuffer
 	ts := httptest.NewUnstartedServer(nil)
 	base := "http://" + ts.Listener.Addr().String()
 	handler, err := NewHandler(pool, Config{
@@ -83,14 +108,13 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
 		SecureCookies: false,
 		City:          func(string) string { return "Test City" },
-		Logger:        redact.NewLogger(io.Discard, nil),
+		Logger:        redact.NewLogger(&logBuf, nil),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
 	}
 	ts.Config.Handler = handler
 	ts.Start()
-	defer ts.Close()
 
 	jar, _ := cookiejar.New(nil)
 	phone := &http.Client{Jar: jar, Timeout: 10 * time.Second}
@@ -365,6 +389,26 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 		t.Fatalf("query refresh family: %v", err)
 	}
 
+	// A corrupt stored policy must fail rotation without burning the old token.
+	var validPolicyBody []byte
+	if err := pool.QueryRow(ctx, `SELECT body FROM policies WHERE agent_id = $1 AND version = 1`, tok.AgentId).Scan(&validPolicyBody); err != nil {
+		t.Fatalf("query policy body: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE policies SET body = '{"bad":true}'::jsonb WHERE agent_id = $1`, tok.AgentId); err != nil {
+		t.Fatalf("corrupt policy: %v", err)
+	}
+	badRes, badRaw := doRefresh(tok.RefreshToken)
+	if badRes.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("refresh with corrupt policy status=%d body=%s", badRes.StatusCode, badRaw)
+	}
+	var usedAfterBad sql.NullTime
+	if err := pool.QueryRow(ctx, `SELECT used_at FROM refresh_tokens WHERE token_hash = $1`, refreshHash[:]).Scan(&usedAfterBad); err != nil || usedAfterBad.Valid {
+		t.Fatalf("old refresh token burned on policy failure: used_at=%v err=%v", usedAfterBad, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE policies SET body = $2::jsonb WHERE agent_id = $1`, tok.AgentId, string(validPolicyBody)); err != nil {
+		t.Fatalf("restore policy: %v", err)
+	}
+
 	res, raw = doRefresh(tok.RefreshToken)
 	if res.StatusCode != http.StatusOK {
 		t.Fatalf("refresh status=%d body=%s", res.StatusCode, raw)
@@ -429,10 +473,125 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 		t.Fatalf("replayed GET status=%d body=%s", res.StatusCode, replayBody)
 	}
 
-	// Reusing the old refresh token must freeze the agent and revoke the family.
-	res, raw = doRefresh(tok.RefreshToken)
-	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(raw), "AGENT_FROZEN") {
-		t.Fatalf("refresh reuse status=%d body=%s", res.StatusCode, raw)
+	// Concurrent duplicate nonce on Postgres: exactly one request reaches the handler.
+	_, dupSig := signedGet(tok.AccessToken)
+	doDup := func() (int, string, error) {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/wallet", nil)
+		req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+		req.Header.Set("X-QL-Agent-Sig", dupSig)
+		r, e := http.DefaultClient.Do(req)
+		if e != nil {
+			return 0, "", e
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		return r.StatusCode, string(b), nil
+	}
+	type dupResult struct {
+		status int
+		body   string
+		err    error
+	}
+	dupCh := make(chan dupResult, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			status, body, e := doDup()
+			dupCh <- dupResult{status: status, body: body, err: e}
+		}()
+	}
+	dupOK, dupReplay := 0, 0
+	for i := 0; i < 2; i++ {
+		r := <-dupCh
+		if r.err != nil {
+			t.Fatalf("concurrent duplicate GET: %v", r.err)
+		}
+		switch {
+		case r.status == http.StatusNotImplemented:
+			dupOK++
+		case r.status == http.StatusUnauthorized && strings.Contains(r.body, "REPLAYED_REQUEST"):
+			dupReplay++
+		default:
+			t.Errorf("concurrent duplicate status=%d body=%s", r.status, r.body)
+		}
+	}
+	if dupOK != 1 || dupReplay != 1 {
+		t.Errorf("concurrent duplicate results ok=%d replay=%d, want 1/1", dupOK, dupReplay)
+	}
+
+	// The same nonce value is scoped per agent: a second active agent can use it.
+	pub2, priv2, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const agent2ID = "ag_e2e_second"
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'second agent', $3, $4, 'active', now())`, agent2ID, walletID, pub2, auth.KeyFingerprint(pub2)); err != nil {
+		t.Fatalf("seed second agent: %v", err)
+	}
+	const token2 = "qla_e2e_second_agent_access_token"
+	token2Hash := sha256.Sum256([]byte(token2))
+	if _, err := pool.Exec(ctx, `INSERT INTO access_tokens (token_hash, agent_id, scopes, expires_at)
+		VALUES ($1, $2, ARRAY['read'], now() + interval '1 hour')`, token2Hash[:], agent2ID); err != nil {
+		t.Fatalf("seed second access token: %v", err)
+	}
+	sharedNonce := make([]byte, 16)
+	_, _ = rand.Read(sharedNonce)
+	nonceB64 := base64.RawURLEncoding.EncodeToString(sharedNonce)
+	agent1Sig := auth.SignRequest(priv, tok.AgentId, http.MethodGet, "/v1/wallet", nil, tok.AccessToken, time.Now().Unix(), nonceB64)
+	agent2Sig := auth.SignRequest(priv2, agent2ID, http.MethodGet, "/v1/wallet", nil, token2, time.Now().Unix(), nonceB64)
+	for _, pair := range []struct{ token, sig string }{{tok.AccessToken, agent1Sig}, {token2, agent2Sig}} {
+		req, _ := http.NewRequest(http.MethodGet, ts.URL+"/v1/wallet", nil)
+		req.Header.Set("Authorization", "Bearer "+pair.token)
+		req.Header.Set("X-QL-Agent-Sig", pair.sig)
+		r, e := http.DefaultClient.Do(req)
+		if e != nil {
+			t.Fatalf("per-agent nonce GET: %v", e)
+		}
+		b, _ := io.ReadAll(r.Body)
+		r.Body.Close()
+		if r.StatusCode != http.StatusNotImplemented {
+			t.Fatalf("per-agent nonce status=%d body=%s (want 501 after auth)", r.StatusCode, b)
+		}
+	}
+
+	// Concurrent reuse of the old refresh token: both requests are rejected,
+	// the agent is frozen once, the family revoked and exactly one event emitted.
+	type reuseResult struct {
+		status int
+		body   string
+		err    error
+	}
+	reuseCh := make(chan reuseResult, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			body := []byte(`{"refresh_token":"` + tok.RefreshToken + `"}`)
+			nonce := make([]byte, 16)
+			if _, e := rand.Read(nonce); e != nil {
+				reuseCh <- reuseResult{err: e}
+				return
+			}
+			sig := auth.SignRequest(priv, tok.AgentId, http.MethodPost, "/v1/oauth/refresh", body, "", time.Now().Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/oauth/refresh", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-QL-Agent-Sig", sig)
+			r, e := http.DefaultClient.Do(req)
+			if e != nil {
+				reuseCh <- reuseResult{err: e}
+				return
+			}
+			b, _ := io.ReadAll(r.Body)
+			r.Body.Close()
+			reuseCh <- reuseResult{status: r.StatusCode, body: string(b)}
+		}()
+	}
+	for i := 0; i < 2; i++ {
+		r := <-reuseCh
+		if r.err != nil {
+			t.Fatalf("concurrent refresh reuse: %v", r.err)
+		}
+		if r.status != http.StatusForbidden || !strings.Contains(r.body, "AGENT_FROZEN") {
+			t.Errorf("refresh reuse status=%d body=%s", r.status, r.body)
+		}
 	}
 	var agentStatus, frozenReason sql.NullString
 	if err := pool.QueryRow(ctx, `SELECT status, frozen_reason FROM agents WHERE id = $1`, tok.AgentId).Scan(&agentStatus, &frozenReason); err != nil {
@@ -463,5 +622,28 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	res.Body.Close()
 	if res.StatusCode != http.StatusForbidden || !strings.Contains(string(frozenBody), "AGENT_FROZEN") {
 		t.Fatalf("frozen GET status=%d body=%s", res.StatusCode, frozenBody)
+	}
+
+	// --- SI-10: captured logs must not contain token secrets ---
+	ts.Close()
+	logs := logBuf.String()
+	if logBuf.Len() == 0 {
+		t.Fatal("no logs captured for SI-10 scan")
+	}
+	tokenPattern := regexp.MustCompile(`\b(?:qla_|qlr_|qlk_)[A-Za-z0-9_-]{4,}`)
+	if match := tokenPattern.FindString(logs); match != "" {
+		t.Errorf("SI-10 token leaked in e2e logs: %s", match)
+	}
+	passkeyPattern := regexp.MustCompile(`(?i)(?:client_data_json|clientDataJSON|attestation_object|attestationObject|authenticator_data|authenticatorData)["'\s:=]+[A-Za-z0-9+/=_-]{8,}`)
+	if match := passkeyPattern.FindString(logs); match != "" {
+		t.Errorf("SI-10 passkey data leaked in e2e logs: %s", match)
+	}
+	for _, secret := range []string{
+		tok.AccessToken, tok.RefreshToken, rotated.AccessToken, rotated.RefreshToken,
+		token2, "-----BEGIN PRIVATE KEY-----",
+	} {
+		if strings.Contains(logs, secret) {
+			t.Errorf("SI-10 raw secret leaked in e2e logs")
+		}
 	}
 }
