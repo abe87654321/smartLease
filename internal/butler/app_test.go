@@ -125,7 +125,7 @@ func (f *fakeAPI) handleToken(w http.ResponseWriter, r *http.Request) {
 	var access, refresh string
 	if poll == 1 {
 		interval := 5
-		resp := api.PendingResponse{SpecVersion: api.N11, Status: api.Pending, Interval: &interval}
+		resp := api.PendingResponse{SpecVersion: api.N11, Status: api.PendingResponseStatusPending, Interval: &interval}
 		f.mu.Unlock()
 		writeTestJSON(w, http.StatusAccepted, resp)
 		return

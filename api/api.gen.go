@@ -21,6 +21,7 @@ import (
 
 	"github.com/getkin/kin-openapi/openapi3"
 	"github.com/oapi-codegen/runtime"
+	openapi_types "github.com/oapi-codegen/runtime/types"
 )
 
 // Defines values for AgentSummaryStatus.
@@ -184,13 +185,103 @@ func (e MachineNodeTrust) Valid() bool {
 
 // Defines values for PendingResponseStatus.
 const (
-	Pending PendingResponseStatus = "pending"
+	PendingResponseStatusPending PendingResponseStatus = "pending"
 )
 
 // Valid indicates whether the value is a known member of the PendingResponseStatus enum.
 func (e PendingResponseStatus) Valid() bool {
 	switch e {
-	case Pending:
+	case PendingResponseStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PolicyConfirmRequired.
+const (
+	PolicyConfirmRequiredCapRaise           PolicyConfirmRequired = "cap_raise"
+	PolicyConfirmRequiredCreateLeaseOverCap PolicyConfirmRequired = "create_lease_over_cap"
+	PolicyConfirmRequiredPolicyChange       PolicyConfirmRequired = "policy_change"
+	PolicyConfirmRequiredRecharge           PolicyConfirmRequired = "recharge"
+	PolicyConfirmRequiredRenewOverCap       PolicyConfirmRequired = "renew_over_cap"
+)
+
+// Valid indicates whether the value is a known member of the PolicyConfirmRequired enum.
+func (e PolicyConfirmRequired) Valid() bool {
+	switch e {
+	case PolicyConfirmRequiredCapRaise:
+		return true
+	case PolicyConfirmRequiredCreateLeaseOverCap:
+		return true
+	case PolicyConfirmRequiredPolicyChange:
+		return true
+	case PolicyConfirmRequiredRecharge:
+		return true
+	case PolicyConfirmRequiredRenewOverCap:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PolicyProposalRequestConfirmRequired.
+const (
+	PolicyProposalRequestConfirmRequiredCapRaise           PolicyProposalRequestConfirmRequired = "cap_raise"
+	PolicyProposalRequestConfirmRequiredCreateLeaseOverCap PolicyProposalRequestConfirmRequired = "create_lease_over_cap"
+	PolicyProposalRequestConfirmRequiredPolicyChange       PolicyProposalRequestConfirmRequired = "policy_change"
+	PolicyProposalRequestConfirmRequiredRecharge           PolicyProposalRequestConfirmRequired = "recharge"
+	PolicyProposalRequestConfirmRequiredRenewOverCap       PolicyProposalRequestConfirmRequired = "renew_over_cap"
+)
+
+// Valid indicates whether the value is a known member of the PolicyProposalRequestConfirmRequired enum.
+func (e PolicyProposalRequestConfirmRequired) Valid() bool {
+	switch e {
+	case PolicyProposalRequestConfirmRequiredCapRaise:
+		return true
+	case PolicyProposalRequestConfirmRequiredCreateLeaseOverCap:
+		return true
+	case PolicyProposalRequestConfirmRequiredPolicyChange:
+		return true
+	case PolicyProposalRequestConfirmRequiredRecharge:
+		return true
+	case PolicyProposalRequestConfirmRequiredRenewOverCap:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PolicyProposalResponseStatus.
+const (
+	PolicyProposalResponseStatusPending PolicyProposalResponseStatus = "pending"
+)
+
+// Valid indicates whether the value is a known member of the PolicyProposalResponseStatus enum.
+func (e PolicyProposalResponseStatus) Valid() bool {
+	switch e {
+	case PolicyProposalResponseStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for PolicyRenewalMode.
+const (
+	Ask  PolicyRenewalMode = "ask"
+	Auto PolicyRenewalMode = "auto"
+	Off  PolicyRenewalMode = "off"
+)
+
+// Valid indicates whether the value is a known member of the PolicyRenewalMode enum.
+func (e PolicyRenewalMode) Valid() bool {
+	switch e {
+	case Ask:
+		return true
+	case Auto:
+		return true
+	case Off:
 		return true
 	default:
 		return false
@@ -639,6 +730,100 @@ type PendingResponse struct {
 // PendingResponseStatus defines model for PendingResponse.Status.
 type PendingResponseStatus string
 
+// Policy defines model for Policy.
+type Policy struct {
+	Agent           string                   `json:"agent"`
+	Caps            Caps                     `json:"caps"`
+	ConfirmRequired *[]PolicyConfirmRequired `json:"confirm_required,omitempty"`
+	Currency        string                   `json:"currency"`
+	Notify          *PolicyNotify            `json:"notify,omitempty"`
+	Renewal         PolicyRenewal            `json:"renewal"`
+	Topup           *PolicyTopup             `json:"topup,omitempty"`
+	Version         int                      `json:"version"`
+}
+
+// PolicyConfirmRequired defines model for Policy.ConfirmRequired.
+type PolicyConfirmRequired string
+
+// PolicyChange defines model for PolicyChange.
+type PolicyChange struct {
+	Current  string `json:"current"`
+	Field    string `json:"field"`
+	Proposed string `json:"proposed"`
+}
+
+// PolicyNotify defines model for PolicyNotify.
+type PolicyNotify struct {
+	ChannelRef string   `json:"channel_ref"`
+	Events     []string `json:"events"`
+}
+
+// PolicyProposalApproveRequest defines model for PolicyProposalApproveRequest.
+type PolicyProposalApproveRequest struct {
+	// HumanToken Single-use human approval token bound to this proposal's confirmation.
+	HumanToken string `json:"human_token"`
+}
+
+// PolicyProposalRequest defines model for PolicyProposalRequest.
+type PolicyProposalRequest struct {
+	Caps            Caps                                    `json:"caps"`
+	ConfirmRequired *[]PolicyProposalRequestConfirmRequired `json:"confirm_required,omitempty"`
+	Notify          *PolicyNotify                           `json:"notify,omitempty"`
+	Renewal         PolicyRenewal                           `json:"renewal"`
+	Topup           *PolicyTopup                            `json:"topup,omitempty"`
+}
+
+// PolicyProposalRequestConfirmRequired defines model for PolicyProposalRequest.ConfirmRequired.
+type PolicyProposalRequestConfirmRequired string
+
+// PolicyProposalResponse defines model for PolicyProposalResponse.
+type PolicyProposalResponse struct {
+	Changes        []PolicyChange `json:"changes"`
+	ConfirmationId string         `json:"confirmation_id"`
+	ExpiresAt      time.Time      `json:"expires_at"`
+	PolicyBodyHash string         `json:"policy_body_hash"`
+	ProposalId     string         `json:"proposal_id"`
+	ProposedPolicy Policy         `json:"proposed_policy"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion     SpecVersion                  `json:"spec_version"`
+	Status          PolicyProposalResponseStatus `json:"status"`
+	VerificationUri string                       `json:"verification_uri"`
+}
+
+// PolicyProposalResponseStatus defines model for PolicyProposalResponse.Status.
+type PolicyProposalResponseStatus string
+
+// PolicyRenewal defines model for PolicyRenewal.
+type PolicyRenewal struct {
+	IfLastPeriodActualCostPerDayLe *Money `json:"if_last_period_actual_cost_per_day_le,omitempty"`
+
+	// IfSlaRolling7dGe Exact decimal uptime ratio between 0 and 1.
+	IfSlaRolling7dGe  *string             `json:"if_sla_rolling_7d_ge,omitempty"`
+	MaxCostPerRenewal Money               `json:"max_cost_per_renewal"`
+	Mode              PolicyRenewalMode   `json:"mode"`
+	RenewPeriodDays   int                 `json:"renew_period_days"`
+	StopAfter         *openapi_types.Date `json:"stop_after,omitempty"`
+}
+
+// PolicyRenewalMode defines model for PolicyRenewal.Mode.
+type PolicyRenewalMode string
+
+// PolicyResponse defines model for PolicyResponse.
+type PolicyResponse struct {
+	Policy Policy `json:"policy"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+}
+
+// PolicyTopup defines model for PolicyTopup.
+type PolicyTopup struct {
+	Enabled        bool  `json:"enabled"`
+	IfBalanceBelow Money `json:"if_balance_below"`
+	MaxTopup       Money `json:"max_topup"`
+}
+
 // QuoteBenchmark defines model for QuoteBenchmark.
 type QuoteBenchmark struct {
 	BenchmarkId string  `json:"benchmark_id"`
@@ -835,8 +1020,14 @@ type ToQuery = string
 // BadRequest defines model for BadRequest.
 type BadRequest = ErrorResponse
 
+// Conflict defines model for Conflict.
+type Conflict = ErrorResponse
+
 // Forbidden defines model for Forbidden.
 type Forbidden = ErrorResponse
+
+// Gone defines model for Gone.
+type Gone = ErrorResponse
 
 // InternalError defines model for InternalError.
 type InternalError = ErrorResponse
@@ -872,6 +1063,18 @@ type ListCatalogMachinesParams struct {
 type ListCatalogRecipesParams struct {
 	// Region Region identifier, e.g. cn-gd or us-east
 	Region *RegionQuery `form:"region,omitempty" json:"region,omitempty"`
+}
+
+// ProposePolicyParams defines parameters for ProposePolicy.
+type ProposePolicyParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// ApprovePolicyProposalParams defines parameters for ApprovePolicyProposal.
+type ApprovePolicyProposalParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
 // GetReportAnomaliesParams defines parameters for GetReportAnomalies.
@@ -990,6 +1193,12 @@ type OauthRefreshJSONRequestBody = RefreshRequest
 
 // OauthTokenJSONRequestBody defines body for OauthToken for application/json ContentType.
 type OauthTokenJSONRequestBody = TokenRequest
+
+// ProposePolicyJSONRequestBody defines body for ProposePolicy for application/json ContentType.
+type ProposePolicyJSONRequestBody = PolicyProposalRequest
+
+// ApprovePolicyProposalJSONRequestBody defines body for ApprovePolicyProposal for application/json ContentType.
+type ApprovePolicyProposalJSONRequestBody = PolicyProposalApproveRequest
 
 // QuoteDeployJSONRequestBody defines body for QuoteDeploy for application/json ContentType.
 type QuoteDeployJSONRequestBody = QuoteDeployRequest
@@ -1177,6 +1386,57 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /v1/oauth/token (the `OauthToken` operationId).
 	OauthToken(ctx context.Context, body OauthTokenJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetPolicy Get the current policy for the authenticated agent
+	//
+	// Corresponds with GET /v1/policy (the `GetPolicy` operationId).
+	GetPolicy(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ProposePolicyWithBody Propose a policy change for human approval
+	//
+	// Validates the proposed policy against the current version, stores a
+	// pending proposal and a policy_change confirmation, and returns the
+	// /confirm verification URI. The policy only changes after a human
+	// approves with a human_token bound to that confirmation.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/policy/proposals (the `ProposePolicy` operationId).
+	ProposePolicyWithBody(ctx context.Context, params *ProposePolicyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ProposePolicy Propose a policy change for human approval
+	//
+	// Validates the proposed policy against the current version, stores a
+	// pending proposal and a policy_change confirmation, and returns the
+	// /confirm verification URI. The policy only changes after a human
+	// approves with a human_token bound to that confirmation.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/policy/proposals (the `ProposePolicy` operationId).
+	ProposePolicy(ctx context.Context, params *ProposePolicyParams, body ProposePolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ApprovePolicyProposalWithBody Approve a policy proposal with a human_token
+	//
+	// Activates the proposed policy version. Agent credentials alone are
+	// rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+	// human_token bound to this proposal's confirmation can approve.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/policy/proposals/{id}/approve (the `ApprovePolicyProposal` operationId).
+	ApprovePolicyProposalWithBody(ctx context.Context, id string, params *ApprovePolicyProposalParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ApprovePolicyProposal Approve a policy proposal with a human_token
+	//
+	// Activates the proposed policy version. Agent credentials alone are
+	// rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+	// human_token bound to this proposal's confirmation can approve.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/policy/proposals/{id}/approve (the `ApprovePolicyProposal` operationId).
+	ApprovePolicyProposal(ctx context.Context, id string, params *ApprovePolicyProposalParams, body ApprovePolicyProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// QuoteDeployWithBody Quote a deployment for a model
 	//
@@ -1510,6 +1770,107 @@ func (c *Client) OauthTokenWithBody(ctx context.Context, contentType string, bod
 // Corresponds with POST /v1/oauth/token (the `OauthToken` operationId).
 func (c *Client) OauthToken(ctx context.Context, body OauthTokenJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewOauthTokenRequest(c.Server, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetPolicy Get the current policy for the authenticated agent
+//
+// Corresponds with GET /v1/policy (the `GetPolicy` operationId).
+func (c *Client) GetPolicy(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetPolicyRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ProposePolicyWithBody Propose a policy change for human approval
+//
+// Validates the proposed policy against the current version, stores a
+// pending proposal and a policy_change confirmation, and returns the
+// /confirm verification URI. The policy only changes after a human
+// approves with a human_token bound to that confirmation.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/policy/proposals (the `ProposePolicy` operationId).
+func (c *Client) ProposePolicyWithBody(ctx context.Context, params *ProposePolicyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewProposePolicyRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ProposePolicy Propose a policy change for human approval
+//
+// Validates the proposed policy against the current version, stores a
+// pending proposal and a policy_change confirmation, and returns the
+// /confirm verification URI. The policy only changes after a human
+// approves with a human_token bound to that confirmation.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/policy/proposals (the `ProposePolicy` operationId).
+func (c *Client) ProposePolicy(ctx context.Context, params *ProposePolicyParams, body ProposePolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewProposePolicyRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ApprovePolicyProposalWithBody Approve a policy proposal with a human_token
+//
+// Activates the proposed policy version. Agent credentials alone are
+// rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+// human_token bound to this proposal's confirmation can approve.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/policy/proposals/{id}/approve (the `ApprovePolicyProposal` operationId).
+func (c *Client) ApprovePolicyProposalWithBody(ctx context.Context, id string, params *ApprovePolicyProposalParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewApprovePolicyProposalRequestWithBody(c.Server, id, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ApprovePolicyProposal Approve a policy proposal with a human_token
+//
+// Activates the proposed policy version. Agent credentials alone are
+// rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+// human_token bound to this proposal's confirmation can approve.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/policy/proposals/{id}/approve (the `ApprovePolicyProposal` operationId).
+func (c *Client) ApprovePolicyProposal(ctx context.Context, id string, params *ApprovePolicyProposalParams, body ApprovePolicyProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewApprovePolicyProposalRequest(c.Server, id, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -2139,6 +2500,146 @@ func NewOauthTokenRequestWithBody(server string, contentType string, body io.Rea
 	}
 
 	req.Header.Add("Content-Type", contentType)
+
+	return req, nil
+}
+
+// NewGetPolicyRequest constructs an http.Request for the GetPolicy method
+func NewGetPolicyRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/policy"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewProposePolicyRequest calls the generic ProposePolicy builder with application/json body
+func NewProposePolicyRequest(server string, params *ProposePolicyParams, body ProposePolicyJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewProposePolicyRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewProposePolicyRequestWithBody constructs an http.Request for the ProposePolicy method, with any body, and a specified content type
+func NewProposePolicyRequestWithBody(server string, params *ProposePolicyParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/policy/proposals"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewApprovePolicyProposalRequest calls the generic ApprovePolicyProposal builder with application/json body
+func NewApprovePolicyProposalRequest(server string, id string, params *ApprovePolicyProposalParams, body ApprovePolicyProposalJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewApprovePolicyProposalRequestWithBody(server, id, params, "application/json", bodyReader)
+}
+
+// NewApprovePolicyProposalRequestWithBody constructs an http.Request for the ApprovePolicyProposal method, with any body, and a specified content type
+func NewApprovePolicyProposalRequestWithBody(server string, id string, params *ApprovePolicyProposalParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/policy/proposals/" + pathParam0 + "/approve"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
 
 	return req, nil
 }
@@ -3039,6 +3540,59 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with POST /v1/oauth/token (the `OauthToken` operationId).
 	OauthTokenWithResponse(ctx context.Context, body OauthTokenJSONRequestBody, reqEditors ...RequestEditorFn) (*OauthTokenResponse, error)
 
+	// GetPolicyWithResponse Get the current policy for the authenticated agent
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/policy (the `GetPolicy` operationId).
+	GetPolicyWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetPolicyResponse, error)
+
+	// ProposePolicyWithBodyWithResponse Propose a policy change for human approval
+	//
+	// Validates the proposed policy against the current version, stores a
+	// pending proposal and a policy_change confirmation, and returns the
+	// /confirm verification URI. The policy only changes after a human
+	// approves with a human_token bound to that confirmation.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/policy/proposals (the `ProposePolicy` operationId).
+	ProposePolicyWithBodyWithResponse(ctx context.Context, params *ProposePolicyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ProposePolicyResponse, error)
+
+	// ProposePolicyWithResponse Propose a policy change for human approval
+	//
+	// Validates the proposed policy against the current version, stores a
+	// pending proposal and a policy_change confirmation, and returns the
+	// /confirm verification URI. The policy only changes after a human
+	// approves with a human_token bound to that confirmation.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/policy/proposals (the `ProposePolicy` operationId).
+	ProposePolicyWithResponse(ctx context.Context, params *ProposePolicyParams, body ProposePolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*ProposePolicyResponse, error)
+
+	// ApprovePolicyProposalWithBodyWithResponse Approve a policy proposal with a human_token
+	//
+	// Activates the proposed policy version. Agent credentials alone are
+	// rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+	// human_token bound to this proposal's confirmation can approve.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/policy/proposals/{id}/approve (the `ApprovePolicyProposal` operationId).
+	ApprovePolicyProposalWithBodyWithResponse(ctx context.Context, id string, params *ApprovePolicyProposalParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ApprovePolicyProposalResponse, error)
+
+	// ApprovePolicyProposalWithResponse Approve a policy proposal with a human_token
+	//
+	// Activates the proposed policy version. Agent credentials alone are
+	// rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+	// human_token bound to this proposal's confirmation can approve.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/policy/proposals/{id}/approve (the `ApprovePolicyProposal` operationId).
+	ApprovePolicyProposalWithResponse(ctx context.Context, id string, params *ApprovePolicyProposalParams, body ApprovePolicyProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*ApprovePolicyProposalResponse, error)
+
 	// QuoteDeployWithBodyWithResponse Quote a deployment for a model
 	//
 	// Returns fit check, pricing and benchmark references. Performance figures always carry a benchmark_id.
@@ -3793,6 +4347,275 @@ func (r OauthTokenResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r OauthTokenResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetPolicyResponse429Headers the declared response headers of an HTTP 429 response for GetPolicy
+type GetPolicyResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetPolicyResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PolicyResponse
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetPolicyResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetPolicyResponse) GetJSON200() *PolicyResponse {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetPolicyResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetPolicyResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetPolicyResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetPolicyResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetPolicyResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetPolicyResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetPolicyResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetPolicyResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetPolicyResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ProposePolicyResponse429Headers the declared response headers of an HTTP 429 response for ProposePolicy
+type ProposePolicyResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ProposePolicyResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *PolicyProposalResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ProposePolicyResponse429Headers
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r ProposePolicyResponse) GetJSON201() *PolicyProposalResponse {
+	return r.JSON201
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ProposePolicyResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ProposePolicyResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ProposePolicyResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ProposePolicyResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ProposePolicyResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ProposePolicyResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ProposePolicyResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ProposePolicyResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ProposePolicyResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ApprovePolicyProposalResponse429Headers the declared response headers of an HTTP 429 response for ApprovePolicyProposal
+type ApprovePolicyProposalResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ApprovePolicyProposalResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *PolicyResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON410 the response for an HTTP 410 `application/json` response
+	JSON410 *Gone
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ApprovePolicyProposalResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ApprovePolicyProposalResponse) GetJSON200() *PolicyResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ApprovePolicyProposalResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ApprovePolicyProposalResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ApprovePolicyProposalResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ApprovePolicyProposalResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON410 returns the response for an HTTP 410 `application/json` response
+func (r ApprovePolicyProposalResponse) GetJSON410() *Gone {
+	return r.JSON410
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ApprovePolicyProposalResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ApprovePolicyProposalResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ApprovePolicyProposalResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ApprovePolicyProposalResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ApprovePolicyProposalResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ApprovePolicyProposalResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -5033,6 +5856,89 @@ func (c *ClientWithResponses) OauthTokenWithResponse(ctx context.Context, body O
 	return ParseOauthTokenResponse(rsp)
 }
 
+// GetPolicyWithResponse Get the current policy for the authenticated agent
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/policy (the `GetPolicy` operationId).
+func (c *ClientWithResponses) GetPolicyWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetPolicyResponse, error) {
+	rsp, err := c.GetPolicy(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetPolicyResponse(rsp)
+}
+
+// ProposePolicyWithBodyWithResponse Propose a policy change for human approval
+//
+// Validates the proposed policy against the current version, stores a
+// pending proposal and a policy_change confirmation, and returns the
+// /confirm verification URI. The policy only changes after a human
+// approves with a human_token bound to that confirmation.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/policy/proposals (the `ProposePolicy` operationId).
+func (c *ClientWithResponses) ProposePolicyWithBodyWithResponse(ctx context.Context, params *ProposePolicyParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ProposePolicyResponse, error) {
+	rsp, err := c.ProposePolicyWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseProposePolicyResponse(rsp)
+}
+
+// ProposePolicyWithResponse Propose a policy change for human approval
+//
+// Validates the proposed policy against the current version, stores a
+// pending proposal and a policy_change confirmation, and returns the
+// /confirm verification URI. The policy only changes after a human
+// approves with a human_token bound to that confirmation.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/policy/proposals (the `ProposePolicy` operationId).
+func (c *ClientWithResponses) ProposePolicyWithResponse(ctx context.Context, params *ProposePolicyParams, body ProposePolicyJSONRequestBody, reqEditors ...RequestEditorFn) (*ProposePolicyResponse, error) {
+	rsp, err := c.ProposePolicy(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseProposePolicyResponse(rsp)
+}
+
+// ApprovePolicyProposalWithBodyWithResponse Approve a policy proposal with a human_token
+//
+// Activates the proposed policy version. Agent credentials alone are
+// rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+// human_token bound to this proposal's confirmation can approve.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/policy/proposals/{id}/approve (the `ApprovePolicyProposal` operationId).
+func (c *ClientWithResponses) ApprovePolicyProposalWithBodyWithResponse(ctx context.Context, id string, params *ApprovePolicyProposalParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ApprovePolicyProposalResponse, error) {
+	rsp, err := c.ApprovePolicyProposalWithBody(ctx, id, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseApprovePolicyProposalResponse(rsp)
+}
+
+// ApprovePolicyProposalWithResponse Approve a policy proposal with a human_token
+//
+// Activates the proposed policy version. Agent credentials alone are
+// rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+// human_token bound to this proposal's confirmation can approve.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/policy/proposals/{id}/approve (the `ApprovePolicyProposal` operationId).
+func (c *ClientWithResponses) ApprovePolicyProposalWithResponse(ctx context.Context, id string, params *ApprovePolicyProposalParams, body ApprovePolicyProposalJSONRequestBody, reqEditors ...RequestEditorFn) (*ApprovePolicyProposalResponse, error) {
+	rsp, err := c.ApprovePolicyProposal(ctx, id, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseApprovePolicyProposalResponse(rsp)
+}
+
 // QuoteDeployWithBodyWithResponse Quote a deployment for a model
 //
 // Returns fit check, pricing and benchmark references. Performance figures always carry a benchmark_id.
@@ -5813,6 +6719,284 @@ func ParseOauthTokenResponse(rsp *http.Response) (*OauthTokenResponse, error) {
 	switch {
 	case rsp.StatusCode == 429:
 		var headers OauthTokenResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetPolicyResponse parses an HTTP response from a GetPolicyWithResponse call
+func ParseGetPolicyResponse(rsp *http.Response) (*GetPolicyResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetPolicyResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PolicyResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetPolicyResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseProposePolicyResponse parses an HTTP response from a ProposePolicyWithResponse call
+func ParseProposePolicyResponse(rsp *http.Response) (*ProposePolicyResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ProposePolicyResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest PolicyProposalResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ProposePolicyResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseApprovePolicyProposalResponse parses an HTTP response from a ApprovePolicyProposalWithResponse call
+func ParseApprovePolicyProposalResponse(rsp *http.Response) (*ApprovePolicyProposalResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ApprovePolicyProposalResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest PolicyResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 410:
+		var dest Gone
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON410 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ApprovePolicyProposalResponse429Headers
 		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
 			var value int
 			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
@@ -6969,6 +8153,15 @@ type ServerInterface interface {
 	// OauthToken Poll device authorization and collect tokens
 	// (POST /v1/oauth/token)
 	OauthToken(w http.ResponseWriter, r *http.Request)
+	// GetPolicy Get the current policy for the authenticated agent
+	// (GET /v1/policy)
+	GetPolicy(w http.ResponseWriter, r *http.Request)
+	// ProposePolicy Propose a policy change for human approval
+	// (POST /v1/policy/proposals)
+	ProposePolicy(w http.ResponseWriter, r *http.Request, params ProposePolicyParams)
+	// ApprovePolicyProposal Approve a policy proposal with a human_token
+	// (POST /v1/policy/proposals/{id}/approve)
+	ApprovePolicyProposal(w http.ResponseWriter, r *http.Request, id string, params ApprovePolicyProposalParams)
 	// QuoteDeploy Quote a deployment for a model
 	// (POST /v1/quotes/deploy)
 	QuoteDeploy(w http.ResponseWriter, r *http.Request)
@@ -7211,6 +8404,119 @@ func (siw *ServerInterfaceWrapper) OauthToken(w http.ResponseWriter, r *http.Req
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.OauthToken(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetPolicy operation middleware
+func (siw *ServerInterfaceWrapper) GetPolicy(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetPolicy(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ProposePolicy operation middleware
+func (siw *ServerInterfaceWrapper) ProposePolicy(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ProposePolicyParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ProposePolicy(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ApprovePolicyProposal operation middleware
+func (siw *ServerInterfaceWrapper) ApprovePolicyProposal(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ApprovePolicyProposalParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ApprovePolicyProposal(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -7852,6 +9158,9 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/oauth/refresh", wrapper.OauthRefresh)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/auth/agents", wrapper.ListAgents)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/auth/agents/{id}", wrapper.RevokeAgent)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/policy", wrapper.GetPolicy)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/policy/proposals", wrapper.ProposePolicy)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/policy/proposals/{id}/approve", wrapper.ApprovePolicyProposal)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/catalog/models", wrapper.ListCatalogModels)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/catalog/machines", wrapper.ListCatalogMachines)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/catalog/recipes", wrapper.ListCatalogRecipes)
@@ -7877,107 +9186,124 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"E2zc0eL3xs0J5eHTw/8FAAD//w==",
+	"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",
+	"dPNfJDI+wsbKtY/njs/Dl4f/HwAA//8=",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

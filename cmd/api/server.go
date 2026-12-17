@@ -23,6 +23,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/payments"
+	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/ratelimit"
 	"github.com/ql/compute-lease/internal/redact"
@@ -51,7 +52,7 @@ type Config struct {
 // NewHandler builds the full API + /link approval web handler backed by pool.
 func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	store := db.NewStore(pool)
-	return newHandler(store, store, store, db.NewIdempotencyStore(store), cfg)
+	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), cfg)
 }
 
 func normalizeConfig(cfg Config) (Config, error) {
@@ -90,7 +91,7 @@ func normalizeConfig(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
-func newHandler(authStore auth.Store, approvalStore approval.Store, walletStore wallet.Store, idemStore idempotency.Store, cfg Config) (http.Handler, error) {
+func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore policy.Store, walletStore wallet.Store, idemStore idempotency.Store, cfg Config) (http.Handler, error) {
 	cfg, err := normalizeConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -151,6 +152,10 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, walletStore 
 	if err != nil {
 		return nil, err
 	}
+	policySvc, err := policy.NewService(policyStore, cfg.Now)
+	if err != nil {
+		return nil, err
+	}
 	idemMW, err := idempotency.New(idemStore, idempotency.Config{Now: cfg.Now})
 	if err != nil {
 		return nil, err
@@ -161,6 +166,8 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, walletStore 
 		auth:            authSvc,
 		catalog:         catalog,
 		wallets:         walletSvc,
+		policies:        policySvc,
+		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
 		now:             cfg.Now,
 	}
@@ -191,6 +198,8 @@ type apiServer struct {
 	auth            *auth.Service
 	catalog         *pricing.Catalog
 	wallets         *wallet.Service
+	policies        *policy.Service
+	appBaseURL      string
 	devFakePayments bool
 	now             func() time.Time
 }
@@ -282,7 +291,7 @@ func (s *apiServer) OauthToken(w http.ResponseWriter, r *http.Request) {
 		interval := res.Interval
 		writeJSON(w, http.StatusAccepted, api.PendingResponse{
 			SpecVersion: api.N11,
-			Status:      api.Pending,
+			Status:      api.PendingResponseStatusPending,
 			Interval:    &interval,
 		})
 		return

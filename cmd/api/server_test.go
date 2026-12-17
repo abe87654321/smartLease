@@ -308,6 +308,21 @@ func (stubApprovalStore) ApproveDeviceRequest(context.Context, approval.ApproveP
 	return errors.New("not implemented")
 }
 
+type stubPolicyStore struct{}
+
+func (stubPolicyStore) GetPolicyAgentContext(context.Context, string) (policy.AgentContext, error) {
+	return policy.AgentContext{}, policy.ErrNotFound
+}
+func (stubPolicyStore) GetLatestPolicy(context.Context, string) (policy.PolicyRecord, error) {
+	return policy.PolicyRecord{}, policy.ErrNotFound
+}
+func (stubPolicyStore) CreateProposal(context.Context, policy.CreateProposalParams) error {
+	return errors.New("not implemented")
+}
+func (stubPolicyStore) ApproveProposal(context.Context, policy.ApproveProposalParams) (policy.PolicyRecord, error) {
+	return policy.PolicyRecord{}, errors.New("not implemented")
+}
+
 func TestOauthDeviceAndTokenEndpoints(t *testing.T) {
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 	store := newFakeAuthStore()
@@ -376,7 +391,7 @@ func TestOauthDeviceAndTokenEndpoints(t *testing.T) {
 		t.Fatalf("pending token status = %d body=%s", rec.Code, rec.Body.String())
 	}
 	var pending api.PendingResponse
-	if err := json.Unmarshal(rec.Body.Bytes(), &pending); err != nil || pending.Status != api.Pending || pending.SpecVersion != api.N11 ||
+	if err := json.Unmarshal(rec.Body.Bytes(), &pending); err != nil || pending.Status != api.PendingResponseStatusPending || pending.SpecVersion != api.N11 ||
 		pending.Interval == nil || *pending.Interval != 5 {
 		t.Fatalf("pending response = %s", rec.Body.String())
 	}
@@ -464,7 +479,7 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 		City:          func(string) string { return "Test City" },
 	}
 	store := newFakeAuthStore()
-	h, err := newHandler(store, stubApprovalStore{}, store, store, cfg)
+	h, err := newHandler(store, stubApprovalStore{}, stubPolicyStore{}, store, store, cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -553,7 +568,7 @@ func TestListAgentsAndRevokeEndpoint(t *testing.T) {
 		TokenHash: tokenHash[:], AgentID: "ag_1", WalletID: "w_1",
 		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
 	}
-	h, err := newHandler(store, stubApprovalStore{}, store, store, Config{
+	h, err := newHandler(store, stubApprovalStore{}, stubPolicyStore{}, store, store, Config{
 		AppBaseURL:    "https://app.ql.example",
 		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
 		Now:           func() time.Time { return now },

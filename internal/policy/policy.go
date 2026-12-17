@@ -9,6 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"github.com/shopspring/decimal"
 
 	"github.com/ql/compute-lease/internal/canonjson"
 	"github.com/ql/compute-lease/internal/money"
@@ -33,18 +36,45 @@ type Caps struct {
 
 // Renewal is the renewal portion of the policy object.
 type Renewal struct {
-	Mode              string `json:"mode"`
-	RenewPeriodDays   int    `json:"renew_period_days"`
-	MaxCostPerRenewal string `json:"max_cost_per_renewal"`
+	Mode                           string `json:"mode"`
+	RenewPeriodDays                int    `json:"renew_period_days"`
+	MaxCostPerRenewal              string `json:"max_cost_per_renewal"`
+	IfLastPeriodActualCostPerDayLe string `json:"if_last_period_actual_cost_per_day_le,omitempty"`
+	IfSLARolling7dGe               string `json:"if_sla_rolling_7d_ge,omitempty"`
+	StopAfter                      string `json:"stop_after,omitempty"`
+}
+
+// Topup is the optional top-up authorization portion of the policy object.
+type Topup struct {
+	Enabled        bool   `json:"enabled"`
+	IfBalanceBelow string `json:"if_balance_below"`
+	MaxTopup       string `json:"max_topup"`
+}
+
+// Notify is the optional notification configuration of the policy object.
+type Notify struct {
+	ChannelRef string   `json:"channel_ref"`
+	Events     []string `json:"events"`
 }
 
 // Policy is the v1 policy body persisted in the policies table.
 type Policy struct {
-	Agent    string  `json:"agent"`
-	Version  int     `json:"version"`
-	Currency string  `json:"currency"`
-	Caps     Caps    `json:"caps"`
-	Renewal  Renewal `json:"renewal"`
+	Agent           string   `json:"agent"`
+	Version         int      `json:"version"`
+	Currency        string   `json:"currency"`
+	Caps            Caps     `json:"caps"`
+	Renewal         Renewal  `json:"renewal"`
+	Topup           *Topup   `json:"topup,omitempty"`
+	ConfirmRequired []string `json:"confirm_required,omitempty"`
+	Notify          *Notify  `json:"notify,omitempty"`
+}
+
+var allowedConfirmRequired = map[string]struct{}{
+	"create_lease_over_cap": {},
+	"renew_over_cap":        {},
+	"recharge":              {},
+	"policy_change":         {},
+	"cap_raise":             {},
 }
 
 // ErrInvalidPolicy is wrapped by policy validation errors.
@@ -97,6 +127,48 @@ func (p Policy) Validate() error {
 	}
 	if err := checkAmount("max_cost_per_renewal", p.Renewal.MaxCostPerRenewal, p.Currency); err != nil {
 		return err
+	}
+	if strings.TrimSpace(p.Renewal.IfLastPeriodActualCostPerDayLe) != "" {
+		if err := checkAmount("if_last_period_actual_cost_per_day_le", p.Renewal.IfLastPeriodActualCostPerDayLe, p.Currency); err != nil {
+			return err
+		}
+	}
+	if strings.TrimSpace(p.Renewal.IfSLARolling7dGe) != "" {
+		ratio, err := decimal.NewFromString(p.Renewal.IfSLARolling7dGe)
+		if err != nil || ratio.IsNegative() || ratio.GreaterThan(decimal.NewFromInt(1)) {
+			return fmt.Errorf("%w: if_sla_rolling_7d_ge must be a decimal between 0 and 1", ErrInvalidPolicy)
+		}
+	}
+	if strings.TrimSpace(p.Renewal.StopAfter) != "" {
+		if _, err := time.Parse("2006-01-02", p.Renewal.StopAfter); err != nil {
+			return fmt.Errorf("%w: stop_after must be YYYY-MM-DD", ErrInvalidPolicy)
+		}
+	}
+	if p.Topup != nil {
+		if err := checkAmount("topup.if_balance_below", p.Topup.IfBalanceBelow, p.Currency); err != nil {
+			return err
+		}
+		if err := checkAmount("topup.max_topup", p.Topup.MaxTopup, p.Currency); err != nil {
+			return err
+		}
+	}
+	for _, item := range p.ConfirmRequired {
+		if _, ok := allowedConfirmRequired[item]; !ok {
+			return fmt.Errorf("%w: unknown confirm_required item %q", ErrInvalidPolicy, item)
+		}
+	}
+	if p.Notify != nil {
+		if strings.TrimSpace(p.Notify.ChannelRef) == "" || len(p.Notify.ChannelRef) > 256 {
+			return fmt.Errorf("%w: notify.channel_ref is required (max 256 chars)", ErrInvalidPolicy)
+		}
+		if len(p.Notify.Events) == 0 {
+			return fmt.Errorf("%w: notify.events must not be empty", ErrInvalidPolicy)
+		}
+		for _, ev := range p.Notify.Events {
+			if strings.TrimSpace(ev) == "" || len(ev) > 64 {
+				return fmt.Errorf("%w: notify.events entries must be 1..64 chars", ErrInvalidPolicy)
+			}
+		}
 	}
 	return nil
 }

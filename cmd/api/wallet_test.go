@@ -82,7 +82,7 @@ func newWalletTestEnv(t *testing.T, devFakePayments bool) *walletTestEnv {
 		TokenHash: hash[:], AgentID: "ag_wallet", WalletID: "w_1",
 		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
 	}
-	h, err := newHandler(store, stubApprovalStore{}, store, store, Config{
+	h, err := newHandler(store, stubApprovalStore{}, stubPolicyStore{}, store, store, Config{
 		AppBaseURL:      "https://app.ql.example",
 		SessionSecret:   []byte("0123456789abcdef0123456789abcdef"),
 		Now:             func() time.Time { return now },

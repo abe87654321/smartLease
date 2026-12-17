@@ -17,6 +17,8 @@ servers:
 tags:
   - name: auth
     description: Device binding and agent credential lifecycle
+  - name: policy
+    description: Human-owned agent authorization policy and proposals
   - name: catalog
     description: Public model, machine, recipe, benchmark and token-market catalog reads
   - name: quote
@@ -169,6 +171,108 @@ paths:
           $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/policy:
+    get:
+      tags: [policy]
+      operationId: getPolicy
+      summary: Get the current policy for the authenticated agent
+      responses:
+        '200':
+          description: Current policy version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/policy/proposals:
+    post:
+      tags: [policy]
+      operationId: proposePolicy
+      summary: Propose a policy change for human approval
+      description: |
+        Validates the proposed policy against the current version, stores a
+        pending proposal and a policy_change confirmation, and returns the
+        /confirm verification URI. The policy only changes after a human
+        approves with a human_token bound to that confirmation.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyProposalRequest'
+      responses:
+        '201':
+          description: Proposal created and pending human approval
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyProposalResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/policy/proposals/{id}/approve:
+    post:
+      tags: [policy]
+      operationId: approvePolicyProposal
+      summary: Approve a policy proposal with a human_token
+      description: |
+        Activates the proposed policy version. Agent credentials alone are
+        rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+        human_token bound to this proposal's confirmation can approve.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Policy proposal identifier (pp_...)
+          schema:
+            type: string
+            pattern: '^pp_[A-Za-z0-9]+$'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PolicyProposalApproveRequest'
+      responses:
+        '200':
+          description: New policy version activated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -653,6 +757,18 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: Resource state changed or conflicts with the request
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Gone:
+      description: The confirmation, proposal or draft has expired
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
     TooManyRequests:
       description: Rate limited
       headers:
@@ -874,6 +990,158 @@ components:
         max_concurrent_leases:
           type: integer
           minimum: 0
+    PolicyRenewal:
+      type: object
+      additionalProperties: false
+      required: [mode, renew_period_days, max_cost_per_renewal]
+      properties:
+        mode:
+          type: string
+          enum: [off, ask, auto]
+        renew_period_days:
+          type: integer
+          minimum: 1
+        max_cost_per_renewal:
+          $ref: '#/components/schemas/Money'
+        if_last_period_actual_cost_per_day_le:
+          $ref: '#/components/schemas/Money'
+        if_sla_rolling_7d_ge:
+          type: string
+          pattern: '^(0(\.[0-9]+)?|1(\.0+)?)$'
+          description: Exact decimal uptime ratio between 0 and 1.
+        stop_after:
+          type: string
+          format: date
+    PolicyTopup:
+      type: object
+      additionalProperties: false
+      required: [enabled, if_balance_below, max_topup]
+      properties:
+        enabled:
+          type: boolean
+        if_balance_below:
+          $ref: '#/components/schemas/Money'
+        max_topup:
+          $ref: '#/components/schemas/Money'
+    PolicyNotify:
+      type: object
+      additionalProperties: false
+      required: [channel_ref, events]
+      properties:
+        channel_ref:
+          type: string
+          minLength: 1
+          maxLength: 256
+        events:
+          type: array
+          minItems: 1
+          items:
+            type: string
+            minLength: 1
+            maxLength: 64
+    Policy:
+      type: object
+      additionalProperties: false
+      required: [agent, version, currency, caps, renewal]
+      properties:
+        agent:
+          type: string
+        version:
+          type: integer
+          minimum: 1
+        currency:
+          type: string
+          pattern: '^[A-Z]{3}$'
+        caps:
+          $ref: '#/components/schemas/Caps'
+        renewal:
+          $ref: '#/components/schemas/PolicyRenewal'
+        topup:
+          $ref: '#/components/schemas/PolicyTopup'
+        confirm_required:
+          type: array
+          items:
+            type: string
+            enum: [create_lease_over_cap, renew_over_cap, recharge, policy_change, cap_raise]
+        notify:
+          $ref: '#/components/schemas/PolicyNotify'
+    PolicyProposalRequest:
+      type: object
+      additionalProperties: false
+      required: [caps, renewal]
+      properties:
+        caps:
+          $ref: '#/components/schemas/Caps'
+        renewal:
+          $ref: '#/components/schemas/PolicyRenewal'
+        topup:
+          $ref: '#/components/schemas/PolicyTopup'
+        confirm_required:
+          type: array
+          items:
+            type: string
+            enum: [create_lease_over_cap, renew_over_cap, recharge, policy_change, cap_raise]
+        notify:
+          $ref: '#/components/schemas/PolicyNotify'
+    PolicyChange:
+      type: object
+      additionalProperties: false
+      required: [field, current, proposed]
+      properties:
+        field:
+          type: string
+        current:
+          type: string
+        proposed:
+          type: string
+    PolicyResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, policy]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        policy:
+          $ref: '#/components/schemas/Policy'
+    PolicyProposalResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, proposal_id, confirmation_id, status, proposed_policy, changes, verification_uri, expires_at, policy_body_hash]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        proposal_id:
+          type: string
+          pattern: '^pp_[A-Za-z0-9]+$'
+        confirmation_id:
+          type: string
+        status:
+          type: string
+          enum: [pending]
+        proposed_policy:
+          $ref: '#/components/schemas/Policy'
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyChange'
+        verification_uri:
+          type: string
+          format: uri
+        expires_at:
+          type: string
+          format: date-time
+        policy_body_hash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+    PolicyProposalApproveRequest:
+      type: object
+      additionalProperties: false
+      required: [human_token]
+      properties:
+        human_token:
+          type: string
+          minLength: 16
+          description: Single-use human approval token bound to this proposal's confirmation.
     TokenResponse:
       type: object
       additionalProperties: false
