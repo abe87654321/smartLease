@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/ql/compute-lease/internal/canonjson"
 	"github.com/ql/compute-lease/internal/policy"
 )
 
@@ -184,6 +186,22 @@ func (s *Store) ApproveProposal(ctx context.Context, params policy.ApprovePropos
 	if conf.ID != prop.ID || conf.AgentID != prop.AgentID || conf.Kind != "policy_change" {
 		return policy.PolicyRecord{}, policy.ErrConfirmationMismatch
 	}
+	// Re-verify the server-built subject and its hash at approval time so a
+	// tampered confirmation row cannot silently approve a different diff.
+	subjectHash, err := canonjson.Hash(conf.Subject)
+	if err != nil || len(conf.SubjectHash) != 32 ||
+		subtle.ConstantTimeCompare(subjectHash[:], conf.SubjectHash) != 1 {
+		return policy.PolicyRecord{}, policy.ErrConfirmationMismatch
+	}
+	var subject struct {
+		ProposalID     string `json:"proposal_id"`
+		ConfirmationID string `json:"confirmation_id"`
+		PolicyBodyHash string `json:"policy_body_hash"`
+	}
+	if err := json.Unmarshal(conf.Subject, &subject); err != nil ||
+		subject.ProposalID != prop.ID || subject.ConfirmationID != prop.ID {
+		return policy.PolicyRecord{}, policy.ErrConfirmationMismatch
+	}
 	switch conf.Status {
 	case "expired":
 		return policy.PolicyRecord{}, policy.ErrConfirmationExpired
@@ -238,6 +256,9 @@ func (s *Store) ApproveProposal(ctx context.Context, params policy.ApprovePropos
 	body, bodyHash, err := policy.CanonicalBody(nextPolicy)
 	if err != nil {
 		return policy.PolicyRecord{}, err
+	}
+	if subject.PolicyBodyHash != "sha256:"+hex.EncodeToString(bodyHash[:]) {
+		return policy.PolicyRecord{}, policy.ErrConfirmationMismatch
 	}
 	if err := q.InsertPolicy(ctx, InsertPolicyParams{
 		ID:         latest.ID,

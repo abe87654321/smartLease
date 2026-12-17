@@ -124,6 +124,15 @@ func TestInt_PolicyProposalLifecycle(t *testing.T) {
 		t.Fatalf("Approve without human token err = %v, want ErrHumanApprovalRequired", err)
 	}
 
+	// Create a second proposal from the same current version before approving
+	// the first; approving it later must fail as stale (version moved on).
+	staleProposed := current
+	staleProposed.Caps.SpendPerMonthMax = "3100.00"
+	staleRes, err := svc.Propose(ctx, agentID, staleProposed)
+	if err != nil {
+		t.Fatalf("stale Propose: %v", err)
+	}
+
 	// Simulate the passkey /confirm step (A1-04): confirmation approved and a
 	// single-use human_token bound to that confirmation is minted.
 	if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`, res.ConfirmationID, now); err != nil {
@@ -134,6 +143,11 @@ func TestInt_PolicyProposalLifecycle(t *testing.T) {
 	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
 		VALUES ($1, $2, $3, $4)`, tokenHash[:], res.ConfirmationID, userID, now.Add(15*time.Minute)); err != nil {
 		t.Fatalf("insert human token: %v", err)
+	}
+
+	// Another agent cannot approve this proposal even with a valid token.
+	if _, err := svc.Approve(ctx, res.ProposalID, "ag_other", tokenPlain); !errors.Is(err, policy.ErrProposalNotFound) {
+		t.Fatalf("cross-agent approve err = %v, want ErrProposalNotFound", err)
 	}
 
 	approved, err := svc.Approve(ctx, res.ProposalID, agentID, tokenPlain)
@@ -206,6 +220,107 @@ func TestInt_PolicyProposalLifecycle(t *testing.T) {
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM policies WHERE agent_id = $1`, agentID).Scan(&policyCount); err != nil || policyCount != 2 {
 		t.Fatalf("policy count after rejected cross-binding = %d err=%v, want 2", policyCount, err)
+	}
+
+	// Approving the stale proposal must fail after version 2 was activated.
+	if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`, staleRes.ConfirmationID, now); err != nil {
+		t.Fatalf("mark stale confirmation approved: %v", err)
+	}
+	staleTokenPlain := fmt.Sprintf("hut_stale_token_%d", suffix)
+	staleTokenHash := sha256.Sum256([]byte(staleTokenPlain))
+	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4)`, staleTokenHash[:], staleRes.ConfirmationID, userID, now.Add(15*time.Minute)); err != nil {
+		t.Fatalf("insert stale token: %v", err)
+	}
+	if _, err := svc.Approve(ctx, staleRes.ProposalID, agentID, staleTokenPlain); !errors.Is(err, policy.ErrProposalStale) {
+		t.Fatalf("stale approval err = %v, want ErrProposalStale", err)
+	}
+
+	// Expired human token must fail with ErrHumanTokenExpired.
+	expRes, err := svc.Propose(ctx, agentID, func() policy.Policy {
+		p := approved
+		p.Caps.SpendPerMonthMax = "3600.00"
+		return p
+	}())
+	if err != nil {
+		t.Fatalf("expiry Propose: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`, expRes.ConfirmationID, now); err != nil {
+		t.Fatalf("mark expiry confirmation approved: %v", err)
+	}
+	expTokenPlain := fmt.Sprintf("hut_expired_token_%d", suffix)
+	expTokenHash := sha256.Sum256([]byte(expTokenPlain))
+	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4)`, expTokenHash[:], expRes.ConfirmationID, userID, now.Add(-time.Minute)); err != nil {
+		t.Fatalf("insert expired token: %v", err)
+	}
+	if _, err := svc.Approve(ctx, expRes.ProposalID, agentID, expTokenPlain); !errors.Is(err, policy.ErrHumanTokenExpired) {
+		t.Fatalf("expired token err = %v, want ErrHumanTokenExpired", err)
+	}
+
+	// Tampering with the confirmation subject after minting must fail
+	// re-verification inside the approval transaction.
+	if _, err := pool.Exec(ctx, `UPDATE confirmations SET subject = jsonb_set(subject, '{changes,0,proposed}', '"9999.00"') WHERE id = $1`, res2.ConfirmationID); err != nil {
+		t.Fatalf("tamper confirmation subject: %v", err)
+	}
+	tamperTokenPlain := fmt.Sprintf("hut_tamper_token_%d", suffix)
+	tamperTokenHash := sha256.Sum256([]byte(tamperTokenPlain))
+	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4)`, tamperTokenHash[:], res2.ConfirmationID, userID, now.Add(15*time.Minute)); err != nil {
+		t.Fatalf("insert tamper token: %v", err)
+	}
+	if _, err := svc.Approve(ctx, res2.ProposalID, agentID, tamperTokenPlain); !errors.Is(err, policy.ErrConfirmationMismatch) {
+		t.Fatalf("tampered subject err = %v, want ErrConfirmationMismatch", err)
+	}
+
+	// Concurrent double-approval of one proposal with the same token: exactly
+	// one succeeds; the token is consumed once and one policy version is added.
+	concRes, err := svc.Propose(ctx, agentID, func() policy.Policy {
+		p := approved
+		p.Caps.SpendPerMonthMax = "3700.00"
+		return p
+	}())
+	if err != nil {
+		t.Fatalf("concurrent Propose: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`, concRes.ConfirmationID, now); err != nil {
+		t.Fatalf("mark concurrent confirmation approved: %v", err)
+	}
+	concTokenPlain := fmt.Sprintf("hut_concurrent_token_%d", suffix)
+	concTokenHash := sha256.Sum256([]byte(concTokenPlain))
+	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4)`, concTokenHash[:], concRes.ConfirmationID, userID, now.Add(15*time.Minute)); err != nil {
+		t.Fatalf("insert concurrent token: %v", err)
+	}
+	type approveOutcome struct{ err error }
+	outcomes := make(chan approveOutcome, 2)
+	start := make(chan struct{})
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			_, err := svc.Approve(ctx, concRes.ProposalID, agentID, concTokenPlain)
+			outcomes <- approveOutcome{err: err}
+		}()
+	}
+	close(start)
+	okCount, errCount := 0, 0
+	for i := 0; i < 2; i++ {
+		out := <-outcomes
+		if out.err == nil {
+			okCount++
+		} else {
+			errCount++
+		}
+	}
+	if okCount != 1 || errCount != 1 {
+		t.Fatalf("concurrent approvals ok=%d err=%d, want 1/1", okCount, errCount)
+	}
+	var concUsed sql.NullTime
+	if err := pool.QueryRow(ctx, `SELECT used_at FROM human_tokens WHERE token_hash = $1`, concTokenHash[:]).Scan(&concUsed); err != nil || !concUsed.Valid {
+		t.Fatalf("concurrent token used_at = %v err=%v", concUsed, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM policies WHERE agent_id = $1`, agentID).Scan(&policyCount); err != nil || policyCount != 3 {
+		t.Fatalf("policy count after concurrent approval = %d err=%v, want 3", policyCount, err)
 	}
 
 	// Event payloads are valid JSON.
