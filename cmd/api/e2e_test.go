@@ -104,14 +104,15 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 	ts := httptest.NewUnstartedServer(nil)
 	base := "http://" + ts.Listener.Addr().String()
 	handler, err := NewHandler(pool, Config{
-		AppBaseURL:      base,
-		RPID:            "localhost",
-		RPOrigins:       []string{base},
-		SessionSecret:   []byte("0123456789abcdef0123456789abcdef"),
-		SecureCookies:   false,
-		City:            func(string) string { return "Test City" },
-		Logger:          redact.NewLogger(&logBuf, nil),
-		DevFakePayments: true,
+		AppBaseURL:                 base,
+		RPID:                       "localhost",
+		RPOrigins:                  []string{base},
+		SessionSecret:              []byte("0123456789abcdef0123456789abcdef"),
+		SecureCookies:              false,
+		City:                       func(string) string { return "Test City" },
+		Logger:                     redact.NewLogger(&logBuf, nil),
+		DevFakePayments:            true,
+		DevEphemeralPlatformSigner: true,
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
@@ -739,13 +740,14 @@ func TestInt_A010CLIEndToEnd(t *testing.T) {
 	ts := httptest.NewUnstartedServer(nil)
 	base := "http://" + ts.Listener.Addr().String()
 	handler, err := NewHandler(pool, Config{
-		AppBaseURL:    base,
-		RPID:          "localhost",
-		RPOrigins:     []string{base},
-		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
-		SecureCookies: false,
-		City:          func(string) string { return "Test City" },
-		Logger:        redact.NewLogger(io.Discard, nil),
+		AppBaseURL:                 base,
+		RPID:                       "localhost",
+		RPOrigins:                  []string{base},
+		SessionSecret:              []byte("0123456789abcdef0123456789abcdef"),
+		SecureCookies:              false,
+		City:                       func(string) string { return "Test City" },
+		Logger:                     redact.NewLogger(io.Discard, nil),
+		DevEphemeralPlatformSigner: true,
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)

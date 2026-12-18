@@ -581,6 +581,7 @@ func startAPI(t *testing.T, parent context.Context, apiBin, dsn string) (string,
 		"SESSION_SECRET=0123456789abcdef0123456789abcdef",
 		"SECURE_COOKIES=false",
 		"DEV_FAKE_PAYMENTS=true",
+		"DEV_EPHEMERAL_PLATFORM_SIGNER=true",
 	)
 	if err := cmd.Start(); err != nil {
 		cancel()

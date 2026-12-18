@@ -25,6 +25,8 @@ tags:
     description: Public model, machine, recipe, benchmark and token-market catalog reads
   - name: quote
     description: Pricing and fit quotations
+  - name: lease
+    description: Lease drafts, confirmation gating and contract signing
   - name: wallet
     description: Wallet balance and transaction reads
   - name: reports
@@ -514,6 +516,116 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases:
+    post:
+      tags: [lease]
+      operationId: createLease
+      summary: Create a lease draft or request human confirmation
+      description: |
+        Builds a LeaseContract draft within the agent's policy caps. When the
+        prepay hold would exceed a cap, returns 202 pending_confirmation with a
+        server-built confirmation summary and QR/verification link. After the
+        user approves that confirmation, retry with confirmation_id to skip the
+        cap failure exactly once.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateLeaseRequest'
+      responses:
+        '201':
+          description: Lease draft created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseResponse'
+        '202':
+          description: Human confirmation required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PendingConfirmationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: Insufficient available balance; top up or reduce the hold
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/sign:
+    post:
+      tags: [lease]
+      operationId: signLease
+      summary: Sign a draft lease contract
+      description: |
+        Verifies the agent's Ed25519 signature over the contract hash, re-checks
+        policy caps, reserves the prepay hold, signs as lessor through the
+        platform key and appends lease.signed to the region ledger atomically.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SignLeaseRequest'
+      responses:
+        '200':
+          description: Lease signed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: Insufficient available balance; top up or reduce the hold
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
         '422':
           $ref: '#/components/responses/UnprocessableEntity'
         '429':
@@ -1697,6 +1809,169 @@ components:
           type: string
         note:
           $ref: '#/components/schemas/Note'
+    LeaseRenewalRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        mode:
+          type: string
+          description: Renewal mode override; off, ask or auto. Omitted fields use the current policy snapshot.
+        renew_period_days:
+          type: integer
+          minimum: 1
+        max_cost_per_renewal:
+          $ref: '#/components/schemas/Money'
+        if_last_period_actual_cost_per_day_le:
+          $ref: '#/components/schemas/Money'
+        if_sla_rolling_7d_ge:
+          type: string
+          pattern: '^(0(\.[0-9]+)?|1(\.0+)?)$'
+          description: Exact decimal uptime ratio between 0 and 1.
+        stop_after:
+          type: string
+          format: date
+        notice_hours_before_expiry:
+          type: integer
+          minimum: 0
+    CreateLeaseRequest:
+      type: object
+      additionalProperties: false
+      required: [region, node_class, recipe_id, period_days]
+      properties:
+        region:
+          type: string
+          minLength: 1
+          maxLength: 64
+        node_class:
+          type: string
+          minLength: 1
+          maxLength: 128
+        recipe_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        period_days:
+          type: integer
+          minimum: 1
+        ctx_in:
+          type: integer
+          minimum: 1
+        ctx_out:
+          type: integer
+          minimum: 1
+        renewal:
+          $ref: '#/components/schemas/LeaseRenewalRequest'
+        confirmation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        human_token:
+          type: string
+          minLength: 1
+          maxLength: 256
+    SignLeaseRequest:
+      type: object
+      additionalProperties: false
+      required: [lessee_sig]
+      properties:
+        lessee_sig:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: base64url raw Ed25519 signature over the contract hash.
+    LeaseContract:
+      type: object
+      additionalProperties: false
+      description: LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.1).
+      required: [contract_id, spec_version, region, currency, parties, authorization, node, workload, term, pricing, sla, data_terms, termination]
+      properties:
+        contract_id:
+          type: string
+        spec_version:
+          type: string
+        region:
+          type: string
+        currency:
+          type: string
+        parties:
+          type: object
+          additionalProperties: true
+        authorization:
+          type: object
+          additionalProperties: true
+        node:
+          type: object
+          additionalProperties: true
+        workload:
+          type: object
+          additionalProperties: true
+        term:
+          type: object
+          additionalProperties: true
+        pricing:
+          type: object
+          additionalProperties: true
+        sla:
+          type: object
+          additionalProperties: true
+        data_terms:
+          type: object
+          additionalProperties: true
+        termination:
+          type: object
+          additionalProperties: true
+        signatures:
+          type: object
+          additionalProperties: true
+    LeaseResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, state, contract, contract_hash]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        state:
+          type: string
+          description: Lease state; draft, signed, provisioning, active, expiring, terminating, terminated or failed.
+        contract:
+          $ref: '#/components/schemas/LeaseContract'
+        contract_hash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        hold_id:
+          type: string
+        ledger_seq:
+          type: integer
+          minimum: 1
+    PendingConfirmationResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, status, reason_code, note, confirmation_id, qr, verification_uri, deadline, retry_with]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        status:
+          type: string
+          enum: [pending_confirmation]
+        reason_code:
+          type: string
+          description: Machine-readable cap failure code; OVER_PER_LEASE_CAP, OVER_MONTHLY_CAP or MAX_CONCURRENT_LEASES.
+        note:
+          $ref: '#/components/schemas/Note'
+        confirmation_id:
+          type: string
+        qr:
+          type: string
+        verification_uri:
+          type: string
+          format: uri
+        deadline:
+          type: string
+          format: date-time
+        retry_with:
+          type: string
     ReportResponse:
       type: object
       additionalProperties: false

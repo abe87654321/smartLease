@@ -3,6 +3,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,8 +22,10 @@ import (
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/idempotency"
+	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/payments"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
@@ -47,12 +51,47 @@ type Config struct {
 	// DevFakePayments enables the dev-only Fake payment rail for wallet
 	// top-ups. It must stay false outside development.
 	DevFakePayments bool
+	// PlatformSigner signs lease contracts as lessor. Production must provide
+	// a KMS/HSM implementation or a configured file signer; the ephemeral
+	// dev fallback requires an explicit DevEphemeralPlatformSigner opt-in.
+	PlatformSigner             contract.Signer
+	DevEphemeralPlatformSigner bool
 }
 
 // NewHandler builds the full API + /link approval web handler backed by pool.
 func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
+	norm, err := normalizeConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	signer := norm.PlatformSigner
+	if signer == nil {
+		if !norm.DevEphemeralPlatformSigner {
+			return nil, errors.New("platform signing key is required: set PLATFORM_SIGNING_KEY_FILE (or configure a KMS signer); set DEV_EPHEMERAL_PLATFORM_SIGNER=true only in development")
+		}
+		_, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("generate dev platform signing key: %w", err)
+		}
+		signer, err = contract.NewFileSignerFromKey(priv)
+		if err != nil {
+			return nil, err
+		}
+		norm.Logger.Warn("DEV_EPHEMERAL_PLATFORM_SIGNER is enabled: using an ephemeral dev-only platform signing key; never enable this in production")
+	}
+	catalog, err := pricing.NewDefaultCatalog()
+	if err != nil {
+		return nil, fmt.Errorf("catalog seed: %w", err)
+	}
+	leaseSvc, err := lease.NewService(pool, catalog, signer, lease.Config{
+		AppBaseURL: norm.AppBaseURL,
+		Now:        norm.Now,
+	})
+	if err != nil {
+		return nil, err
+	}
 	store := db.NewStore(pool)
-	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), cfg)
+	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
 
 func normalizeConfig(cfg Config) (Config, error) {
@@ -91,7 +130,11 @@ func normalizeConfig(cfg Config) (Config, error) {
 	return cfg, nil
 }
 
-func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore policy.Store, walletStore wallet.Store, idemStore idempotency.Store, cfg Config) (http.Handler, error) {
+func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore policy.Store, walletStore wallet.Store, idemStore idempotency.Store, cfg Config, leaseSvcs ...leaseService) (http.Handler, error) {
+	var leaseSvc leaseService
+	if len(leaseSvcs) > 0 {
+		leaseSvc = leaseSvcs[0]
+	}
 	cfg, err := normalizeConfig(cfg)
 	if err != nil {
 		return nil, err
@@ -168,6 +211,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		catalog:         catalog,
 		wallets:         walletSvc,
 		policies:        policySvc,
+		leases:          leaseSvc,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
 		now:             cfg.Now,
@@ -201,6 +245,7 @@ type apiServer struct {
 	catalog         *pricing.Catalog
 	wallets         *wallet.Service
 	policies        *policy.Service
+	leases          leaseService
 	appBaseURL      string
 	devFakePayments bool
 	now             func() time.Time

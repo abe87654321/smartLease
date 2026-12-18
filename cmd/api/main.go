@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/redact"
 )
 
@@ -130,6 +131,20 @@ func configFromEnv() (Config, error) {
 			return Config{}, errors.New("DEV_FAKE_PAYMENTS must be true or false")
 		}
 		cfg.DevFakePayments = enabled
+	}
+	if keyFile := strings.TrimSpace(os.Getenv("PLATFORM_SIGNING_KEY_FILE")); keyFile != "" {
+		signer, err := contract.NewFileSigner(keyFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("PLATFORM_SIGNING_KEY_FILE: %w", err)
+		}
+		cfg.PlatformSigner = signer
+	}
+	if raw := strings.TrimSpace(os.Getenv("DEV_EPHEMERAL_PLATFORM_SIGNER")); raw != "" {
+		enabled, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, errors.New("DEV_EPHEMERAL_PLATFORM_SIGNER must be true or false")
+		}
+		cfg.DevEphemeralPlatformSigner = enabled
 	}
 	return cfg, nil
 }

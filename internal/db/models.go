@@ -135,17 +135,19 @@ type Idempotency struct {
 }
 
 type Lease struct {
-	ID          string
-	WalletID    string
-	AgentID     string
-	RegionID    string
-	NodeID      pgtype.Text
-	ContractID  pgtype.Text
-	State       string
-	SlaStatus   string
-	PeriodStart pgtype.Timestamptz
-	PeriodEnd   pgtype.Timestamptz
-	Version     int32
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
 }
 
 type LedgerEntry struct {
