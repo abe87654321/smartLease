@@ -195,6 +195,7 @@ type Catalog struct {
 	benchmarkByPair map[string]Benchmark
 	usage           []UsagePrice
 	touByRegion     map[string][]TOUSchedule
+	touByID         map[string]TOUSchedule
 	listRates       map[string]ListRate
 }
 
@@ -513,6 +514,7 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 	touSeenID := make(map[string]struct{}, len(touSchedules))
 	touSeenRegionFrom := make(map[string]struct{}, len(touSchedules))
 	touByRegion := make(map[string][]TOUSchedule)
+	touByID := make(map[string]TOUSchedule, len(touSchedules))
 	for _, s := range touSchedules {
 		if !idPattern.MatchString(s.ID) {
 			return nil, fmt.Errorf("%w: bad id %q", ErrInvalidTOUSchedule, s.ID)
@@ -538,6 +540,7 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 		}
 		touSeenRegionFrom[fromKey] = struct{}{}
 		s.ValidFrom = s.ValidFrom.UTC()
+		touByID[s.ID] = s
 		touByRegion[s.Region] = append(touByRegion[s.Region], s)
 	}
 	for regID := range touByRegion {
@@ -595,6 +598,7 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 		benchmarkByPair: benchByPair,
 		usage:           sortedUsage,
 		touByRegion:     touByRegion,
+		touByID:         touByID,
 		listRates:       listRateByKey,
 	}, nil
 }
@@ -797,6 +801,19 @@ func (c *Catalog) TOUSchedule(regionID string, at time.Time) (TOUSchedule, error
 			ErrInvalidQuote, regionID, at.UTC().Format(time.RFC3339))
 	}
 	return *active, nil
+}
+
+// TOUScheduleByID looks up a versioned TOU schedule by its immutable ID. It
+// is used by billing to honor the schedule_ref pinned in a signed contract.
+func (c *Catalog) TOUScheduleByID(id string) (TOUSchedule, error) {
+	if c == nil {
+		return TOUSchedule{}, fmt.Errorf("%w: pricing catalog is nil", ErrInvalidQuote)
+	}
+	s, ok := c.touByID[id]
+	if !ok {
+		return TOUSchedule{}, fmt.Errorf("%w: unknown TOU schedule %q", ErrInvalidQuote, id)
+	}
+	return s, nil
 }
 
 // ListRate returns the daily list rate for a node class in a region.

@@ -1,0 +1,562 @@
+package billing
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base32"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/ql/compute-lease/internal/contract"
+	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/region"
+)
+
+var (
+	// ErrLeaseNotFound is returned when the lease does not exist.
+	ErrLeaseNotFound = errors.New("billing: lease not found")
+	// ErrContractNotFound is returned when the lease has no linked contract.
+	ErrContractNotFound = errors.New("billing: contract not found")
+	// ErrContractInvalid is returned when the stored contract body/hash is
+	// corrupt or tampered with.
+	ErrContractInvalid = errors.New("billing: contract invalid")
+	// ErrNoOpenHold is returned when the lease has no open hold to settle.
+	ErrNoOpenHold = errors.New("billing: no open hold")
+	// ErrHoldState is returned when the hold or wallet held balance is
+	// inconsistent with the charge being captured or released.
+	ErrHoldState = errors.New("billing: hold state invalid")
+	// ErrLeaseNotActive is returned when a non-cancel settlement targets a
+	// lease that is no longer active.
+	ErrLeaseNotActive = errors.New("billing: lease is not active")
+)
+
+// DB is the database handle required by the billing service.
+type DB interface {
+	db.DBTX
+	Begin(ctx context.Context) (pgx.Tx, error)
+}
+
+// Config configures the billing service clock.
+type Config struct {
+	Now func() time.Time
+}
+
+// Service runs hourly billing, period close and cancel settlement.
+type Service struct {
+	db      DB
+	catalog *pricing.Catalog
+	now     func() time.Time
+}
+
+// NewService validates dependencies and builds the billing service.
+func NewService(database DB, catalog *pricing.Catalog, cfg Config) (*Service, error) {
+	if database == nil {
+		return nil, fmt.Errorf("%w: database is required", ErrInvalidInput)
+	}
+	if catalog == nil {
+		return nil, fmt.Errorf("%w: pricing catalog is required", ErrInvalidInput)
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	return &Service{db: database, catalog: catalog, now: cfg.Now}, nil
+}
+
+// Settlement reports the charges captured and hold amount released for one
+// lease during an hourly tick, period close or cancel settlement.
+type Settlement struct {
+	LeaseID      string
+	HoldID       string
+	ChargedHours int
+	Charged      money.Amount
+	Captured     money.Amount
+	Released     money.Amount
+	PeriodClosed bool
+	LedgerSeqs   []int64
+}
+
+func billingTimeFrom(t pgtype.Timestamptz) time.Time {
+	if !t.Valid {
+		return time.Time{}
+	}
+	return t.Time.UTC()
+}
+
+func billingNullableText(s string) pgtype.Text {
+	return pgtype.Text{String: s, Valid: s != ""}
+}
+
+func newBillingID(prefix string, now time.Time) (string, error) {
+	var raw [16]byte
+	var ms [8]byte
+	binary.BigEndian.PutUint64(ms[:], uint64(now.UnixMilli()))
+	copy(raw[:6], ms[2:])
+	if _, err := rand.Read(raw[6:]); err != nil {
+		return "", fmt.Errorf("billing: generate id: %w", err)
+	}
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
+	return prefix + "_" + enc, nil
+}
+
+// RunHourly charges every completed hour not yet charged for active leases and
+// closes leases whose period has ended. It is idempotent: the unique charge
+// window key plus the lease/hold row locks ensure reruns never double-charge
+// or double-release.
+func (s *Service) RunHourly(ctx context.Context) ([]Settlement, error) {
+	now := s.now().UTC()
+	q := db.New(s.db)
+	leases, err := q.ListActiveLeasesForBilling(ctx, ts(now))
+	if err != nil {
+		return nil, fmt.Errorf("billing: list active leases: %w", err)
+	}
+	results := make([]Settlement, 0, len(leases))
+	for _, lease := range leases {
+		res, err := s.settleLease(ctx, lease.ID, now, false)
+		if err != nil {
+			if errors.Is(err, ErrLeaseNotActive) {
+				continue
+			}
+			if errors.Is(err, ErrNoOpenHold) {
+				if !now.Before(billingTimeFrom(lease.PeriodEnd)) {
+					// Already settled by an earlier tick.
+					continue
+				}
+				return results, fmt.Errorf("billing: active lease %s has no open hold: %w", lease.ID, err)
+			}
+			return results, err
+		}
+		if res.ChargedHours > 0 || res.PeriodClosed {
+			results = append(results, res)
+		}
+	}
+	return results, nil
+}
+
+// SettleCancel charges completed hours (enforcing the contract's minimum
+// billable hours) and releases the unused hold back to the wallet immediately.
+// A second call finds no open hold and returns ErrNoOpenHold without moving
+// money again.
+func (s *Service) SettleCancel(ctx context.Context, leaseID string) (Settlement, error) {
+	if strings.TrimSpace(leaseID) == "" {
+		return Settlement{}, fmt.Errorf("%w: lease_id is required", ErrInvalidInput)
+	}
+	return s.settleLease(ctx, leaseID, s.now().UTC(), true)
+}
+
+func (s *Service) settleLease(ctx context.Context, leaseID string, now time.Time, cancel bool) (Settlement, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return Settlement{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := db.New(tx)
+
+	// Lock order: wallet -> lease -> contract -> hold, then ledger. This
+	// matches caps.Check and lease.Sign so concurrent billing/signing cannot
+	// deadlock.
+	leasePre, err := q.GetLeaseByID(ctx, leaseID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Settlement{}, ErrLeaseNotFound
+		}
+		return Settlement{}, err
+	}
+	walletRow, err := q.GetWalletByIDForUpdate(ctx, leasePre.WalletID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Settlement{}, ErrWalletNotFound
+		}
+		return Settlement{}, err
+	}
+	leaseRow, err := q.GetLeaseByIDForUpdate(ctx, leaseID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Settlement{}, ErrLeaseNotFound
+		}
+		return Settlement{}, err
+	}
+	if leaseRow.WalletID != walletRow.ID {
+		return Settlement{}, ErrHoldState
+	}
+	if cancel {
+		switch leaseRow.State {
+		case "active", "terminating":
+		default:
+			return Settlement{}, ErrLeaseNotActive
+		}
+	} else {
+		switch leaseRow.State {
+		case "active", "expiring":
+		default:
+			return Settlement{}, ErrLeaseNotActive
+		}
+	}
+	if leaseRow.RegionID != walletRow.RegionID {
+		return Settlement{}, &region.RegionMismatchError{Expected: walletRow.RegionID, Got: leaseRow.RegionID}
+	}
+	if !leaseRow.ContractID.Valid || strings.TrimSpace(leaseRow.ContractID.String) == "" {
+		return Settlement{}, ErrContractNotFound
+	}
+	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, leaseRow.ID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Settlement{}, ErrContractNotFound
+		}
+		return Settlement{}, err
+	}
+	if contractRow.ID != leaseRow.ContractID.String {
+		return Settlement{}, ErrContractNotFound
+	}
+	var c contract.Contract
+	if err := json.Unmarshal(contractRow.Body, &c); err != nil {
+		return Settlement{}, fmt.Errorf("%w: decode body: %v", ErrContractInvalid, err)
+	}
+	c.Signatures = nil
+	if err := c.Validate(); err != nil {
+		return Settlement{}, fmt.Errorf("%w: %v", ErrContractInvalid, err)
+	}
+	if c.ContractID != contractRow.ID {
+		return Settlement{}, fmt.Errorf("%w: contract_id mismatch", ErrContractInvalid)
+	}
+	recomputedHash, err := contract.Hash(c)
+	if err != nil {
+		return Settlement{}, fmt.Errorf("%w: %v", ErrContractInvalid, err)
+	}
+	if len(contractRow.BodyHash) != 32 ||
+		subtle.ConstantTimeCompare(recomputedHash[:], contractRow.BodyHash) != 1 {
+		return Settlement{}, fmt.Errorf("%w: body_hash mismatch", ErrContractInvalid)
+	}
+	if c.Region != leaseRow.RegionID {
+		return Settlement{}, &region.RegionMismatchError{Expected: leaseRow.RegionID, Got: c.Region}
+	}
+	if c.Parties.Lessee.Wallet != walletRow.ID {
+		return Settlement{}, fmt.Errorf("%w: contract wallet mismatch", ErrContractInvalid)
+	}
+	if c.Currency != walletRow.Currency {
+		return Settlement{}, &money.CurrencyMismatchError{
+			Expected: money.Currency(walletRow.Currency),
+			Got:      money.Currency(c.Currency),
+		}
+	}
+	listRate, err := money.FromDecimal(c.Pricing.Rental.RatePerDayList.Decimal(), money.Currency(c.Currency))
+	if err != nil || !listRate.IsPositive() {
+		return Settlement{}, fmt.Errorf("%w: invalid list rate", ErrContractInvalid)
+	}
+
+	var schedule *pricing.TOUSchedule
+	scheduleRef := ""
+	if c.Pricing.Rental.TimeOfUse.Enabled {
+		scheduleRef = strings.TrimSpace(c.Pricing.Rental.TimeOfUse.ScheduleRef)
+		if scheduleRef == "" {
+			return Settlement{}, fmt.Errorf("%w: TOU schedule_ref is required", ErrContractInvalid)
+		}
+		sched, err := s.catalog.TOUScheduleByID(scheduleRef)
+		if err != nil {
+			return Settlement{}, fmt.Errorf("%w: TOU schedule %q: %v", ErrContractInvalid, scheduleRef, err)
+		}
+		if sched.Region != leaseRow.RegionID {
+			return Settlement{}, &region.RegionMismatchError{Expected: leaseRow.RegionID, Got: sched.Region}
+		}
+		schedule = &sched
+	}
+
+	tz, err := q.GetRegionTimezone(ctx, leaseRow.RegionID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Settlement{}, fmt.Errorf("%w: region %q not found", ErrContractInvalid, leaseRow.RegionID)
+		}
+		return Settlement{}, err
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return Settlement{}, fmt.Errorf("%w: region timezone %q: %v", ErrContractInvalid, tz, err)
+	}
+	periodStart := billingTimeFrom(leaseRow.PeriodStart)
+	periodEnd := billingTimeFrom(leaseRow.PeriodEnd)
+	if periodStart.IsZero() || periodEnd.IsZero() || !periodEnd.After(periodStart) {
+		return Settlement{}, fmt.Errorf("%w: invalid lease period", ErrContractInvalid)
+	}
+
+	holdRow, err := q.GetOpenHoldByLeaseIDForUpdate(ctx, leaseRow.ID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Settlement{}, ErrNoOpenHold
+		}
+		return Settlement{}, err
+	}
+	if holdRow.LeaseID != leaseRow.ID || holdRow.WalletID != walletRow.ID || holdRow.Currency != walletRow.Currency {
+		return Settlement{}, fmt.Errorf("%w: hold does not match lease/wallet/currency", ErrHoldState)
+	}
+	holdAmount, err := money.Parse(holdRow.Amount, holdRow.Currency)
+	if err != nil || !holdAmount.IsPositive() {
+		return Settlement{}, fmt.Errorf("%w: invalid hold amount", ErrHoldState)
+	}
+	capturedTotal, err := money.Parse(holdRow.Captured, holdRow.Currency)
+	if err != nil || capturedTotal.IsNegative() {
+		return Settlement{}, fmt.Errorf("%w: invalid hold captured amount", ErrHoldState)
+	}
+	if cmp, err := capturedTotal.Cmp(holdAmount); err != nil || cmp > 0 {
+		return Settlement{}, fmt.Errorf("%w: captured exceeds hold amount", ErrHoldState)
+	}
+	zero, err := money.Zero(money.Currency(walletRow.Currency))
+	if err != nil {
+		return Settlement{}, fmt.Errorf("%w: %v", ErrHoldState, err)
+	}
+
+	existingRows, err := q.ListRentalChargeWindows(ctx, leaseRow.ID)
+	if err != nil {
+		return Settlement{}, err
+	}
+	existing := make(map[int64]bool, len(existingRows))
+	for _, ws := range existingRows {
+		if ws.Valid {
+			existing[ws.Time.UTC().UnixMicro()] = true
+		}
+	}
+
+	minHours := 0
+	if cancel {
+		minHours = c.Pricing.Billing.MinBillableHours
+		if minHours < 1 {
+			minHours = 1
+		}
+	}
+	lines, err := ComputeHourlyCharges(ComputeInput{
+		PeriodStart:      periodStart,
+		PeriodEnd:        periodEnd,
+		Now:              now,
+		Location:         loc,
+		ListRatePerDay:   listRate,
+		Schedule:         schedule,
+		MinBillableHours: minHours,
+	})
+	if err != nil {
+		return Settlement{}, err
+	}
+
+	result := Settlement{
+		LeaseID:  leaseRow.ID,
+		HoldID:   holdRow.ID,
+		Charged:  zero,
+		Captured: capturedTotal,
+		Released: zero,
+	}
+	chargedTotal := zero
+	for _, line := range lines {
+		if existing[line.WindowStart.UTC().UnixMicro()] {
+			continue
+		}
+		remaining, err := holdAmount.Sub(capturedTotal)
+		if err != nil {
+			return Settlement{}, err
+		}
+		if remaining.IsNegative() {
+			return Settlement{}, ErrHoldState
+		}
+		charge := line.Amount
+		if cmp, err := charge.Cmp(remaining); err != nil {
+			return Settlement{}, err
+		} else if cmp > 0 {
+			// The prepay hold is the upper bound; never capture more than the
+			// remaining hold even if per-hour rounding would exceed it.
+			charge = remaining
+		}
+		if charge.IsZero() {
+			// Hold already exhausted; do not write zero-amount charge/ledger
+			// rows for subsequent windows.
+			continue
+		}
+		chargeID, err := newBillingID("ch", now)
+		if err != nil {
+			return Settlement{}, err
+		}
+		payload, err := json.Marshal(struct {
+			LeaseID       string       `json:"lease_id"`
+			ChargeID      string       `json:"charge_id"`
+			Kind          string       `json:"kind"`
+			Amount        money.Amount `json:"amount"`
+			Currency      string       `json:"currency"`
+			WindowStart   time.Time    `json:"window_start"`
+			WindowEnd     time.Time    `json:"window_end"`
+			LocalHour     int          `json:"local_hour"`
+			TOUMultiplier string       `json:"tou_multiplier"`
+			ListRate      money.Amount `json:"list_rate_per_day"`
+			ScheduleRef   string       `json:"tou_schedule_ref,omitempty"`
+		}{
+			LeaseID:       leaseRow.ID,
+			ChargeID:      chargeID,
+			Kind:          "rental_hour",
+			Amount:        charge,
+			Currency:      walletRow.Currency,
+			WindowStart:   line.WindowStart.UTC(),
+			WindowEnd:     line.WindowEnd.UTC(),
+			LocalHour:     line.LocalHour,
+			TOUMultiplier: line.Multiplier.String(),
+			ListRate:      listRate,
+			ScheduleRef:   scheduleRef,
+		})
+		if err != nil {
+			return Settlement{}, err
+		}
+		entry, err := ledger.Append(ctx, tx, ledger.AppendInput{
+			RegionID:  leaseRow.RegionID,
+			Kind:      "billing.rental_hour",
+			RefID:     leaseRow.ID,
+			Body:      payload,
+			CreatedAt: now,
+		})
+		if err != nil {
+			return Settlement{}, err
+		}
+		if err := q.InsertCharge(ctx, db.InsertChargeParams{
+			ID:          chargeID,
+			LeaseID:     leaseRow.ID,
+			Kind:        "rental_hour",
+			Currency:    walletRow.Currency,
+			WindowStart: ts(line.WindowStart),
+			WindowEnd:   ts(line.WindowEnd),
+			LedgerSeq:   entry.Seq,
+			Amount:      charge.ValueString(),
+		}); err != nil {
+			return Settlement{}, err
+		}
+		rows, err := q.AddHoldCaptured(ctx, db.AddHoldCapturedParams{
+			ID:     holdRow.ID,
+			Amount: charge.ValueString(),
+		})
+		if err != nil {
+			return Settlement{}, err
+		}
+		if rows != 1 {
+			return Settlement{}, ErrHoldState
+		}
+		if _, err := q.CaptureWalletHeld(ctx, db.CaptureWalletHeldParams{
+			ID:     walletRow.ID,
+			Amount: charge.ValueString(),
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Settlement{}, ErrHoldState
+			}
+			return Settlement{}, err
+		}
+		capturedTotal, err = capturedTotal.Add(charge)
+		if err != nil {
+			return Settlement{}, err
+		}
+		chargedTotal, err = chargedTotal.Add(charge)
+		if err != nil {
+			return Settlement{}, err
+		}
+		result.ChargedHours++
+		result.LedgerSeqs = append(result.LedgerSeqs, entry.Seq)
+	}
+
+	if cancel || !now.Before(periodEnd) {
+		remaining, err := holdAmount.Sub(capturedTotal)
+		if err != nil {
+			return Settlement{}, err
+		}
+		if remaining.IsNegative() {
+			return Settlement{}, ErrHoldState
+		}
+		if remaining.IsPositive() {
+			if _, err := q.ReleaseWalletHeld(ctx, db.ReleaseWalletHeldParams{
+				ID:     walletRow.ID,
+				Amount: remaining.ValueString(),
+			}); err != nil {
+				if errors.Is(err, pgx.ErrNoRows) {
+					return Settlement{}, ErrHoldState
+				}
+				return Settlement{}, err
+			}
+		}
+		rows, err := q.CloseHold(ctx, holdRow.ID)
+		if err != nil {
+			return Settlement{}, err
+		}
+		if rows != 1 {
+			return Settlement{}, ErrHoldState
+		}
+		kind := "billing.period_closed"
+		reason := "period_end"
+		if cancel {
+			kind = "billing.cancelled"
+			reason = "cancel"
+		}
+		payload, err := json.Marshal(struct {
+			LeaseID     string       `json:"lease_id"`
+			HoldID      string       `json:"hold_id"`
+			Captured    money.Amount `json:"captured"`
+			Released    money.Amount `json:"released"`
+			Currency    string       `json:"currency"`
+			PeriodStart time.Time    `json:"period_start"`
+			PeriodEnd   time.Time    `json:"period_end"`
+			ClosedAt    time.Time    `json:"closed_at"`
+			Reason      string       `json:"reason"`
+		}{
+			LeaseID:     leaseRow.ID,
+			HoldID:      holdRow.ID,
+			Captured:    capturedTotal,
+			Released:    remaining,
+			Currency:    walletRow.Currency,
+			PeriodStart: periodStart.UTC(),
+			PeriodEnd:   periodEnd.UTC(),
+			ClosedAt:    now.UTC(),
+			Reason:      reason,
+		})
+		if err != nil {
+			return Settlement{}, err
+		}
+		entry, err := ledger.Append(ctx, tx, ledger.AppendInput{
+			RegionID:  leaseRow.RegionID,
+			Kind:      kind,
+			RefID:     leaseRow.ID,
+			Body:      payload,
+			CreatedAt: now,
+		})
+		if err != nil {
+			return Settlement{}, err
+		}
+		if err := q.InsertEvent(ctx, db.InsertEventParams{
+			WalletID:  walletRow.ID,
+			AgentID:   billingNullableText(leaseRow.AgentID),
+			Type:      "invoice.issued",
+			Payload:   payload,
+			CreatedAt: ts(now),
+		}); err != nil {
+			return Settlement{}, err
+		}
+		if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
+			AgentID:      billingNullableText(leaseRow.AgentID),
+			UserID:       billingNullableText(walletRow.UserID),
+			Action:       kind,
+			ParamsDigest: entry.Hash[:],
+			Result:       billingNullableText(reason),
+			LedgerSeq:    pgtype.Int8{Int64: entry.Seq, Valid: true},
+			CreatedAt:    ts(now),
+		}); err != nil {
+			return Settlement{}, err
+		}
+		result.PeriodClosed = true
+		result.Released = remaining
+		result.LedgerSeqs = append(result.LedgerSeqs, entry.Seq)
+	}
+
+	result.Charged = chargedTotal
+	result.Captured = capturedTotal
+	if err := tx.Commit(ctx); err != nil {
+		return Settlement{}, err
+	}
+	return result, nil
+}

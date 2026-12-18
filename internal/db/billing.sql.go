@@ -11,6 +11,145 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const addHoldCaptured = `-- name: AddHoldCaptured :execrows
+UPDATE holds
+SET captured = captured + $2::text::numeric
+WHERE id = $1
+  AND status = 'open'
+  AND captured + $2::text::numeric <= amount
+`
+
+type AddHoldCapturedParams struct {
+	ID     string
+	Amount string
+}
+
+func (q *Queries) AddHoldCaptured(ctx context.Context, arg AddHoldCapturedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, addHoldCaptured, arg.ID, arg.Amount)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const captureWalletHeld = `-- name: CaptureWalletHeld :one
+UPDATE wallets
+SET held = held - $2::text::numeric
+WHERE id = $1 AND held >= $2::text::numeric
+RETURNING id, user_id, region_id, currency, balance::text AS balance, held::text AS held
+`
+
+type CaptureWalletHeldParams struct {
+	ID     string
+	Amount string
+}
+
+type CaptureWalletHeldRow struct {
+	ID       string
+	UserID   string
+	RegionID string
+	Currency string
+	Balance  string
+	Held     string
+}
+
+func (q *Queries) CaptureWalletHeld(ctx context.Context, arg CaptureWalletHeldParams) (CaptureWalletHeldRow, error) {
+	row := q.db.QueryRow(ctx, captureWalletHeld, arg.ID, arg.Amount)
+	var i CaptureWalletHeldRow
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.RegionID,
+		&i.Currency,
+		&i.Balance,
+		&i.Held,
+	)
+	return i, err
+}
+
+const closeHold = `-- name: CloseHold :execrows
+UPDATE holds
+SET status = CASE WHEN captured >= amount THEN 'captured' ELSE 'released' END
+WHERE id = $1 AND status = 'open'
+`
+
+func (q *Queries) CloseHold(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, closeHold, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const getOpenHoldByLeaseIDForUpdate = `-- name: GetOpenHoldByLeaseIDForUpdate :one
+SELECT id, lease_id, wallet_id, amount::text AS amount, captured::text AS captured,
+       currency, period_start, period_end, status
+FROM holds
+WHERE lease_id = $1 AND status = 'open'
+ORDER BY period_start DESC, id DESC
+LIMIT 1
+FOR UPDATE
+`
+
+type GetOpenHoldByLeaseIDForUpdateRow struct {
+	ID          string
+	LeaseID     string
+	WalletID    string
+	Amount      string
+	Captured    string
+	Currency    string
+	PeriodStart pgtype.Timestamptz
+	PeriodEnd   pgtype.Timestamptz
+	Status      string
+}
+
+func (q *Queries) GetOpenHoldByLeaseIDForUpdate(ctx context.Context, leaseID string) (GetOpenHoldByLeaseIDForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getOpenHoldByLeaseIDForUpdate, leaseID)
+	var i GetOpenHoldByLeaseIDForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.LeaseID,
+		&i.WalletID,
+		&i.Amount,
+		&i.Captured,
+		&i.Currency,
+		&i.PeriodStart,
+		&i.PeriodEnd,
+		&i.Status,
+	)
+	return i, err
+}
+
+const insertCharge = `-- name: InsertCharge :exec
+INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+VALUES ($1, $2, $3, $8::text::numeric, $4, $5, $6, $7)
+`
+
+type InsertChargeParams struct {
+	ID          string
+	LeaseID     string
+	Kind        string
+	Currency    string
+	WindowStart pgtype.Timestamptz
+	WindowEnd   pgtype.Timestamptz
+	LedgerSeq   int64
+	Amount      string
+}
+
+func (q *Queries) InsertCharge(ctx context.Context, arg InsertChargeParams) error {
+	_, err := q.db.Exec(ctx, insertCharge,
+		arg.ID,
+		arg.LeaseID,
+		arg.Kind,
+		arg.Currency,
+		arg.WindowStart,
+		arg.WindowEnd,
+		arg.LedgerSeq,
+		arg.Amount,
+	)
+	return err
+}
+
 const insertHold = `-- name: InsertHold :exec
 INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status)
 VALUES ($1, $2, $3, $7::text::numeric, $4, $5, $6, 'open')
@@ -37,6 +176,114 @@ func (q *Queries) InsertHold(ctx context.Context, arg InsertHoldParams) error {
 		arg.Amount,
 	)
 	return err
+}
+
+const listActiveLeasesForBilling = `-- name: ListActiveLeasesForBilling :many
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at
+FROM leases
+WHERE state IN ('active', 'expiring')
+  AND period_start IS NOT NULL
+  AND period_end IS NOT NULL
+  AND period_start < $1::timestamptz
+ORDER BY id
+`
+
+func (q *Queries) ListActiveLeasesForBilling(ctx context.Context, now pgtype.Timestamptz) ([]Lease, error) {
+	rows, err := q.db.Query(ctx, listActiveLeasesForBilling, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Lease{}
+	for rows.Next() {
+		var i Lease
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.NodeID,
+			&i.ContractID,
+			&i.State,
+			&i.SlaStatus,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Version,
+			&i.ConfirmationID,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRentalChargeWindows = `-- name: ListRentalChargeWindows :many
+SELECT window_start
+FROM charges
+WHERE lease_id = $1 AND kind = 'rental_hour'
+ORDER BY window_start
+`
+
+func (q *Queries) ListRentalChargeWindows(ctx context.Context, leaseID string) ([]pgtype.Timestamptz, error) {
+	rows, err := q.db.Query(ctx, listRentalChargeWindows, leaseID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.Timestamptz{}
+	for rows.Next() {
+		var window_start pgtype.Timestamptz
+		if err := rows.Scan(&window_start); err != nil {
+			return nil, err
+		}
+		items = append(items, window_start)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const releaseWalletHeld = `-- name: ReleaseWalletHeld :one
+UPDATE wallets
+SET held = held - $2::text::numeric,
+    balance = balance + $2::text::numeric
+WHERE id = $1 AND held >= $2::text::numeric
+RETURNING id, user_id, region_id, currency, balance::text AS balance, held::text AS held
+`
+
+type ReleaseWalletHeldParams struct {
+	ID     string
+	Amount string
+}
+
+type ReleaseWalletHeldRow struct {
+	ID       string
+	UserID   string
+	RegionID string
+	Currency string
+	Balance  string
+	Held     string
+}
+
+func (q *Queries) ReleaseWalletHeld(ctx context.Context, arg ReleaseWalletHeldParams) (ReleaseWalletHeldRow, error) {
+	row := q.db.QueryRow(ctx, releaseWalletHeld, arg.ID, arg.Amount)
+	var i ReleaseWalletHeldRow
+	err := row.Scan(
+		&i.ID,
+		&i.UserID,
+		&i.RegionID,
+		&i.Currency,
+		&i.Balance,
+		&i.Held,
+	)
+	return i, err
 }
 
 const reserveWalletHold = `-- name: ReserveWalletHold :one

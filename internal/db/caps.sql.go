@@ -64,7 +64,7 @@ func (q *Queries) GetCapsMonthlyCharges(ctx context.Context, arg GetCapsMonthlyC
 }
 
 const getCapsOpenHolds = `-- name: GetCapsOpenHolds :one
-SELECT COALESCE(SUM(h.amount), 0)::text AS total
+SELECT COALESCE(SUM(h.amount - h.captured), 0)::text AS total
 FROM holds h
 JOIN leases l ON l.id = h.lease_id
 WHERE l.agent_id = $1

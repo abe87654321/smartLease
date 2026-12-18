@@ -1,0 +1,911 @@
+package billing_test
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/caps"
+	"github.com/ql/compute-lease/internal/contract"
+	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/nodes"
+	"github.com/ql/compute-lease/internal/policy"
+	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/region"
+)
+
+type settleFixture struct {
+	userID      string
+	walletID    string
+	agentID     string
+	policyID    string
+	leaseID     string
+	contractID  string
+	holdID      string
+	periodStart time.Time
+	periodEnd   time.Time
+}
+
+func settleTestPolicy(agentID string) policy.Policy {
+	return policy.Policy{
+		Agent: agentID, Version: 1, Currency: "CNY",
+		Caps: policy.Caps{
+			SpendPerLeaseMax:       "200.00",
+			SpendPerMonthMax:       "3000.00",
+			UsagePerLeasePerDayMax: "50.00",
+			MaxConcurrentLeases:    2,
+		},
+		Renewal: policy.Renewal{
+			Mode:                           "auto",
+			RenewPeriodDays:                1,
+			MaxCostPerRenewal:              "80.00",
+			IfLastPeriodActualCostPerDayLe: "69.00",
+			IfSLARolling7dGe:               "0.99",
+			StopAfter:                      "2027-01-31",
+		},
+	}
+}
+
+func seedSettleFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix string, start time.Time) settleFixture {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	reg, err := region.DefaultRegistry().Get("cn-gd")
+	if err != nil {
+		t.Fatal(err)
+	}
+	loc, err := reg.Location()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := settleFixture{
+		userID:      "u_" + suffix,
+		walletID:    "w_" + suffix,
+		agentID:     "ag_" + suffix,
+		policyID:    "pol_" + suffix,
+		leaseID:     "ls_" + suffix,
+		contractID:  "ct-" + suffix,
+		holdID:      "hd_" + suffix,
+		periodStart: start.UTC(),
+		periodEnd:   start.In(loc).AddDate(0, 0, 1).UTC(),
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, f.userID, start); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	// Wallet reflects a 69 CNY hold already reserved from 1000 CNY.
+	if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'cn-gd', 'CNY', 931, 69)`, f.walletID, f.userID); err != nil {
+		t.Fatalf("seed wallet: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'billing test agent', $3, 'ed25519:abcd1234', 'active', $4)`,
+		f.agentID, f.walletID, []byte{1, 2, 3}, start); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	pol := settleTestPolicy(f.agentID)
+	polBody, polHash, err := policy.CanonicalBody(pol)
+	if err != nil {
+		t.Fatalf("canonical policy: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
+		VALUES ($1, 1, $2, $3::jsonb, $4, $5)`, f.policyID, f.agentID, string(polBody), polHash[:], start); err != nil {
+		t.Fatalf("seed policy: %v", err)
+	}
+	polHashStr := "sha256:" + hex.EncodeToString(polHash[:])
+	lastCost := money.MustParse("69.00", "CNY")
+	c, err := contract.Build(contract.BuildInput{
+		ContractID:    f.contractID,
+		Region:        reg,
+		WalletID:      f.walletID,
+		AgentID:       f.agentID,
+		AgentKeyFP:    "ed25519:abcd1234",
+		NodeClass:     "dgx-spark-128g",
+		NodeTrust:     nodes.TrustPlatform,
+		LocationClass: nodes.LocationSameCity,
+		Network: contract.Network{
+			Mode:         "frp",
+			TunnelRegion: "cn-gd",
+			TLS:          "passthrough_sni",
+		},
+		PolicyRef:     f.policyID,
+		PolicyVersion: 1,
+		PolicyHash:    polHashStr,
+		ApprovedAt:    start,
+		Workload: contract.Workload{
+			Model:       "DeepSeek-V4.1-Flash",
+			Quant:       "fp8",
+			Engine:      "vllm",
+			RecipeID:    "rc-12",
+			CtxIn:       100000,
+			CtxOut:      4096,
+			BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
+		},
+		Term: contract.TermInput{
+			Start:      start,
+			PeriodDays: 1,
+			Renewal: contract.RenewalInput{
+				Mode:                           "auto",
+				RenewPeriodDays:                1,
+				MaxCostPerRenewal:              money.MustParse("80.00", "CNY"),
+				IfLastPeriodActualCostPerDayLe: &lastCost,
+				IfSLARolling7dGe:               "0.99",
+				StopAfter:                      "2027-01-31",
+				NoticeHoursBeforeExpiry:        24,
+			},
+		},
+		Pricing: contract.PricingInput{
+			RatePerDayList:   money.MustParse("69.00", "CNY"),
+			TOUEnabled:       true,
+			TOUScheduleRef:   "tou-cn-gd-2026",
+			UsageEnabled:     true,
+			UsagePriceRef:    "usage-cn-gd-dsv41f-2026-12",
+			PrepayHold:       money.MustParse("69.00", "CNY"),
+			Proration:        "per_hour",
+			MinBillableHours: 1,
+		},
+	})
+	if err != nil {
+		t.Fatalf("contract.Build: %v", err)
+	}
+	body, err := contract.CanonicalBody(c)
+	if err != nil {
+		t.Fatalf("contract.CanonicalBody: %v", err)
+	}
+	hash, err := contract.Hash(c)
+	if err != nil {
+		t.Fatalf("contract.Hash: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO leases (
+		id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+		period_start, period_end, version, confirmation_id, created_at
+	) VALUES ($1, $2, $3, 'cn-gd', NULL, $4, 'active', 'ok', $5, $6, 0, NULL, $7)`,
+		f.leaseID, f.walletID, f.agentID, f.contractID, f.periodStart, f.periodEnd, start); err != nil {
+		t.Fatalf("seed lease: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash)
+		VALUES ($1, $2, $3::jsonb, $4)`, f.contractID, f.leaseID, string(body), hash[:]); err != nil {
+		t.Fatalf("seed contract: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO holds (
+		id, lease_id, wallet_id, amount, currency, period_start, period_end, status, captured
+	) VALUES ($1, $2, $3, 69, 'CNY', $4, $5, 'open', 0)`,
+		f.holdID, f.leaseID, f.walletID, f.periodStart, f.periodEnd); err != nil {
+		t.Fatalf("seed hold: %v", err)
+	}
+	return f
+}
+
+func updateFixtureContract(t *testing.T, ctx context.Context, pool *pgxpool.Pool, f settleFixture, mutate func(*contract.Contract)) {
+	t.Helper()
+	var body []byte
+	if err := pool.QueryRow(ctx, `SELECT body FROM contracts WHERE id = $1`, f.contractID).Scan(&body); err != nil {
+		t.Fatalf("query contract body: %v", err)
+	}
+	var c contract.Contract
+	if err := json.Unmarshal(body, &c); err != nil {
+		t.Fatalf("decode contract body: %v", err)
+	}
+	mutate(&c)
+	canonical, err := contract.CanonicalBody(c)
+	if err != nil {
+		t.Fatalf("CanonicalBody mutated contract: %v", err)
+	}
+	hash, err := contract.Hash(c)
+	if err != nil {
+		t.Fatalf("Hash mutated contract: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE contracts SET body = $2::jsonb, body_hash = $3 WHERE id = $1`,
+		f.contractID, string(canonical), hash[:]); err != nil {
+		t.Fatalf("update mutated contract: %v", err)
+	}
+}
+
+func assertSettleWallet(t *testing.T, ctx context.Context, pool *pgxpool.Pool, walletID, wantBalance, wantHeld string) {
+	t.Helper()
+	var balance, held string
+	if err := pool.QueryRow(ctx, `SELECT balance::text, held::text FROM wallets WHERE id = $1`, walletID).Scan(&balance, &held); err != nil {
+		t.Fatalf("query wallet: %v", err)
+	}
+	if balance != wantBalance || held != wantHeld {
+		t.Fatalf("wallet balance=%s held=%s, want %s / %s", balance, held, wantBalance, wantHeld)
+	}
+}
+
+func assertSettleHold(t *testing.T, ctx context.Context, pool *pgxpool.Pool, holdID, wantStatus, wantCaptured string) {
+	t.Helper()
+	var status, captured string
+	if err := pool.QueryRow(ctx, `SELECT status, captured::text FROM holds WHERE id = $1`, holdID).Scan(&status, &captured); err != nil {
+		t.Fatalf("query hold: %v", err)
+	}
+	if status != wantStatus || captured != wantCaptured {
+		t.Fatalf("hold status=%s captured=%s, want %s / %s", status, captured, wantStatus, wantCaptured)
+	}
+}
+
+func assertSettleLedgerRange(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID string, wantCount int) []int64 {
+	t.Helper()
+	rows, err := pool.Query(ctx, `SELECT seq, kind FROM ledger_entries WHERE ref_id = $1 ORDER BY seq`, leaseID)
+	if err != nil {
+		t.Fatalf("query ledger entries: %v", err)
+	}
+	defer rows.Close()
+	var seqs []int64
+	kinds := map[string]int{}
+	for rows.Next() {
+		var seq int64
+		var kind string
+		if err := rows.Scan(&seq, &kind); err != nil {
+			t.Fatalf("scan ledger entry: %v", err)
+		}
+		seqs = append(seqs, seq)
+		kinds[kind]++
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if len(seqs) != wantCount {
+		t.Fatalf("ledger entries for lease = %d (%v), want %d", len(seqs), kinds, wantCount)
+	}
+	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", seqs[0], seqs[len(seqs)-1]); err != nil {
+		t.Fatalf("ledger.VerifyRegion: %v", err)
+	}
+	return seqs
+}
+
+func TestInt_HourlyBillingChargesAndPeriodClose(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+
+	clockNow := start.Add(3*time.Hour + 5*time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatalf("billing.NewService: %v", err)
+	}
+
+	// First tick closes local hours 00, 01 and 02 (all valley: 1.73 each).
+	results, err := svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly first: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("first results = %+v, want 1", results)
+	}
+	res := results[0]
+	if res.LeaseID != f.leaseID || res.HoldID != f.holdID || res.ChargedHours != 3 ||
+		res.Charged.ValueString() != "5.19" || res.Captured.ValueString() != "5.19" ||
+		res.PeriodClosed || !res.Released.IsZero() || len(res.LedgerSeqs) != 3 {
+		t.Fatalf("first result = %+v", res)
+	}
+	var chargeCount int
+	var chargeSum string
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 3 || chargeSum != "5.190000" {
+		t.Fatalf("charges count=%d sum=%s, want 3 / 5.190000", chargeCount, chargeSum)
+	}
+	rows, err := pool.Query(ctx, `SELECT amount::text, window_start, window_end, ledger_seq
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour' ORDER BY window_start`, f.leaseID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := 0
+	for rows.Next() {
+		var amount string
+		var ws, we time.Time
+		var seq int64
+		if err := rows.Scan(&amount, &ws, &we, &seq); err != nil {
+			t.Fatal(err)
+		}
+		if amount != "1.730000" || !ws.Equal(f.periodStart.Add(time.Duration(i)*time.Hour)) ||
+			!we.Equal(f.periodStart.Add(time.Duration(i+1)*time.Hour)) || seq < 1 {
+			t.Errorf("charge %d = amount %s window %v..%v seq %d", i, amount, ws, we, seq)
+		}
+		i++
+	}
+	rows.Close()
+	if i != 3 {
+		t.Fatalf("scanned charges = %d, want 3", i)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "open", "5.190000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "931.000000", "63.810000")
+	seqs := assertSettleLedgerRange(t, ctx, pool, f.leaseID, 3)
+	if seqs[0] != res.LedgerSeqs[0] || seqs[2] != res.LedgerSeqs[2] {
+		t.Fatalf("ledger seqs = %v, result seqs = %v", seqs, res.LedgerSeqs)
+	}
+
+	// Rerun at the same clock is a no-op: no duplicate charges or captures.
+	results, err = svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly rerun: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("rerun results = %+v, want none", results)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "open", "5.190000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "931.000000", "63.810000")
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 3)
+
+	// Period end: charge the remaining 21 hours and release the unused hold.
+	clockNow = f.periodEnd.Add(time.Minute)
+	results, err = svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly period end: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("period end results = %+v, want 1", results)
+	}
+	res = results[0]
+	if res.LeaseID != f.leaseID || res.ChargedHours != 21 || res.Charged.ValueString() != "53.53" ||
+		res.Captured.ValueString() != "58.72" || !res.PeriodClosed ||
+		res.Released.ValueString() != "10.28" || len(res.LedgerSeqs) != 22 {
+		t.Fatalf("period end result = %+v", res)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 24 || chargeSum != "58.720000" {
+		t.Fatalf("final charges count=%d sum=%s, want 24 / 58.720000", chargeCount, chargeSum)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "released", "58.720000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "941.280000", "0.000000")
+	seqs = assertSettleLedgerRange(t, ctx, pool, f.leaseID, 25)
+	var closedKind string
+	if err := pool.QueryRow(ctx, `SELECT kind FROM ledger_entries WHERE seq = $1`, seqs[len(seqs)-1]).Scan(&closedKind); err != nil {
+		t.Fatal(err)
+	}
+	if closedKind != "billing.period_closed" {
+		t.Fatalf("last ledger kind = %q, want billing.period_closed", closedKind)
+	}
+	var eventPayload string
+	if err := pool.QueryRow(ctx, `SELECT payload::text FROM events
+		WHERE wallet_id = $1 AND type = 'invoice.issued' ORDER BY id DESC LIMIT 1`, f.walletID).Scan(&eventPayload); err != nil {
+		t.Fatalf("query invoice.issued event: %v", err)
+	}
+	if !strings.Contains(eventPayload, f.leaseID) || !strings.Contains(eventPayload, "58.72") || !strings.Contains(eventPayload, "10.28") {
+		t.Fatalf("invoice.issued payload = %s", eventPayload)
+	}
+	var auditLedgerSeq int64
+	if err := pool.QueryRow(ctx, `SELECT ledger_seq FROM audit_log
+		WHERE agent_id = $1 AND action = 'billing.period_closed' ORDER BY id DESC LIMIT 1`, f.agentID).Scan(&auditLedgerSeq); err != nil {
+		t.Fatalf("query period closed audit: %v", err)
+	}
+	if auditLedgerSeq != seqs[len(seqs)-1] {
+		t.Fatalf("audit ledger_seq = %d, want %d", auditLedgerSeq, seqs[len(seqs)-1])
+	}
+
+	// Rerun after close skips the settled lease (no open hold).
+	results, err = svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly after close: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("after close results = %+v, want none", results)
+	}
+	assertSettleWallet(t, ctx, pool, f.walletID, "941.280000", "0.000000")
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 25)
+}
+
+func TestInt_HourlyBillingConcurrentTicksIdempotent(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+
+	clockNow := start.Add(3*time.Hour + 5*time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	results := make(chan []billing.Settlement, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			res, err := svc.RunHourly(ctx)
+			errs <- err
+			results <- res
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	close(results)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent RunHourly: %v", err)
+		}
+	}
+	chargedHours := 0
+	for res := range results {
+		for _, item := range res {
+			chargedHours += item.ChargedHours
+		}
+	}
+	if chargedHours != 3 {
+		t.Fatalf("total charged hours across concurrent ticks = %d, want 3", chargedHours)
+	}
+	var chargeCount int
+	var chargeSum string
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 3 || chargeSum != "5.190000" {
+		t.Fatalf("concurrent charges count=%d sum=%s, want 3 / 5.190000", chargeCount, chargeSum)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "open", "5.190000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "931.000000", "63.810000")
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 3)
+}
+
+func TestInt_HourlyCaptureDoesNotDoubleCountOpenHoldForCaps(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+
+	clockNow := start.Add(3*time.Hour + 5*time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RunHourly(ctx); err != nil {
+		t.Fatalf("RunHourly: %v", err)
+	}
+
+	pol := settleTestPolicy(f.agentID)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	res, err := caps.Check(ctx, tx, caps.CheckInput{
+		AgentID:  f.agentID,
+		WalletID: f.walletID,
+		RegionID: "cn-gd",
+		Policy:   pol,
+		Hold:     money.MustParse("1.00", "CNY"),
+		Now:      clockNow,
+	})
+	if err != nil {
+		t.Fatalf("caps.Check: %v", err)
+	}
+	// Captured 5.19 + remaining open hold 63.81 = 69.00, not 74.19.
+	if res.MonthToDate.ValueString() != "69.00" {
+		t.Fatalf("month-to-date = %s, want 69.00 (no double count of captured hold)", res.MonthToDate.ValueString())
+	}
+	if res.MonthToDateAfter.ValueString() != "70.00" {
+		t.Fatalf("month-to-date after = %s, want 70.00", res.MonthToDateAfter.ValueString())
+	}
+}
+
+func TestInt_SettleCancelMinimumBillableHourAndRefund(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+
+	// Cancel 30 minutes in: minimum 1 billable hour, remainder released.
+	clockNow := start.Add(30 * time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.SettleCancel(ctx, f.leaseID)
+	if err != nil {
+		t.Fatalf("SettleCancel: %v", err)
+	}
+	if res.LeaseID != f.leaseID || res.HoldID != f.holdID || res.ChargedHours != 1 ||
+		res.Charged.ValueString() != "1.73" || res.Captured.ValueString() != "1.73" ||
+		res.Released.ValueString() != "67.27" || !res.PeriodClosed || len(res.LedgerSeqs) != 2 {
+		t.Fatalf("cancel settlement = %+v", res)
+	}
+	var chargeCount int
+	var chargeSum, chargeWindow string
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text,
+		MIN(window_start)::text FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`,
+		f.leaseID).Scan(&chargeCount, &chargeSum, &chargeWindow); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 1 || chargeSum != "1.730000" {
+		t.Fatalf("cancel charges count=%d sum=%s, want 1 / 1.730000", chargeCount, chargeSum)
+	}
+	if parsed, err := time.Parse(time.RFC3339Nano, chargeWindow); err != nil || !parsed.Equal(f.periodStart) {
+		t.Fatalf("cancel charge window start = %s, want %v", chargeWindow, f.periodStart)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "released", "1.730000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "998.270000", "0.000000")
+	seqs := assertSettleLedgerRange(t, ctx, pool, f.leaseID, 2)
+	var lastKind string
+	if err := pool.QueryRow(ctx, `SELECT kind FROM ledger_entries WHERE seq = $1`, seqs[1]).Scan(&lastKind); err != nil {
+		t.Fatal(err)
+	}
+	if lastKind != "billing.cancelled" {
+		t.Fatalf("last ledger kind = %q, want billing.cancelled", lastKind)
+	}
+	var eventPayload string
+	if err := pool.QueryRow(ctx, `SELECT payload::text FROM events
+		WHERE wallet_id = $1 AND type = 'invoice.issued' ORDER BY id DESC LIMIT 1`, f.walletID).Scan(&eventPayload); err != nil {
+		t.Fatalf("query invoice.issued event: %v", err)
+	}
+	if !strings.Contains(eventPayload, f.leaseID) || !strings.Contains(eventPayload, "67.27") ||
+		!strings.Contains(eventPayload, "cancel") {
+		t.Fatalf("invoice.issued payload = %s", eventPayload)
+	}
+
+	// A second cancel settlement finds no open hold and does not refund again.
+	if _, err := svc.SettleCancel(ctx, f.leaseID); !errors.Is(err, billing.ErrNoOpenHold) {
+		t.Fatalf("second SettleCancel err = %v, want ErrNoOpenHold", err)
+	}
+	assertSettleWallet(t, ctx, pool, f.walletID, "998.270000", "0.000000")
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 2)
+
+	// Cancel after 2h15m: two completed hours charged, remainder released.
+	otherSuffix := fmt.Sprintf("%d", time.Now().UnixNano()+1)
+	f2 := seedSettleFixture(t, ctx, pool, otherSuffix, start)
+	clockNow = start.Add(2*time.Hour + 15*time.Minute)
+	svc2, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2, err := svc2.SettleCancel(ctx, f2.leaseID)
+	if err != nil {
+		t.Fatalf("SettleCancel 2h: %v", err)
+	}
+	if res2.ChargedHours != 2 || res2.Charged.ValueString() != "3.46" ||
+		res2.Captured.ValueString() != "3.46" || res2.Released.ValueString() != "65.54" {
+		t.Fatalf("cancel settlement 2h = %+v", res2)
+	}
+	assertSettleWallet(t, ctx, pool, f2.walletID, "996.540000", "0.000000")
+	assertSettleHold(t, ctx, pool, f2.holdID, "released", "3.460000")
+	assertSettleLedgerRange(t, ctx, pool, f2.leaseID, 3)
+}
+
+func TestInt_HourlyBillingUsesContractPriceNotCurrentCatalog(t *testing.T) {
+	// The contract's signed pricing refs and list rate drive billing; a later
+	// catalog price change must not rewrite an existing lease.
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+
+	rates := pricing.SeedListRates()
+	for i := range rates {
+		if rates[i].Region == "cn-gd" && rates[i].NodeClass == "dgx-spark-128g" {
+			rates[i].RatePerDay = money.MustParse("138.00", "CNY")
+		}
+	}
+	cat, err := pricing.NewCatalog(region.DefaultRegistry(), nodes.DefaultCatalog(),
+		pricing.SeedModels(), pricing.SeedRecipes(), pricing.SeedBenchmarks(),
+		pricing.SeedUsagePrices(), pricing.SeedTOUSchedules(), rates)
+	if err != nil {
+		t.Fatalf("NewCatalog with changed price: %v", err)
+	}
+	clockNow := start.Add(3*time.Hour + 5*time.Minute)
+	svc, err := billing.NewService(pool, cat, billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly: %v", err)
+	}
+	if len(results) != 1 || results[0].ChargedHours != 3 || results[0].Charged.ValueString() != "5.19" {
+		t.Fatalf("contract-priced results = %+v, want 3 hours / 5.19 (not catalog 138/day)", results)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "open", "5.190000")
+}
+
+func TestInt_HourlyBillingRejectsTamperedContractBody(t *testing.T) {
+	// Tampering with the stored contract body without updating body_hash must
+	// be rejected before any charge is written.
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+
+	// Tamper the stored contract body's list rate without updating body_hash.
+	var body []byte
+	if err := pool.QueryRow(ctx, `SELECT body FROM contracts WHERE id = $1`, f.contractID).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	original := string(body)
+	tampered := original
+	// jsonb text output may include a space after ':' and may render 69 as
+	// 69 or 69.00; try all forms.
+	for _, old := range []string{
+		`"rate_per_day_list":69`,
+		`"rate_per_day_list": 69`,
+		`"rate_per_day_list":69.00`,
+		`"rate_per_day_list": 69.00`,
+	} {
+		if strings.Contains(original, old) {
+			tampered = strings.Replace(original, old, strings.Replace(old, "69", "690", 1), 1)
+			break
+		}
+	}
+	if tampered == original {
+		t.Fatalf("could not tamper list rate in contract body: %s", original)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE contracts SET body = $2::jsonb WHERE id = $1`, f.contractID, tampered); err != nil {
+		t.Fatal(err)
+	}
+	clockNow := start.Add(time.Hour + time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RunHourly(ctx); !errors.Is(err, billing.ErrContractInvalid) {
+		t.Fatalf("RunHourly tampered contract err = %v, want ErrContractInvalid", err)
+	}
+	var charges int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges WHERE lease_id = $1`, f.leaseID).Scan(&charges); err != nil || charges != 0 {
+		t.Fatalf("charges after tampered contract = %d err=%v, want 0", charges, err)
+	}
+	// Body hash in contract table is still the original; the service must not
+	// silently use the tampered rate.
+}
+
+func TestInt_HourlyBillingExpiringLeaseClosesAtPeriodEnd(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'expiring' WHERE id = $1`, f.leaseID); err != nil {
+		t.Fatalf("mark lease expiring: %v", err)
+	}
+
+	clockNow := f.periodEnd.Add(time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly expiring: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("expiring results = %+v, want 1", results)
+	}
+	res := results[0]
+	if res.LeaseID != f.leaseID || res.ChargedHours != 24 || res.Charged.ValueString() != "58.72" ||
+		res.Captured.ValueString() != "58.72" || !res.PeriodClosed || res.Released.ValueString() != "10.28" {
+		t.Fatalf("expiring settlement = %+v", res)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "released", "58.720000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "941.280000", "0.000000")
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 25)
+}
+
+func TestInt_HourlyBillingClampsChargeToRemainingHold(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+	// Shrink the hold to 1.00 so rounded hourly charges exceed it.
+	if _, err := pool.Exec(ctx, `UPDATE holds SET amount = 1.00 WHERE id = $1`, f.holdID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET balance = 999.00, held = 1.00 WHERE id = $1`, f.walletID); err != nil {
+		t.Fatal(err)
+	}
+
+	clockNow := start.Add(2*time.Hour + time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly clamp: %v", err)
+	}
+	if len(results) != 1 || results[0].ChargedHours != 2 || results[0].Charged.ValueString() != "1.00" ||
+		results[0].Captured.ValueString() != "1.00" || results[0].PeriodClosed || !results[0].Released.IsZero() {
+		t.Fatalf("clamped result = %+v", results)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "open", "1.000000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "999.000000", "0.000000")
+
+	// At period end the fully captured hold closes as 'captured' with no release.
+	clockNow = f.periodEnd.Add(time.Minute)
+	results, err = svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly clamp close: %v", err)
+	}
+	if len(results) != 1 || !results[0].PeriodClosed || !results[0].Released.IsZero() ||
+		results[0].Captured.ValueString() != "1.00" {
+		t.Fatalf("clamped close result = %+v", results)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "captured", "1.000000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "999.000000", "0.000000")
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 3)
+	var chargeCount int
+	var chargeSum string
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 2 || chargeSum != "1.000000" {
+		t.Fatalf("clamped charges count=%d sum=%s, want 2 / 1.000000", chargeCount, chargeSum)
+	}
+}
+
+func TestInt_HourlyBillingRejectsContractMismatches(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	clockNow := start.Add(time.Hour + time.Minute)
+
+	cases := []struct {
+		name    string
+		mutate  func(t *testing.T, f settleFixture)
+		wantErr error
+	}{
+		{
+			name: "lease region differs from wallet region",
+			mutate: func(t *testing.T, f settleFixture) {
+				if _, err := pool.Exec(ctx, `UPDATE leases SET region_id = 'us-east' WHERE id = $1`, f.leaseID); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: region.ErrRegionMismatch,
+		},
+		{
+			name: "contract currency differs from wallet currency",
+			mutate: func(t *testing.T, f settleFixture) {
+				updateFixtureContract(t, ctx, pool, f, func(c *contract.Contract) { c.Currency = "USD" })
+			},
+			wantErr: money.ErrCurrencyMismatch,
+		},
+		{
+			name: "unknown TOU schedule ref",
+			mutate: func(t *testing.T, f settleFixture) {
+				updateFixtureContract(t, ctx, pool, f, func(c *contract.Contract) {
+					c.Pricing.Rental.TimeOfUse.ScheduleRef = "tou-unknown-2026"
+				})
+			},
+			wantErr: billing.ErrContractInvalid,
+		},
+		{
+			name: "TOU schedule region differs from lease region",
+			mutate: func(t *testing.T, f settleFixture) {
+				updateFixtureContract(t, ctx, pool, f, func(c *contract.Contract) {
+					c.Pricing.Rental.TimeOfUse.ScheduleRef = "tou-us-east-2026"
+				})
+			},
+			wantErr: region.ErrRegionMismatch,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix := fmt.Sprintf("%d%d", time.Now().UnixNano(), i)
+			f := seedSettleFixture(t, ctx, pool, suffix, start)
+			tc.mutate(t, f)
+			svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := svc.RunHourly(ctx); !errors.Is(err, tc.wantErr) {
+				t.Fatalf("RunHourly error = %v, want %v", err, tc.wantErr)
+			}
+			var charges int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges WHERE lease_id = $1`, f.leaseID).Scan(&charges); err != nil || charges != 0 {
+				t.Fatalf("charges after mismatch = %d err=%v, want 0", charges, err)
+			}
+			assertSettleHold(t, ctx, pool, f.holdID, "open", "0.000000")
+			assertSettleWallet(t, ctx, pool, f.walletID, "931.000000", "69.000000")
+		})
+	}
+}
+
+func TestInt_SettleCancelValidation(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	clockNow := start.Add(30 * time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SettleCancel(ctx, ""); !errors.Is(err, billing.ErrInvalidInput) {
+		t.Fatalf("SettleCancel empty err = %v, want ErrInvalidInput", err)
+	}
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'failed' WHERE id = $1`, f.leaseID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.SettleCancel(ctx, f.leaseID); !errors.Is(err, billing.ErrLeaseNotActive) {
+		t.Fatalf("SettleCancel failed lease err = %v, want ErrLeaseNotActive", err)
+	}
+	var charges int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges WHERE lease_id = $1`, f.leaseID).Scan(&charges); err != nil || charges != 0 {
+		t.Fatalf("charges after rejected cancel = %d err=%v, want 0", charges, err)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "open", "0.000000")
+}
+
+func TestInt_OneOpenHoldPerLeaseConstraint(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+	if _, err := pool.Exec(ctx, `INSERT INTO holds (
+		id, lease_id, wallet_id, amount, currency, period_start, period_end, status, captured
+	) VALUES ($1, $2, $3, 69, 'CNY', $4, $5, 'open', 0)`,
+		"hd_dup_"+suffix, f.leaseID, f.walletID, f.periodStart, f.periodEnd); err == nil {
+		t.Fatal("second open hold for the same lease was accepted, want unique index violation")
+	}
+}

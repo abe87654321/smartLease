@@ -115,6 +115,7 @@ type Hold struct {
 	PeriodStart pgtype.Timestamptz
 	PeriodEnd   pgtype.Timestamptz
 	Status      string
+	Captured    pgtype.Numeric
 }
 
 type HumanToken struct {

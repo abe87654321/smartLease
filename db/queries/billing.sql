@@ -10,3 +10,57 @@ RETURNING id, user_id, region_id, currency, balance::text AS balance, held::text
 -- name: InsertHold :exec
 INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status)
 VALUES ($1, $2, $3, sqlc.arg(amount)::text::numeric, $4, $5, $6, 'open');
+
+-- name: ListActiveLeasesForBilling :many
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at
+FROM leases
+WHERE state IN ('active', 'expiring')
+  AND period_start IS NOT NULL
+  AND period_end IS NOT NULL
+  AND period_start < sqlc.arg(now)::timestamptz
+ORDER BY id;
+
+-- name: GetOpenHoldByLeaseIDForUpdate :one
+SELECT id, lease_id, wallet_id, amount::text AS amount, captured::text AS captured,
+       currency, period_start, period_end, status
+FROM holds
+WHERE lease_id = $1 AND status = 'open'
+ORDER BY period_start DESC, id DESC
+LIMIT 1
+FOR UPDATE;
+
+-- name: ListRentalChargeWindows :many
+SELECT window_start
+FROM charges
+WHERE lease_id = $1 AND kind = 'rental_hour'
+ORDER BY window_start;
+
+-- name: InsertCharge :exec
+INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+VALUES ($1, $2, $3, sqlc.arg(amount)::text::numeric, $4, $5, $6, $7);
+
+-- name: AddHoldCaptured :execrows
+UPDATE holds
+SET captured = captured + sqlc.arg(amount)::text::numeric
+WHERE id = $1
+  AND status = 'open'
+  AND captured + sqlc.arg(amount)::text::numeric <= amount;
+
+-- name: CloseHold :execrows
+UPDATE holds
+SET status = CASE WHEN captured >= amount THEN 'captured' ELSE 'released' END
+WHERE id = $1 AND status = 'open';
+
+-- name: CaptureWalletHeld :one
+UPDATE wallets
+SET held = held - sqlc.arg(amount)::text::numeric
+WHERE id = $1 AND held >= sqlc.arg(amount)::text::numeric
+RETURNING id, user_id, region_id, currency, balance::text AS balance, held::text AS held;
+
+-- name: ReleaseWalletHeld :one
+UPDATE wallets
+SET held = held - sqlc.arg(amount)::text::numeric,
+    balance = balance + sqlc.arg(amount)::text::numeric
+WHERE id = $1 AND held >= sqlc.arg(amount)::text::numeric
+RETURNING id, user_id, region_id, currency, balance::text AS balance, held::text AS held;
