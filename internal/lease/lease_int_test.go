@@ -1077,6 +1077,369 @@ type leaseSignDraft struct {
 	sig     string
 }
 
+func TestInt_StateMachineOptimisticConcurrencyAndTransitions(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+
+	leaseStateVersion := func(t *testing.T, leaseID string) (string, int) {
+		t.Helper()
+		var state string
+		var version int
+		if err := pool.QueryRow(ctx, `SELECT state, version FROM leases WHERE id = $1`, leaseID).Scan(&state, &version); err != nil {
+			t.Fatalf("query lease state/version: %v", err)
+		}
+		return state, version
+	}
+
+	t.Run("full transition sequence", func(t *testing.T) {
+		suffix := fmt.Sprintf("stateflow_%d", time.Now().UnixNano())
+		f := seedLeaseFixture(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), now)
+		clockNow := now
+		svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+		draft, err := svc.Create(ctx, leaseCreateInput(f))
+		if err != nil || draft.Pending {
+			t.Fatalf("Create = %+v err=%v", draft, err)
+		}
+		sig := lesseeSignature(t, draft.Contract, f.lesseePriv, clockNow)
+		if _, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig}); err != nil {
+			t.Fatalf("Sign: %v", err)
+		}
+		state, version := leaseStateVersion(t, draft.LeaseID)
+		if state != lease.StateSigned || version != 1 {
+			t.Fatalf("after sign state=%s version=%d", state, version)
+		}
+
+		type step struct {
+			trigger     lease.Trigger
+			from        lease.State
+			to          lease.State
+			wantVersion int
+			event       string
+		}
+		steps := []step{
+			{lease.TriggerSchedulingOK, lease.StateSigned, lease.StateProvisioning, 2, "lease.provisioning"},
+			{lease.TriggerHealthcheckPass, lease.StateProvisioning, lease.StateActive, 3, "lease.ready"},
+			{lease.TriggerRenewalAllowed, lease.StateActive, lease.StateActive, 4, "lease.renewed"},
+			{lease.TriggerMigrationOffered, lease.StateActive, lease.StateActive, 5, "lease.migration_offered"},
+			{lease.TriggerRenewalNeedsApproval, lease.StateActive, lease.StateExpiring, 6, "lease.expiring"},
+			{lease.TriggerRenewalApproved, lease.StateExpiring, lease.StateActive, 7, "lease.renewed"},
+			{lease.TriggerRenewalOffOrDenied, lease.StateActive, lease.StateExpiring, 8, "lease.expiring"},
+			{lease.TriggerGraceExpired, lease.StateExpiring, lease.StateTerminated, 9, "lease.terminated"},
+		}
+		prevVersion := 1
+		for _, st := range steps {
+			res, err := svc.Transition(ctx, lease.TransitionInput{
+				LeaseID:         draft.LeaseID,
+				ExpectedVersion: prevVersion,
+				Trigger:         st.trigger,
+			})
+			if err != nil {
+				t.Fatalf("Transition %s: %v", st.trigger, err)
+			}
+			if res.From != st.from || res.To != st.to || res.Version != st.wantVersion ||
+				res.EventType != st.event || res.LedgerSeq < 1 {
+				t.Fatalf("Transition %s result = %+v, want %+v", st.trigger, res, st)
+			}
+			state, version = leaseStateVersion(t, draft.LeaseID)
+			if state != string(st.to) || version != st.wantVersion {
+				t.Fatalf("after %s state=%s version=%d, want %s/%d", st.trigger, state, version, st.to, st.wantVersion)
+			}
+			var ledgerKind, ledgerBody string
+			if err := pool.QueryRow(ctx, `SELECT kind, body::text FROM ledger_entries WHERE region_id = 'cn-gd' AND seq = $1`,
+				res.LedgerSeq).Scan(&ledgerKind, &ledgerBody); err != nil {
+				t.Fatalf("query ledger entry %d: %v", res.LedgerSeq, err)
+			}
+			if ledgerKind != st.event || !strings.Contains(ledgerBody, draft.LeaseID) ||
+				!strings.Contains(ledgerBody, string(st.from)) || !strings.Contains(ledgerBody, string(st.to)) {
+				t.Fatalf("ledger entry %s = kind %q body %s", st.trigger, ledgerKind, ledgerBody)
+			}
+			if err := ledger.VerifyRegion(ctx, pool, "cn-gd", res.LedgerSeq, res.LedgerSeq); err != nil {
+				t.Fatalf("VerifyRegion %d: %v", res.LedgerSeq, err)
+			}
+			var eventCount int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = $1 AND agent_id = $2 AND type = $3
+				AND payload->>'lease_id' = $4`, f.walletID, f.agentID, st.event, draft.LeaseID).Scan(&eventCount); err != nil || eventCount == 0 {
+				t.Fatalf("event %s count = %d err=%v", st.event, eventCount, err)
+			}
+			var auditCount int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE agent_id = $1 AND action = $2
+				AND ledger_seq = $3`, f.agentID, st.event, res.LedgerSeq).Scan(&auditCount); err != nil || auditCount != 1 {
+				t.Fatalf("audit %s count = %d err=%v", st.event, auditCount, err)
+			}
+			prevVersion = st.wantVersion
+		}
+
+		// Terminal states reject every trigger and leave the row untouched.
+		if _, err := svc.Transition(ctx, lease.TransitionInput{
+			LeaseID: draft.LeaseID, ExpectedVersion: 9, Trigger: lease.TriggerLesseeCancel,
+		}); !errors.Is(err, lease.ErrInvalidStateTransition) {
+			t.Fatalf("transition from terminated err = %v, want ErrInvalidStateTransition", err)
+		}
+		state, version = leaseStateVersion(t, draft.LeaseID)
+		if state != lease.StateTerminated || version != 9 {
+			t.Fatalf("terminal transition mutated state=%s version=%d", state, version)
+		}
+	})
+
+	t.Run("invalid transition rejected without side effects", func(t *testing.T) {
+		suffix := fmt.Sprintf("invalid_%d", time.Now().UnixNano())
+		f := seedLeaseFixture(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), now)
+		clockNow := now
+		svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+		draft, err := svc.Create(ctx, leaseCreateInput(f))
+		if err != nil || draft.Pending {
+			t.Fatalf("Create = %+v err=%v", draft, err)
+		}
+		sig := lesseeSignature(t, draft.Contract, f.lesseePriv, clockNow)
+		if _, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig}); err != nil {
+			t.Fatal(err)
+		}
+		var ledgerBefore, eventsBefore int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1`, draft.LeaseID).Scan(&ledgerBefore); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = $1 AND agent_id = $2`, f.walletID, f.agentID).Scan(&eventsBefore); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Transition(ctx, lease.TransitionInput{
+			LeaseID: draft.LeaseID, ExpectedVersion: 1, Trigger: lease.TriggerHealthcheckPass,
+		}); !errors.Is(err, lease.ErrInvalidStateTransition) {
+			t.Fatalf("invalid transition err = %v, want ErrInvalidStateTransition", err)
+		}
+		// Expected version too high is also an optimistic concurrency conflict.
+		if _, err := svc.Transition(ctx, lease.TransitionInput{
+			LeaseID: draft.LeaseID, ExpectedVersion: 2, Trigger: lease.TriggerSchedulingOK,
+		}); !errors.Is(err, lease.ErrVersionConflict) {
+			t.Fatalf("future version transition err = %v, want ErrVersionConflict", err)
+		}
+		// Failure details are rejected on non-failed transitions.
+		if _, err := svc.Transition(ctx, lease.TransitionInput{
+			LeaseID: draft.LeaseID, ExpectedVersion: 1, Trigger: lease.TriggerSchedulingOK,
+			Reason: "DRAFT_EXPIRED", Remediation: []string{"create a new lease"},
+		}); !errors.Is(err, lease.ErrInvalidInput) {
+			t.Fatalf("non-failed failure details err = %v, want ErrInvalidInput", err)
+		}
+		state, version := leaseStateVersion(t, draft.LeaseID)
+		if state != lease.StateSigned || version != 1 {
+			t.Fatalf("invalid transition mutated state=%s version=%d", state, version)
+		}
+		var ledgerAfter, eventsAfter int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1`, draft.LeaseID).Scan(&ledgerAfter); err != nil {
+			t.Fatal(err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = $1 AND agent_id = $2`, f.walletID, f.agentID).Scan(&eventsAfter); err != nil {
+			t.Fatal(err)
+		}
+		if ledgerAfter != ledgerBefore || eventsAfter != eventsBefore {
+			t.Fatalf("invalid transition wrote ledger/events: ledger %d->%d events %d->%d", ledgerBefore, ledgerAfter, eventsBefore, eventsAfter)
+		}
+	})
+
+	t.Run("concurrent transitions one winner", func(t *testing.T) {
+		suffix := fmt.Sprintf("state_race_%d", time.Now().UnixNano())
+		f := seedLeaseFixture(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), now)
+		clockNow := now
+		svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+		draft, err := svc.Create(ctx, leaseCreateInput(f))
+		if err != nil || draft.Pending {
+			t.Fatalf("Create = %+v err=%v", draft, err)
+		}
+		sig := lesseeSignature(t, draft.Contract, f.lesseePriv, clockNow)
+		if _, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig}); err != nil {
+			t.Fatal(err)
+		}
+		const workers = 8
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		successes, conflicts := 0, 0
+		var otherErrs []error
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				res, err := svc.Transition(ctx, lease.TransitionInput{
+					LeaseID: draft.LeaseID, ExpectedVersion: 1, Trigger: lease.TriggerSchedulingOK,
+				})
+				mu.Lock()
+				defer mu.Unlock()
+				if err == nil && res.To == lease.StateProvisioning && res.Version == 2 {
+					successes++
+					return
+				}
+				if errors.Is(err, lease.ErrVersionConflict) {
+					conflicts++
+					return
+				}
+				otherErrs = append(otherErrs, err)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		for _, err := range otherErrs {
+			t.Errorf("concurrent transition unexpected error: %v", err)
+		}
+		if successes != 1 || conflicts != workers-1 {
+			t.Fatalf("concurrent transitions successes=%d conflicts=%d, want 1/%d", successes, conflicts, workers-1)
+		}
+		state, version := leaseStateVersion(t, draft.LeaseID)
+		if state != lease.StateProvisioning || version != 2 {
+			t.Fatalf("after concurrent transitions state=%s version=%d", state, version)
+		}
+		var ledgerRows, eventRows, auditRows int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1 AND kind = 'lease.provisioning'`, draft.LeaseID).Scan(&ledgerRows); err != nil || ledgerRows != 1 {
+			t.Fatalf("lease.provisioning ledger rows = %d err=%v, want 1", ledgerRows, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = $1 AND agent_id = $2 AND type = 'lease.provisioning'`, f.walletID, f.agentID).Scan(&eventRows); err != nil || eventRows != 1 {
+			t.Fatalf("lease.provisioning events = %d err=%v, want 1", eventRows, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE agent_id = $1 AND action = 'lease.provisioning' AND ledger_seq IS NOT NULL`, f.agentID).Scan(&auditRows); err != nil || auditRows != 1 {
+			t.Fatalf("lease.provisioning audits = %d err=%v, want 1", auditRows, err)
+		}
+	})
+
+	t.Run("failed transitions carry reason and remediation", func(t *testing.T) {
+		suffix := fmt.Sprintf("state_fail_%d", time.Now().UnixNano())
+		f := seedLeaseFixture(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), now)
+		clockNow := now
+		svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+		draft, err := svc.Create(ctx, leaseCreateInput(f))
+		if err != nil || draft.Pending {
+			t.Fatalf("Create = %+v err=%v", draft, err)
+		}
+		res, err := svc.Transition(ctx, lease.TransitionInput{
+			LeaseID: draft.LeaseID, ExpectedVersion: 0, Trigger: lease.TriggerDraftExpired,
+			Reason: "DRAFT_EXPIRED", Remediation: []string{"create a new lease"},
+		})
+		if err != nil {
+			t.Fatalf("draft failed transition: %v", err)
+		}
+		if res.To != lease.StateFailed || res.Version != 1 || res.EventType != "lease.failed" {
+			t.Fatalf("failed transition result = %+v", res)
+		}
+		var ledgerBody string
+		if err := pool.QueryRow(ctx, `SELECT body::text FROM ledger_entries WHERE region_id = 'cn-gd' AND seq = $1`, res.LedgerSeq).Scan(&ledgerBody); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(ledgerBody, "DRAFT_EXPIRED") || !strings.Contains(ledgerBody, "create a new lease") {
+			t.Fatalf("failed ledger body = %s", ledgerBody)
+		}
+		state, version := leaseStateVersion(t, draft.LeaseID)
+		if state != lease.StateFailed || version != 1 {
+			t.Fatalf("failed state=%s version=%d", state, version)
+		}
+	})
+
+	t.Run("generic transition rejects sign trigger", func(t *testing.T) {
+		suffix := fmt.Sprintf("state_sign_%d", time.Now().UnixNano())
+		f := seedLeaseFixture(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), now)
+		clockNow := now
+		svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+		draft, err := svc.Create(ctx, leaseCreateInput(f))
+		if err != nil || draft.Pending {
+			t.Fatalf("Create = %+v err=%v", draft, err)
+		}
+		if _, err := svc.Transition(ctx, lease.TransitionInput{
+			LeaseID: draft.LeaseID, ExpectedVersion: 0, Trigger: lease.TriggerSign,
+		}); !errors.Is(err, lease.ErrInvalidStateTransition) {
+			t.Fatalf("Transition(sign) err = %v, want ErrInvalidStateTransition", err)
+		}
+		state, version := leaseStateVersion(t, draft.LeaseID)
+		if state != lease.StateDraft || version != 0 {
+			t.Fatalf("Transition(sign) mutated state=%s version=%d", state, version)
+		}
+		var ledgerRows, holds int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1`, draft.LeaseID).Scan(&ledgerRows); err != nil || ledgerRows != 0 {
+			t.Fatalf("Transition(sign) ledger rows = %d err=%v", ledgerRows, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, draft.LeaseID).Scan(&holds); err != nil || holds != 0 {
+			t.Fatalf("Transition(sign) holds = %d err=%v", holds, err)
+		}
+		assertWallet(t, ctx, pool, f.walletID, "1000.000000", "0.000000")
+	})
+
+	t.Run("sign vs transition race leaves one outcome", func(t *testing.T) {
+		suffix := fmt.Sprintf("sign_race_%d", time.Now().UnixNano())
+		f := seedLeaseFixture(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), now)
+		clockNow := now
+		svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+		draft, err := svc.Create(ctx, leaseCreateInput(f))
+		if err != nil || draft.Pending {
+			t.Fatalf("Create = %+v err=%v", draft, err)
+		}
+		sig := lesseeSignature(t, draft.Contract, f.lesseePriv, clockNow)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		successes := 0
+		var errs []error
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig})
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				successes++
+			} else {
+				errs = append(errs, err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := svc.Transition(ctx, lease.TransitionInput{
+				LeaseID: draft.LeaseID, ExpectedVersion: 0, Trigger: lease.TriggerDraftExpired,
+				Reason: "DRAFT_EXPIRED", Remediation: []string{"create a new lease"},
+			})
+			mu.Lock()
+			defer mu.Unlock()
+			if err == nil {
+				successes++
+			} else {
+				errs = append(errs, err)
+			}
+		}()
+		close(start)
+		wg.Wait()
+		if successes != 1 {
+			t.Fatalf("sign/transition race successes = %d errs=%v, want exactly 1", successes, errs)
+		}
+		for _, err := range errs {
+			if !errors.Is(err, lease.ErrInvalidStateTransition) && !errors.Is(err, lease.ErrVersionConflict) {
+				t.Fatalf("sign/transition race unexpected error: %v", err)
+			}
+		}
+		state, version := leaseStateVersion(t, draft.LeaseID)
+		if version != 1 || (state != lease.StateSigned && state != lease.StateFailed) {
+			t.Fatalf("race final state=%s version=%d, want signed or failed at version 1", state, version)
+		}
+		var ledgerRows int
+		var ledgerKind string
+		if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(MAX(kind), '') FROM ledger_entries WHERE ref_id = $1`, draft.LeaseID).Scan(&ledgerRows, &ledgerKind); err != nil || ledgerRows != 1 {
+			t.Fatalf("race ledger rows=%d kind=%s err=%v, want 1", ledgerRows, ledgerKind, err)
+		}
+		var holds int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, draft.LeaseID).Scan(&holds); err != nil {
+			t.Fatal(err)
+		}
+		if state == lease.StateSigned {
+			if ledgerKind != "lease.signed" || holds != 1 {
+				t.Fatalf("signed race outcome ledgerKind=%s holds=%d", ledgerKind, holds)
+			}
+			assertWallet(t, ctx, pool, f.walletID, "931.000000", "69.000000")
+		} else {
+			if ledgerKind != "lease.failed" || holds != 0 {
+				t.Fatalf("failed race outcome ledgerKind=%s holds=%d", ledgerKind, holds)
+			}
+			assertWallet(t, ctx, pool, f.walletID, "1000.000000", "0.000000")
+		}
+	})
+}
+
 func assertWallet(t *testing.T, ctx context.Context, pool *pgxpool.Pool, walletID, wantBalance, wantHeld string) {
 	t.Helper()
 	var balance, held string

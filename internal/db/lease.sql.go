@@ -303,6 +303,32 @@ func (q *Queries) MarkLeaseSigned(ctx context.Context, arg MarkLeaseSignedParams
 	return result.RowsAffected(), nil
 }
 
+const transitionLeaseState = `-- name: TransitionLeaseState :execrows
+UPDATE leases
+SET state = $2, version = version + 1
+WHERE id = $1 AND state = $3 AND version = $4
+`
+
+type TransitionLeaseStateParams struct {
+	ID      string
+	State   string
+	State_2 string
+	Version int32
+}
+
+func (q *Queries) TransitionLeaseState(ctx context.Context, arg TransitionLeaseStateParams) (int64, error) {
+	result, err := q.db.Exec(ctx, transitionLeaseState,
+		arg.ID,
+		arg.State,
+		arg.State_2,
+		arg.Version,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateContractSigned = `-- name: UpdateContractSigned :execrows
 UPDATE contracts
 SET lessee_sig = $2, lessor_sig = $3, ledger_seq = $4

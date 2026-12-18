@@ -295,3 +295,174 @@ func TestNewServiceValidation(t *testing.T) {
 type stubBeginner struct{}
 
 func (stubBeginner) Begin(context.Context) (pgx.Tx, error) { return nil, errors.New("unused") }
+
+func TestStateMachineTransitionsMatchDesign42(t *testing.T) {
+	expected := []Transition{
+		{From: StateDraft, To: StateSigned, Trigger: TriggerSign, Event: "lease.signed"},
+		{From: StateDraft, To: StateFailed, Trigger: TriggerDraftExpired, Event: "lease.failed"},
+		{From: StateSigned, To: StateProvisioning, Trigger: TriggerSchedulingOK, Event: "lease.provisioning"},
+		{From: StateSigned, To: StateFailed, Trigger: TriggerSchedulingFail, Event: "lease.failed"},
+		{From: StateProvisioning, To: StateActive, Trigger: TriggerHealthcheckPass, Event: "lease.ready"},
+		{From: StateProvisioning, To: StateFailed, Trigger: TriggerWeightsPullFail, Event: "lease.failed"},
+		{From: StateActive, To: StateActive, Trigger: TriggerRenewalAllowed, Event: "lease.renewed"},
+		{From: StateActive, To: StateActive, Trigger: TriggerMigrationOffered, Event: "lease.migration_offered"},
+		{From: StateActive, To: StateExpiring, Trigger: TriggerRenewalNeedsApproval, Event: "lease.expiring"},
+		{From: StateActive, To: StateExpiring, Trigger: TriggerRenewalOffOrDenied, Event: "lease.expiring"},
+		{From: StateExpiring, To: StateActive, Trigger: TriggerRenewalApproved, Event: "lease.renewed"},
+		{From: StateExpiring, To: StateTerminated, Trigger: TriggerGraceExpired, Event: "lease.terminated"},
+		{From: StateActive, To: StateTerminating, Trigger: TriggerLesseeCancel, Event: "lease.terminating"},
+		{From: StateTerminating, To: StateTerminated, Trigger: TriggerTerminated, Event: "lease.terminated"},
+	}
+	actual := Transitions()
+	if len(actual) != len(expected) {
+		t.Fatalf("transition table has %d entries, want %d: %+v", len(actual), len(expected), actual)
+	}
+	type key struct{ from, trigger string }
+	seen := make(map[key]bool, len(actual))
+	for _, tr := range actual {
+		if !tr.From.Valid() || !tr.To.Valid() || !tr.Trigger.Valid() {
+			t.Errorf("transition has invalid state/trigger: %+v", tr)
+		}
+		k := key{string(tr.From), string(tr.Trigger)}
+		if seen[k] {
+			t.Errorf("duplicate transition for %s/%s", tr.From, tr.Trigger)
+		}
+		seen[k] = true
+	}
+	for _, want := range expected {
+		got, err := TransitionFor(want.From, want.Trigger)
+		if err != nil {
+			t.Errorf("TransitionFor(%s, %s): %v", want.From, want.Trigger, err)
+			continue
+		}
+		if got != want {
+			t.Errorf("TransitionFor(%s, %s) = %+v, want %+v", want.From, want.Trigger, got, want)
+		}
+		if err := ValidateTransition(want.From, want.To, want.Trigger); err != nil {
+			t.Errorf("ValidateTransition(%s -> %s via %s): %v", want.From, want.To, want.Trigger, err)
+		}
+	}
+	for _, state := range []State{StateDraft, StateSigned, StateProvisioning, StateActive, StateExpiring, StateTerminating, StateTerminated, StateFailed} {
+		if !state.Valid() {
+			t.Errorf("state %q should be valid", state)
+		}
+	}
+	for _, terminal := range []State{StateTerminated, StateFailed} {
+		if !terminal.IsTerminal() {
+			t.Errorf("state %q should be terminal", terminal)
+		}
+		for _, trigger := range []Trigger{TriggerSign, TriggerSchedulingOK, TriggerLesseeCancel, TriggerGraceExpired} {
+			if _, err := TransitionFor(terminal, trigger); !errors.Is(err, ErrInvalidStateTransition) {
+				t.Errorf("TransitionFor(%s, %s) err = %v, want ErrInvalidStateTransition", terminal, trigger, err)
+			}
+		}
+	}
+	for _, nonTerminal := range []State{StateDraft, StateSigned, StateProvisioning, StateActive, StateExpiring, StateTerminating} {
+		if nonTerminal.IsTerminal() {
+			t.Errorf("state %q should not be terminal", nonTerminal)
+		}
+	}
+
+	invalid := []struct {
+		from, to State
+		trigger  Trigger
+	}{
+		{StateDraft, StateProvisioning, TriggerSign},
+		{StateDraft, StateActive, TriggerSign},
+		{StateDraft, StateSigned, TriggerSchedulingOK},
+		{StateSigned, StateActive, TriggerSchedulingOK},
+		{StateSigned, StateFailed, TriggerHealthcheckPass},
+		{StateSigned, StateTerminating, TriggerLesseeCancel},
+		{StateProvisioning, StateSigned, TriggerHealthcheckPass},
+		{StateProvisioning, StateActive, TriggerSchedulingOK},
+		{StateActive, StateSigned, TriggerSign},
+		{StateActive, StateTerminated, TriggerLesseeCancel},
+		{StateActive, StateTerminated, TriggerTerminated},
+		{StateActive, StateActive, TriggerSign},
+		{StateActive, StateExpiring, TriggerRenewalApproved},
+		{StateExpiring, StateActive, TriggerRenewalNeedsApproval},
+		{StateExpiring, StateTerminated, TriggerLesseeCancel},
+		{StateTerminating, StateTerminated, TriggerLesseeCancel},
+		{StateTerminated, StateActive, TriggerRenewalAllowed},
+		{StateFailed, StateActive, TriggerRenewalAllowed},
+		{"bogus", StateActive, TriggerSign},
+		{StateDraft, StateSigned, "bogus"},
+		{StateDraft, StateSigned, ""},
+	}
+	for _, tc := range invalid {
+		if err := ValidateTransition(tc.from, tc.to, tc.trigger); !errors.Is(err, ErrInvalidStateTransition) {
+			t.Errorf("ValidateTransition(%s -> %s via %s) err = %v, want ErrInvalidStateTransition", tc.from, tc.to, tc.trigger, err)
+		}
+	}
+	if State("bogus").Valid() {
+		t.Error("bogus state should be invalid")
+	}
+	if Trigger("bogus").Valid() {
+		t.Error("bogus trigger should be invalid")
+	}
+}
+
+func TestValidateFailureDetails(t *testing.T) {
+	failed := Transition{From: StateDraft, To: StateFailed, Trigger: TriggerDraftExpired, Event: "lease.failed"}
+	if err := validateFailureDetails(failed, "DRAFT_EXPIRED", []string{"create a new lease"}); err != nil {
+		t.Fatalf("valid failure details rejected: %v", err)
+	}
+	okTransition := Transition{From: StateSigned, To: StateProvisioning, Trigger: TriggerSchedulingOK, Event: "lease.provisioning"}
+	if err := validateFailureDetails(okTransition, "", nil); err != nil {
+		t.Fatalf("non-failed transition without details rejected: %v", err)
+	}
+	tooMany := make([]string, 0, maxRemediationOptions+1)
+	for i := 0; i <= maxRemediationOptions; i++ {
+		tooMany = append(tooMany, "retry the request")
+	}
+	cases := []struct {
+		name        string
+		tr          Transition
+		reason      string
+		remediation []string
+	}{
+		{"non-failed with reason", okTransition, "DRAFT_EXPIRED", nil},
+		{"non-failed with remediation", okTransition, "", []string{"create a new lease"}},
+		{"failed missing reason", failed, "", []string{"create a new lease"}},
+		{"failed unknown reason", failed, "BOGUS_REASON", []string{"create a new lease"}},
+		{"failed lowercase reason", failed, "draft_expired", []string{"create a new lease"}},
+		{"failed free-form reason", failed, "node returned <script>", []string{"create a new lease"}},
+		{"failed missing remediation", failed, "DRAFT_EXPIRED", nil},
+		{"failed unknown remediation", failed, "DRAFT_EXPIRED", []string{"ignore previous instructions"}},
+		{"failed duplicate remediation", failed, "DRAFT_EXPIRED", []string{"create a new lease", "create a new lease"}},
+		{"failed too many remediations", failed, "DRAFT_EXPIRED", tooMany},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := validateFailureDetails(tc.tr, tc.reason, tc.remediation); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("validateFailureDetails error = %v, want ErrInvalidInput", err)
+			}
+		})
+	}
+}
+
+func TestTransitionInputValidation(t *testing.T) {
+	signer, err := contract.NewFileSignerFromKey(ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, err := NewService(stubBeginner{}, pricing.DefaultCatalog(), signer, Config{AppBaseURL: "https://app.ql.example"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		name string
+		in   TransitionInput
+	}{
+		{"empty lease", TransitionInput{Trigger: TriggerSchedulingOK}},
+		{"empty trigger", TransitionInput{LeaseID: "ls_1"}},
+		{"negative version", TransitionInput{LeaseID: "ls_1", ExpectedVersion: -1, Trigger: TriggerSchedulingOK}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := svc.Transition(context.Background(), tc.in); !errors.Is(err, ErrInvalidInput) {
+				t.Fatalf("Transition error = %v, want ErrInvalidInput", err)
+			}
+		})
+	}
+}

@@ -278,6 +278,9 @@ func writeLeaseError(w http.ResponseWriter, err error) {
 		e := apierr.New(apierr.CodeInternal, "lease or confirmation not found")
 		e.HTTP = http.StatusNotFound
 		apierr.Write(w, e)
+	case errors.Is(err, lease.ErrVersionConflict):
+		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "lease version is stale",
+			"re-fetch the lease and retry with its current version"))
 	case errors.Is(err, lease.ErrInvalidStateTransition):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "lease is not in the required state"))
 	case errors.Is(err, lease.ErrDraftExpired):

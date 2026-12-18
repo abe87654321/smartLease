@@ -43,9 +43,6 @@ const (
 	// DefaultConfirmationTTL is the lifetime of a create_lease confirmation.
 	DefaultConfirmationTTL = 15 * time.Minute
 
-	StateDraft  = "draft"
-	StateSigned = "signed"
-
 	ReasonOverPerLeaseCap = "OVER_PER_LEASE_CAP"
 	ReasonOverMonthlyCap  = "OVER_MONTHLY_CAP"
 	ReasonMaxConcurrent   = "MAX_CONCURRENT_LEASES"
@@ -64,6 +61,9 @@ var (
 	ErrContractInvalid = errors.New("lease: stored contract invalid")
 	// ErrInvalidStateTransition is returned when a lease is not in the required state.
 	ErrInvalidStateTransition = errors.New("lease: invalid state transition")
+	// ErrVersionConflict is returned when a transition's expected lease version
+	// is stale (optimistic concurrency loser).
+	ErrVersionConflict = errors.New("lease: version conflict")
 	// ErrDraftExpired is returned when a draft lease passed DraftTTL.
 	ErrDraftExpired = errors.New("lease: draft expired")
 	// ErrConfirmationNotFound is returned when a confirmation does not exist for this agent.

@@ -41,6 +41,11 @@ UPDATE leases
 SET state = 'signed', version = version + 1
 WHERE id = $1 AND state = 'draft' AND version = $2;
 
+-- name: TransitionLeaseState :execrows
+UPDATE leases
+SET state = $2, version = version + 1
+WHERE id = $1 AND state = $3 AND version = $4;
+
 -- name: InsertContract :exec
 INSERT INTO contracts (id, lease_id, body, body_hash)
 VALUES ($1, $2, sqlc.arg(body)::text::jsonb, $3);
