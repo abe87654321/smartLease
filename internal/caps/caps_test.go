@@ -104,6 +104,19 @@ func TestEvaluateBoundariesAndErrors(t *testing.T) {
 		t.Fatalf("ordering err = %v, want ErrOverPerLeaseCap", err)
 	}
 
+	// MaxConcurrentLeases=0 rejects any new hold.
+	if _, err := Evaluate(Limits{
+		SpendPerLeaseMax:    cny(t, "200"),
+		SpendPerMonthMax:    cny(t, "300"),
+		MaxConcurrentLeases: 0,
+	}, cny(t, "10"), State{MonthToDate: cny(t, "0"), ActiveLeases: 0, WalletAvailable: cny(t, "100")}); !errors.Is(err, ErrMaxConcurrentLeases) {
+		t.Fatalf("max concurrent 0 err = %v, want ErrMaxConcurrentLeases", err)
+	}
+	// A zero hold still fails when month-to-date already exceeds the cap.
+	if _, err := Evaluate(limits, cny(t, "0"), State{MonthToDate: cny(t, "300.01"), ActiveLeases: 0, WalletAvailable: cny(t, "100")}); !errors.Is(err, ErrOverMonthlyCap) {
+		t.Fatalf("zero hold with over-cap mtd err = %v, want ErrOverMonthlyCap", err)
+	}
+
 	// Currency mismatches and negative values are rejected.
 	usd := money.MustParse("10.00", "USD")
 	if _, err := Evaluate(limits, usd, baseState); err == nil {

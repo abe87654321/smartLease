@@ -20,6 +20,7 @@ import (
 	"github.com/ql/compute-lease/internal/caps"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/policy"
+	"github.com/ql/compute-lease/internal/region"
 )
 
 func TestInt_SI02_ConcurrentCapsCheckAndHoldWrite(t *testing.T) {
@@ -53,6 +54,7 @@ func TestInt_SI02_ConcurrentCapsCheckAndHoldWrite(t *testing.T) {
 		},
 		Renewal: policy.Renewal{Mode: "ask", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
 	}
+	seedCapsPolicy(t, ctx, pool, fmt.Sprintf("pol_caps_%d", suffix), agentID, pol, now)
 	holdAmount, err := money.Parse("69.00", "CNY")
 	if err != nil {
 		t.Fatal(err)
@@ -143,6 +145,25 @@ func TestInt_SI02_ConcurrentCapsCheckAndHoldWrite(t *testing.T) {
 	if heldTotal != "138.000000" || balance != "862.000000" {
 		t.Fatalf("wallet held=%s balance=%s, want 138.000000 / 862.000000", heldTotal, balance)
 	}
+
+	// Frozen and revoked agents are rejected.
+	for _, status := range []string{"frozen", "revoked"} {
+		if _, err := pool.Exec(ctx, `UPDATE agents SET status = $2 WHERE id = $1`, agentID, status); err != nil {
+			t.Fatalf("set agent %s: %v", status, err)
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = caps.Check(ctx, tx, caps.CheckInput{
+			AgentID: agentID, WalletID: walletID, RegionID: "cn-gd",
+			Policy: pol, Hold: holdAmount, Now: now,
+		})
+		_ = tx.Rollback(ctx)
+		if !errors.Is(err, caps.ErrAgentNotActive) {
+			t.Fatalf("%s agent Check err = %v, want ErrAgentNotActive", status, err)
+		}
+	}
 }
 
 func TestInt_CapsCheckLocalMonthAndCounts(t *testing.T) {
@@ -176,11 +197,27 @@ func TestInt_CapsCheckLocalMonthAndCounts(t *testing.T) {
 		},
 		Renewal: policy.Renewal{Mode: "ask", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
 	}
+	seedCapsPolicy(t, ctx, pool, fmt.Sprintf("pol_caps_month_%d", suffix), agentID, pol, now)
+	otherAgentID := fmt.Sprintf("ag_other_%d", suffix)
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'other caps agent', $3, 'ed25519:00000006', 'active', $4)`, otherAgentID, walletID, []byte{6}, now); err != nil {
+		t.Fatalf("seed other agent: %v", err)
+	}
 	leaseID := fmt.Sprintf("ls_caps_month_%d", suffix)
 	otherLeaseID := fmt.Sprintf("ls_caps_month_other_%d", suffix)
 	if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end)
 		VALUES ($1, $2, $3, 'cn-gd', 'active', $4, $5)`, leaseID, walletID, agentID, now, now.Add(24*time.Hour)); err != nil {
 		t.Fatalf("seed lease: %v", err)
+	}
+	// Foreign-currency charges/holds on the same lease must be excluded by the
+	// region/currency filters in caps.sql.
+	if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+		VALUES ($1, $2, 'rental_hour', 1000, 'USD', $3, $4, 4)`, fmt.Sprintf("ch_usd_%d", suffix), leaseID, now, now.Add(time.Hour)); err != nil {
+		t.Fatalf("seed USD charge: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status)
+		VALUES ($1, $2, $3, 1000, 'USD', $4, $5, 'open')`, fmt.Sprintf("hd_usd_%d", suffix), leaseID, walletID, now, now.Add(time.Hour)); err != nil {
+		t.Fatalf("seed USD hold: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
 		VALUES ($1, $2, 'rental_hour', 99, 'CNY', $3, $4, 1)`, fmt.Sprintf("ch_old_%d", suffix), leaseID,
@@ -198,7 +235,7 @@ func TestInt_CapsCheckLocalMonthAndCounts(t *testing.T) {
 		t.Fatalf("seed holds: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end)
-		VALUES ($1, $2, 'ag_other', 'cn-gd', 'active', $3, $4)`, otherLeaseID, walletID, now, now.Add(time.Hour)); err != nil {
+		VALUES ($1, $2, $3, 'cn-gd', 'active', $4, $5)`, otherLeaseID, walletID, otherAgentID, now, now.Add(time.Hour)); err != nil {
 		t.Fatalf("seed other lease: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
@@ -290,6 +327,7 @@ func TestInt_CapsCheckInsufficientBalance(t *testing.T) {
 		},
 		Renewal: policy.Renewal{Mode: "ask", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
 	}
+	seedCapsPolicy(t, ctx, pool, fmt.Sprintf("pol_caps_bal_%d", suffix), agentID, pol, now)
 	tx, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -305,8 +343,104 @@ func TestInt_CapsCheckInsufficientBalance(t *testing.T) {
 	if _, err := caps.Check(ctx, tx, caps.CheckInput{
 		AgentID: agentID, WalletID: walletID, RegionID: "us-east",
 		Policy: pol, Hold: hold, Now: now,
-	}); err == nil {
-		t.Fatal("region mismatch accepted")
+	}); !errors.Is(err, region.ErrRegionMismatch) {
+		t.Fatalf("region mismatch err = %v, want ErrRegionMismatch", err)
+	}
+
+	// Agent/wallet ownership mismatch is rejected.
+	otherUser := fmt.Sprintf("u_caps_bal_other_%d", suffix)
+	otherWallet := fmt.Sprintf("w_caps_bal_other_%d", suffix)
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, otherUser, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'cn-gd', 'CNY', 500, 0)`, otherWallet, otherUser); err != nil {
+		t.Fatal(err)
+	}
+	tx2, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx2.Rollback(ctx) }()
+	if _, err := caps.Check(ctx, tx2, caps.CheckInput{
+		AgentID: agentID, WalletID: otherWallet, RegionID: "cn-gd",
+		Policy: pol, Hold: hold, Now: now,
+	}); !errors.Is(err, caps.ErrInvalidInput) {
+		t.Fatalf("agent/wallet mismatch err = %v, want ErrInvalidInput", err)
+	}
+}
+
+func TestInt_CapsCheckRejectsStalePolicy(t *testing.T) {
+	ctx := context.Background()
+	pool := openCapsTestPool(t)
+	suffix := time.Now().UnixNano()
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	userID := fmt.Sprintf("u_caps_stale_%d", suffix)
+	walletID := fmt.Sprintf("w_caps_stale_%d", suffix)
+	agentID := fmt.Sprintf("ag_caps_stale_%d", suffix)
+	policyID := fmt.Sprintf("pol_caps_stale_%d", suffix)
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, userID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'cn-gd', 'CNY', 100, 0)`, walletID, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'caps stale agent', $3, 'ed25519:00000007', 'active', $4)`, agentID, walletID, []byte{7}, now); err != nil {
+		t.Fatal(err)
+	}
+	oldPol := policy.Policy{
+		Agent: agentID, Version: 1, Currency: "CNY",
+		Caps: policy.Caps{
+			SpendPerLeaseMax: "200.00", SpendPerMonthMax: "300.00",
+			UsagePerLeasePerDayMax: "50.00", MaxConcurrentLeases: 2,
+		},
+		Renewal: policy.Renewal{Mode: "ask", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
+	}
+	seedCapsPolicy(t, ctx, pool, policyID, agentID, oldPol, now)
+	newPol := oldPol
+	newPol.Version = 2
+	newPol.Caps.SpendPerMonthMax = "100.00"
+	if body, hash, err := policy.CanonicalBody(newPol); err != nil {
+		t.Fatal(err)
+	} else if _, err := pool.Exec(ctx, `INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
+		VALUES ($1, 2, $2, $3::jsonb, $4, $5)`, policyID, agentID, string(body), hash[:], now); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	hold, _ := money.Parse("80.00", "CNY")
+	if _, err := caps.Check(ctx, tx, caps.CheckInput{
+		AgentID: agentID, WalletID: walletID, RegionID: "cn-gd",
+		Policy: oldPol, Hold: hold, Now: now,
+	}); !errors.Is(err, caps.ErrPolicyStale) {
+		t.Fatalf("stale policy err = %v, want ErrPolicyStale", err)
+	}
+	if _, err := caps.Check(ctx, tx, caps.CheckInput{
+		AgentID: agentID, WalletID: walletID, RegionID: "cn-gd",
+		Policy: newPol, Hold: hold, Now: now,
+	}); err != nil {
+		t.Fatalf("current policy Check: %v", err)
+	}
+}
+
+func seedCapsPolicy(t *testing.T, ctx context.Context, pool *pgxpool.Pool, policyID, agentID string, pol policy.Policy, now time.Time) {
+	t.Helper()
+	body, hash, err := policy.CanonicalBody(pol)
+	if err != nil {
+		t.Fatalf("canonical policy: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
+		VALUES ($1, $2, $3, $4::jsonb, $5, $6)`, policyID, pol.Version, agentID, string(body), hash[:], now); err != nil {
+		t.Fatalf("seed policy: %v", err)
 	}
 }
 

@@ -5,6 +5,7 @@
 package caps
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -33,6 +34,9 @@ var (
 	ErrInvalidInput = errors.New("caps: invalid input")
 	// ErrAgentNotActive is returned when the agent is frozen or revoked.
 	ErrAgentNotActive = errors.New("caps: agent is not active")
+	// ErrPolicyStale is returned when CheckInput.Policy is not the current
+	// human-approved policy version for the agent.
+	ErrPolicyStale = errors.New("caps: policy is not the current approved version")
 )
 
 // Limits are the parsed policy caps relevant to rental holds.
@@ -167,9 +171,8 @@ func Check(ctx context.Context, tx pgx.Tx, in CheckInput) (Result, error) {
 	if in.Policy.Agent != in.AgentID {
 		return Result{}, fmt.Errorf("%w: policy agent does not match request agent", ErrInvalidInput)
 	}
-	limits, err := LimitsFromPolicy(in.Policy)
-	if err != nil {
-		return Result{}, err
+	if err := in.Policy.Validate(); err != nil {
+		return Result{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	q := db.New(tx)
 
@@ -199,9 +202,40 @@ func Check(ctx context.Context, tx pgx.Tx, in CheckInput) (Result, error) {
 		return Result{}, &region.RegionMismatchError{Expected: wallet.RegionID, Got: in.RegionID}
 	}
 	if in.Policy.Currency != wallet.Currency {
-		return Result{}, fmt.Errorf("%w: policy currency %s does not match wallet currency %s", ErrInvalidInput, in.Policy.Currency, wallet.Currency)
+		return Result{}, &money.CurrencyMismatchError{
+			Expected: money.Currency(wallet.Currency),
+			Got:      money.Currency(in.Policy.Currency),
+		}
 	}
 	if err := in.Hold.CheckCurrency(money.Currency(wallet.Currency)); err != nil {
+		return Result{}, err
+	}
+
+	// Policy freshness: the caller-supplied policy must be the current
+	// human-approved version. Lock the policy row and compare both version and
+	// canonical body hash, then use the authoritative stored body for math.
+	latest, err := q.GetLatestPolicyForAgentForUpdate(ctx, in.AgentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return Result{}, fmt.Errorf("%w: no approved policy for agent", ErrPolicyStale)
+		}
+		return Result{}, err
+	}
+	currentPolicy, err := policy.Parse(latest.Body)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: stored policy invalid: %v", ErrPolicyStale, err)
+	}
+	_, inputHash, err := policy.CanonicalBody(in.Policy)
+	if err != nil {
+		return Result{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if int(latest.Version) != in.Policy.Version || len(latest.BodyHash) != 32 ||
+		!bytes.Equal(inputHash[:], latest.BodyHash) ||
+		currentPolicy.Agent != in.AgentID || currentPolicy.Version != int(latest.Version) {
+		return Result{}, fmt.Errorf("%w: supplied policy version %d is not current", ErrPolicyStale, in.Policy.Version)
+	}
+	limits, err := LimitsFromPolicy(currentPolicy)
+	if err != nil {
 		return Result{}, err
 	}
 
