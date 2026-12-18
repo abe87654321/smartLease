@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ql/compute-lease/internal/apierr"
+	"github.com/ql/compute-lease/internal/region"
 )
 
 const maxControlBodyBytes = 8 << 10
@@ -21,6 +22,7 @@ type ControlBackend interface {
 	Heartbeat(ctx context.Context, nodeID string, wait time.Duration) (NodeState, error)
 	DesiredState(ctx context.Context, nodeID string) (NodeState, error)
 	ReportHealthcheck(ctx context.Context, nodeID, leaseID string, passed bool) (HealthcheckResult, error)
+	ReportDeployStage(ctx context.Context, nodeID, leaseID, stage string) (DeployStageResult, error)
 }
 
 type nodeContextKey struct{}
@@ -86,6 +88,41 @@ func NewControlHandler(backend ControlBackend) (http.Handler, error) {
 		}
 		w.Header().Set("Cache-Control", "no-store")
 		writeControlJSON(w, http.StatusOK, state)
+	})
+	mux.HandleFunc("POST /node/v1/deploy-stage", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeControlError(w, badControlRequest("invalid request body"))
+			return
+		}
+		var req struct {
+			LeaseID string `json:"lease_id"`
+			Stage   string `json:"stage"`
+		}
+		if err := decodeControlJSON(raw, &req); err != nil {
+			writeControlError(w, badControlRequest("invalid JSON request body"))
+			return
+		}
+		req.LeaseID = strings.TrimSpace(req.LeaseID)
+		req.Stage = strings.TrimSpace(req.Stage)
+		if req.LeaseID == "" || !ValidDeployStage(req.Stage) {
+			writeControlError(w, badControlRequest("lease_id and a valid stage are required"))
+			return
+		}
+		res, err := backend.ReportDeployStage(r.Context(), node.ID, req.LeaseID, req.Stage)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		res.SpecVersion = SpecVersion
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusOK, res)
 	})
 	mux.HandleFunc("POST /node/v1/healthcheck", func(w http.ResponseWriter, r *http.Request) {
 		node, ok := NodeFromContext(r.Context())
@@ -179,6 +216,8 @@ func mapControlError(err error) apierr.Error {
 		return e
 	case errors.Is(err, ErrInvalidStateTransition):
 		return apierr.New(apierr.CodeInvalidStateTransition, "lease is not in the required state")
+	case errors.Is(err, region.ErrRegionMismatch):
+		return apierr.New(apierr.CodeRegionMismatch, "node and lease regions do not match")
 	case errors.Is(err, ErrInvalidNode), errors.Is(err, ErrNodeConflict):
 		return badControlRequest("invalid node request")
 	default:

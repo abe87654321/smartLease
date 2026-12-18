@@ -58,6 +58,13 @@ func (b *secNodeBackend) ReportHealthcheck(_ context.Context, nodeID, leaseID st
 	return nodes.HealthcheckResult{LeaseID: leaseID, State: "active", Version: 3}, nil
 }
 
+func (b *secNodeBackend) ReportDeployStage(_ context.Context, nodeID, leaseID, stage string) (nodes.DeployStageResult, error) {
+	b.calls++
+	b.lastNode = nodeID
+	b.lastLease = leaseID
+	return nodes.DeployStageResult{LeaseID: leaseID, Stage: stage, State: "provisioning", Version: 2}, nil
+}
+
 func secTestCert(t *testing.T, commonName string) *x509.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
@@ -177,6 +184,27 @@ func TestSec_NodeControlChannelRequiresVerifiedCertAndCertIdentity(t *testing.T)
 	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/healthcheck", []byte(`{"lease_id":"ls_1","passed":true}`), known, true))
 	if rec.Code != http.StatusOK || backend.lastNode != "nd_known" || backend.lastLease != "ls_1" {
 		t.Fatalf("healthcheck status=%d node=%q lease=%q", rec.Code, backend.lastNode, backend.lastLease)
+	}
+
+	// deploy-stage shares the same mTLS, strict-JSON and cert-identity rules.
+	before := backend.calls
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/deploy-stage",
+		[]byte(`{"lease_id":"ls_1","stage":"pulling"}`), nil, false))
+	if rec.Code != http.StatusUnauthorized || backend.calls != before {
+		t.Fatalf("deploy-stage without cert status=%d calls=%d, want 401/no backend call", rec.Code, backend.calls)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/deploy-stage",
+		[]byte(`{"lease_id":"ls_1","stage":"pulling","node_id":"nd_other"}`), known, true))
+	if rec.Code != http.StatusBadRequest || backend.calls != before {
+		t.Fatalf("deploy-stage body node_id status=%d calls=%d, want 400/no backend call", rec.Code, backend.calls)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/deploy-stage",
+		[]byte(`{"lease_id":"ls_1","stage":"pulling"}`), known, true))
+	if rec.Code != http.StatusOK || backend.lastNode != "nd_known" || backend.lastLease != "ls_1" {
+		t.Fatalf("deploy-stage valid cert status=%d node=%q lease=%q", rec.Code, backend.lastNode, backend.lastLease)
 	}
 
 	// The control handler does not expose agent /v1 routes.

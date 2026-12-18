@@ -230,6 +230,27 @@ func (q *Queries) GetNodeByIDForUpdate(ctx context.Context, id string) (Node, er
 	return i, err
 }
 
+const hasDeployStageEvent = `-- name: HasDeployStageEvent :one
+SELECT EXISTS (
+    SELECT 1 FROM events
+    WHERE type = 'deploy.stage'
+      AND payload->>'lease_id' = $1::text
+      AND payload->>'stage' = $2::text
+)
+`
+
+type HasDeployStageEventParams struct {
+	LeaseID string
+	Stage   string
+}
+
+func (q *Queries) HasDeployStageEvent(ctx context.Context, arg HasDeployStageEventParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasDeployStageEvent, arg.LeaseID, arg.Stage)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const insertNode = `-- name: InsertNode :exec
 
 INSERT INTO nodes (

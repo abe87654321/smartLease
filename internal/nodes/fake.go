@@ -17,6 +17,10 @@ import (
 type FakeNodeConfig struct {
 	BaseURL string
 	Client  *http.Client
+	// Deploy, when non-nil, runs before the fake node reports its passing
+	// healthcheck. cmd/nodeagent uses it to run the deployment supervisor and
+	// report deploy.stage progress.
+	Deploy func(ctx context.Context, assignment Assignment) error
 }
 
 // FakeNode is a minimal node agent: it heartbeats, receives its assignment and
@@ -24,6 +28,7 @@ type FakeNodeConfig struct {
 type FakeNode struct {
 	baseURL string
 	client  *http.Client
+	deploy  func(ctx context.Context, assignment Assignment) error
 }
 
 // NewFakeNode validates cfg and builds a fake node client.
@@ -36,7 +41,21 @@ func NewFakeNode(cfg FakeNodeConfig) (*FakeNode, error) {
 	if client == nil {
 		client = http.DefaultClient
 	}
-	return &FakeNode{baseURL: strings.TrimRight(cfg.BaseURL, "/"), client: client}, nil
+	return &FakeNode{baseURL: strings.TrimRight(cfg.BaseURL, "/"), client: client, deploy: cfg.Deploy}, nil
+}
+
+// SetDeployer installs the deployment callback used before healthcheck pass.
+func (f *FakeNode) SetDeployer(fn func(ctx context.Context, assignment Assignment) error) {
+	f.deploy = fn
+}
+
+// ReportDeployStage posts one deploy.stage progress report to the control
+// channel.
+func (f *FakeNode) ReportDeployStage(ctx context.Context, leaseID, stage string) error {
+	return f.doJSON(ctx, http.MethodPost, "/node/v1/deploy-stage", map[string]any{
+		"lease_id": leaseID,
+		"stage":    stage,
+	}, nil)
 }
 
 // FakeNodeStep is the result of one fake node poll/healthcheck cycle.
@@ -56,6 +75,22 @@ func (f *FakeNode) Step(ctx context.Context) (FakeNodeStep, error) {
 	step := FakeNodeStep{State: state}
 	if state.Assignment == nil || state.Assignment.State != "provisioning" {
 		return step, nil
+	}
+	if f.deploy != nil {
+		if err := f.deploy(ctx, *state.Assignment); err != nil {
+			// Report a failed healthcheck so the control plane transitions the
+			// lease to failed, releases the node and writes lease.failed
+			// ledger/event/audit rows instead of stranding the lease in
+			// provisioning with an open hold.
+			var failRes HealthcheckResult
+			if hcErr := f.doJSON(ctx, http.MethodPost, "/node/v1/healthcheck", map[string]any{
+				"lease_id": state.Assignment.LeaseID,
+				"passed":   false,
+			}, &failRes); hcErr != nil {
+				return FakeNodeStep{}, fmt.Errorf("nodes: deploy failed: %v; report failed healthcheck: %w", err, hcErr)
+			}
+			return FakeNodeStep{}, fmt.Errorf("nodes: deploy failed: %w", err)
+		}
 	}
 	var hc HealthcheckResult
 	if err := f.doJSON(ctx, http.MethodPost, "/node/v1/healthcheck", map[string]any{

@@ -17,9 +17,13 @@ import (
 
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/nodeagent/supervisor"
 )
 
-const defaultHeartbeatInterval = 5 * time.Second
+const (
+	defaultHeartbeatInterval = 5 * time.Second
+	defaultRuntime           = "dev-cpu"
+)
 
 // Config configures the node agent process.
 type Config struct {
@@ -29,6 +33,9 @@ type Config struct {
 	CAFile            string
 	ServerName        string
 	HeartbeatInterval time.Duration
+	Runtime           string
+	VLLMImage         string
+	DockerBinary      string
 	Now               func() time.Time
 	Logger            *slog.Logger
 }
@@ -75,6 +82,23 @@ func configFromEnv() (Config, error) {
 		}
 		interval = d
 	}
+	runtimeName := strings.TrimSpace(os.Getenv("NODE_RUNTIME"))
+	if runtimeName == "" {
+		runtimeName = defaultRuntime
+	}
+	switch runtimeName {
+	case "dev-cpu", "docker":
+	default:
+		return Config{}, errors.New("NODE_RUNTIME must be dev-cpu or docker")
+	}
+	dockerBinary := strings.TrimSpace(os.Getenv("NODE_DOCKER_BIN"))
+	if dockerBinary == "" {
+		dockerBinary = "docker"
+	}
+	vllmImage := strings.TrimSpace(os.Getenv("NODE_VLLM_IMAGE"))
+	if runtimeName == "docker" && vllmImage == "" {
+		return Config{}, errors.New("NODE_VLLM_IMAGE is required when NODE_RUNTIME=docker")
+	}
 	return Config{
 		APIURL:            apiURL,
 		CertFile:          certFile,
@@ -82,9 +106,24 @@ func configFromEnv() (Config, error) {
 		CAFile:            caFile,
 		ServerName:        strings.TrimSpace(os.Getenv("NODE_SERVER_NAME")),
 		HeartbeatInterval: interval,
+		Runtime:           runtimeName,
+		VLLMImage:         vllmImage,
+		DockerBinary:      dockerBinary,
 		Now:               time.Now,
 		Logger:            slog.Default(),
 	}, nil
+}
+
+type stageReporter struct {
+	fake   *nodes.FakeNode
+	logger *slog.Logger
+}
+
+func (r stageReporter) ReportStage(ctx context.Context, leaseID string, stage supervisor.Stage) error {
+	if r.logger != nil {
+		r.logger.Info("nodeagent deploy.stage", "lease_id", leaseID, "stage", string(stage))
+	}
+	return r.fake.ReportDeployStage(ctx, leaseID, string(stage))
 }
 
 func runNode(ctx context.Context, cfg Config) error {
@@ -106,9 +145,41 @@ func runNode(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	runtimeName := cfg.Runtime
+	if runtimeName == "" {
+		runtimeName = defaultRuntime
+	}
+	var rt supervisor.Runtime
+	switch runtimeName {
+	case "dev-cpu":
+		rt = supervisor.NewDevCPURuntime()
+	case "docker":
+		rt, err = supervisor.NewDockerRuntime(supervisor.DockerConfig{
+			Binary: cfg.DockerBinary,
+			Image:  cfg.VLLMImage,
+		})
+		if err != nil {
+			return err
+		}
+	default:
+		return errors.New("NODE_RUNTIME must be dev-cpu or docker")
+	}
+	sup, err := supervisor.New(rt, stageReporter{fake: fake, logger: cfg.Logger})
+	if err != nil {
+		return err
+	}
+	fake.SetDeployer(func(ctx context.Context, a nodes.Assignment) error {
+		_, err := sup.Deploy(ctx, supervisor.Spec{
+			LeaseID: a.LeaseID, ContractID: a.ContractID, ContractHash: a.ContractHash,
+			NodeID: a.NodeID, Region: a.Region, RecipeID: a.RecipeID, Model: a.Model,
+			Quant: a.Quant, Engine: a.Engine, CtxIn: a.CtxIn, CtxOut: a.CtxOut,
+		})
+		return err
+	})
 	cfg.Logger.Info("nodeagent started",
 		"api_url", cfg.APIURL,
-		"heartbeat_interval", cfg.HeartbeatInterval.String())
+		"heartbeat_interval", cfg.HeartbeatInterval.String(),
+		"runtime", runtimeName)
 	return fake.Run(ctx, cfg.HeartbeatInterval, func(step nodes.FakeNodeStep) error {
 		leaseID, leaseState := "", ""
 		if step.State.Assignment != nil {

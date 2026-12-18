@@ -65,6 +65,14 @@ WHERE id = $1
   AND node_id IS NULL
   AND version = $3;
 
+-- name: HasDeployStageEvent :one
+SELECT EXISTS (
+    SELECT 1 FROM events
+    WHERE type = 'deploy.stage'
+      AND payload->>'lease_id' = sqlc.arg(lease_id)::text
+      AND payload->>'stage' = sqlc.arg(stage)::text
+);
+
 -- name: GetAssignmentForNode :one
 SELECT l.id::text AS lease_id,
        COALESCE(l.contract_id, '')::text AS contract_id,

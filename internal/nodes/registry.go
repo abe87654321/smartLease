@@ -150,6 +150,7 @@ func CertFingerprint(cert *x509.Certificate) string {
 // Assignment is the desired state for a node's assigned lease.
 type Assignment struct {
 	LeaseID      string    `json:"lease_id"`
+	NodeID       string    `json:"node_id"`
 	ContractID   string    `json:"contract_id"`
 	ContractHash string    `json:"contract_hash"`
 	Region       string    `json:"region"`
@@ -183,6 +184,28 @@ type HealthcheckResult struct {
 	Version     int    `json:"version"`
 	LedgerSeq   int64  `json:"ledger_seq,omitempty"`
 	Idempotent  bool   `json:"idempotent,omitempty"`
+}
+
+// DeployStageResult reports the outcome of a deploy.stage report.
+type DeployStageResult struct {
+	SpecVersion string `json:"spec_version,omitempty"`
+	LeaseID     string `json:"lease_id"`
+	Stage       string `json:"stage"`
+	State       string `json:"state"`
+	Version     int    `json:"version"`
+	LedgerSeq   int64  `json:"ledger_seq,omitempty"`
+	Idempotent  bool   `json:"idempotent,omitempty"`
+}
+
+// ValidDeployStage reports whether stage is one of the DESIGN.md §6.3
+// deploy.stage values.
+func ValidDeployStage(stage string) bool {
+	switch stage {
+	case "scheduling", "pulling", "healthcheck", "ready":
+		return true
+	default:
+		return false
+	}
 }
 
 // Config configures the node registry service. Zero Now uses time.Now.
@@ -575,73 +598,14 @@ func (s *Service) ReportHealthcheck(ctx context.Context, nodeID, leaseID string,
 	}
 
 	if passed {
-		rows, err := q.TransitionLeaseState(ctx, db.TransitionLeaseStateParams{
-			ID: leaseRow.ID, State: "active", State_2: "provisioning", Version: leaseRow.Version,
-		})
+		res, err := activateLeaseLocked(ctx, tx, q, node, leaseRow, now)
 		if err != nil {
-			return HealthcheckResult{}, err
-		}
-		if rows != 1 {
-			return HealthcheckResult{}, ErrInvalidStateTransition
-		}
-		rows, err = q.SetNodeStatus(ctx, db.SetNodeStatusParams{
-			ID: node.ID, Status: NodeStatusAssigned, Status_2: NodeStatusActive,
-		})
-		if err != nil {
-			return HealthcheckResult{}, err
-		}
-		if rows != 1 {
-			return HealthcheckResult{}, ErrNodeConflict
-		}
-		nextVersion := int(leaseRow.Version) + 1
-		payload, err := json.Marshal(struct {
-			LeaseID string `json:"lease_id"`
-			From    string `json:"from"`
-			To      string `json:"to"`
-			Trigger string `json:"trigger"`
-			Version int    `json:"version"`
-			NodeID  string `json:"node_id"`
-		}{LeaseID: leaseRow.ID, From: "provisioning", To: "active", Trigger: "healthcheck_pass", Version: nextVersion, NodeID: node.ID})
-		if err != nil {
-			return HealthcheckResult{}, err
-		}
-		entry, err := ledger.Append(ctx, tx, ledger.AppendInput{
-			RegionID:  leaseRow.RegionID,
-			Kind:      "lease.ready",
-			RefID:     leaseRow.ID,
-			Body:      payload,
-			CreatedAt: now,
-		})
-		if err != nil {
-			return HealthcheckResult{}, err
-		}
-		if err := q.InsertEvent(ctx, db.InsertEventParams{
-			WalletID:  leaseRow.WalletID,
-			AgentID:   nullableText(leaseRow.AgentID),
-			Type:      "lease.ready",
-			Payload:   payload,
-			CreatedAt: ts(now),
-		}); err != nil {
-			return HealthcheckResult{}, err
-		}
-		if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
-			AgentID:      nullableText(leaseRow.AgentID),
-			UserID:       pgtype.Text{},
-			Action:       "lease.ready",
-			ParamsDigest: entry.Hash[:],
-			Result:       nullableText("active"),
-			LedgerSeq:    pgtype.Int8{Int64: entry.Seq, Valid: true},
-			CreatedAt:    ts(now),
-		}); err != nil {
 			return HealthcheckResult{}, err
 		}
 		if err := tx.Commit(ctx); err != nil {
 			return HealthcheckResult{}, err
 		}
-		return HealthcheckResult{
-			SpecVersion: SpecVersion, LeaseID: leaseRow.ID, State: "active",
-			Version: nextVersion, LedgerSeq: entry.Seq,
-		}, nil
+		return res, nil
 	}
 
 	rows, err := q.TransitionLeaseState(ctx, db.TransitionLeaseStateParams{
@@ -719,6 +683,173 @@ func (s *Service) ReportHealthcheck(ctx context.Context, nodeID, leaseID string,
 	}, nil
 }
 
+// activateLeaseLocked transitions a provisioning lease to active, marks the
+// node active and writes lease.ready ledger/event/audit rows inside tx.
+func activateLeaseLocked(ctx context.Context, tx pgx.Tx, q *db.Queries, node Node, leaseRow db.Lease, now time.Time) (HealthcheckResult, error) {
+	rows, err := q.TransitionLeaseState(ctx, db.TransitionLeaseStateParams{
+		ID: leaseRow.ID, State: "active", State_2: "provisioning", Version: leaseRow.Version,
+	})
+	if err != nil {
+		return HealthcheckResult{}, err
+	}
+	if rows != 1 {
+		return HealthcheckResult{}, ErrInvalidStateTransition
+	}
+	rows, err = q.SetNodeStatus(ctx, db.SetNodeStatusParams{
+		ID: node.ID, Status: NodeStatusAssigned, Status_2: NodeStatusActive,
+	})
+	if err != nil {
+		return HealthcheckResult{}, err
+	}
+	if rows != 1 {
+		return HealthcheckResult{}, ErrNodeConflict
+	}
+	nextVersion := int(leaseRow.Version) + 1
+	payload, err := json.Marshal(struct {
+		LeaseID string `json:"lease_id"`
+		From    string `json:"from"`
+		To      string `json:"to"`
+		Trigger string `json:"trigger"`
+		Version int    `json:"version"`
+		NodeID  string `json:"node_id"`
+	}{LeaseID: leaseRow.ID, From: "provisioning", To: "active", Trigger: "healthcheck_pass", Version: nextVersion, NodeID: node.ID})
+	if err != nil {
+		return HealthcheckResult{}, err
+	}
+	entry, err := ledger.Append(ctx, tx, ledger.AppendInput{
+		RegionID:  leaseRow.RegionID,
+		Kind:      "lease.ready",
+		RefID:     leaseRow.ID,
+		Body:      payload,
+		CreatedAt: now,
+	})
+	if err != nil {
+		return HealthcheckResult{}, err
+	}
+	if err := q.InsertEvent(ctx, db.InsertEventParams{
+		WalletID:  leaseRow.WalletID,
+		AgentID:   nullableText(leaseRow.AgentID),
+		Type:      "lease.ready",
+		Payload:   payload,
+		CreatedAt: ts(now),
+	}); err != nil {
+		return HealthcheckResult{}, err
+	}
+	if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
+		AgentID:      nullableText(leaseRow.AgentID),
+		UserID:       pgtype.Text{},
+		Action:       "lease.ready",
+		ParamsDigest: entry.Hash[:],
+		Result:       nullableText("active"),
+		LedgerSeq:    pgtype.Int8{Int64: entry.Seq, Valid: true},
+		CreatedAt:    ts(now),
+	}); err != nil {
+		return HealthcheckResult{}, err
+	}
+	return HealthcheckResult{
+		SpecVersion: SpecVersion, LeaseID: leaseRow.ID, State: "active",
+		Version: nextVersion, LedgerSeq: entry.Seq,
+	}, nil
+}
+
+// ReportDeployStage records a node's deploy.stage progress as a server-built
+// event. The ready stage also activates the lease (provisioning -> active)
+// atomically; repeating an already-recorded stage or ready on an active lease
+// is idempotent.
+func (s *Service) ReportDeployStage(ctx context.Context, nodeID, leaseID, stage string) (DeployStageResult, error) {
+	if strings.TrimSpace(nodeID) == "" || strings.TrimSpace(leaseID) == "" {
+		return DeployStageResult{}, fmt.Errorf("%w: node_id and lease_id are required", ErrInvalidNode)
+	}
+	if !ValidDeployStage(stage) {
+		return DeployStageResult{}, fmt.Errorf("%w: unknown deploy stage %q", ErrInvalidNode, stage)
+	}
+	now := s.now().UTC()
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return DeployStageResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := db.New(tx)
+
+	nodeRow, err := q.GetNodeByIDForUpdate(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return DeployStageResult{}, ErrNodeNotFound
+		}
+		return DeployStageResult{}, err
+	}
+	node := nodeFromRow(nodeRow)
+	if node.Status == NodeStatusDisabled {
+		return DeployStageResult{}, ErrNodeDisabled
+	}
+	leaseRow, err := q.GetLeaseByIDForUpdate(ctx, leaseID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return DeployStageResult{}, ErrAssignmentNotFound
+		}
+		return DeployStageResult{}, err
+	}
+	if !leaseRow.NodeID.Valid || leaseRow.NodeID.String != node.ID {
+		return DeployStageResult{}, ErrNodeNotAssigned
+	}
+	if leaseRow.RegionID != node.RegionID {
+		return DeployStageResult{}, &region.RegionMismatchError{Expected: node.RegionID, Got: leaseRow.RegionID}
+	}
+
+	result := DeployStageResult{
+		SpecVersion: SpecVersion, LeaseID: leaseRow.ID, Stage: stage,
+		State: leaseRow.State, Version: int(leaseRow.Version),
+	}
+	if stage == "ready" {
+		switch leaseRow.State {
+		case "provisioning":
+			activated, err := activateLeaseLocked(ctx, tx, q, node, leaseRow, now)
+			if err != nil {
+				return DeployStageResult{}, err
+			}
+			result.State = activated.State
+			result.Version = activated.Version
+			result.LedgerSeq = activated.LedgerSeq
+		case "active":
+			result.Idempotent = true
+		default:
+			return DeployStageResult{}, ErrInvalidStateTransition
+		}
+	} else if leaseRow.State != "provisioning" && leaseRow.State != "active" {
+		return DeployStageResult{}, ErrInvalidStateTransition
+	}
+
+	seen, err := q.HasDeployStageEvent(ctx, db.HasDeployStageEventParams{LeaseID: leaseRow.ID, Stage: stage})
+	if err != nil {
+		return DeployStageResult{}, err
+	}
+	if seen {
+		result.Idempotent = true
+	} else {
+		payload, err := json.Marshal(struct {
+			LeaseID string `json:"lease_id"`
+			NodeID  string `json:"node_id"`
+			Stage   string `json:"stage"`
+		}{LeaseID: leaseRow.ID, NodeID: node.ID, Stage: stage})
+		if err != nil {
+			return DeployStageResult{}, err
+		}
+		if err := q.InsertEvent(ctx, db.InsertEventParams{
+			WalletID:  leaseRow.WalletID,
+			AgentID:   nullableText(leaseRow.AgentID),
+			Type:      "deploy.stage",
+			Payload:   payload,
+			CreatedAt: ts(now),
+		}); err != nil {
+			return DeployStageResult{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return DeployStageResult{}, err
+	}
+	return result, nil
+}
+
 // FreeCountKey builds the map key used by FreeCounts.
 func FreeCountKey(regionID, nodeClass string) string {
 	return regionID + "\x00" + nodeClass
@@ -755,6 +886,7 @@ func loadAssignment(ctx context.Context, q *db.Queries, nodeID string) (*Assignm
 	}
 	return &Assignment{
 		LeaseID:      row.LeaseID,
+		NodeID:       nodeID,
 		ContractID:   row.ContractID,
 		ContractHash: "sha256:" + hex.EncodeToString(row.BodyHash),
 		Region:       row.RegionID,

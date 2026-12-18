@@ -32,6 +32,8 @@ import (
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/nodeagent/supervisor"
 )
 
 type nodeLeaseFixture struct {
@@ -503,6 +505,345 @@ func TestInt_NodeHealthcheckFailureFailsLeaseAndReleasesNode(t *testing.T) {
 	if counts[nodes.FreeCountKey("cn-gd", "dgx-spark-128g")] != 1 {
 		t.Fatalf("free count after failed healthcheck = %+v, want 1", counts)
 	}
+}
+
+type testStageReporter struct {
+	fake *nodes.FakeNode
+}
+
+func (r testStageReporter) ReportStage(ctx context.Context, leaseID string, stage supervisor.Stage) error {
+	return r.fake.ReportDeployStage(ctx, leaseID, string(stage))
+}
+
+func TestInt_SupervisorDeployReportsStagesAndActivatesLease(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	suffix := fmt.Sprintf("node_sup_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+	leaseID, _ := createSignedLease(t, ctx, pool, f)
+
+	ca := newTestCA(t)
+	_, serverPair := ca.issueKeyPair(t, "api", false)
+	clientCert, clientPair := ca.issueKeyPair(t, "supervisor-node", true)
+	nodeID := "nd_sup_" + suffix
+	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Register(ctx, nodes.RegisterInput{
+		ID: nodeID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform, CertFp: nodes.CertFingerprint(clientCert),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := nodes.NewControlHandler(svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(handler)
+	ts.Config.ErrorLog = log.New(io.Discard, "", 0)
+	ts.TLS = nodes.ServerTLSConfig(serverPair, ca.pool)
+	ts.StartTLS()
+	defer ts.Close()
+
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: nodes.ClientTLSConfig(clientPair, ca.pool, "localhost")}}
+	fake, err := nodes.NewFakeNode(nodes.FakeNodeConfig{BaseURL: ts.URL, Client: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	state, err := svc.Heartbeat(ctx, nodeID, 0)
+	if err != nil || state.Assignment == nil || state.Assignment.LeaseID != leaseID {
+		t.Fatalf("Heartbeat = %+v err=%v", state, err)
+	}
+	assignment := state.Assignment
+	runtime := supervisor.NewDevCPURuntime()
+	sup, err := supervisor.New(runtime, testStageReporter{fake: fake})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := sup.Deploy(ctx, supervisor.Spec{
+		LeaseID: assignment.LeaseID, ContractID: assignment.ContractID, ContractHash: assignment.ContractHash,
+		NodeID: nodeID, Region: assignment.Region, RecipeID: assignment.RecipeID, Model: assignment.Model,
+		Quant: assignment.Quant, Engine: assignment.Engine, CtxIn: assignment.CtxIn, CtxOut: assignment.CtxOut,
+	})
+	if err != nil {
+		t.Fatalf("Supervisor.Deploy: %v", err)
+	}
+	defer func() { _ = runtime.Stop(ctx, inst) }()
+	if !strings.HasPrefix(inst.Endpoint, "http://127.0.0.1:") {
+		t.Fatalf("instance endpoint = %q, want loopback", inst.Endpoint)
+	}
+	if err := runtime.Healthcheck(ctx, inst); err != nil {
+		t.Fatalf("dev CPU healthcheck: %v", err)
+	}
+
+	rows, err := pool.Query(ctx, `SELECT payload->>'stage' FROM events
+		WHERE type = 'deploy.stage' AND payload->>'lease_id' = $1 ORDER BY id ASC`, leaseID)
+	if err != nil {
+		t.Fatalf("query deploy.stage events: %v", err)
+	}
+	var stages []string
+	for rows.Next() {
+		var stage string
+		if err := rows.Scan(&stage); err != nil {
+			t.Fatal(err)
+		}
+		stages = append(stages, stage)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	wantStages := []string{"scheduling", "pulling", "healthcheck", "ready"}
+	if len(stages) != len(wantStages) {
+		t.Fatalf("deploy.stage events = %v, want %v", stages, wantStages)
+	}
+	for i := range wantStages {
+		if stages[i] != wantStages[i] {
+			t.Fatalf("deploy.stage[%d] = %q, want %q (all=%v)", i, stages[i], wantStages[i], stages)
+		}
+	}
+	assertLeaseNodeState(t, ctx, pool, leaseID, lease.StateActive, 3, nodeID)
+	var nodeStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, nodeID).Scan(&nodeStatus); err != nil || nodeStatus != nodes.NodeStatusActive {
+		t.Fatalf("node status = %q err=%v, want active", nodeStatus, err)
+	}
+	var readyLedger int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1 AND kind = 'lease.ready'`, leaseID).Scan(&readyLedger); err != nil || readyLedger != 1 {
+		t.Fatalf("lease.ready ledger rows = %d err=%v, want 1", readyLedger, err)
+	}
+	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", 1, 3); err != nil {
+		t.Fatalf("VerifyRegion: %v", err)
+	}
+
+	// Replaying the ready stage is idempotent and does not duplicate stage or
+	// lease.ready ledger/event rows.
+	replay, err := svc.ReportDeployStage(ctx, nodeID, leaseID, "ready")
+	if err != nil {
+		t.Fatalf("ReportDeployStage replay: %v", err)
+	}
+	if !replay.Idempotent || replay.State != lease.StateActive || replay.Version != 3 {
+		t.Fatalf("replay result = %+v", replay)
+	}
+	var readyEvents, readyStageEvents int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'lease.ready' AND payload->>'lease_id' = $1`, leaseID).Scan(&readyEvents); err != nil || readyEvents != 1 {
+		t.Fatalf("lease.ready events = %d err=%v, want 1", readyEvents, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'deploy.stage' AND payload->>'lease_id' = $1 AND payload->>'stage' = 'ready'`, leaseID).Scan(&readyStageEvents); err != nil || readyStageEvents != 1 {
+		t.Fatalf("deploy.stage ready events = %d err=%v, want 1", readyStageEvents, err)
+	}
+	if _, err := svc.ReportDeployStage(ctx, nodeID, leaseID, "bogus"); !errors.Is(err, nodes.ErrInvalidNode) {
+		t.Fatalf("invalid stage err = %v, want ErrInvalidNode", err)
+	}
+}
+
+func TestInt_NodeDeployFailureFailsLeaseAndReleasesNode(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	suffix := fmt.Sprintf("node_deploy_fail_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+	leaseID, _ := createSignedLease(t, ctx, pool, f)
+	ca := newTestCA(t)
+	_, serverPair := ca.issueKeyPair(t, "api", false)
+	clientCert, clientPair := ca.issueKeyPair(t, "deploy-fail-node", true)
+	nodeID := "nd_dfail_" + suffix
+	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Register(ctx, nodes.RegisterInput{
+		ID: nodeID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform, CertFp: nodes.CertFingerprint(clientCert),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	handler, err := nodes.NewControlHandler(svc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(handler)
+	ts.Config.ErrorLog = log.New(io.Discard, "", 0)
+	ts.TLS = nodes.ServerTLSConfig(serverPair, ca.pool)
+	ts.StartTLS()
+	defer ts.Close()
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: nodes.ClientTLSConfig(clientPair, ca.pool, "localhost")}}
+	fake, err := nodes.NewFakeNode(nodes.FakeNodeConfig{
+		BaseURL: ts.URL, Client: client,
+		Deploy: func(context.Context, nodes.Assignment) error {
+			return errors.New("weights pull failed")
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fake.Step(ctx); err == nil {
+		t.Fatal("fake node Step succeeded despite deploy failure")
+	}
+	assertLeaseNodeState(t, ctx, pool, leaseID, lease.StateFailed, 3, nodeID)
+	var nodeStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, nodeID).Scan(&nodeStatus); err != nil || nodeStatus != nodes.NodeStatusAvailable {
+		t.Fatalf("node status after deploy failure = %q err=%v, want available", nodeStatus, err)
+	}
+	var failedLedger, failedEvents, failedAudits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1 AND kind = 'lease.failed'`, leaseID).Scan(&failedLedger); err != nil || failedLedger != 1 {
+		t.Fatalf("lease.failed ledger rows = %d err=%v, want 1", failedLedger, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE agent_id = $1 AND type = 'lease.failed' AND payload->>'lease_id' = $2`, f.agentID, leaseID).Scan(&failedEvents); err != nil || failedEvents != 1 {
+		t.Fatalf("lease.failed events = %d err=%v, want 1", failedEvents, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE agent_id = $1 AND action = 'lease.failed' AND ledger_seq IS NOT NULL`, f.agentID).Scan(&failedAudits); err != nil || failedAudits != 1 {
+		t.Fatalf("lease.failed audits = %d err=%v, want 1", failedAudits, err)
+	}
+	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", 1, 3); err != nil {
+		t.Fatalf("VerifyRegion: %v", err)
+	}
+	counts, err := svc.FreeCounts(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if counts[nodes.FreeCountKey("cn-gd", "dgx-spark-128g")] != 1 {
+		t.Fatalf("free count after deploy failure = %+v, want 1", counts)
+	}
+}
+
+func TestInt_DeployStageAuthorizationAndRace(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+
+	newScheduled := func(t *testing.T, prefix string) (*nodes.Service, string, string, string) {
+		t.Helper()
+		suffix := fmt.Sprintf("%s_%d", prefix, time.Now().UnixNano())
+		f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+		leaseID, _ := createSignedLease(t, ctx, pool, f)
+		ca := newTestCA(t)
+		certA := ca.issue(t, "node-a", true)
+		nodeA := "nd_a_" + suffix
+		svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Register(ctx, nodes.RegisterInput{
+			ID: nodeA, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+			LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform, CertFp: nodes.CertFingerprint(certA),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		state, err := svc.Heartbeat(ctx, nodeA, 0)
+		if err != nil || state.Assignment == nil || state.Assignment.LeaseID != leaseID {
+			t.Fatalf("Heartbeat = %+v err=%v", state, err)
+		}
+		return svc, leaseID, nodeA, suffix
+	}
+
+	t.Run("cross-node rejected, replay idempotent, invalid stage rejected", func(t *testing.T) {
+		svc, leaseID, nodeA, suffix := newScheduled(t, "ds_auth")
+		ca := newTestCA(t)
+		certB := ca.issue(t, "node-b", true)
+		nodeB := "nd_b_" + suffix
+		if _, err := svc.Register(ctx, nodes.RegisterInput{
+			ID: nodeB, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+			LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform, CertFp: nodes.CertFingerprint(certB),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.ReportDeployStage(ctx, nodeB, leaseID, "pulling"); !errors.Is(err, nodes.ErrNodeNotAssigned) {
+			t.Fatalf("cross-node deploy stage err = %v, want ErrNodeNotAssigned", err)
+		}
+		if _, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "bogus"); !errors.Is(err, nodes.ErrInvalidNode) {
+			t.Fatalf("invalid deploy stage err = %v, want ErrInvalidNode", err)
+		}
+		first, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "pulling")
+		if err != nil || first.Idempotent || first.State != lease.StateProvisioning || first.Version != 2 {
+			t.Fatalf("first pulling = %+v err=%v", first, err)
+		}
+		again, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "pulling")
+		if err != nil || !again.Idempotent {
+			t.Fatalf("replayed pulling = %+v err=%v, want idempotent", again, err)
+		}
+		if _, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "ready"); err != nil {
+			t.Fatalf("ready: %v", err)
+		}
+		// Re-reporting an early stage after activation is idempotent, not 409.
+		late, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "pulling")
+		if err != nil || !late.Idempotent || late.State != lease.StateActive || late.Version != 3 {
+			t.Fatalf("late pulling = %+v err=%v, want idempotent active v3", late, err)
+		}
+		var pullingEvents, readyLedger int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'deploy.stage' AND payload->>'lease_id' = $1 AND payload->>'stage' = 'pulling'`, leaseID).Scan(&pullingEvents); err != nil || pullingEvents != 1 {
+			t.Fatalf("pulling events = %d err=%v, want 1", pullingEvents, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1 AND kind = 'lease.ready'`, leaseID).Scan(&readyLedger); err != nil || readyLedger != 1 {
+			t.Fatalf("lease.ready ledger = %d err=%v, want 1", readyLedger, err)
+		}
+	})
+
+	t.Run("region mismatch and non-provisioning rejected", func(t *testing.T) {
+		svc, leaseID, nodeA, _ := newScheduled(t, "ds_region")
+		if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+			VALUES ('us-east', 'USD', 'America/New_York', 'US', true) ON CONFLICT DO NOTHING`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE nodes SET region_id = 'us-east' WHERE id = $1`, nodeA); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "healthcheck"); !errors.Is(err, region.ErrRegionMismatch) {
+			t.Fatalf("region mismatch deploy stage err = %v, want ErrRegionMismatch", err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'failed' WHERE id = $1`, leaseID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "ready"); !errors.Is(err, nodes.ErrInvalidStateTransition) {
+			t.Fatalf("ready on failed lease err = %v, want ErrInvalidStateTransition", err)
+		}
+	})
+
+	t.Run("ready vs healthcheck pass race one lease.ready ledger", func(t *testing.T) {
+		svc, leaseID, nodeA, _ := newScheduled(t, "ds_race")
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var errs []error
+		start := make(chan struct{})
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "ready")
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_, err := svc.ReportHealthcheck(ctx, nodeA, leaseID, true)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, err)
+				mu.Unlock()
+			}
+		}()
+		close(start)
+		wg.Wait()
+		if len(errs) != 0 {
+			t.Fatalf("race errors: %v", errs)
+		}
+		assertLeaseNodeState(t, ctx, pool, leaseID, lease.StateActive, 3, nodeA)
+		var readyLedger, readyStage int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1 AND kind = 'lease.ready'`, leaseID).Scan(&readyLedger); err != nil || readyLedger != 1 {
+			t.Fatalf("lease.ready ledger = %d err=%v, want 1", readyLedger, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'deploy.stage' AND payload->>'lease_id' = $1 AND payload->>'stage' = 'ready'`, leaseID).Scan(&readyStage); err != nil || readyStage != 1 {
+			t.Fatalf("deploy.stage ready events = %d err=%v, want 1", readyStage, err)
+		}
+		if err := ledger.VerifyRegion(ctx, pool, "cn-gd", 1, 3); err != nil {
+			t.Fatalf("VerifyRegion: %v", err)
+		}
+	})
 }
 
 func TestInt_NodeHealthcheckConcurrentOneWinner(t *testing.T) {

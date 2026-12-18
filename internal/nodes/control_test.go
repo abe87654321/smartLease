@@ -97,10 +97,12 @@ type fakeControlBackend struct {
 	heartbeat    func(context.Context, string, time.Duration) (nodes.NodeState, error)
 	desired      func(context.Context, string) (nodes.NodeState, error)
 	healthcheck  func(context.Context, string, string, bool) (nodes.HealthcheckResult, error)
+	deployStage  func(context.Context, string, string, string) (nodes.DeployStageResult, error)
 
 	lastNodeID  string
 	lastWait    time.Duration
 	lastLease   string
+	lastStage   string
 	lastPassed  bool
 	healthCalls int
 }
@@ -138,6 +140,16 @@ func (f *fakeControlBackend) ReportHealthcheck(ctx context.Context, nodeID, leas
 		return f.healthcheck(ctx, nodeID, leaseID, passed)
 	}
 	return nodes.HealthcheckResult{LeaseID: leaseID, State: "active", Version: 3, LedgerSeq: 2}, nil
+}
+
+func (f *fakeControlBackend) ReportDeployStage(ctx context.Context, nodeID, leaseID, stage string) (nodes.DeployStageResult, error) {
+	f.lastNodeID = nodeID
+	f.lastLease = leaseID
+	f.lastStage = stage
+	if f.deployStage != nil {
+		return f.deployStage(ctx, nodeID, leaseID, stage)
+	}
+	return nodes.DeployStageResult{LeaseID: leaseID, Stage: stage, State: "provisioning", Version: 2}, nil
 }
 
 type testCA struct {
@@ -388,6 +400,64 @@ func TestControlEndpointsUseCertIdentity(t *testing.T) {
 	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/healthcheck", []byte(`{"lease_id":"","passed":true}`), known, true))
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("healthcheck without lease status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+}
+
+func TestControlDeployStageEndpointUsesCertIdentity(t *testing.T) {
+	ca := newTestCA(t)
+	known := ca.issue(t, "known-node", true)
+	backend := &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp != nodes.CertFingerprint(known) {
+				return nodes.Node{}, nodes.ErrNodeNotFound
+			}
+			return nodes.Node{ID: "nd_known", CertFp: fp, Status: nodes.NodeStatusAvailable}, nil
+		},
+		deployStage: func(_ context.Context, nodeID, leaseID, stage string) (nodes.DeployStageResult, error) {
+			return nodes.DeployStageResult{
+				LeaseID: leaseID, Stage: stage, State: "provisioning", Version: 2,
+			}, nil
+		},
+	}
+	h, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/deploy-stage",
+		[]byte(`{"lease_id":"ls_1","stage":"pulling"}`), known, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("deploy-stage status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if backend.lastNodeID != "nd_known" || backend.lastLease != "ls_1" || backend.lastStage != "pulling" {
+		t.Fatalf("deploy-stage backend call node=%q lease=%q stage=%q",
+			backend.lastNodeID, backend.lastLease, backend.lastStage)
+	}
+	var res nodes.DeployStageResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode deploy-stage response: %v (%s)", err, rec.Body.String())
+	}
+	if res.SpecVersion != "1.1" || res.LeaseID != "ls_1" || res.Stage != "pulling" || res.State != "provisioning" || res.Version != 2 {
+		t.Fatalf("deploy-stage response = %+v", res)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/deploy-stage",
+		[]byte(`{"lease_id":"ls_1","stage":"bogus"}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("invalid stage status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/deploy-stage",
+		[]byte(`{"lease_id":"ls_1","stage":"pulling","node_id":"nd_other"}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("deploy-stage with node_id status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/deploy-stage",
+		[]byte(`{"lease_id":"","stage":"pulling"}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("deploy-stage without lease status=%d body=%s, want 400", rec.Code, rec.Body.String())
 	}
 }
 
