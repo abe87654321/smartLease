@@ -19,8 +19,9 @@ import (
 )
 
 type si15Store struct {
-	device  map[string]auth.DeviceRequest
-	wallets map[string][]approval.Wallet
+	device        map[string]auth.DeviceRequest
+	wallets       map[string][]approval.Wallet
+	confirmations map[string]approval.Confirmation
 }
 
 func (s *si15Store) CreateUserWithPasskey(context.Context, string, webauthn.Credential, time.Time) error {
@@ -52,6 +53,20 @@ func (s *si15Store) GetWalletForUser(_ context.Context, userID, walletID string)
 }
 func (s *si15Store) ApproveDeviceRequest(context.Context, approval.ApproveParams) error {
 	return errors.New("unused")
+}
+func (s *si15Store) GetConfirmation(_ context.Context, id string) (approval.Confirmation, error) {
+	c, ok := s.confirmations[id]
+	if !ok {
+		return approval.Confirmation{}, approval.ErrConfirmationNotFound
+	}
+	c.Subject = append([]byte(nil), c.Subject...)
+	return c, nil
+}
+func (s *si15Store) ApproveConfirmation(context.Context, approval.ApproveConfirmationParams) (approval.Confirmation, error) {
+	return approval.Confirmation{}, errors.New("unused")
+}
+func (s *si15Store) ConsumeHumanToken(context.Context, approval.ConsumeHumanTokenParams) (approval.Confirmation, error) {
+	return approval.Confirmation{}, errors.New("unused")
 }
 
 // SI-15: approval pages contain no agent-supplied text except the display

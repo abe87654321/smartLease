@@ -164,6 +164,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	mux := http.NewServeMux()
 	apiSrv := &apiServer{
 		auth:            authSvc,
+		approvals:       approvalSvc,
 		catalog:         catalog,
 		wallets:         walletSvc,
 		policies:        policySvc,
@@ -196,6 +197,7 @@ func badRequest(detail string) apierr.Error {
 
 type apiServer struct {
 	auth            *auth.Service
+	approvals       *approval.Service
 	catalog         *pricing.Catalog
 	wallets         *wallet.Service
 	policies        *policy.Service

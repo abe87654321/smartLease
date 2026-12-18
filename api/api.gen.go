@@ -141,6 +141,60 @@ func (e ApiErrorCode) Valid() bool {
 	}
 }
 
+// Defines values for ConfirmationResponseKind.
+const (
+	ConfirmationResponseKindCapRaise     ConfirmationResponseKind = "cap_raise"
+	ConfirmationResponseKindCreateLease  ConfirmationResponseKind = "create_lease"
+	ConfirmationResponseKindPolicyChange ConfirmationResponseKind = "policy_change"
+	ConfirmationResponseKindRenew        ConfirmationResponseKind = "renew"
+	ConfirmationResponseKindTopup        ConfirmationResponseKind = "topup"
+)
+
+// Valid indicates whether the value is a known member of the ConfirmationResponseKind enum.
+func (e ConfirmationResponseKind) Valid() bool {
+	switch e {
+	case ConfirmationResponseKindCapRaise:
+		return true
+	case ConfirmationResponseKindCreateLease:
+		return true
+	case ConfirmationResponseKindPolicyChange:
+		return true
+	case ConfirmationResponseKindRenew:
+		return true
+	case ConfirmationResponseKindTopup:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for ConfirmationResponseStatus.
+const (
+	ConfirmationResponseStatusApproved ConfirmationResponseStatus = "approved"
+	ConfirmationResponseStatusConsumed ConfirmationResponseStatus = "consumed"
+	ConfirmationResponseStatusDenied   ConfirmationResponseStatus = "denied"
+	ConfirmationResponseStatusExpired  ConfirmationResponseStatus = "expired"
+	ConfirmationResponseStatusPending  ConfirmationResponseStatus = "pending"
+)
+
+// Valid indicates whether the value is a known member of the ConfirmationResponseStatus enum.
+func (e ConfirmationResponseStatus) Valid() bool {
+	switch e {
+	case ConfirmationResponseStatusApproved:
+		return true
+	case ConfirmationResponseStatusConsumed:
+		return true
+	case ConfirmationResponseStatusDenied:
+		return true
+	case ConfirmationResponseStatusExpired:
+		return true
+	case ConfirmationResponseStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MachineLocationClass.
 const (
 	Onprem     MachineLocationClass = "onprem"
@@ -592,6 +646,32 @@ type CatalogRecipesResponse struct {
 	// SpecVersion Response schema version carried by every API response.
 	SpecVersion SpecVersion `json:"spec_version"`
 }
+
+// ConfirmationApproveRequest defines model for ConfirmationApproveRequest.
+type ConfirmationApproveRequest struct {
+	// HumanToken Single-use human approval token bound to this confirmation.
+	HumanToken string `json:"human_token"`
+}
+
+// ConfirmationResponse defines model for ConfirmationResponse.
+type ConfirmationResponse struct {
+	ApprovedAt     *time.Time               `json:"approved_at,omitempty"`
+	ConfirmationId string                   `json:"confirmation_id"`
+	CreatedAt      time.Time                `json:"created_at"`
+	Deadline       time.Time                `json:"deadline"`
+	Kind           ConfirmationResponseKind `json:"kind"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion     SpecVersion                `json:"spec_version"`
+	Status          ConfirmationResponseStatus `json:"status"`
+	VerificationUri *string                    `json:"verification_uri,omitempty"`
+}
+
+// ConfirmationResponseKind defines model for ConfirmationResponse.Kind.
+type ConfirmationResponseKind string
+
+// ConfirmationResponseStatus defines model for ConfirmationResponse.Status.
+type ConfirmationResponseStatus string
 
 // DeployQuote defines model for DeployQuote.
 type DeployQuote struct {
@@ -1065,6 +1145,12 @@ type ListCatalogRecipesParams struct {
 	Region *RegionQuery `form:"region,omitempty" json:"region,omitempty"`
 }
 
+// ApproveConfirmationParams defines parameters for ApproveConfirmation.
+type ApproveConfirmationParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // ProposePolicyParams defines parameters for ProposePolicy.
 type ProposePolicyParams struct {
 	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -1184,6 +1270,9 @@ type ListWalletTransactionsParams struct {
 	// Limit Maximum number of items to return
 	Limit *LimitQuery `form:"limit,omitempty" json:"limit,omitempty"`
 }
+
+// ApproveConfirmationJSONRequestBody defines body for ApproveConfirmation for application/json ContentType.
+type ApproveConfirmationJSONRequestBody = ConfirmationApproveRequest
 
 // OauthDeviceJSONRequestBody defines body for OauthDevice for application/json ContentType.
 type OauthDeviceJSONRequestBody = DeviceAuthorizationRequest
@@ -1322,6 +1411,33 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /v1/catalog/recipes (the `ListCatalogRecipes` operationId).
 	ListCatalogRecipes(ctx context.Context, params *ListCatalogRecipesParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetConfirmation Get a confirmation owned by the authenticated agent
+	//
+	// Corresponds with GET /v1/confirmations/{id} (the `GetConfirmation` operationId).
+	GetConfirmation(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ApproveConfirmationWithBody Redeem a human_token bound to this confirmation
+	//
+	// Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+	// The human_token must be bound to this exact confirmation, unexpired and
+	// single-use; a token for another confirmation or a reused token is 403.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
+	ApproveConfirmationWithBody(ctx context.Context, id string, params *ApproveConfirmationParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ApproveConfirmation Redeem a human_token bound to this confirmation
+	//
+	// Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+	// The human_token must be bound to this exact confirmation, unexpired and
+	// single-use; a token for another confirmation or a reused token is 403.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
+	ApproveConfirmation(ctx context.Context, id string, params *ApproveConfirmationParams, body ApproveConfirmationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// OauthDeviceWithBody Start RFC 8628 device authorization
 	//
@@ -1646,6 +1762,63 @@ func (c *Client) ListCatalogModels(ctx context.Context, reqEditors ...RequestEdi
 // Corresponds with GET /v1/catalog/recipes (the `ListCatalogRecipes` operationId).
 func (c *Client) ListCatalogRecipes(ctx context.Context, params *ListCatalogRecipesParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewListCatalogRecipesRequest(c.Server, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetConfirmation Get a confirmation owned by the authenticated agent
+//
+// Corresponds with GET /v1/confirmations/{id} (the `GetConfirmation` operationId).
+func (c *Client) GetConfirmation(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetConfirmationRequest(c.Server, id)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ApproveConfirmationWithBody Redeem a human_token bound to this confirmation
+//
+// Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+// The human_token must be bound to this exact confirmation, unexpired and
+// single-use; a token for another confirmation or a reused token is 403.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
+func (c *Client) ApproveConfirmationWithBody(ctx context.Context, id string, params *ApproveConfirmationParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewApproveConfirmationRequestWithBody(c.Server, id, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ApproveConfirmation Redeem a human_token bound to this confirmation
+//
+// Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+// The human_token must be bound to this exact confirmation, unexpired and
+// single-use; a token for another confirmation or a reused token is 403.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
+func (c *Client) ApproveConfirmation(ctx context.Context, id string, params *ApproveConfirmationParams, body ApproveConfirmationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewApproveConfirmationRequest(c.Server, id, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -2379,6 +2552,100 @@ func NewListCatalogRecipesRequest(server string, params *ListCatalogRecipesParam
 	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
 	if err != nil {
 		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewGetConfirmationRequest constructs an http.Request for the GetConfirmation method
+func NewGetConfirmationRequest(server string, id string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/confirmations/" + pathParam0
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewApproveConfirmationRequest calls the generic ApproveConfirmation builder with application/json body
+func NewApproveConfirmationRequest(server string, id string, params *ApproveConfirmationParams, body ApproveConfirmationJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewApproveConfirmationRequestWithBody(server, id, params, "application/json", bodyReader)
+}
+
+// NewApproveConfirmationRequestWithBody constructs an http.Request for the ApproveConfirmation method, with any body, and a specified content type
+func NewApproveConfirmationRequestWithBody(server string, id string, params *ApproveConfirmationParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/confirmations/" + pathParam0 + "/approve"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
 	}
 
 	return req, nil
@@ -3476,6 +3743,35 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with GET /v1/catalog/recipes (the `ListCatalogRecipes` operationId).
 	ListCatalogRecipesWithResponse(ctx context.Context, params *ListCatalogRecipesParams, reqEditors ...RequestEditorFn) (*ListCatalogRecipesResponse, error)
 
+	// GetConfirmationWithResponse Get a confirmation owned by the authenticated agent
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/confirmations/{id} (the `GetConfirmation` operationId).
+	GetConfirmationWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetConfirmationResponse, error)
+
+	// ApproveConfirmationWithBodyWithResponse Redeem a human_token bound to this confirmation
+	//
+	// Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+	// The human_token must be bound to this exact confirmation, unexpired and
+	// single-use; a token for another confirmation or a reused token is 403.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
+	ApproveConfirmationWithBodyWithResponse(ctx context.Context, id string, params *ApproveConfirmationParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ApproveConfirmationResponse, error)
+
+	// ApproveConfirmationWithResponse Redeem a human_token bound to this confirmation
+	//
+	// Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+	// The human_token must be bound to this exact confirmation, unexpired and
+	// single-use; a token for another confirmation or a reused token is 403.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
+	ApproveConfirmationWithResponse(ctx context.Context, id string, params *ApproveConfirmationParams, body ApproveConfirmationJSONRequestBody, reqEditors ...RequestEditorFn) (*ApproveConfirmationResponse, error)
+
 	// OauthDeviceWithBodyWithResponse Start RFC 8628 device authorization
 	//
 	// Public binding endpoint. The agent generates an Ed25519 keypair locally
@@ -4099,6 +4395,197 @@ func (r ListCatalogRecipesResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r ListCatalogRecipesResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetConfirmationResponse429Headers the declared response headers of an HTTP 429 response for GetConfirmation
+type GetConfirmationResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetConfirmationResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *ConfirmationResponse
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetConfirmationResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetConfirmationResponse) GetJSON200() *ConfirmationResponse {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetConfirmationResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetConfirmationResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetConfirmationResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetConfirmationResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetConfirmationResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetConfirmationResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetConfirmationResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetConfirmationResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetConfirmationResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ApproveConfirmationResponse429Headers the declared response headers of an HTTP 429 response for ApproveConfirmation
+type ApproveConfirmationResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ApproveConfirmationResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *ConfirmationResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON410 the response for an HTTP 410 `application/json` response
+	JSON410 *Gone
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ApproveConfirmationResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON200() *ConfirmationResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON410 returns the response for an HTTP 410 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON410() *Gone {
+	return r.JSON410
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ApproveConfirmationResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ApproveConfirmationResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ApproveConfirmationResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ApproveConfirmationResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ApproveConfirmationResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -5770,6 +6257,53 @@ func (c *ClientWithResponses) ListCatalogRecipesWithResponse(ctx context.Context
 	return ParseListCatalogRecipesResponse(rsp)
 }
 
+// GetConfirmationWithResponse Get a confirmation owned by the authenticated agent
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/confirmations/{id} (the `GetConfirmation` operationId).
+func (c *ClientWithResponses) GetConfirmationWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetConfirmationResponse, error) {
+	rsp, err := c.GetConfirmation(ctx, id, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetConfirmationResponse(rsp)
+}
+
+// ApproveConfirmationWithBodyWithResponse Redeem a human_token bound to this confirmation
+//
+// Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+// The human_token must be bound to this exact confirmation, unexpired and
+// single-use; a token for another confirmation or a reused token is 403.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
+func (c *ClientWithResponses) ApproveConfirmationWithBodyWithResponse(ctx context.Context, id string, params *ApproveConfirmationParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ApproveConfirmationResponse, error) {
+	rsp, err := c.ApproveConfirmationWithBody(ctx, id, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseApproveConfirmationResponse(rsp)
+}
+
+// ApproveConfirmationWithResponse Redeem a human_token bound to this confirmation
+//
+// Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+// The human_token must be bound to this exact confirmation, unexpired and
+// single-use; a token for another confirmation or a reused token is 403.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
+func (c *ClientWithResponses) ApproveConfirmationWithResponse(ctx context.Context, id string, params *ApproveConfirmationParams, body ApproveConfirmationJSONRequestBody, reqEditors ...RequestEditorFn) (*ApproveConfirmationResponse, error) {
+	rsp, err := c.ApproveConfirmation(ctx, id, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseApproveConfirmationResponse(rsp)
+}
+
 // OauthDeviceWithBodyWithResponse Start RFC 8628 device authorization
 //
 // Public binding endpoint. The agent generates an Ed25519 keypair locally
@@ -6498,6 +7032,203 @@ func ParseListCatalogRecipesResponse(rsp *http.Response) (*ListCatalogRecipesRes
 		}
 		response.JSON500 = &dest
 
+	}
+
+	return response, nil
+}
+
+// ParseGetConfirmationResponse parses an HTTP response from a GetConfirmationWithResponse call
+func ParseGetConfirmationResponse(rsp *http.Response) (*GetConfirmationResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetConfirmationResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ConfirmationResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetConfirmationResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseApproveConfirmationResponse parses an HTTP response from a ApproveConfirmationWithResponse call
+func ParseApproveConfirmationResponse(rsp *http.Response) (*ApproveConfirmationResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ApproveConfirmationResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest ConfirmationResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 410:
+		var dest Gone
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON410 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ApproveConfirmationResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
 	}
 
 	return response, nil
@@ -8172,6 +8903,12 @@ type ServerInterface interface {
 	// ListCatalogRecipes List deployment recipes
 	// (GET /v1/catalog/recipes)
 	ListCatalogRecipes(w http.ResponseWriter, r *http.Request, params ListCatalogRecipesParams)
+	// GetConfirmation Get a confirmation owned by the authenticated agent
+	// (GET /v1/confirmations/{id})
+	GetConfirmation(w http.ResponseWriter, r *http.Request, id string)
+	// ApproveConfirmation Redeem a human_token bound to this confirmation
+	// (POST /v1/confirmations/{id}/approve)
+	ApproveConfirmation(w http.ResponseWriter, r *http.Request, id string, params ApproveConfirmationParams)
 	// OauthDevice Start RFC 8628 device authorization
 	// (POST /v1/oauth/device)
 	OauthDevice(w http.ResponseWriter, r *http.Request)
@@ -8390,6 +9127,86 @@ func (siw *ServerInterfaceWrapper) ListCatalogRecipes(w http.ResponseWriter, r *
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.ListCatalogRecipes(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetConfirmation operation middleware
+func (siw *ServerInterfaceWrapper) GetConfirmation(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetConfirmation(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ApproveConfirmation operation middleware
+func (siw *ServerInterfaceWrapper) ApproveConfirmation(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ApproveConfirmationParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ApproveConfirmation(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -9189,6 +10006,8 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/policy", wrapper.GetPolicy)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/policy/proposals", wrapper.ProposePolicy)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/policy/proposals/{id}/approve", wrapper.ApprovePolicyProposal)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/confirmations/{id}", wrapper.GetConfirmation)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/confirmations/{id}/approve", wrapper.ApproveConfirmation)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/catalog/models", wrapper.ListCatalogModels)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/catalog/machines", wrapper.ListCatalogMachines)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/catalog/recipes", wrapper.ListCatalogRecipes)
@@ -9214,124 +10033,129 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"YTAnQpcXRiLjI2ysXPt4fvC5/3z//wEAAP//",
+	"7H3rcts40uiroHi26thnKPmSy26c2ppSHDnxxpY9sjyXjXNYENmSsCYBBgBta/L5eb73+J7sK1xIkRSo",
+	"28SOdyd/XJYEAo1G39Hd/OKFLEkZBSqFd/DFSzHHCUjg+lNnDFQeR+dYTtTHCETISSoJo96B+RGRCKgk",
+	"IwIcbeFx0G63tz3fI2pAqh7zPYoT8A48Enm+x+FzRjhE3oHkGfieCCeQYLOwlMDVY/8fj4OPndY/cev3",
+	"3darTz/8xfM9OU3VHEJyQsfe/b3vHTGeYPlTBnw6D1ofRMqoADTSo16jBPPriN1SRAQiVAKNIFI/okmW",
+	"YNoacQI0iqcI6z2JLEkwJyDa+VY+63WKvZhpvTL8EYxwFkvvwPuXYNTzPaBZ4h18zD8mkffJuQ/OkoZd",
+	"XEjMJWIjJCeAOKSMS0LH6JbQiN2irf7RIXr27NkrJEkCQuIkRYwjDjGW5AZQlHGsJtpu2gNnSWUH87Ad",
+	"R5CkTAINpx/AAeA58BbOqSAfia5h+hoJnID6D/2AIjIaAVejhiyaIg4y41Sg57uv0PHb7un52aDbO/wt",
+	"+ND9Leh3Ly+6bwusTwBHwGcgl+BpKYAW0VOC706AjhXh7u/u+l5CaP55z3UOJyQhTeR0iu9IkiWIZskQ",
+	"uDoRIiERSDK7mwYUx2pON5W8UCCZab2DPQug/VSApyh1DFzD14cxYbSR3tWPJV70EbTHbRTS1jhSVJGJ",
+	"FmAhG+Dk+nGvgR0/4tbvn77s32/9eND6mDPl9v9zs+WANYDYpdE6pNxEtZItpNl7RRKG97UAe4OjPnzO",
+	"QEj1KWSK9fW/OE1jEmoG2dEcevClNO1fOIy8A+//7MyE4475Vex0OWc8FzBmyTq1xEo+QIS4WVodwA2O",
+	"SaSXQ6Am8O5975DRUUzCRwStD4JlPAQkJJaAwgmmY9AEElpYBLolcmKPySDOCNshiSKgjwfqIQdNzThW",
+	"MlujDw0ziWIcXosCPsX7SIQsBZQLc4TTlLMbHCvA3zEKjwfzYAIakURpB8Koj1LOUiZwrKCLOB5JNMEC",
+	"wV2qhZYSsVSxGY713I8Hab4sEsBvgM9ossfkEcto9A1okjKJRnptLe6UjPhqUJjpSmD4noQ7uZPbBdWZ",
+	"HFKlDrOaDnFlRygKxAL94+Ksh7asfN9W532az+1bRaYlUneAxy7pKImcIonH2ioJJ4BTlLI4VgAsFHha",
+	"5rJTTKdW0IlHPDolRLSSg6i6yz5IPm11RhK4w66BkNFIq89bTCQawohxxc+ST+v7LbTirlMr/tpSMGjd",
+	"3dJ/XbrRCOHPGZNYY1cJD6N5XKhtmr4PCSZUwedYwv6Uy0xlZK68jFrokuJMThgnv8Mjst4pEUJBzTgi",
+	"1IjYsBC7wkeCjCmWGQcfUUZD8KumpmTXQD0NfcpZCELgYQyGlB9TfpjzJQLdQhy3rO5VuiLEVAmVIaBR",
+	"Fo9IHEOEtrRh9MtZ/8PJWedt8PasexH0zgbB0fFgW5+5Xbhwfy60M6A3hKOIqFVxfM5ZClwSZWWMcCzA",
+	"99LSV1+8kAOWEAVYb9/6CwdehCW0FBLnjSffi4hIYzwNjKnzZX4AiZxfX8M0GKXOnzjcsOs1wdDqVG9C",
+	"W7nOee0XmHM81c9ILDM9NHd7cKi8EM9XfsbvQL0CFocb5Hu3OI5BBs4N3pfN/I/Gj5yNr6GtwEYBk18+",
+	"i9nabPgvCLVxo09ZFCS23jlr96eKrEXUXKEoFx5TCIMb4IIYHlk010UK4c92aB1JlXn8HErn7lNS2B7r",
+	"0DeLoHzcl73O5eB9tzc4PuwMum893zvu/dw5OX4bXBy/63UGl/2u53v97vlJ57fu26Df/emyezHwfO/w",
+	"5OzwQ3DxofuL53uDsw/dXtD99fy4r+fovOv2BsFR/+yf3V7xsd/9+eyD/vnorP/m+O3bbi+4ODw7Vwu8",
+	"vzzt9ILO+Xn/7OfOiV7GTnV41js67p92Bsdn5RUqX58eX5x2BofvFfRznmkxk9tp1Tu+uDw6Oj48VlC+",
+	"6Zx0eocKprOfu/3gvNsPTrqdi25w2DnPvzw96w3en/xmvzrt/BocnvUOL/t9NYEefaFA7JwH/W7n8L1e",
+	"pN99VwPVfvP2+KLz5kSPcUo3z/d6Z2qpzuHx4LfyAQ06g24w6Hd6F8cKDQYrg37ncDA7vMCO9nzvbb9z",
+	"NCih8Jfum/dnZx+Cy75C+D+6h+b8+2rWk+PT45wcBt1+r3PiZP8IJCaxU9JMpEytP28MgRevXpWc5ee7",
+	"DsPA9yiTsIx/emqM5psEIoLlCizXLw2ts5zmCAtvsaPq7C7+ewM0nCgzdE0GHObPBQ1aIZR3AaEVG2rP",
+	"haoIFOSBZNeBaLC4TNxDDU4Ai4yvqVComj+MsRANOiokKTRtQ8qRDJJlkNXOooKcCgDl5Qoc1ZAwW7S6",
+	"YdfxHeJUrHlyCb4LQkbDjHOgMogB22DFIltXqwYaBSlw80SQ4Ltl5HrKKEyrzyaMyslaz2YCj6G0rvov",
+	"wtM15pjXTXMbcYO4eHG/AZPuY5I4ZuOC2TZV9wVhra7yZwz+ePq+BOYCbJzicEIobIqLxD6+Mibseo+I",
+	"hwLERVhgEcQb40A/vDoG1PDH3L8Bb8Hu+1oabrp9I0tX379Z7RERkAPoxEApUtfRMUMoxYrXwIIOOwbG",
+	"G54PdhA6jqGVCaiFJ437jIYsoxGSDMkJEZXoYdtbfmtR3noZjGX73dTbMWhaT/2X99RorGziLgOOYmLi",
+	"u6s9cU1MYDN3WsyqRm9oYqFwq55jaaZsuJTFJJwGJkqurAWcBhwTAU4bdmMKdnnPShmaUFiOcm2kUKL/",
+	"yePHGrciSxqc6hvgZGSjLkHGSQVR6vMyiqoxU/0gLUJLnnZxJEud7reQxmz6U2bt9E1U8DIk68kr2tcY",
+	"CuG0fsHVaf3z05dn939x0QwISRK9k5AJmRsgK1tPIxOSXArnEdFo0QLbySFVI7oqY3osAqR/QwJiCKW9",
+	"3JYT0GFPiFCk8Z0AlW23ib66v5QCJyxSWBDLvYuUQ4qnwYTF0co4W+wQ2MtK109/gAUlywL1U5TFEOjH",
+	"6kgekARabKQleT4SZaKE6oJUkCIVlAJHEZ6212Wz4jbWEEPVYykjv0TQjXRaPQFDjyX7sIE3b0gIHRuQ",
+	"tvpiE8Wow05FONORPdIKJ0wARTaEh9RQH4kJu6UIRIhTiBCmEYrxEHT0lpmweqFDUzyGtvEECj25v+y2",
+	"38bDgjQbXrvSGoZYwMvnGY9bQJVbGCGOb1E32n/xYu8VSrNhTEKd27D1bB8NpxLEtoKhJlHMTXnQ+vTl",
+	"uVO01IighKsafCsf0UYqPdIzBXk8b17+aV0jVgolqH/5DY6Xj/zsuBb6qY8UFCjCEqPL/on3dZVsJoAX",
+	"26yd1W7r1acvz+9bpf+dyuBra9Qy8ssQOlbSOCuhuHIyLhKpXpysRxSQR4QXxrLzyPHDme8GDtfuTpTN",
+	"9m9gPqyp/0ccFDlk5tZscUBoDBT42lZzTIQM1GNrmzJLwnjfTQiHCTE3vw1occX27jErGgcl1d8Y3qwa",
+	"C/Mnv4lxkAdx1tUyJUnvQMs6dB8zKxYLWsy9JkZTDjqpEScQhERO8/8LtHFIFA263KUEEsanwXi4nCSX",
+	"skIEgeSZMZgKny7GUvGo9qSSJKMKPhcgjeRZI40SFM6Tyn2Jta71qIQ7uZK2z8eyTK5yy7CYAJbefTd5",
+	"RjWcmGFudFBY9xYfJzlJ1tJ17nAoUQQhSXCMzCiEBcLIgOUjCjfAEUajmGFJ6LiVMkKlzSBta+2NkzRW",
+	"y3z0Xr5q7+4qoEtapfXjR51oufXjwdVVW///Zc9/eb/9o1PPlHVTLdXr4gw939/7K8JxOsFDkCRE+Wht",
+	"cNWhOez9VoNlgYarW7EGYSV4XEfRW19tF8rO4ZjxDNDtBChS5IiIQCcnp63igZL/NWQsBmyENdxJt4Cm",
+	"mnFXW0hOCI9aKeZyihhHTE6A3xIBqJhFW7MuEGqImy1rYXPh7dxEhTY06la3zh8klPVpTdvYzuTEgw7M",
+	"beKMuoOP9g5v0Tb1Pd8smBnMAC+Fvl1xxYDdKKsep3mAsfpFOMFcBxfXCzbWw+ebmKaUSTJaav4ZXPfM",
+	"2Hu7B0NEyx/r28H3eVB1pacGeqhxt3ISXJIdP+dJe7OnK7aSPuvZLpqp69AcxJrq09xEuk0cArHbHDVJ",
+	"wrBC7pOZwy/WKT3bvJNecc7r7GSCKYU4t1HL1RQvXi6Nr8DNXFZUaYaXz5dOkBB6bJ7cqxN7Pe2iBGix",
+	"cDMyzm1C9lO58MkTxP/vw979VDe/2a7/A8TkUxd5ddpeVVjNDnYjy8Bgc/Vr3IqEdGmjFW788ujVOrEL",
+	"e/hDFk2DCRaTmrYTE7z/4uWBspVxa/Tpy8uGKF7Ocxa00gxpuqzycCZxg7SwQpbj6hGtqq8fpSzjy3UL",
+	"WFz/1VHjF5TlDGiWSMBxts3U3p/x4zrm7yiIsbkZISwKcCgzHFcuS4IYVg4wkVEgYhxwU6IR/DUKxrDM",
+	"T8xSRdhIl2WiIchbAIp29QXHXu0CYWt3K/f6ftj+8b/21KfdH7Z/3HaSpMmDshtZUVoVO0lqmbxspBQp",
+	"FtfqbyZZQ4hCiei1wnhCsjTAeUVIheGXEmRiguLzqzbsfRHtbCQhH43Xl3CiWaB5e4Nc5awT7Kd4GFes",
+	"z5KfTEbBEMeYhhAMIWa3q5MVvgtWUoDuJMEcKAcE5bldmKgF7r9yWu1a6bJfI3m1ITW1cecms2JDE2/F",
+	"nGE1bqWw36r5DPNadh3RsmG0v4b3uXv3MgyN6D4ia9+K32ASK+oO3BFnFyGNiBRuBq1lrzt2b3a48mJz",
+	"LqdcsHt9DfdEaO0JU9RKNzQuJNuEyW+MWaBje+XjujQpnLxVCLlZIHzOcEPkZNFhzGF8htucjc3ExS7c",
+	"aB5xEJPNCJmbh2fxgGUgloe7oamw9KZR8nlZwbRd6kggu8jGY9Dh6pI4QSFLEkwjoUPb5tHX9mID7iDM",
+	"1HhlISpfIMRxrFOdVq8ZrETa1wiP57two65S571J9G69IGqEJW5exjQlcdWOt9RMSJl3yitCKZ7GDEdF",
+	"2bAub5xd0+gcKBbiWBfg/s4olK4UZrvfLCNgvVqpcbOiUfsKzPczd0LYYkd79a0dSN2IJAWu4aOh+lLE",
+	"WPkblCU4JpWE7dLdvO4TEHAYLSi5cZps1fYcKWIj24QEIjQi44yDrkafLYBucJyBQFsxRGPgSMBnHyUg",
+	"OQnzpiWMo7Kltu08kQdLa5/hunbs7hQBTaYuhikv2txGyYCILAAoxJwTiNBwipQ0mKLO+THK+660S72P",
+	"9tp7zpMcKNl3ivk1yKIOYbM7rVzarBS3Ki17LCF5xDoEA57rAOowbVB/0mTuBHtJEOJwsnpUwz5E6LpP",
+	"WDNixdyccQO16SZGtxMmoCT60lQJBBMwBwFIixGkM2hEPe1ynU5F81kD5f1XdtZ4bpsZDItTLmuglQcv",
+	"gGOzco4wBCEaLzJ0Gi6jIRi1RESFx0t4/xzjoJLy6o6cmqzWpgqQNW4X1slJtXHFFa8S/XlrbmWkvEZi",
+	"dvWjNDZnUmeDM4rsrHN446vgbaOGDH8kj+0a6JwefwOYA1/7Fr84c79KbXVEV5atnHCx/+LytnakLq74",
+	"RRtQmzrmK4syG5haefwmFuYE1sh7fNSEx9mtxFokYRtBzhspOTbtnv3SgTSfsY54blieUGR3rR+ftM8u",
+	"gItjKnC4gRO3Fliblc41NZKp1cflhXAcqMRxMGEZL9vxHCJiDM5RpuvAbBopB1NR57L8jD0dCPi8wo1B",
+	"YY6v2BXGlqPNktBmqKmsvNKpbVoTS+FOBmHGhcmg/0Pu1h+R4qWdrGwgz5Pu/ZL0ixpvV1adR7PaEoQZ",
+	"J3J6oZYsZWZd5L2mHLdotvImb6dYtKU6QDd7r03P1r+b3rOvkRR/v8p2d5+FGSV3+j94bbpX2e+L6h60",
+	"9/JNPkCQcf1n81P7ih4ytT/l/U1Y5KMUy8kPuiuljy7ed1r7L15uDVk03S51x7L9srQVkI8x6s8kgWy3",
+	"r2hTk9NfWz+dtEx11AUZz7gXp+SD1TpaFXcy05TXfDrK+Z6l+HMGXt3rPdNfozIQaEvZbe12exvFjF1D",
+	"hLLU9gNsCRLBa7SHFMujmIxAba2d9zHTkRpjDxTg6b4nuj0XoSPWVO/VM71pD1mSZhKQDh+jc5sYrd3I",
+	"rZs9hZ1OHKNEibjcE1dGlZwAUstFSEs/ZMjKdKzExTWrYTWblXtF1Rlgioo02FzhtJGuXhHam50ijGyz",
+	"gBYHHCmlY6qRMI2uaCkq1kYK8UAlCbVxZ/rfcpZJEHlLSjRkCiKKzGEgYztd0Qr2LVzV456ncUMpMQnB",
+	"iqJZk1fvwDsx3/dh1FKCiROQuNwutfylYmUilXXjVfHfOT8upcsdKK+9vWvihUBxSrwD75n+ShuvE82z",
+	"Ozd7OziTk51ZA6yxMbiULNSYOo40gEKaBlterTXr/u7uV2sSV2vh5egS90ZnXVlg733v+e5e06QFlDuV",
+	"rnz6oWfLH5r1SlVP7L9a/kS9f+O9770wyFn8XLV3qBauea86jXe73XLGWR5aVHyLxzrdW23R+6Serp3p",
+	"zhcS3RtGjkGCy2G/saUYSOJrEAhGI8WPJDHcArGJXNreglhxCJHCssw1mF81N2hPvko5fd0urmOTOct9",
+	"yT+6ETMbslPuW37vLx1e63N9/2mOVJ83tT/Pm9o9IkkZYBY/UbRx/ZY0aE5QCbk8JddNc6EJAe5Um+tY",
+	"cVLrOG6Kb5WIVlo979eeC0tEChkctVFXxyZLcWYUxpgkKCSKEnElfDtPf4qD5toGPaQQa+5R5GrdaftS",
+	"oRLSNHGscGalpth/4JitHecdfPw0J3gSB3Sz07fnPU8A5Y5Cf/j4Fx1o3vlobcFS7sLuEBNfnRjmWjS5",
+	"OmWboajA3tOhA1o0plAMl3vzumECr0qEZpooOiw9LEWYZR7hRKvtphadpwHpCXF1jqOlh1bqC/Wgp2a7",
+	"Vz15Nq532Vpw6jnqns6xz1rHFMAtIoFSevDMhHT6Bu9AlntSzZ9iDUOlsaVXXWz0tplKv5C/Lau1eFAK",
+	"cXXlctFHefcJSKzbZGxRhgSEHKTY/m6DOmzQdyARrpTWIHZLzd217iQz78yXqbtMzItofMe26TK5wkI2",
+	"uQul9uoIx4wCwrrz/b9M0yYdyXi++ww19DFuX9HBxNYVmYsTlGRCdzivlhWBTjyvvosio7ZvmIlpzC6r",
+	"XiNsYxJKMWOqy1hrOOMIIw663ZEZSoQC1EQnqmxtS6v+PVh7Q+dQU+gbFk0fRA7UitPuq0FXteH7pyaR",
+	"8jZ1O0VHus0U2JMVYLsrCLDihT7qgb0V9q5fT/NtXfQIIEG4IlKaW1IuF41MB5BM0kKzMLT235DoIiYE",
+	"NNLtEdpISTdjDOZJTQJhWvTeuoZpigk3uXDx1AR3BdDIBJZKrbnymHCpsZiZPceL2pfEhAqEr6iBVwd8",
+	"fYTL9/iZ0KLQfF+uYUKX/WMdv/qpb2r8HZLwTCHDtOryHkZqLGjV9shSY1FHMofwMMMRLo9HQmIuNxcd",
+	"j8xEDTazeWtf/+gQ/e3l/t9Q5NhoYyTMcI/NjGhmn1KJsc4xMW+e0Q8Z7fw6d590gTEbITZCKVNeuM7f",
+	"M+9hu6JFILaN+kq3qx8wRSyOqtOhEQf4Hcxrt/RDjdRuM6kfiNxredqPTOLVVCvXq2hswo9BmpZURIjs",
+	"ySvDb8Y483e/Hz/dV7jJoLR0l1YhzCWMVORwNWghpntK5p6AZgarN+au4RQf3Sg+c7ARhzER0rwIrMxR",
+	"5j2X+7v76HZCYnN9qfXJBAv9trPcaDLTWG3oa62yv7trYGHli9udyu6FyUPLZ2nkyUGRcfX1ObKSBvnU",
+	"+HFgsDTjwf3d/a+2er0Zj2P9Tk27kThGeeH2d4mwoURQXOvUqppvQsXTobQM0igfZvW8TZGp87yE/cHI",
+	"t1aQ7PKwTJsXZKDN0++/x3ka4jxKvoZVlOWtmReHefKy6ip17OR9D0SzCvm5uNhWq+T9D/LV8Vg5GFXA",
+	"7CH6SEim7DN8Ra1ImL0sVKeGoEqrk1osR6cXWwWjlUcek5rzUYzXYwFiNJ7at74KpGvxc9fvilo1InIV",
+	"2OAR4mpYyaV0TDcSKDhovdj8I8Vb3B1xVtJgew8GRLMoyMcgm9OoKSAnnPn33v4nRV6+lUixZFxwomWc",
+	"2WvjZxhfXZSsGi0OJblplCtWhrTRgqCyMktXjCq/NnKhHPe4os0BoYaWVSgsMAILwsJVkl8WGDajZ5Jx",
+	"FhtGW2mqkxc3ChKv1fPn6QSJF/Ywe2Tre7n50oPbGsUibOn6e3j43yI8bClsJgILRpw3EhYIQf0OErFj",
+	"LpKbhV7uMY+IROEEwmtfl/npZF5ayiVCHEbAgYYg2ui8lN6Vl/Li+BZPZ4m9i/O8Sk1THshHdrRlefTg",
+	"7OxtO85gbHHD/zmzpQdP2TndX2WZ+VdSf0tO0rjXSeoFqvVlK8pLT3PeMQdQZx1TUNPIOTafW6CYCIk4",
+	"lvZV3fn7avKXwyiGghRP0YTFxoQ0XWE0y43sJe/Y9p90sMlJ8aasB+KSSj+ZR2aS0islHDxiUuW/s8fD",
+	"skf+KrYGbjB9D8TOrE9EU4bZ28yQASDTOlT4aIRJrBwna7QLv5IaHHGWCs0SGc1EhmN9jahr3eaZ4R1I",
+	"08ajUwCyrpt7xFliE9CWm5cDtvJQUwi0OLVt8TmZnX0PULotovzAbQOREq1a4pyn1tDKbCeh9nVtpW8o",
+	"zUemqFL4yBRVGoocYgExoYAUuJgTwagxwEKi/DtTJ7kTYbmIVA9t25XvVPqfT6XqrNcg0HIrniY6PcHa",
+	"u/WRnHCWjSdpJjVtgimiG06N7PaNQWPDU5ywaAFJnldaAH2nzD8BZZbdtdUJVMS4kTAvdVddH8WGQGdB",
+	"d6X2pY/y1+6Y66GY6NsBzobKJBhywOEEjJS1oncBvV6cdL7T6Z+DTi9OOuvQZ/5cA43qcC4YCSmUiKRy",
+	"0pKsFWkDlQlZsUV9dHHS8VFh5GrqFKZFH2F0IYUW3dbWpNLv1PSg1GT+W4OiTJONJnrSiQ22E9YWoTss",
+	"kzu605cuXq/6/iKNidwubkKt666vBWjEbhcQ06Vt9PFd4P0JSLRMUsvJVEd8W4luW5dXfT1Mtdc7kPPd",
+	"Ap9uwdeCzoZNCUoWjShH49Op/JIlmjAN9xZVft0WPbeacmp+yXsPPBj67QoOVJtfkO0xJWqdVk3Uc6do",
+	"RvUnYPh3IPPdzxpv5Ydrz7J2tjtFQ/+GMLSxoMuItd6iSYFh1NzQRCjFtqAQk7iNBixtZWmRs2wvn2cv",
+	"ThpOUQQjnMUSbb3tXhy/67WTCP3Pf79o72+/1lNHcNPSl9hH+Bry2a+omr6okII7RVVExlNk3y5Q7nbj",
+	"urLWvcUKon2SaSyOJmiPHDZvZrnLNNKpKpYUTL6R1Gf9PYT+AAo8RVm6PkvX+oQ1dvGZb5D2ZEzDE5IQ",
+	"+QjKfUGPuGaNU0Hwd9uzsVmRJVzbcFtW6WyeiJenDVcbpdk0Yi3wnZlGnEWZXs+0ISNxnAnJTb+yCRNy",
+	"2/O9jMe21Zk42NnBKWl/jtv23bma9CycX9zVTnm9G85bUZVSt3SXtXAaxjBLYtI5y4r+q7O9V9qxZcqY",
+	"zTTVPOg8+5RGaJbCWkya5i8pck47U7qVAj89WTklTMGdpLaYyc5cLQmcX8D6ATpA7OftSnzbVMAv5XcU",
+	"baFqprF2IUpbmVnM86c5yxsZEZPWgHNisk/nd7lfFlqKBpgZNdZhsBQ5P43xNnMg9OsLkMj4CBsz2j6e",
+	"e1b3n+7/NwAA//8=",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

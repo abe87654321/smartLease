@@ -307,6 +307,15 @@ func (stubApprovalStore) GetWalletForUser(context.Context, string, string) (appr
 func (stubApprovalStore) ApproveDeviceRequest(context.Context, approval.ApproveParams) error {
 	return errors.New("not implemented")
 }
+func (stubApprovalStore) GetConfirmation(context.Context, string) (approval.Confirmation, error) {
+	return approval.Confirmation{}, approval.ErrConfirmationNotFound
+}
+func (stubApprovalStore) ApproveConfirmation(context.Context, approval.ApproveConfirmationParams) (approval.Confirmation, error) {
+	return approval.Confirmation{}, errors.New("not implemented")
+}
+func (stubApprovalStore) ConsumeHumanToken(context.Context, approval.ConsumeHumanTokenParams) (approval.Confirmation, error) {
+	return approval.Confirmation{}, errors.New("not implemented")
+}
 
 type stubPolicyStore struct{}
 

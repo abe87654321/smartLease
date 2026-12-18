@@ -31,9 +31,11 @@ var (
 )
 
 const (
-	CeremonyRegister = "register"
-	CeremonyLogin    = "login"
-	CeremonyApprove  = "approve"
+	CeremonyRegister       = "register"
+	CeremonyLogin          = "login"
+	CeremonyApprove        = "approve"
+	CeremonyConfirmLogin   = "confirm_login"
+	CeremonyConfirmApprove = "confirm_approve"
 )
 
 // Session is the signed stateless state of the approval web flow.
@@ -48,10 +50,11 @@ type Session struct {
 // Ceremony holds a WebAuthn ceremony in progress and any server-side approval
 // choices bound to it.
 type Ceremony struct {
-	Kind     string                `json:"k"`
-	UserID   string                `json:"u,omitempty"`
-	WebAuthn *webauthn.SessionData `json:"w,omitempty"`
-	Approve  *PendingApproval      `json:"a,omitempty"`
+	Kind      string                `json:"k"`
+	UserID    string                `json:"u,omitempty"`
+	WebAuthn  *webauthn.SessionData `json:"w,omitempty"`
+	Approve   *PendingApproval      `json:"a,omitempty"`
+	ConfirmID string                `json:"i,omitempty"`
 }
 
 // PendingApproval is the server-validated approval form bound to the approval

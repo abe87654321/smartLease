@@ -88,6 +88,9 @@ type Store interface {
 	ListWalletsByUser(ctx context.Context, userID string) ([]Wallet, error)
 	GetWalletForUser(ctx context.Context, userID, walletID string) (Wallet, error)
 	ApproveDeviceRequest(ctx context.Context, params ApproveParams) error
+	GetConfirmation(ctx context.Context, confirmationID string) (Confirmation, error)
+	ApproveConfirmation(ctx context.Context, params ApproveConfirmationParams) (Confirmation, error)
+	ConsumeHumanToken(ctx context.Context, params ConsumeHumanTokenParams) (Confirmation, error)
 }
 
 // Config configures the approval/WebAuthn service.

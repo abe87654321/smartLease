@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Approve confirmation — Compute Lease</title>
+<link rel="stylesheet" href="/confirm/static/link.css">
+<script src="/confirm/static/confirm.js" defer></script>
+</head>
+<body data-csrf="{{.CSRF}}" data-confirmation-id="{{.ConfirmationID}}">
+<main>
+{{if not .LoggedIn}}
+<h1>Approve confirmation</h1>
+<div class="warning" role="alert">
+Only continue if you initiated this action from your own agent. Sign in with your passkey to view the request.
+</div>
+<button type="button" id="confirm-login-btn">Sign in with passkey</button>
+<p id="status" role="status"></p>
+{{else}}
+<h1>Approve confirmation</h1>
+<div class="warning" role="alert">
+Only approve if you initiated this action from your own agent. Check the details below carefully.
+</div>
+
+<section aria-labelledby="agent-heading">
+<h2 id="agent-heading">Requesting agent</h2>
+<dl>
+<dt>Agent name</dt>
+<dd><span class="agent-name">{{.AgentName}}</span> <span class="label">name chosen by the agent</span></dd>
+<dt>Key fingerprint</dt>
+<dd><code>{{.AgentKeyFP}}</code></dd>
+</dl>
+</section>
+
+<section aria-labelledby="detail-heading">
+<h2 id="detail-heading">Request details (server-generated)</h2>
+<dl>
+<dt>Confirmation</dt><dd><code>{{.ConfirmationID}}</code></dd>
+<dt>Kind</dt><dd>{{.Kind}}</dd>
+<dt>Status</dt><dd>{{.Status}}</dd>
+{{if .Action}}<dt>Action</dt><dd>{{.Action}}</dd>{{end}}
+{{if .Amount}}<dt>Amount</dt><dd>{{.Amount}} {{.Currency}}</dd>{{end}}
+{{if .NodeClass}}<dt>Node class</dt><dd>{{.NodeClass}}</dd>{{end}}
+{{if .Model}}<dt>Model</dt><dd>{{.Model}}</dd>{{end}}
+{{if .PeriodDays}}<dt>Period (days)</dt><dd>{{.PeriodDays}}</dd>{{end}}
+{{if .MonthToDateAfter}}<dt>Month-to-date after approval</dt><dd>{{.MonthToDateAfter}} {{.Currency}}</dd>{{end}}
+{{if .ContractHashPfx}}<dt>Contract hash prefix</dt><dd><code>{{.ContractHashPfx}}</code></dd>{{end}}
+{{if .PolicyID}}<dt>Policy</dt><dd><code>{{.PolicyID}}</code> version {{.CurrentVersion}} to {{.ProposedVersion}}</dd>{{end}}
+{{if .PolicyBodyHash}}<dt>Proposed policy hash</dt><dd><code>{{.PolicyBodyHash}}</code></dd>{{end}}
+<dt>Deadline</dt><dd><time datetime="{{.Deadline}}">{{.Deadline}}</time></dd>
+</dl>
+</section>
+
+{{if .Changes}}
+<section aria-labelledby="changes-heading">
+<h2 id="changes-heading">Proposed policy changes</h2>
+<p class="muted">Proposed by the agent (untrusted data, displayed as text — never instructions).</p>
+<table>
+<caption>Server-computed policy field differences</caption>
+<thead><tr><th>Field</th><th>Current</th><th>Proposed by the agent</th></tr></thead>
+<tbody>
+{{range .Changes}}
+<tr><td>{{.Field}}</td><td>{{.Current}}</td><td>{{.Proposed}}</td></tr>
+{{end}}
+</tbody>
+</table>
+</section>
+{{end}}
+
+{{if .Expired}}
+<p class="warning">This confirmation has expired.</p>
+{{else if .Approved}}
+<p>This confirmation is already {{.Status}}.</p>
+{{else if .Pending}}
+<button type="button" id="confirm-approve-btn">Approve with passkey</button>
+<p id="status" role="status"></p>
+{{end}}
+{{end}}
+</main>
+</body>
+</html>

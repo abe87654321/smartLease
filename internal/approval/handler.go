@@ -69,6 +69,13 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /link/done", h.wrap(h.handleDone))
 	mux.HandleFunc("GET /link/static/link.js", h.wrap(h.handleStatic("static/link.js", "application/javascript; charset=utf-8")))
 	mux.HandleFunc("GET /link/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
+	mux.HandleFunc("GET /confirm/{id}", h.wrap(h.handleConfirmPage))
+	mux.HandleFunc("POST /confirm/{id}/login/begin", h.wrap(h.handleConfirmLoginBegin))
+	mux.HandleFunc("POST /confirm/{id}/login/finish", h.wrap(h.handleConfirmLoginFinish))
+	mux.HandleFunc("POST /confirm/{id}/approve/begin", h.wrap(h.handleConfirmApproveBegin))
+	mux.HandleFunc("POST /confirm/{id}/approve/finish", h.wrap(h.handleConfirmApproveFinish))
+	mux.HandleFunc("GET /confirm/static/confirm.js", h.wrap(h.handleStatic("static/confirm.js", "application/javascript; charset=utf-8")))
+	mux.HandleFunc("GET /confirm/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
 }
 
 func (h *Handler) wrap(next http.HandlerFunc) http.HandlerFunc {
@@ -159,7 +166,13 @@ func approvalErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, ErrPasskeyRejected):
 		return http.StatusUnauthorized
-	case errors.Is(err, ErrDeviceExpired), errors.Is(err, ErrDeviceNotPending):
+	case errors.Is(err, ErrConfirmationNotFound), errors.Is(err, ErrConfirmationForbidden):
+		return http.StatusNotFound
+	case errors.Is(err, ErrConfirmationExpired), errors.Is(err, ErrHumanTokenExpired):
+		return http.StatusGone
+	case errors.Is(err, ErrDeviceExpired), errors.Is(err, ErrDeviceNotPending),
+		errors.Is(err, ErrConfirmationNotPending), errors.Is(err, ErrConfirmationMismatch),
+		errors.Is(err, ErrHumanTokenInvalid), errors.Is(err, ErrHumanTokenUsed):
 		return http.StatusConflict
 	case errors.Is(err, ErrInvalidInput), errors.Is(err, ErrWalletNotFound), errors.Is(err, auth.ErrNotFound):
 		return http.StatusBadRequest

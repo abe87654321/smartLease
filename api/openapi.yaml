@@ -19,6 +19,8 @@ tags:
     description: Device binding and agent credential lifecycle
   - name: policy
     description: Human-owned agent authorization policy and proposals
+  - name: confirmations
+    description: Human approval confirmations and human_token redemption
   - name: catalog
     description: Public model, machine, recipe, benchmark and token-market catalog reads
   - name: quote
@@ -265,6 +267,85 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/PolicyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/confirmations/{id}:
+    get:
+      tags: [confirmations]
+      operationId: getConfirmation
+      summary: Get a confirmation owned by the authenticated agent
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Confirmation identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Confirmation metadata (no secrets)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfirmationResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/confirmations/{id}/approve:
+    post:
+      tags: [confirmations]
+      operationId: approveConfirmation
+      summary: Redeem a human_token bound to this confirmation
+      description: |
+        Agent credentials alone are rejected with 403 HUMAN_APPROVAL_REQUIRED.
+        The human_token must be bound to this exact confirmation, unexpired and
+        single-use; a token for another confirmation or a reused token is 403.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Confirmation identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfirmationApproveRequest'
+      responses:
+        '200':
+          description: Confirmation approved/consumed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfirmationResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1146,6 +1227,42 @@ components:
           type: string
           minLength: 1
           description: Single-use human approval token bound to this proposal's confirmation.
+    ConfirmationResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, confirmation_id, kind, status, deadline, created_at]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        confirmation_id:
+          type: string
+        kind:
+          type: string
+          enum: [create_lease, renew, topup, policy_change, cap_raise]
+        status:
+          type: string
+          enum: [pending, approved, denied, expired, consumed]
+        deadline:
+          type: string
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+        approved_at:
+          type: string
+          format: date-time
+        verification_uri:
+          type: string
+          format: uri
+    ConfirmationApproveRequest:
+      type: object
+      additionalProperties: false
+      required: [human_token]
+      properties:
+        human_token:
+          type: string
+          minLength: 1
+          description: Single-use human approval token bound to this confirmation.
     TokenResponse:
       type: object
       additionalProperties: false

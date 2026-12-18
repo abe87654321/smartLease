@@ -28,19 +28,30 @@ const (
 	testOrigin = "https://app.ql.example"
 )
 
+type fakeHumanToken struct {
+	confirmationID string
+	userID         string
+	used           bool
+	expiresAt      time.Time
+}
+
 type fakeApprovalStore struct {
-	mu       sync.Mutex
-	users    map[string]*User
-	wallets  map[string][]Wallet
-	device   map[string]auth.DeviceRequest
-	approved []ApproveParams
+	mu            sync.Mutex
+	users         map[string]*User
+	wallets       map[string][]Wallet
+	device        map[string]auth.DeviceRequest
+	approved      []ApproveParams
+	confirmations map[string]Confirmation
+	humanTokens   map[string]fakeHumanToken
 }
 
 func newFakeApprovalStore() *fakeApprovalStore {
 	return &fakeApprovalStore{
-		users:   make(map[string]*User),
-		wallets: make(map[string][]Wallet),
-		device:  make(map[string]auth.DeviceRequest),
+		users:         make(map[string]*User),
+		wallets:       make(map[string][]Wallet),
+		device:        make(map[string]auth.DeviceRequest),
+		confirmations: make(map[string]Confirmation),
+		humanTokens:   make(map[string]fakeHumanToken),
 	}
 }
 
@@ -134,6 +145,83 @@ func (f *fakeApprovalStore) ApproveDeviceRequest(_ context.Context, params Appro
 	f.device[params.UserCode] = d
 	f.approved = append(f.approved, params)
 	return nil
+}
+
+func (f *fakeApprovalStore) GetConfirmation(_ context.Context, id string) (Confirmation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.confirmations[id]
+	if !ok {
+		return Confirmation{}, ErrConfirmationNotFound
+	}
+	c.Subject = append([]byte(nil), c.Subject...)
+	return c, nil
+}
+
+func (f *fakeApprovalStore) ApproveConfirmation(_ context.Context, p ApproveConfirmationParams) (Confirmation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.confirmations[p.ConfirmationID]
+	if !ok {
+		return Confirmation{}, ErrConfirmationNotFound
+	}
+	if c.Status != ConfirmationPending {
+		return Confirmation{}, ErrConfirmationNotPending
+	}
+	if !p.Now.Before(c.Deadline) {
+		return Confirmation{}, ErrConfirmationExpired
+	}
+	if c.WalletUserID != p.UserID {
+		return Confirmation{}, ErrConfirmationForbidden
+	}
+	c.Status = ConfirmationApproved
+	c.ApprovedAt = p.Now
+	f.confirmations[p.ConfirmationID] = c
+	f.humanTokens[hex.EncodeToString(p.TokenHash)] = fakeHumanToken{
+		confirmationID: p.ConfirmationID, userID: p.UserID, expiresAt: p.ExpiresAt,
+	}
+	c.Subject = append([]byte(nil), c.Subject...)
+	return c, nil
+}
+
+func (f *fakeApprovalStore) ConsumeHumanToken(_ context.Context, p ConsumeHumanTokenParams) (Confirmation, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	c, ok := f.confirmations[p.ConfirmationID]
+	if !ok {
+		return Confirmation{}, ErrConfirmationNotFound
+	}
+	if c.AgentID != p.AgentID {
+		return Confirmation{}, ErrConfirmationForbidden
+	}
+	if !p.Now.Before(c.Deadline) {
+		return Confirmation{}, ErrConfirmationExpired
+	}
+	tok, ok := f.humanTokens[hex.EncodeToString(p.TokenHash)]
+	if !ok {
+		return Confirmation{}, ErrHumanTokenInvalid
+	}
+	if tok.confirmationID != c.ID {
+		return Confirmation{}, ErrConfirmationMismatch
+	}
+	if tok.used {
+		return Confirmation{}, ErrHumanTokenUsed
+	}
+	if !p.Now.Before(tok.expiresAt) {
+		return Confirmation{}, ErrHumanTokenExpired
+	}
+	if tok.userID != c.WalletUserID {
+		return Confirmation{}, ErrConfirmationForbidden
+	}
+	if c.Status != ConfirmationApproved {
+		return Confirmation{}, ErrConfirmationNotPending
+	}
+	tok.used = true
+	f.humanTokens[hex.EncodeToString(p.TokenHash)] = tok
+	c.Status = ConfirmationConsumed
+	f.confirmations[p.ConfirmationID] = c
+	c.Subject = append([]byte(nil), c.Subject...)
+	return c, nil
 }
 
 func newTestService(t *testing.T, store Store, now *time.Time) *Service {
