@@ -1,5 +1,5 @@
 // Command worker runs background jobs against PostgreSQL with advisory locks
-// (IMPLEMENTATION.md §4.2). Currently it runs billing.hourly.
+// (IMPLEMENTATION.md §4.2): billing.hourly, renewal.evaluate and lease.timers.
 package main
 
 import (
@@ -17,21 +17,29 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 )
 
 const (
-	defaultBillingInterval = 5 * time.Minute
-	billingJobLockKey      = "worker:billing.hourly"
+	defaultBillingInterval    = 5 * time.Minute
+	defaultRenewalInterval    = 5 * time.Minute
+	defaultLeaseTimerInterval = time.Minute
+	billingJobLockKey         = "worker:billing.hourly"
+	renewalJobLockKey         = "worker:renewal.evaluate"
+	leaseTimerJobLockKey      = "worker:lease.timers"
 )
 
 // Config configures the worker process.
 type Config struct {
-	DatabaseURL string
-	Interval    time.Duration
-	Now         func() time.Time
-	Logger      *slog.Logger
+	DatabaseURL        string
+	AppBaseURL         string
+	Interval           time.Duration
+	RenewalInterval    time.Duration
+	LeaseTimerInterval time.Duration
+	Now                func() time.Time
+	Logger             *slog.Logger
 }
 
 func main() {
@@ -53,24 +61,47 @@ func run(logger *slog.Logger) error {
 	return runLoop(ctx, cfg)
 }
 
+func parsePositiveDuration(name, raw string, def time.Duration) (time.Duration, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return def, nil
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("%s must be a positive duration", name)
+	}
+	return d, nil
+}
+
 func configFromEnv() (Config, error) {
 	dsn := strings.TrimSpace(os.Getenv("DATABASE_URL"))
 	if dsn == "" {
 		return Config{}, errors.New("DATABASE_URL is required")
 	}
-	interval := defaultBillingInterval
-	if raw := strings.TrimSpace(os.Getenv("BILLING_INTERVAL")); raw != "" {
-		d, err := time.ParseDuration(raw)
-		if err != nil || d <= 0 {
-			return Config{}, errors.New("BILLING_INTERVAL must be a positive duration")
-		}
-		interval = d
+	appBase := strings.TrimSpace(os.Getenv("APP_BASE_URL"))
+	if appBase == "" {
+		appBase = "https://app.ql.example"
+	}
+	interval, err := parsePositiveDuration("BILLING_INTERVAL", os.Getenv("BILLING_INTERVAL"), defaultBillingInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	renewalInterval, err := parsePositiveDuration("RENEWAL_INTERVAL", os.Getenv("RENEWAL_INTERVAL"), defaultRenewalInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	leaseTimerInterval, err := parsePositiveDuration("LEASE_TIMER_INTERVAL", os.Getenv("LEASE_TIMER_INTERVAL"), defaultLeaseTimerInterval)
+	if err != nil {
+		return Config{}, err
 	}
 	return Config{
-		DatabaseURL: dsn,
-		Interval:    interval,
-		Now:         time.Now,
-		Logger:      slog.Default(),
+		DatabaseURL:        dsn,
+		AppBaseURL:         appBase,
+		Interval:           interval,
+		RenewalInterval:    renewalInterval,
+		LeaseTimerInterval: leaseTimerInterval,
+		Now:                time.Now,
+		Logger:             slog.Default(),
 	}, nil
 }
 
@@ -81,8 +112,17 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
+	if cfg.AppBaseURL == "" {
+		cfg.AppBaseURL = "https://app.ql.example"
+	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = defaultBillingInterval
+	}
+	if cfg.RenewalInterval <= 0 {
+		cfg.RenewalInterval = defaultRenewalInterval
+	}
+	if cfg.LeaseTimerInterval <= 0 {
+		cfg.LeaseTimerInterval = defaultLeaseTimerInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -103,32 +143,63 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("catalog seed: %w", err)
 	}
-	svc, err := billing.NewService(pool, catalog, billing.Config{Now: cfg.Now})
+	billingSvc, err := billing.NewService(pool, catalog, billing.Config{Now: cfg.Now})
+	if err != nil {
+		return err
+	}
+	leaseSvc, err := lease.NewRenewalService(pool, catalog, lease.Config{
+		AppBaseURL: cfg.AppBaseURL,
+		Now:        cfg.Now,
+	})
 	if err != nil {
 		return err
 	}
 
-	cfg.Logger.Info("worker started", "job", "billing.hourly", "interval", cfg.Interval.String())
-	if err := runBillingTick(ctx, pool, svc, cfg.Logger); err != nil && ctx.Err() == nil {
-		cfg.Logger.Error("billing.hourly failed", "error", err)
+	cfg.Logger.Info("worker started",
+		"billing_interval", cfg.Interval.String(),
+		"renewal_interval", cfg.RenewalInterval.String(),
+		"lease_timer_interval", cfg.LeaseTimerInterval.String())
+	runAll := func() {
+		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("billing.hourly failed", "error", err)
+		}
+		if err := runRenewalTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("renewal.evaluate failed", "error", err)
+		}
+		if err := runLeaseTimerTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("lease.timers failed", "error", err)
+		}
 	}
-	ticker := time.NewTicker(cfg.Interval)
-	defer ticker.Stop()
+	runAll()
+	billingTicker := time.NewTicker(cfg.Interval)
+	defer billingTicker.Stop()
+	renewalTicker := time.NewTicker(cfg.RenewalInterval)
+	defer renewalTicker.Stop()
+	leaseTimerTicker := time.NewTicker(cfg.LeaseTimerInterval)
+	defer leaseTimerTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
-		case <-ticker.C:
-			if err := runBillingTick(ctx, pool, svc, cfg.Logger); err != nil && ctx.Err() == nil {
+		case <-billingTicker.C:
+			if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("billing.hourly failed", "error", err)
+			}
+		case <-renewalTicker.C:
+			if err := runRenewalTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("renewal.evaluate failed", "error", err)
+			}
+		case <-leaseTimerTicker.C:
+			if err := runLeaseTimerTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("lease.timers failed", "error", err)
 			}
 		}
 	}
 }
 
-// runBillingTick runs one billing.hourly pass while holding a session-level
-// advisory lock so at most one worker instance processes the job at a time.
-func runBillingTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Service, logger *slog.Logger) error {
+// runJobWithLock runs fn while holding a session-level advisory lock for job,
+// so at most one worker instance processes that job at a time.
+func runJobWithLock(ctx context.Context, pool *pgxpool.Pool, job string, logger *slog.Logger, fn func(context.Context) error) error {
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire worker connection: %w", err)
@@ -137,35 +208,75 @@ func runBillingTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Servic
 
 	var locked bool
 	if err := conn.QueryRow(ctx,
-		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, billingJobLockKey).Scan(&locked); err != nil {
-		return fmt.Errorf("acquire billing.hourly advisory lock: %w", err)
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, job).Scan(&locked); err != nil {
+		return fmt.Errorf("acquire %s advisory lock: %w", job, err)
 	}
 	if !locked {
-		logger.Debug("billing.hourly skipped: another worker holds the lock")
+		logger.Debug(job + " skipped: another worker holds the lock")
 		return nil
 	}
 	defer func() {
 		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if _, err := conn.Exec(unlockCtx,
-			`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, billingJobLockKey); err != nil {
-			logger.Warn("billing.hourly advisory unlock failed", "error", err)
+			`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, job); err != nil {
+			logger.Warn(job+" advisory unlock failed", "error", err)
 		}
 	}()
+	return fn(ctx)
+}
 
-	results, err := svc.RunHourly(ctx)
-	if err != nil {
+func runBillingTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, billingJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunHourly(ctx)
+		if err != nil {
+			return err
+		}
+		for _, res := range results {
+			logger.Info("billing.hourly settled lease",
+				"lease_id", res.LeaseID,
+				"hold_id", res.HoldID,
+				"charged_hours", res.ChargedHours,
+				"charged", res.Charged.String(),
+				"captured", res.Captured.String(),
+				"released", res.Released.String(),
+				"period_closed", res.PeriodClosed)
+		}
+		return nil
+	})
+}
+
+func runRenewalTick(ctx context.Context, pool *pgxpool.Pool, svc *lease.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, renewalJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunRenewalEvaluation(ctx)
+		for _, res := range results {
+			logger.Info("renewal.evaluate outcome",
+				"lease_id", res.LeaseID,
+				"action", res.Action,
+				"mode", res.Mode,
+				"reason_code", res.ReasonCode,
+				"renew_period_days", res.RenewPeriodDays,
+				"hold", res.Hold.String(),
+				"hold_id", res.HoldID,
+				"confirmation_id", res.ConfirmationID,
+				"ledger_seq", res.LedgerSeq)
+		}
 		return err
-	}
-	for _, res := range results {
-		logger.Info("billing.hourly settled lease",
-			"lease_id", res.LeaseID,
-			"hold_id", res.HoldID,
-			"charged_hours", res.ChargedHours,
-			"charged", res.Charged.String(),
-			"captured", res.Captured.String(),
-			"released", res.Released.String(),
-			"period_closed", res.PeriodClosed)
-	}
-	return nil
+	})
+}
+
+func runLeaseTimerTick(ctx context.Context, pool *pgxpool.Pool, svc *lease.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, leaseTimerJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunLeaseTimers(ctx)
+		for _, res := range results {
+			logger.Info("lease.timers transitioned lease",
+				"lease_id", res.LeaseID,
+				"from", string(res.From),
+				"to", string(res.To),
+				"event_type", res.EventType,
+				"version", res.Version,
+				"ledger_seq", res.LedgerSeq)
+		}
+		return err
+	})
 }

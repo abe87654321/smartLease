@@ -909,3 +909,84 @@ func TestInt_OneOpenHoldPerLeaseConstraint(t *testing.T) {
 		t.Fatal("second open hold for the same lease was accepted, want unique index violation")
 	}
 }
+
+func TestInt_HourlyBillingHandlesMultipleOpenHoldsAcrossRenewal(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+	renewedEnd := f.periodEnd.In(loc).AddDate(0, 0, 1).UTC()
+	hold2ID := "hd2_" + suffix
+	// Simulate a renewal opening the next period's hold while the first is open.
+	if _, err := pool.Exec(ctx, `INSERT INTO holds (
+		id, lease_id, wallet_id, amount, currency, period_start, period_end, status, captured, period_days
+	) VALUES ($1, $2, $3, 69, 'CNY', $4, $5, 'open', 0, 1)`,
+		hold2ID, f.leaseID, f.walletID, f.periodEnd, renewedEnd); err != nil {
+		t.Fatalf("insert second hold: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET balance = 862, held = 138 WHERE id = $1`, f.walletID); err != nil {
+		t.Fatalf("reserve second hold wallet: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE leases SET period_end = $2, period_days = 1, version = version + 1 WHERE id = $1`,
+		f.leaseID, renewedEnd); err != nil {
+		t.Fatalf("extend lease: %v", err)
+	}
+
+	clockNow := f.periodEnd.Add(2*time.Hour + 5*time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly multi-hold: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("multi-hold results = %+v, want 1", results)
+	}
+	res := results[0]
+	if res.LeaseID != f.leaseID || res.HoldID != f.holdID || res.ChargedHours != 26 ||
+		res.Charged.ValueString() != "62.18" || res.Captured.ValueString() != "62.18" ||
+		!res.PeriodClosed || res.Released.ValueString() != "10.28" || len(res.LedgerSeqs) != 27 {
+		t.Fatalf("multi-hold result = %+v", res)
+	}
+	assertSettleHold(t, ctx, pool, f.holdID, "released", "58.720000")
+	assertSettleHold(t, ctx, pool, hold2ID, "open", "3.460000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "872.280000", "65.540000")
+	var chargeCount int
+	var chargeSum string
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 26 || chargeSum != "62.180000" {
+		t.Fatalf("multi-hold charges count=%d sum=%s, want 26 / 62.180000", chargeCount, chargeSum)
+	}
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 27)
+
+	// Second period closes at its own end without disturbing the first.
+	clockNow = renewedEnd.Add(time.Minute)
+	results, err = svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly multi-hold close: %v", err)
+	}
+	if len(results) != 1 || results[0].ChargedHours != 22 || results[0].Charged.ValueString() != "55.26" ||
+		results[0].Released.ValueString() != "10.28" || !results[0].PeriodClosed {
+		t.Fatalf("multi-hold close result = %+v", results)
+	}
+	assertSettleHold(t, ctx, pool, hold2ID, "released", "58.720000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "882.560000", "0.000000")
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 48 || chargeSum != "117.440000" {
+		t.Fatalf("final multi-hold charges count=%d sum=%s, want 48 / 117.440000", chargeCount, chargeSum)
+	}
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 50)
+}

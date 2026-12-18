@@ -33,6 +33,28 @@ func (q *Queries) ConsumeLeaseConfirmation(ctx context.Context, arg ConsumeLease
 	return result.RowsAffected(), nil
 }
 
+const consumeRenewalConfirmation = `-- name: ConsumeRenewalConfirmation :execrows
+UPDATE confirmations
+SET status = 'consumed'
+WHERE id = $1
+  AND agent_id = $2
+  AND kind = 'renew'
+  AND status = 'approved'
+`
+
+type ConsumeRenewalConfirmationParams struct {
+	ID      string
+	AgentID string
+}
+
+func (q *Queries) ConsumeRenewalConfirmation(ctx context.Context, arg ConsumeRenewalConfirmationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeRenewalConfirmation, arg.ID, arg.AgentID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getContractByLeaseIDForUpdate = `-- name: GetContractByLeaseIDForUpdate :one
 SELECT id, lease_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq
 FROM contracts
@@ -51,6 +73,40 @@ func (q *Queries) GetContractByLeaseIDForUpdate(ctx context.Context, leaseID str
 		&i.LesseeSig,
 		&i.LessorSig,
 		&i.LedgerSeq,
+	)
+	return i, err
+}
+
+const getLatestRenewalConfirmationForLease = `-- name: GetLatestRenewalConfirmationForLease :one
+SELECT id, agent_id, kind, subject, subject_hash, status, deadline, approved_at, created_at
+FROM confirmations
+WHERE agent_id = $1
+  AND kind = 'renew'
+  AND subject->>'lease_id' = $2::text
+  AND subject->>'current_period_end' = $3::text
+ORDER BY created_at DESC, id DESC
+LIMIT 1
+`
+
+type GetLatestRenewalConfirmationForLeaseParams struct {
+	AgentID          string
+	LeaseID          string
+	CurrentPeriodEnd string
+}
+
+func (q *Queries) GetLatestRenewalConfirmationForLease(ctx context.Context, arg GetLatestRenewalConfirmationForLeaseParams) (Confirmation, error) {
+	row := q.db.QueryRow(ctx, getLatestRenewalConfirmationForLease, arg.AgentID, arg.LeaseID, arg.CurrentPeriodEnd)
+	var i Confirmation
+	err := row.Scan(
+		&i.ID,
+		&i.AgentID,
+		&i.Kind,
+		&i.Subject,
+		&i.SubjectHash,
+		&i.Status,
+		&i.Deadline,
+		&i.ApprovedAt,
+		&i.CreatedAt,
 	)
 	return i, err
 }
@@ -134,7 +190,7 @@ func (q *Queries) GetLeaseAgentContextForUpdate(ctx context.Context, id string) 
 
 const getLeaseByID = `-- name: GetLeaseByID :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at
+       period_start, period_end, version, confirmation_id, created_at, period_days
 FROM leases
 WHERE id = $1
 `
@@ -156,13 +212,14 @@ func (q *Queries) GetLeaseByID(ctx context.Context, id string) (Lease, error) {
 		&i.Version,
 		&i.ConfirmationID,
 		&i.CreatedAt,
+		&i.PeriodDays,
 	)
 	return i, err
 }
 
 const getLeaseByIDForUpdate = `-- name: GetLeaseByIDForUpdate :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at
+       period_start, period_end, version, confirmation_id, created_at, period_days
 FROM leases
 WHERE id = $1
 FOR UPDATE
@@ -185,8 +242,124 @@ func (q *Queries) GetLeaseByIDForUpdate(ctx context.Context, id string) (Lease, 
 		&i.Version,
 		&i.ConfirmationID,
 		&i.CreatedAt,
+		&i.PeriodDays,
 	)
 	return i, err
+}
+
+const getLeaseRentalChargesInWindow = `-- name: GetLeaseRentalChargesInWindow :one
+SELECT COALESCE(SUM(amount), 0)::text AS total
+FROM charges
+WHERE lease_id = $1
+  AND kind = 'rental_hour'
+  AND currency = $2
+  AND window_start >= $3
+  AND window_start < $4
+`
+
+type GetLeaseRentalChargesInWindowParams struct {
+	LeaseID       string
+	Currency      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+func (q *Queries) GetLeaseRentalChargesInWindow(ctx context.Context, arg GetLeaseRentalChargesInWindowParams) (string, error) {
+	row := q.db.QueryRow(ctx, getLeaseRentalChargesInWindow,
+		arg.LeaseID,
+		arg.Currency,
+		arg.WindowStart,
+		arg.WindowStart_2,
+	)
+	var total string
+	err := row.Scan(&total)
+	return total, err
+}
+
+const getLeaseSLARolling7d = `-- name: GetLeaseSLARolling7d :one
+SELECT COUNT(*)::bigint AS samples,
+       COALESCE(AVG(CASE WHEN up THEN 1 ELSE 0 END), 0)::text AS uptime
+FROM sla_samples
+WHERE lease_id = $1
+  AND at >= $2
+  AND at <= $3
+`
+
+type GetLeaseSLARolling7dParams struct {
+	LeaseID string
+	At      pgtype.Timestamptz
+	At_2    pgtype.Timestamptz
+}
+
+type GetLeaseSLARolling7dRow struct {
+	Samples int64
+	Uptime  string
+}
+
+func (q *Queries) GetLeaseSLARolling7d(ctx context.Context, arg GetLeaseSLARolling7dParams) (GetLeaseSLARolling7dRow, error) {
+	row := q.db.QueryRow(ctx, getLeaseSLARolling7d, arg.LeaseID, arg.At, arg.At_2)
+	var i GetLeaseSLARolling7dRow
+	err := row.Scan(&i.Samples, &i.Uptime)
+	return i, err
+}
+
+const getPreviousHoldForLease = `-- name: GetPreviousHoldForLease :one
+SELECT id, lease_id, wallet_id, amount::text AS amount, captured::text AS captured,
+       currency, period_start, period_end, status, period_days
+FROM holds
+WHERE lease_id = $1 AND period_end = $2
+ORDER BY period_start DESC, id DESC
+LIMIT 1
+`
+
+type GetPreviousHoldForLeaseParams struct {
+	LeaseID   string
+	PeriodEnd pgtype.Timestamptz
+}
+
+type GetPreviousHoldForLeaseRow struct {
+	ID          string
+	LeaseID     string
+	WalletID    string
+	Amount      string
+	Captured    string
+	Currency    string
+	PeriodStart pgtype.Timestamptz
+	PeriodEnd   pgtype.Timestamptz
+	Status      string
+	PeriodDays  int32
+}
+
+func (q *Queries) GetPreviousHoldForLease(ctx context.Context, arg GetPreviousHoldForLeaseParams) (GetPreviousHoldForLeaseRow, error) {
+	row := q.db.QueryRow(ctx, getPreviousHoldForLease, arg.LeaseID, arg.PeriodEnd)
+	var i GetPreviousHoldForLeaseRow
+	err := row.Scan(
+		&i.ID,
+		&i.LeaseID,
+		&i.WalletID,
+		&i.Amount,
+		&i.Captured,
+		&i.Currency,
+		&i.PeriodStart,
+		&i.PeriodEnd,
+		&i.Status,
+		&i.PeriodDays,
+	)
+	return i, err
+}
+
+const hasPendingContractProposal = `-- name: HasPendingContractProposal :one
+SELECT EXISTS (
+    SELECT 1 FROM contract_proposals
+    WHERE lease_id = $1 AND status = 'pending'
+)
+`
+
+func (q *Queries) HasPendingContractProposal(ctx context.Context, leaseID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasPendingContractProposal, leaseID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
 }
 
 const insertContract = `-- name: InsertContract :exec
@@ -214,9 +387,9 @@ func (q *Queries) InsertContract(ctx context.Context, arg InsertContractParams) 
 const insertLease = `-- name: InsertLease :exec
 INSERT INTO leases (
     id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-    period_start, period_end, version, confirmation_id, created_at
+    period_start, period_end, version, confirmation_id, created_at, period_days
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
 )
 `
 
@@ -234,6 +407,7 @@ type InsertLeaseParams struct {
 	Version        int32
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
 }
 
 func (q *Queries) InsertLease(ctx context.Context, arg InsertLeaseParams) error {
@@ -251,6 +425,7 @@ func (q *Queries) InsertLease(ctx context.Context, arg InsertLeaseParams) error 
 		arg.Version,
 		arg.ConfirmationID,
 		arg.CreatedAt,
+		arg.PeriodDays,
 	)
 	return err
 }
@@ -282,6 +457,126 @@ func (q *Queries) InsertLeaseConfirmation(ctx context.Context, arg InsertLeaseCo
 		arg.Subject,
 	)
 	return err
+}
+
+const insertRenewalConfirmation = `-- name: InsertRenewalConfirmation :exec
+INSERT INTO confirmations (
+    id, agent_id, kind, subject, subject_hash, status, deadline, created_at
+) VALUES (
+    $1, $2, 'renew', $6::text::jsonb, $3, 'pending', $4, $5
+)
+`
+
+type InsertRenewalConfirmationParams struct {
+	ID          string
+	AgentID     string
+	SubjectHash []byte
+	Deadline    pgtype.Timestamptz
+	CreatedAt   pgtype.Timestamptz
+	Subject     string
+}
+
+func (q *Queries) InsertRenewalConfirmation(ctx context.Context, arg InsertRenewalConfirmationParams) error {
+	_, err := q.db.Exec(ctx, insertRenewalConfirmation,
+		arg.ID,
+		arg.AgentID,
+		arg.SubjectHash,
+		arg.Deadline,
+		arg.CreatedAt,
+		arg.Subject,
+	)
+	return err
+}
+
+const listActiveLeasesForRenewal = `-- name: ListActiveLeasesForRenewal :many
+SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
+       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days
+FROM leases l
+JOIN contracts c ON c.lease_id = l.id
+WHERE l.state = 'active'
+  AND l.period_start IS NOT NULL
+  AND l.period_end IS NOT NULL
+  AND l.period_end - make_interval(hours => GREATEST(COALESCE((c.body->'term'->'renewal'->>'notice_hours_before_expiry')::int, 24), 0)) <= $1::timestamptz
+ORDER BY l.id
+`
+
+func (q *Queries) ListActiveLeasesForRenewal(ctx context.Context, now pgtype.Timestamptz) ([]Lease, error) {
+	rows, err := q.db.Query(ctx, listActiveLeasesForRenewal, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Lease{}
+	for rows.Next() {
+		var i Lease
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.NodeID,
+			&i.ContractID,
+			&i.State,
+			&i.SlaStatus,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Version,
+			&i.ConfirmationID,
+			&i.CreatedAt,
+			&i.PeriodDays,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listExpiringLeasesForTimers = `-- name: ListExpiringLeasesForTimers :many
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at, period_days
+FROM leases
+WHERE state = 'expiring'
+  AND period_end IS NOT NULL
+ORDER BY id
+`
+
+func (q *Queries) ListExpiringLeasesForTimers(ctx context.Context) ([]Lease, error) {
+	rows, err := q.db.Query(ctx, listExpiringLeasesForTimers)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []Lease{}
+	for rows.Next() {
+		var i Lease
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.NodeID,
+			&i.ContractID,
+			&i.State,
+			&i.SlaStatus,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Version,
+			&i.ConfirmationID,
+			&i.CreatedAt,
+			&i.PeriodDays,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const markLeaseSigned = `-- name: MarkLeaseSigned :execrows
@@ -348,6 +643,39 @@ func (q *Queries) UpdateContractSigned(ctx context.Context, arg UpdateContractSi
 		arg.LesseeSig,
 		arg.LessorSig,
 		arg.LedgerSeq,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateLeaseRenewed = `-- name: UpdateLeaseRenewed :execrows
+UPDATE leases
+SET state = 'active',
+    period_end = $2,
+    period_days = $3,
+    version = version + 1
+WHERE id = $1
+  AND state = $4
+  AND version = $5
+`
+
+type UpdateLeaseRenewedParams struct {
+	ID         string
+	PeriodEnd  pgtype.Timestamptz
+	PeriodDays int32
+	State      string
+	Version    int32
+}
+
+func (q *Queries) UpdateLeaseRenewed(ctx context.Context, arg UpdateLeaseRenewedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateLeaseRenewed,
+		arg.ID,
+		arg.PeriodEnd,
+		arg.PeriodDays,
+		arg.State,
+		arg.Version,
 	)
 	if err != nil {
 		return 0, err

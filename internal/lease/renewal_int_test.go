@@ -1,0 +1,937 @@
+package lease_test
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/lease"
+	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/policy"
+	"github.com/ql/compute-lease/internal/pricing"
+)
+
+type activeRenewalFixture struct {
+	leaseFixture
+	leaseID     string
+	contractID  string
+	holdID      string
+	periodStart time.Time
+	periodEnd   time.Time
+}
+
+type renewalDueFixture struct {
+	leaseFixture
+	leaseID            string
+	contractID         string
+	previousHoldID     string
+	currentHoldID      string
+	periodStart        time.Time
+	currentPeriodStart time.Time
+	periodEnd          time.Time
+}
+
+func seedActiveRenewalLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix, balance string, pol policy.Policy, start time.Time, periodDays int) activeRenewalFixture {
+	t.Helper()
+	f := seedLeaseFixture(t, ctx, pool, suffix, balance, pol, start)
+	clockNow := start
+	svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+	in := leaseCreateInput(f)
+	in.PeriodDays = periodDays
+	draft, err := svc.Create(ctx, in)
+	if err != nil || draft.Pending {
+		t.Fatalf("Create renewal fixture: %+v err=%v", draft, err)
+	}
+	sig := lesseeSignature(t, draft.Contract, f.lesseePriv, clockNow)
+	signed, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig})
+	if err != nil {
+		t.Fatalf("Sign renewal fixture: %v", err)
+	}
+	if _, err := svc.Transition(ctx, lease.TransitionInput{
+		LeaseID: draft.LeaseID, ExpectedVersion: 1, Trigger: lease.TriggerSchedulingOK,
+	}); err != nil {
+		t.Fatalf("Transition scheduling_ok: %v", err)
+	}
+	if _, err := svc.Transition(ctx, lease.TransitionInput{
+		LeaseID: draft.LeaseID, ExpectedVersion: 2, Trigger: lease.TriggerHealthcheckPass,
+	}); err != nil {
+		t.Fatalf("Transition healthcheck_pass: %v", err)
+	}
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return activeRenewalFixture{
+		leaseFixture: f,
+		leaseID:      draft.LeaseID,
+		contractID:   draft.Contract.ContractID,
+		holdID:       signed.HoldID,
+		periodStart:  start.UTC(),
+		periodEnd:    start.In(loc).AddDate(0, 0, periodDays).UTC(),
+	}
+}
+
+// seedRenewalDueLease builds a lease whose first period completed with
+// prevCharges of rental charges and whose current (second) period is open and
+// due for renewal evaluation (period_end - 24h == currentPeriodStart).
+func seedRenewalDueLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix, initialBalance string, pol policy.Policy, start time.Time, prevCharges string) renewalDueFixture {
+	t.Helper()
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	base := seedActiveRenewalLease(t, ctx, pool, suffix, initialBalance, pol, start, 1)
+	currentStart := start.In(loc).AddDate(0, 0, 1).UTC()
+	currentEnd := start.In(loc).AddDate(0, 0, 2).UTC()
+	if _, err := pool.Exec(ctx, `INSERT INTO charges (
+		id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq
+	) VALUES ($1, $2, 'rental_hour', $3::numeric, 'CNY', $4, $5, 1)`,
+		"chprev_"+suffix, base.leaseID, prevCharges, base.periodStart, currentStart); err != nil {
+		t.Fatalf("insert previous period charge: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE holds SET captured = $2::numeric, status = 'released' WHERE id = $1`,
+		base.holdID, prevCharges); err != nil {
+		t.Fatalf("close previous hold: %v", err)
+	}
+	// Wallet after previous period charges/release and reserving the current hold.
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET balance = $2::numeric - $3::numeric - 69, held = 69 WHERE id = $1`,
+		base.walletID, initialBalance, prevCharges); err != nil {
+		t.Fatalf("set due wallet balances: %v", err)
+	}
+	hold2ID := "hd2_" + suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO holds (
+		id, lease_id, wallet_id, amount, currency, period_start, period_end, status, captured, period_days
+	) VALUES ($1, $2, $3, 69, 'CNY', $4, $5, 'open', 0, 1)`,
+		hold2ID, base.leaseID, base.walletID, currentStart, currentEnd); err != nil {
+		t.Fatalf("insert current hold: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE leases SET period_end = $2, period_days = 1, version = 4 WHERE id = $1`,
+		base.leaseID, currentEnd); err != nil {
+		t.Fatalf("set due lease period: %v", err)
+	}
+	return renewalDueFixture{
+		leaseFixture:       base.leaseFixture,
+		leaseID:            base.leaseID,
+		contractID:         base.contractID,
+		previousHoldID:     base.holdID,
+		currentHoldID:      hold2ID,
+		periodStart:        base.periodStart,
+		currentPeriodStart: currentStart,
+		periodEnd:          currentEnd,
+	}
+}
+
+func seedSLASample(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID string, at time.Time, up bool) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO sla_samples (lease_id, at, source, up, rtt_ms)
+		VALUES ($1, $2, 'platform', $3, 10)`, leaseID, at, up); err != nil {
+		t.Fatalf("insert SLA sample: %v", err)
+	}
+}
+
+func assertRenewalLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID, wantState string, wantVersion int, wantPeriodEnd time.Time, wantPeriodDays int) {
+	t.Helper()
+	var state string
+	var version, periodDays int
+	var periodEnd time.Time
+	if err := pool.QueryRow(ctx, `SELECT state, version, period_end, period_days FROM leases WHERE id = $1`, leaseID).
+		Scan(&state, &version, &periodEnd, &periodDays); err != nil {
+		t.Fatalf("query lease: %v", err)
+	}
+	if state != wantState || version != wantVersion || !periodEnd.Equal(wantPeriodEnd) || periodDays != wantPeriodDays {
+		t.Fatalf("lease state=%s version=%d period_end=%v period_days=%d, want %s/%d/%v/%d",
+			state, version, periodEnd, periodDays, wantState, wantVersion, wantPeriodEnd, wantPeriodDays)
+	}
+}
+
+func assertRenewalHold(t *testing.T, ctx context.Context, pool *pgxpool.Pool, holdID, wantStatus, wantAmount, wantCaptured string) {
+	t.Helper()
+	var status, amount, captured string
+	if err := pool.QueryRow(ctx, `SELECT status, amount::text, captured::text FROM holds WHERE id = $1`, holdID).
+		Scan(&status, &amount, &captured); err != nil {
+		t.Fatalf("query hold: %v", err)
+	}
+	if status != wantStatus || amount != wantAmount || captured != wantCaptured {
+		t.Fatalf("hold %s status=%s amount=%s captured=%s, want %s/%s/%s", holdID, status, amount, captured, wantStatus, wantAmount, wantCaptured)
+	}
+}
+
+func approveRenewalConfirmation(t *testing.T, ctx context.Context, pool *pgxpool.Pool, confID, userID, token string, now time.Time) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`, confID, now); err != nil {
+		t.Fatalf("approve confirmation: %v", err)
+	}
+	hash := sha256.Sum256([]byte(token))
+	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4)`, hash[:], confID, userID, now.Add(15*time.Minute)); err != nil {
+		t.Fatalf("insert human token: %v", err)
+	}
+}
+
+func newRenewalService(t *testing.T, pool *pgxpool.Pool, now func() time.Time) *lease.Service {
+	t.Helper()
+	svc, err := lease.NewRenewalService(pool, pricing.DefaultCatalog(), lease.Config{
+		AppBaseURL: "https://app.ql.example/",
+		Now:        now,
+	})
+	if err != nil {
+		t.Fatalf("NewRenewalService: %v", err)
+	}
+	return svc
+}
+
+func TestInt_RenewalAutoRenewsWithinCapsAndExtendsPeriod(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	suffix := fmt.Sprintf("renewauto%d", time.Now().UnixNano())
+	due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), start, "66.40")
+	seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+	assertWallet(t, ctx, pool, due.walletID, "864.600000", "69.000000")
+
+	clockNow := due.periodEnd.Add(-24 * time.Hour)
+	svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	results, err := svc.RunRenewalEvaluation(ctx)
+	if err != nil {
+		t.Fatalf("RunRenewalEvaluation: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results = %+v, want 1", results)
+	}
+	res := results[0]
+	newPeriodEnd := due.periodEnd.In(loc).AddDate(0, 0, 1).UTC()
+	if res.LeaseID != due.leaseID || res.Action != "renewed" || res.Mode != "auto" ||
+		res.ReasonCode != lease.ReasonRenewalAllowed || res.RenewPeriodDays != 1 ||
+		res.Hold.ValueString() != "69.00" || !strings.HasPrefix(res.HoldID, "hd_") ||
+		!res.PeriodStart.Equal(due.periodEnd) || !res.PeriodEnd.Equal(newPeriodEnd) || res.LedgerSeq < 1 {
+		t.Fatalf("auto renewal result = %+v", res)
+	}
+	assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateActive, 5, newPeriodEnd, 1)
+	assertRenewalHold(t, ctx, pool, due.previousHoldID, "released", "69.000000", "66.400000")
+	assertRenewalHold(t, ctx, pool, due.currentHoldID, "open", "69.000000", "0.000000")
+	assertRenewalHold(t, ctx, pool, res.HoldID, "open", "69.000000", "0.000000")
+	assertWallet(t, ctx, pool, due.walletID, "795.600000", "138.000000")
+
+	var ledgerKind, ledgerBody string
+	if err := pool.QueryRow(ctx, `SELECT kind, body::text FROM ledger_entries WHERE region_id = 'cn-gd' AND seq = $1`, res.LedgerSeq).
+		Scan(&ledgerKind, &ledgerBody); err != nil {
+		t.Fatalf("query lease.renewed ledger: %v", err)
+	}
+	if ledgerKind != "lease.renewed" || !strings.Contains(ledgerBody, due.leaseID) || !strings.Contains(ledgerBody, "69.00") {
+		t.Fatalf("lease.renewed ledger = %q %s", ledgerKind, ledgerBody)
+	}
+	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", res.LedgerSeq, res.LedgerSeq); err != nil {
+		t.Fatalf("VerifyRegion renewal: %v", err)
+	}
+	var eventPayload string
+	if err := pool.QueryRow(ctx, `SELECT payload::text FROM events
+		WHERE wallet_id = $1 AND type = 'lease.renewed' ORDER BY id DESC LIMIT 1`, due.walletID).Scan(&eventPayload); err != nil {
+		t.Fatalf("query lease.renewed event: %v", err)
+	}
+	if !strings.Contains(eventPayload, due.leaseID) || !strings.Contains(eventPayload, "69.00") {
+		t.Fatalf("lease.renewed event payload = %s", eventPayload)
+	}
+	var auditResult string
+	var auditSeq int64
+	if err := pool.QueryRow(ctx, `SELECT result, ledger_seq FROM audit_log
+		WHERE agent_id = $1 AND action = 'lease.renewed' ORDER BY id DESC LIMIT 1`, due.agentID).
+		Scan(&auditResult, &auditSeq); err != nil {
+		t.Fatalf("query lease.renewed audit: %v", err)
+	}
+	if auditResult != "auto" || auditSeq != res.LedgerSeq {
+		t.Fatalf("audit result=%q seq=%d, want auto/%d", auditResult, auditSeq, res.LedgerSeq)
+	}
+
+	// Rerun is a no-op: the extended period is no longer in the notice window.
+	results, err = svc.RunRenewalEvaluation(ctx)
+	if err != nil {
+		t.Fatalf("RunRenewalEvaluation rerun: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("rerun results = %+v, want none", results)
+	}
+	var holdCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, due.leaseID).Scan(&holdCount); err != nil || holdCount != 3 {
+		t.Fatalf("holds after rerun = %d err=%v, want 3", holdCount, err)
+	}
+	assertWallet(t, ctx, pool, due.walletID, "795.600000", "138.000000")
+}
+
+func TestInt_RenewalAutoFallbackConfirmationAndApprovedRenewWithMTDDrift(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	suffix := fmt.Sprintf("renewfallback%d", time.Now().UnixNano())
+	pol := leaseTestPolicy()
+	pol.Renewal.IfLastPeriodActualCostPerDayLe = "60.00"
+	due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", pol, start, "66.40")
+	seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+	assertWallet(t, ctx, pool, due.walletID, "864.600000", "69.000000")
+
+	clockNow := due.periodEnd.Add(-24 * time.Hour)
+	svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	results, err := svc.RunRenewalEvaluation(ctx)
+	if err != nil {
+		t.Fatalf("RunRenewalEvaluation: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results = %+v, want 1", results)
+	}
+	res := results[0]
+	newPeriodEnd := due.periodEnd.In(loc).AddDate(0, 0, 1).UTC()
+	if res.Action != "pending_confirmation" || res.Mode != "auto" ||
+		res.ReasonCode != lease.ReasonCostConditionUnmet || res.RenewPeriodDays != 1 ||
+		res.Hold.ValueString() != "69.00" || !strings.HasPrefix(res.ConfirmationID, "cf_") ||
+		!res.Deadline.Equal(due.periodEnd) || res.VerificationURI != "https://app.ql.example/confirm/"+res.ConfirmationID ||
+		!strings.HasPrefix(res.QR, "data:image/png;base64,") ||
+		!res.PeriodStart.Equal(due.periodEnd) || !res.PeriodEnd.Equal(newPeriodEnd) || res.LedgerSeq < 1 {
+		t.Fatalf("fallback result = %+v", res)
+	}
+	assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateExpiring, 5, due.periodEnd, 1)
+	assertRenewalHold(t, ctx, pool, due.previousHoldID, "released", "69.000000", "66.400000")
+	assertRenewalHold(t, ctx, pool, due.currentHoldID, "open", "69.000000", "0.000000")
+	assertWallet(t, ctx, pool, due.walletID, "864.600000", "69.000000")
+
+	var confStatus, confKind, subjectText string
+	var subjectHash []byte
+	if err := pool.QueryRow(ctx, `SELECT status, kind, subject::text, subject_hash FROM confirmations WHERE id = $1`, res.ConfirmationID).
+		Scan(&confStatus, &confKind, &subjectText, &subjectHash); err != nil {
+		t.Fatalf("query renewal confirmation: %v", err)
+	}
+	if confStatus != "pending" || confKind != "renew" || len(subjectHash) != 32 ||
+		!strings.Contains(subjectText, due.leaseID) || !strings.Contains(subjectText, "69.00") ||
+		!strings.Contains(subjectText, due.periodEnd.UTC().Format(time.RFC3339)) ||
+		!strings.Contains(subjectText, newPeriodEnd.UTC().Format(time.RFC3339)) {
+		t.Fatalf("renewal confirmation status=%s kind=%s subject=%s", confStatus, confKind, subjectText)
+	}
+	var expiringKind string
+	if err := pool.QueryRow(ctx, `SELECT kind FROM ledger_entries WHERE region_id = 'cn-gd' AND seq = $1`, res.LedgerSeq).
+		Scan(&expiringKind); err != nil || expiringKind != "lease.expiring" {
+		t.Fatalf("expiring ledger kind=%q err=%v", expiringKind, err)
+	}
+	var holdCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, due.leaseID).Scan(&holdCount); err != nil || holdCount != 2 {
+		t.Fatalf("holds after pending = %d err=%v, want 2", holdCount, err)
+	}
+	// Rerun skips because the lease is expiring and a confirmation exists.
+	results, err = svc.RunRenewalEvaluation(ctx)
+	if err != nil || len(results) != 0 {
+		t.Fatalf("rerun results=%+v err=%v, want none", results, err)
+	}
+
+	// Unrelated usage activity changes month-to-date between approval and retry;
+	// informational MonthToDateAfter drift must not invalidate the approval.
+	if _, err := pool.Exec(ctx, `INSERT INTO charges (
+		id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq
+	) VALUES ($1, $2, 'usage', 10.00, 'CNY', $3, $4, 1)`,
+		"chusage_"+suffix, due.leaseID, clockNow, clockNow.Add(time.Hour)); err != nil {
+		t.Fatalf("insert usage charge for MTD drift: %v", err)
+	}
+	const token = "qht_renewal_test_token"
+	approveRenewalConfirmation(t, ctx, pool, res.ConfirmationID, due.userID, token, clockNow)
+	renewed, err := svc.Renew(ctx, lease.RenewInput{
+		LeaseID:        due.leaseID,
+		AgentID:        due.agentID,
+		ConfirmationID: res.ConfirmationID,
+		HumanToken:     token,
+	})
+	if err != nil {
+		t.Fatalf("Renew with MTD drift: %v", err)
+	}
+	if renewed.Action != "renewed" || renewed.Mode != "auto" || renewed.ReasonCode != lease.ReasonRenewalApproved ||
+		renewed.RenewPeriodDays != 1 || renewed.Hold.ValueString() != "69.00" ||
+		!strings.HasPrefix(renewed.HoldID, "hd_") || renewed.ConfirmationID != res.ConfirmationID ||
+		!renewed.PeriodStart.Equal(due.periodEnd) || !renewed.PeriodEnd.Equal(newPeriodEnd) || renewed.LedgerSeq < 1 {
+		t.Fatalf("approved renewal result = %+v", renewed)
+	}
+	assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateActive, 6, newPeriodEnd, 1)
+	assertRenewalHold(t, ctx, pool, due.currentHoldID, "open", "69.000000", "0.000000")
+	assertRenewalHold(t, ctx, pool, renewed.HoldID, "open", "69.000000", "0.000000")
+	assertWallet(t, ctx, pool, due.walletID, "795.600000", "138.000000")
+	if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, res.ConfirmationID).Scan(&confStatus); err != nil || confStatus != "consumed" {
+		t.Fatalf("confirmation status after Renew = %q err=%v, want consumed", confStatus, err)
+	}
+	var tokenUsed bool
+	if err := pool.QueryRow(ctx, `SELECT used_at IS NOT NULL FROM human_tokens WHERE confirmation_id = $1`, res.ConfirmationID).Scan(&tokenUsed); err != nil || !tokenUsed {
+		t.Fatalf("human token used=%v err=%v, want true", tokenUsed, err)
+	}
+	var auditResult string
+	var auditSeq int64
+	if err := pool.QueryRow(ctx, `SELECT result, ledger_seq FROM audit_log
+		WHERE agent_id = $1 AND action = 'lease.renewed' ORDER BY id DESC LIMIT 1`, due.agentID).
+		Scan(&auditResult, &auditSeq); err != nil {
+		t.Fatalf("query approved renewal audit: %v", err)
+	}
+	if auditResult != "ask" || auditSeq != renewed.LedgerSeq {
+		t.Fatalf("approved renewal audit result=%q seq=%d, want ask/%d", auditResult, auditSeq, renewed.LedgerSeq)
+	}
+}
+
+func TestInt_RenewalAskModeAndCapsFallbacks(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+
+	t.Run("ask mode always needs confirmation", func(t *testing.T) {
+		suffix := fmt.Sprintf("renewask%d", time.Now().UnixNano())
+		pol := leaseTestPolicy()
+		pol.Renewal.Mode = "ask"
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", pol, start, "60.00")
+		clockNow := due.currentPeriodStart
+		svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 {
+			t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+		}
+		res := results[0]
+		if res.Action != "pending_confirmation" || res.Mode != "ask" ||
+			res.ReasonCode != lease.ReasonRenewalAsk || !strings.HasPrefix(res.ConfirmationID, "cf_") {
+			t.Fatalf("ask result = %+v", res)
+		}
+		assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateExpiring, 5, due.periodEnd, 1)
+		assertRenewalHold(t, ctx, pool, due.currentHoldID, "open", "69.000000", "0.000000")
+		assertWallet(t, ctx, pool, due.walletID, "871.000000", "69.000000")
+	})
+
+	t.Run("max_cost_per_renewal exceeded needs confirmation", func(t *testing.T) {
+		suffix := fmt.Sprintf("renewmaxcost%d", time.Now().UnixNano())
+		pol := leaseTestPolicy()
+		pol.Renewal.MaxCostPerRenewal = "50.00"
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", pol, start, "60.00")
+		seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+		clockNow := due.currentPeriodStart
+		svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 {
+			t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+		}
+		if results[0].Action != "pending_confirmation" || results[0].ReasonCode != lease.ReasonMaxCostExceeded {
+			t.Fatalf("max cost result = %+v", results[0])
+		}
+		var holdCount int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, due.leaseID).Scan(&holdCount); err != nil || holdCount != 2 {
+			t.Fatalf("holds after max cost fallback = %d err=%v, want 2", holdCount, err)
+		}
+	})
+
+	t.Run("monthly cap exceeded needs confirmation", func(t *testing.T) {
+		suffix := fmt.Sprintf("renewmonthly%d", time.Now().UnixNano())
+		pol := leaseTestPolicy()
+		pol.Caps.SpendPerMonthMax = "100.00"
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", pol, start, "60.00")
+		seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+		clockNow := due.currentPeriodStart
+		svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 {
+			t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+		}
+		if results[0].Action != "pending_confirmation" || results[0].ReasonCode != lease.ReasonOverMonthlyCap {
+			t.Fatalf("monthly cap result = %+v", results[0])
+		}
+	})
+
+	t.Run("pending contract proposal needs confirmation", func(t *testing.T) {
+		suffix := fmt.Sprintf("renewproposal%d", time.Now().UnixNano())
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), start, "60.00")
+		seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+		if _, err := pool.Exec(ctx, `INSERT INTO contract_proposals (
+			id, lease_id, body, status, deadline, created_at
+		) VALUES ($1, $2, '{}'::jsonb, 'pending', $3, $4)`,
+			"cp_"+suffix, due.leaseID, start.Add(72*time.Hour), start); err != nil {
+			t.Fatalf("insert contract proposal: %v", err)
+		}
+		clockNow := due.currentPeriodStart
+		svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 {
+			t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+		}
+		if results[0].Action != "pending_confirmation" || results[0].ReasonCode != lease.ReasonContractProposed {
+			t.Fatalf("contract proposal result = %+v", results[0])
+		}
+	})
+
+	t.Run("missing SLA samples fails closed to confirmation", func(t *testing.T) {
+		suffix := fmt.Sprintf("renewslamissing%d", time.Now().UnixNano())
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), start, "60.00")
+		clockNow := due.currentPeriodStart
+		svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 {
+			t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+		}
+		if results[0].Action != "pending_confirmation" || results[0].ReasonCode != lease.ReasonSLAConditionUnmet {
+			t.Fatalf("missing SLA result = %+v", results[0])
+		}
+	})
+
+	t.Run("existing renewal confirmation dedup guard skips lease", func(t *testing.T) {
+		suffix := fmt.Sprintf("renewdedup%d", time.Now().UnixNano())
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), start, "60.00")
+		seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+		clockNow := due.currentPeriodStart
+		if _, err := pool.Exec(ctx, `INSERT INTO confirmations (
+			id, agent_id, kind, subject, subject_hash, status, deadline, created_at
+		) VALUES ($1, $2, 'renew',
+			'{"lease_id":"' || $3 || '","current_period_end":"' || $4 || '"}'::jsonb,
+			$5, 'pending', $6, $7)`,
+			"cf_dedup_"+suffix, due.agentID, due.leaseID,
+			due.periodEnd.UTC().Format(time.RFC3339), make([]byte, 32), due.periodEnd, clockNow); err != nil {
+			t.Fatalf("insert dedup confirmation: %v", err)
+		}
+		svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 0 {
+			t.Fatalf("dedup results=%+v err=%v, want none", results, err)
+		}
+		assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateActive, 4, due.periodEnd, 1)
+		var confCount int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM confirmations WHERE agent_id = $1`, due.agentID).Scan(&confCount); err != nil || confCount != 1 {
+			t.Fatalf("confirmations after dedup = %d err=%v, want 1", confCount, err)
+		}
+	})
+}
+
+func TestInt_RenewalOffAndStopAfterExpireThenGraceSettlesAndTerminates(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+
+	cases := []struct {
+		name       string
+		mutate     func(*policy.Policy)
+		wantReason string
+	}{
+		{
+			name: "mode off",
+			mutate: func(p *policy.Policy) {
+				p.Renewal.Mode = "off"
+			},
+			wantReason: lease.ReasonRenewalOff,
+		},
+		{
+			name: "stop_after reached",
+			mutate: func(p *policy.Policy) {
+				p.Renewal.StopAfter = "2026-12-18"
+			},
+			wantReason: lease.ReasonStopAfterReached,
+		},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix := fmt.Sprintf("renewoff%d%d", time.Now().UnixNano(), i)
+			pol := leaseTestPolicy()
+			tc.mutate(&pol)
+			f := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", pol, start, 1)
+			clockNow := start
+			svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+			results, err := svc.RunRenewalEvaluation(ctx)
+			if err != nil || len(results) != 1 {
+				t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+			}
+			res := results[0]
+			if res.Action != "expiring" || res.ReasonCode != tc.wantReason || res.LedgerSeq < 1 {
+				t.Fatalf("expire result = %+v", res)
+			}
+			assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateExpiring, 4, f.periodEnd, 1)
+			var confCount int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM confirmations WHERE agent_id = $1`, f.agentID).Scan(&confCount); err != nil || confCount != 0 {
+				t.Fatalf("confirmations after expire = %d err=%v, want 0", confCount, err)
+			}
+			assertRenewalHold(t, ctx, pool, f.holdID, "open", "69.000000", "0.000000")
+
+			// Not yet past grace: timer leaves lease expiring.
+			clockNow = f.periodEnd.Add(lease.GracePeriod - time.Minute)
+			timerResults, err := svc.RunLeaseTimers(ctx)
+			if err != nil || len(timerResults) != 0 {
+				t.Fatalf("early timers results=%+v err=%v, want none", timerResults, err)
+			}
+			// Past grace with billing delayed (hold still open): timer settles
+			// the hold (24h TOU charges + remainder release) and terminates.
+			clockNow = f.periodEnd.Add(lease.GracePeriod)
+			timerResults, err = svc.RunLeaseTimers(ctx)
+			if err != nil || len(timerResults) != 1 {
+				t.Fatalf("timers results=%+v err=%v, want 1", timerResults, err)
+			}
+			tr := timerResults[0]
+			if tr.From != lease.StateExpiring || tr.To != lease.StateTerminated ||
+				tr.EventType != "lease.terminated" || tr.Version != 5 || tr.LedgerSeq < 1 {
+				t.Fatalf("grace termination = %+v", tr)
+			}
+			assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateTerminated, 5, f.periodEnd, 1)
+			assertRenewalHold(t, ctx, pool, f.holdID, "released", "69.000000", "58.720000")
+			assertWallet(t, ctx, pool, f.walletID, "941.280000", "0.000000")
+			var chargeCount int
+			var chargeSum string
+			if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+				FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+				t.Fatal(err)
+			}
+			if chargeCount != 24 || chargeSum != "58.720000" {
+				t.Fatalf("grace charges count=%d sum=%s, want 24 / 58.720000", chargeCount, chargeSum)
+			}
+			if err := ledger.VerifyRegion(ctx, pool, "cn-gd", tr.LedgerSeq, tr.LedgerSeq); err != nil {
+				t.Fatalf("VerifyRegion terminated: %v", err)
+			}
+			var eventCount, ledgerCount int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM events
+				WHERE wallet_id = $1 AND type = 'lease.terminated' AND payload->>'lease_id' = $2`,
+				f.walletID, f.leaseID).Scan(&eventCount); err != nil || eventCount != 1 {
+				t.Fatalf("lease.terminated events = %d err=%v, want 1", eventCount, err)
+			}
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1`, f.leaseID).Scan(&ledgerCount); err != nil || ledgerCount != 30 {
+				t.Fatalf("ledger entries for lease = %d err=%v, want 30", ledgerCount, err)
+			}
+		})
+	}
+}
+
+func TestInt_RenewalEvaluatorResilienceCorruptLeaseDoesNotBlockHealthy(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	nanos := time.Now().UnixNano()
+
+	// Lexicographically first lease has no open hold (stuck active past end).
+	corruptSuffix := fmt.Sprintf("0corrupt%d", nanos)
+	corrupt := seedActiveRenewalLease(t, ctx, pool, corruptSuffix, "1000.00", leaseTestPolicy(), start, 1)
+	if _, err := pool.Exec(ctx, `DELETE FROM holds WHERE lease_id = $1`, corrupt.leaseID); err != nil {
+		t.Fatalf("delete corrupt hold: %v", err)
+	}
+	// Healthy due lease in the same pass.
+	healthySuffix := fmt.Sprintf("1healthy%d", nanos)
+	healthy := seedRenewalDueLease(t, ctx, pool, healthySuffix, "1000.00", leaseTestPolicy(), start, "60.00")
+	seedSLASample(t, ctx, pool, healthy.leaseID, start.Add(12*time.Hour), true)
+
+	clockNow := start.Add(24 * time.Hour)
+	svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	results, err := svc.RunRenewalEvaluation(ctx)
+	if !errors.Is(err, billing.ErrNoOpenHold) {
+		t.Fatalf("RunRenewalEvaluation err = %v, want joined ErrNoOpenHold", err)
+	}
+	if len(results) != 1 || results[0].LeaseID != healthy.leaseID || results[0].Action != "renewed" {
+		t.Fatalf("healthy results = %+v, want healthy auto renewal", results)
+	}
+	newHealthyEnd := healthy.periodEnd.In(loc).AddDate(0, 0, 1).UTC()
+	assertRenewalLease(t, ctx, pool, healthy.leaseID, lease.StateActive, 5, newHealthyEnd, 1)
+	assertRenewalLease(t, ctx, pool, corrupt.leaseID, lease.StateActive, 3, corrupt.periodEnd, 1)
+}
+
+func TestInt_RenewalRenewRejectsPolicyChange(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	suffix := fmt.Sprintf("renewpolicy%d", time.Now().UnixNano())
+	pol := leaseTestPolicy()
+	pol.Renewal.IfLastPeriodActualCostPerDayLe = "55.00"
+	due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", pol, start, "60.00")
+	seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+	clockNow := due.currentPeriodStart
+	svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	results, err := svc.RunRenewalEvaluation(ctx)
+	if err != nil || len(results) != 1 || results[0].Action != "pending_confirmation" {
+		t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+	}
+	res := results[0]
+	const token = "qht_policy_change_token"
+	approveRenewalConfirmation(t, ctx, pool, res.ConfirmationID, due.userID, token, clockNow)
+
+	// Policy advances to version 2 after the confirmation was created.
+	pol2 := leaseTestPolicy()
+	pol2.Agent = due.agentID
+	pol2.Version = 2
+	pol2.Renewal.IfLastPeriodActualCostPerDayLe = "55.00"
+	body, hash, err := policy.CanonicalBody(pol2)
+	if err != nil {
+		t.Fatalf("CanonicalBody policy v2: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
+		VALUES ($1, 2, $2, $3::jsonb, $4, $5)`, due.policyID, due.agentID, string(body), hash[:], clockNow); err != nil {
+		t.Fatalf("insert policy v2: %v", err)
+	}
+
+	if _, err := svc.Renew(ctx, lease.RenewInput{
+		LeaseID:        due.leaseID,
+		AgentID:        due.agentID,
+		ConfirmationID: res.ConfirmationID,
+		HumanToken:     token,
+	}); !errors.Is(err, lease.ErrConfirmationMismatch) {
+		t.Fatalf("Renew after policy change err = %v, want ErrConfirmationMismatch", err)
+	}
+	assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateExpiring, 5, due.periodEnd, 1)
+	var holdCount, confCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, due.leaseID).Scan(&holdCount); err != nil || holdCount != 2 {
+		t.Fatalf("holds after rejected Renew = %d err=%v, want 2", holdCount, err)
+	}
+	var confStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, res.ConfirmationID).Scan(&confStatus); err != nil || confStatus != "approved" {
+		t.Fatalf("confirmation status after rejected Renew = %q err=%v, want approved", confStatus, err)
+	}
+	var tokenUsed bool
+	if err := pool.QueryRow(ctx, `SELECT used_at IS NOT NULL FROM human_tokens WHERE confirmation_id = $1`, res.ConfirmationID).Scan(&tokenUsed); err != nil || tokenUsed {
+		t.Fatalf("human token used=%v err=%v, want false", tokenUsed, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM confirmations WHERE agent_id = $1`, due.agentID).Scan(&confCount); err != nil || confCount != 1 {
+		t.Fatalf("confirmation count = %d err=%v, want 1", confCount, err)
+	}
+	assertWallet(t, ctx, pool, due.walletID, "871.000000", "69.000000")
+}
+
+func TestInt_RenewalEvaluateVsHourlyBillingRace(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	suffix := fmt.Sprintf("renewrace%d", time.Now().UnixNano())
+	due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), start, "60.00")
+	seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+	clockNow := due.currentPeriodStart.Add(23 * time.Hour)
+	billingSvc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseSvc := newRenewalService(t, pool, func() time.Time { return clockNow })
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, err := billingSvc.RunHourly(ctx)
+		errs <- err
+	}()
+	go func() {
+		defer wg.Done()
+		_, err := leaseSvc.RunRenewalEvaluation(ctx)
+		errs <- err
+	}()
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("race error: %v", err)
+		}
+	}
+
+	newPeriodEnd := due.periodEnd.In(loc).AddDate(0, 0, 1).UTC()
+	assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateActive, 5, newPeriodEnd, 1)
+	assertRenewalHold(t, ctx, pool, due.previousHoldID, "released", "69.000000", "60.000000")
+	assertRenewalHold(t, ctx, pool, due.currentHoldID, "open", "69.000000", "55.840000")
+	var holdCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, due.leaseID).Scan(&holdCount); err != nil || holdCount != 3 {
+		t.Fatalf("race holds = %d err=%v, want 3", holdCount, err)
+	}
+	var newHoldID string
+	if err := pool.QueryRow(ctx, `SELECT id FROM holds WHERE lease_id = $1 AND period_start = $2`,
+		due.leaseID, newPeriodEnd).Scan(&newHoldID); err != nil {
+		t.Fatalf("query new renewal hold: %v", err)
+	}
+	assertRenewalHold(t, ctx, pool, newHoldID, "open", "69.000000", "0.000000")
+	assertWallet(t, ctx, pool, due.walletID, "802.000000", "82.160000")
+	var chargeCount int
+	var chargeSum string
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, due.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 24 || chargeSum != "115.840000" {
+		t.Fatalf("race charges count=%d sum=%s, want 24 / 115.840000", chargeCount, chargeSum)
+	}
+	var minSeq, maxSeq int64
+	if err := pool.QueryRow(ctx, `SELECT MIN(seq), MAX(seq) FROM ledger_entries WHERE ref_id = $1`, due.leaseID).
+		Scan(&minSeq, &maxSeq); err != nil {
+		t.Fatal(err)
+	}
+	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", minSeq, maxSeq); err != nil {
+		t.Fatalf("VerifyRegion race: %v", err)
+	}
+}
+
+func TestInt_RenewalCostWindowUsesPreviousHoldPeriodDays(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	suffix := fmt.Sprintf("renewprevdays%d", time.Now().UnixNano())
+	polV1 := leaseTestPolicy()
+	polV1.Renewal.RenewPeriodDays = 7
+	polV1.Renewal.IfLastPeriodActualCostPerDayLe = "60.00"
+	base := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", polV1, start, 7)
+
+	// Previous 7-day period: total 455.00 (65/day > 60), cheap final day 1.73.
+	if _, err := pool.Exec(ctx, `INSERT INTO charges (
+		id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq
+	) VALUES ($1, $2, 'rental_hour', 453.27, 'CNY', $3, $4, 1),
+	         ($5, $2, 'rental_hour', 1.73, 'CNY', $6, $7, 1)`,
+		"chprevA_"+suffix, base.leaseID, base.periodStart, base.periodStart.Add(time.Hour),
+		"chprevB_"+suffix, base.periodStart.Add(6*24*time.Hour), base.periodStart.Add(6*24*time.Hour+time.Hour)); err != nil {
+		t.Fatalf("insert previous period charges: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE holds SET captured = 455.00, status = 'released' WHERE id = $1`, base.holdID); err != nil {
+		t.Fatalf("close previous hold: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET balance = 1000.00 - 455.00 - 69, held = 69 WHERE id = $1`, base.walletID); err != nil {
+		t.Fatalf("set due wallet: %v", err)
+	}
+	currentStart := start.In(loc).AddDate(0, 0, 7).UTC()
+	currentEnd := start.In(loc).AddDate(0, 0, 8).UTC()
+	hold2ID := "hd2_" + suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO holds (
+		id, lease_id, wallet_id, amount, currency, period_start, period_end, status, captured, period_days
+	) VALUES ($1, $2, $3, 69, 'CNY', $4, $5, 'open', 0, 1)`,
+		hold2ID, base.leaseID, base.walletID, currentStart, currentEnd); err != nil {
+		t.Fatalf("insert current hold: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE leases SET period_end = $2, period_days = 1, version = 4 WHERE id = $1`,
+		base.leaseID, currentEnd); err != nil {
+		t.Fatalf("set due lease: %v", err)
+	}
+	// Policy v2 shortens renew_period_days from 7 to 1; contract snapshot still 7.
+	polV2 := leaseTestPolicy()
+	polV2.Agent = base.agentID
+	polV2.Version = 2
+	polV2.Renewal.RenewPeriodDays = 1
+	polV2.Renewal.IfLastPeriodActualCostPerDayLe = "60.00"
+	body, hash, err := policy.CanonicalBody(polV2)
+	if err != nil {
+		t.Fatalf("CanonicalBody policy v2: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
+		VALUES ($1, 2, $2, $3::jsonb, $4, $5)`, base.policyID, base.agentID, string(body), hash[:], start); err != nil {
+		t.Fatalf("insert policy v2: %v", err)
+	}
+	seedSLASample(t, ctx, pool, base.leaseID, start.Add(12*time.Hour), true)
+
+	clockNow := currentStart
+	svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	results, err := svc.RunRenewalEvaluation(ctx)
+	if err != nil || len(results) != 1 {
+		t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+	}
+	if results[0].Action != "pending_confirmation" || results[0].ReasonCode != lease.ReasonCostConditionUnmet ||
+		results[0].RenewPeriodDays != 1 || results[0].Hold.ValueString() != "69.00" {
+		t.Fatalf("previous-period cost window result = %+v, want confirmation due to 455/7 > 60", results[0])
+	}
+	assertRenewalLease(t, ctx, pool, base.leaseID, lease.StateExpiring, 5, currentEnd, 1)
+	assertRenewalHold(t, ctx, pool, base.holdID, "released", "483.000000", "455.000000")
+	assertRenewalHold(t, ctx, pool, hold2ID, "open", "69.000000", "0.000000")
+}
+
+func TestInt_RenewalRenewRejectsExpiredAndReplay(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+
+	t.Run("expired confirmation deadline rejected", func(t *testing.T) {
+		suffix := fmt.Sprintf("renewexpired%d", time.Now().UnixNano())
+		pol := leaseTestPolicy()
+		pol.Renewal.Mode = "ask"
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", pol, start, "60.00")
+		clockNow := due.currentPeriodStart
+		svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 || results[0].Action != "pending_confirmation" {
+			t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+		}
+		res := results[0]
+		const token = "qht_expired_test_token"
+		approveRenewalConfirmation(t, ctx, pool, res.ConfirmationID, due.userID, token, clockNow)
+		clockNow = res.Deadline
+		if _, err := svc.Renew(ctx, lease.RenewInput{
+			LeaseID: due.leaseID, AgentID: due.agentID, ConfirmationID: res.ConfirmationID, HumanToken: token,
+		}); !errors.Is(err, lease.ErrConfirmationExpired) {
+			t.Fatalf("Renew at deadline err = %v, want ErrConfirmationExpired", err)
+		}
+		assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateExpiring, 5, due.periodEnd, 1)
+		var holdCount int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, due.leaseID).Scan(&holdCount); err != nil || holdCount != 2 {
+			t.Fatalf("holds after expired Renew = %d err=%v, want 2", holdCount, err)
+		}
+		var confStatus string
+		if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, res.ConfirmationID).Scan(&confStatus); err != nil || confStatus != "approved" {
+			t.Fatalf("confirmation status = %q err=%v, want approved", confStatus, err)
+		}
+		assertWallet(t, ctx, pool, due.walletID, "871.000000", "69.000000")
+	})
+
+	t.Run("second Renew with consumed confirmation rejected", func(t *testing.T) {
+		suffix := fmt.Sprintf("renewreplay%d", time.Now().UnixNano())
+		pol := leaseTestPolicy()
+		pol.Renewal.Mode = "ask"
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", pol, start, "60.00")
+		clockNow := due.currentPeriodStart
+		svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 || results[0].Action != "pending_confirmation" {
+			t.Fatalf("RunRenewalEvaluation results=%+v err=%v", results, err)
+		}
+		res := results[0]
+		const token = "qht_replay_test_token"
+		approveRenewalConfirmation(t, ctx, pool, res.ConfirmationID, due.userID, token, clockNow)
+		input := lease.RenewInput{LeaseID: due.leaseID, AgentID: due.agentID, ConfirmationID: res.ConfirmationID, HumanToken: token}
+		if _, err := svc.Renew(ctx, input); err != nil {
+			t.Fatalf("first Renew: %v", err)
+		}
+		newPeriodEnd := due.periodEnd.In(loc).AddDate(0, 0, 1).UTC()
+		assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateActive, 6, newPeriodEnd, 1)
+		var ledgerBefore int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1`, due.leaseID).Scan(&ledgerBefore); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := svc.Renew(ctx, input); !errors.Is(err, lease.ErrInvalidStateTransition) && !errors.Is(err, lease.ErrConfirmationNotApproved) {
+			t.Fatalf("second Renew err = %v, want ErrInvalidStateTransition or ErrConfirmationNotApproved", err)
+		}
+		assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateActive, 6, newPeriodEnd, 1)
+		var holdCount, ledgerAfter int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, due.leaseID).Scan(&holdCount); err != nil || holdCount != 3 {
+			t.Fatalf("holds after replay = %d err=%v, want 3", holdCount, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1`, due.leaseID).Scan(&ledgerAfter); err != nil || ledgerAfter != ledgerBefore {
+			t.Fatalf("ledger after replay = %d err=%v, want %d", ledgerAfter, err, ledgerBefore)
+		}
+		assertWallet(t, ctx, pool, due.walletID, "802.000000", "138.000000")
+	})
+}

@@ -8,8 +8,8 @@ WHERE id = $1
 RETURNING id, user_id, region_id, currency, balance::text AS balance, held::text AS held;
 
 -- name: InsertHold :exec
-INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status)
-VALUES ($1, $2, $3, sqlc.arg(amount)::text::numeric, $4, $5, $6, 'open');
+INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status, period_days)
+VALUES ($1, $2, $3, sqlc.arg(amount)::text::numeric, $4, $5, $6, 'open', sqlc.arg(period_days));
 
 -- name: ListActiveLeasesForBilling :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
@@ -21,13 +21,12 @@ WHERE state IN ('active', 'expiring')
   AND period_start < sqlc.arg(now)::timestamptz
 ORDER BY id;
 
--- name: GetOpenHoldByLeaseIDForUpdate :one
+-- name: ListOpenHoldsByLeaseIDForUpdate :many
 SELECT id, lease_id, wallet_id, amount::text AS amount, captured::text AS captured,
-       currency, period_start, period_end, status
+       currency, period_start, period_end, status, period_days
 FROM holds
 WHERE lease_id = $1 AND status = 'open'
-ORDER BY period_start DESC, id DESC
-LIMIT 1
+ORDER BY period_start ASC, id ASC
 FOR UPDATE;
 
 -- name: ListRentalChargeWindows :many

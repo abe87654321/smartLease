@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -259,19 +260,34 @@ func (s *Service) Transition(ctx context.Context, in TransitionInput) (Transitio
 		return TransitionResult{}, fmt.Errorf("%w: expected version %d, current version %d",
 			ErrVersionConflict, in.ExpectedVersion, leaseRow.Version)
 	}
-	from := State(leaseRow.State)
-	tr, err := TransitionFor(from, in.Trigger)
+	res, err := transitionLocked(ctx, tx, leaseRow, in.Trigger, reason, remediation, now)
 	if err != nil {
 		return TransitionResult{}, err
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return TransitionResult{}, err
+	}
+	return res, nil
+}
+
+// transitionLocked applies one state-machine transition using a lease row that
+// the caller already locked FOR UPDATE. It writes the lease state/version,
+// ledger entry, outbox event and audit row in the caller's transaction.
+func transitionLocked(ctx context.Context, tx pgx.Tx, leaseRow db.Lease, trigger Trigger, reason string, remediation []string, now time.Time) (TransitionResult, error) {
 	// draft->signed must go through Service.Sign (lessee signature, hold
 	// reservation, lessor signature, ledger) rather than this generic path.
-	if in.Trigger == TriggerSign {
+	if trigger == TriggerSign {
 		return TransitionResult{}, fmt.Errorf("%w: draft->signed must use Service.Sign", ErrInvalidStateTransition)
+	}
+	from := State(leaseRow.State)
+	tr, err := TransitionFor(from, trigger)
+	if err != nil {
+		return TransitionResult{}, err
 	}
 	if err := validateFailureDetails(tr, reason, remediation); err != nil {
 		return TransitionResult{}, err
 	}
+	q := db.New(tx)
 	rows, err := q.TransitionLeaseState(ctx, db.TransitionLeaseStateParams{
 		ID:      leaseRow.ID,
 		State:   string(tr.To),
@@ -285,7 +301,7 @@ func (s *Service) Transition(ctx context.Context, in TransitionInput) (Transitio
 		return TransitionResult{}, fmt.Errorf("%w: lease %s changed concurrently", ErrVersionConflict, leaseRow.ID)
 	}
 	nextVersion := int(leaseRow.Version) + 1
-	payloadStruct := struct {
+	payload, err := json.Marshal(struct {
 		LeaseID     string   `json:"lease_id"`
 		From        State    `json:"from"`
 		To          State    `json:"to"`
@@ -301,8 +317,7 @@ func (s *Service) Transition(ctx context.Context, in TransitionInput) (Transitio
 		Version:     nextVersion,
 		Reason:      reason,
 		Remediation: append([]string(nil), remediation...),
-	}
-	payload, err := json.Marshal(payloadStruct)
+	})
 	if err != nil {
 		return TransitionResult{}, err
 	}
@@ -334,9 +349,6 @@ func (s *Service) Transition(ctx context.Context, in TransitionInput) (Transitio
 		LedgerSeq:    pgtype.Int8{Int64: entry.Seq, Valid: true},
 		CreatedAt:    ts(now),
 	}); err != nil {
-		return TransitionResult{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
 		return TransitionResult{}, err
 	}
 	return TransitionResult{

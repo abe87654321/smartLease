@@ -167,13 +167,23 @@ type Service struct {
 
 // NewService validates dependencies and builds the lease service.
 func NewService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.Signer, cfg Config) (*Service, error) {
+	return newService(beginner, catalog, signer, cfg, true)
+}
+
+// NewRenewalService builds a lease service for background renewal/timer jobs
+// that never sign contracts (no platform signer required).
+func NewRenewalService(beginner TxBeginner, catalog *pricing.Catalog, cfg Config) (*Service, error) {
+	return newService(beginner, catalog, nil, cfg, false)
+}
+
+func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.Signer, cfg Config, requireSigner bool) (*Service, error) {
 	if beginner == nil {
 		return nil, fmt.Errorf("%w: database is required", ErrInvalidInput)
 	}
 	if catalog == nil {
 		return nil, fmt.Errorf("%w: pricing catalog is required", ErrInvalidInput)
 	}
-	if signer == nil {
+	if requireSigner && signer == nil {
 		return nil, fmt.Errorf("%w: platform signer is required", ErrInvalidInput)
 	}
 	u, err := url.Parse(cfg.AppBaseURL)
@@ -334,6 +344,30 @@ func buildPendingSubject(sub pendingSubject) ([]byte, [32]byte, error) {
 		return nil, [32]byte{}, fmt.Errorf("lease: canonicalize confirmation subject: %w", err)
 	}
 	return canonical, sha256.Sum256(canonical), nil
+}
+
+// pendingSubjectsMatch compares decision-relevant create_lease subject fields.
+// MonthToDateAfter is a derived informational value displayed on the approval
+// page and may legitimately drift with unrelated wallet activity, so it is not
+// part of the retry-equality gate.
+func pendingSubjectsMatch(a, b pendingSubject) bool {
+	return a.Action == b.Action &&
+		a.AgentID == b.AgentID &&
+		a.WalletID == b.WalletID &&
+		a.Region == b.Region &&
+		a.Currency == b.Currency &&
+		a.NodeClass == b.NodeClass &&
+		a.Model == b.Model &&
+		a.RecipeID == b.RecipeID &&
+		a.PeriodDays == b.PeriodDays &&
+		a.Amount == b.Amount &&
+		a.ContractID == b.ContractID &&
+		a.ContractHash == b.ContractHash &&
+		a.ContractHashPrefix == b.ContractHashPrefix &&
+		a.PolicyID == b.PolicyID &&
+		a.PolicyVersion == b.PolicyVersion &&
+		a.PolicyHash == b.PolicyHash &&
+		a.TermStart == b.TermStart
 }
 
 func parsePendingSubject(data []byte) (pendingSubject, [32]byte, error) {
@@ -582,13 +616,12 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 	}
 
 	var (
-		confirmationID   = strings.TrimSpace(in.ConfirmationID)
-		hasConfirmation  = confirmationID != ""
-		confirmationRow  db.Confirmation
-		storedSubject    pendingSubject
-		storedSubjectHsh [32]byte
-		contractID       string
-		termStart        time.Time
+		confirmationID  = strings.TrimSpace(in.ConfirmationID)
+		hasConfirmation = confirmationID != ""
+		confirmationRow db.Confirmation
+		storedSubject   pendingSubject
+		contractID      string
+		termStart       time.Time
 	)
 	if hasConfirmation {
 		confirmationRow, err = q.GetConfirmationForApprovalForUpdate(ctx, confirmationID)
@@ -627,7 +660,6 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 			return CreateResult{}, ErrConfirmationMismatch
 		}
 		storedSubject = sub
-		storedSubjectHsh = subHash
 		contractID = sub.ContractID
 	} else {
 		termStart = now.Truncate(time.Second)
@@ -737,13 +769,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		return CreateResult{}, err
 	}
 	if hasConfirmation {
-		if subtle.ConstantTimeCompare(subjectHash[:], storedSubjectHsh[:]) != 1 {
-			return CreateResult{}, ErrConfirmationMismatch
-		}
-		// Stored subject hash was already verified; also ensure the key fields
-		// used to reconstruct the contract match the approved confirmation.
-		if storedSubject.Action != sub.Action || storedSubject.ContractID != sub.ContractID ||
-			storedSubject.TermStart != sub.TermStart {
+		// Stored subject hash was already verified above; compare the
+		// decision-relevant fields used to reconstruct the contract.
+		if !pendingSubjectsMatch(storedSubject, sub) {
 			return CreateResult{}, ErrConfirmationMismatch
 		}
 		if token := strings.TrimSpace(in.HumanToken); token != "" {
@@ -887,6 +915,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		Version:        0,
 		ConfirmationID: nullableText(confirmationID),
 		CreatedAt:      ts(now),
+		PeriodDays:     int32(in.PeriodDays),
 	}); err != nil {
 		return CreateResult{}, err
 	}
@@ -952,6 +981,9 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 	lesseeSig := strings.TrimSpace(in.LesseeSig)
 	if lesseeSig == "" {
 		return SignResult{}, fmt.Errorf("%w: lessee_sig is required", ErrInvalidInput)
+	}
+	if s.signer == nil {
+		return SignResult{}, fmt.Errorf("%w: platform signer is required", ErrInvalidInput)
 	}
 	now := s.now().UTC()
 	tx, err := s.db.Begin(ctx)
@@ -1116,6 +1148,7 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 		Amount:      holdAmount,
 		PeriodStart: periodStart,
 		PeriodEnd:   periodEnd,
+		PeriodDays:  c.Term.PeriodDays,
 	}); err != nil {
 		return SignResult{}, err
 	}

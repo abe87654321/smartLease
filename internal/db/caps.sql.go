@@ -31,6 +31,28 @@ func (q *Queries) CountActiveLeasesForAgent(ctx context.Context, arg CountActive
 	return count, err
 }
 
+const countActiveLeasesForAgentExcluding = `-- name: CountActiveLeasesForAgentExcluding :one
+SELECT count(*)::bigint AS count
+FROM leases
+WHERE agent_id = $1
+  AND region_id = $2
+  AND id <> $3
+  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating')
+`
+
+type CountActiveLeasesForAgentExcludingParams struct {
+	AgentID  string
+	RegionID string
+	ID       string
+}
+
+func (q *Queries) CountActiveLeasesForAgentExcluding(ctx context.Context, arg CountActiveLeasesForAgentExcludingParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countActiveLeasesForAgentExcluding, arg.AgentID, arg.RegionID, arg.ID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const getCapsMonthlyCharges = `-- name: GetCapsMonthlyCharges :one
 SELECT COALESCE(SUM(c.amount), 0)::text AS total
 FROM charges c

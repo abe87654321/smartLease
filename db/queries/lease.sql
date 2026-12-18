@@ -17,13 +17,13 @@ FOR UPDATE OF a;
 
 -- name: GetLeaseByID :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at
+       period_start, period_end, version, confirmation_id, created_at, period_days
 FROM leases
 WHERE id = $1;
 
 -- name: GetLeaseByIDForUpdate :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at
+       period_start, period_end, version, confirmation_id, created_at, period_days
 FROM leases
 WHERE id = $1
 FOR UPDATE;
@@ -31,9 +31,9 @@ FOR UPDATE;
 -- name: InsertLease :exec
 INSERT INTO leases (
     id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-    period_start, period_end, version, confirmation_id, created_at
+    period_start, period_end, version, confirmation_id, created_at, period_days
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
 );
 
 -- name: MarkLeaseSigned :execrows
@@ -75,3 +75,88 @@ WHERE id = $1
   AND agent_id = $2
   AND kind = 'create_lease'
   AND status = 'approved';
+
+-- name: ListActiveLeasesForRenewal :many
+SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
+       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days
+FROM leases l
+JOIN contracts c ON c.lease_id = l.id
+WHERE l.state = 'active'
+  AND l.period_start IS NOT NULL
+  AND l.period_end IS NOT NULL
+  AND l.period_end - make_interval(hours => GREATEST(COALESCE((c.body->'term'->'renewal'->>'notice_hours_before_expiry')::int, 24), 0)) <= sqlc.arg(now)::timestamptz
+ORDER BY l.id;
+
+-- name: GetPreviousHoldForLease :one
+SELECT id, lease_id, wallet_id, amount::text AS amount, captured::text AS captured,
+       currency, period_start, period_end, status, period_days
+FROM holds
+WHERE lease_id = $1 AND period_end = $2
+ORDER BY period_start DESC, id DESC
+LIMIT 1;
+
+-- name: ListExpiringLeasesForTimers :many
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at, period_days
+FROM leases
+WHERE state = 'expiring'
+  AND period_end IS NOT NULL
+ORDER BY id;
+
+-- name: UpdateLeaseRenewed :execrows
+UPDATE leases
+SET state = 'active',
+    period_end = $2,
+    period_days = $3,
+    version = version + 1
+WHERE id = $1
+  AND state = $4
+  AND version = $5;
+
+-- name: InsertRenewalConfirmation :exec
+INSERT INTO confirmations (
+    id, agent_id, kind, subject, subject_hash, status, deadline, created_at
+) VALUES (
+    $1, $2, 'renew', sqlc.arg(subject)::text::jsonb, $3, 'pending', $4, $5
+);
+
+-- name: GetLatestRenewalConfirmationForLease :one
+SELECT id, agent_id, kind, subject, subject_hash, status, deadline, approved_at, created_at
+FROM confirmations
+WHERE agent_id = $1
+  AND kind = 'renew'
+  AND subject->>'lease_id' = sqlc.arg(lease_id)::text
+  AND subject->>'current_period_end' = sqlc.arg(current_period_end)::text
+ORDER BY created_at DESC, id DESC
+LIMIT 1;
+
+-- name: ConsumeRenewalConfirmation :execrows
+UPDATE confirmations
+SET status = 'consumed'
+WHERE id = $1
+  AND agent_id = $2
+  AND kind = 'renew'
+  AND status = 'approved';
+
+-- name: GetLeaseRentalChargesInWindow :one
+SELECT COALESCE(SUM(amount), 0)::text AS total
+FROM charges
+WHERE lease_id = $1
+  AND kind = 'rental_hour'
+  AND currency = $2
+  AND window_start >= $3
+  AND window_start < $4;
+
+-- name: GetLeaseSLARolling7d :one
+SELECT COUNT(*)::bigint AS samples,
+       COALESCE(AVG(CASE WHEN up THEN 1 ELSE 0 END), 0)::text AS uptime
+FROM sla_samples
+WHERE lease_id = $1
+  AND at >= $2
+  AND at <= $3;
+
+-- name: HasPendingContractProposal :one
+SELECT EXISTS (
+    SELECT 1 FROM contract_proposals
+    WHERE lease_id = $1 AND status = 'pending'
+);

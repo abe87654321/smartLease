@@ -81,45 +81,6 @@ func (q *Queries) CloseHold(ctx context.Context, id string) (int64, error) {
 	return result.RowsAffected(), nil
 }
 
-const getOpenHoldByLeaseIDForUpdate = `-- name: GetOpenHoldByLeaseIDForUpdate :one
-SELECT id, lease_id, wallet_id, amount::text AS amount, captured::text AS captured,
-       currency, period_start, period_end, status
-FROM holds
-WHERE lease_id = $1 AND status = 'open'
-ORDER BY period_start DESC, id DESC
-LIMIT 1
-FOR UPDATE
-`
-
-type GetOpenHoldByLeaseIDForUpdateRow struct {
-	ID          string
-	LeaseID     string
-	WalletID    string
-	Amount      string
-	Captured    string
-	Currency    string
-	PeriodStart pgtype.Timestamptz
-	PeriodEnd   pgtype.Timestamptz
-	Status      string
-}
-
-func (q *Queries) GetOpenHoldByLeaseIDForUpdate(ctx context.Context, leaseID string) (GetOpenHoldByLeaseIDForUpdateRow, error) {
-	row := q.db.QueryRow(ctx, getOpenHoldByLeaseIDForUpdate, leaseID)
-	var i GetOpenHoldByLeaseIDForUpdateRow
-	err := row.Scan(
-		&i.ID,
-		&i.LeaseID,
-		&i.WalletID,
-		&i.Amount,
-		&i.Captured,
-		&i.Currency,
-		&i.PeriodStart,
-		&i.PeriodEnd,
-		&i.Status,
-	)
-	return i, err
-}
-
 const insertCharge = `-- name: InsertCharge :exec
 INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
 VALUES ($1, $2, $3, $8::text::numeric, $4, $5, $6, $7)
@@ -151,8 +112,8 @@ func (q *Queries) InsertCharge(ctx context.Context, arg InsertChargeParams) erro
 }
 
 const insertHold = `-- name: InsertHold :exec
-INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status)
-VALUES ($1, $2, $3, $7::text::numeric, $4, $5, $6, 'open')
+INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status, period_days)
+VALUES ($1, $2, $3, $7::text::numeric, $4, $5, $6, 'open', $8)
 `
 
 type InsertHoldParams struct {
@@ -163,6 +124,7 @@ type InsertHoldParams struct {
 	PeriodStart pgtype.Timestamptz
 	PeriodEnd   pgtype.Timestamptz
 	Amount      string
+	PeriodDays  int32
 }
 
 func (q *Queries) InsertHold(ctx context.Context, arg InsertHoldParams) error {
@@ -174,6 +136,7 @@ func (q *Queries) InsertHold(ctx context.Context, arg InsertHoldParams) error {
 		arg.PeriodStart,
 		arg.PeriodEnd,
 		arg.Amount,
+		arg.PeriodDays,
 	)
 	return err
 }
@@ -189,15 +152,31 @@ WHERE state IN ('active', 'expiring')
 ORDER BY id
 `
 
-func (q *Queries) ListActiveLeasesForBilling(ctx context.Context, now pgtype.Timestamptz) ([]Lease, error) {
+type ListActiveLeasesForBillingRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+}
+
+func (q *Queries) ListActiveLeasesForBilling(ctx context.Context, now pgtype.Timestamptz) ([]ListActiveLeasesForBillingRow, error) {
 	rows, err := q.db.Query(ctx, listActiveLeasesForBilling, now)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Lease{}
+	items := []ListActiveLeasesForBillingRow{}
 	for rows.Next() {
-		var i Lease
+		var i ListActiveLeasesForBillingRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.WalletID,
@@ -212,6 +191,59 @@ func (q *Queries) ListActiveLeasesForBilling(ctx context.Context, now pgtype.Tim
 			&i.Version,
 			&i.ConfirmationID,
 			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOpenHoldsByLeaseIDForUpdate = `-- name: ListOpenHoldsByLeaseIDForUpdate :many
+SELECT id, lease_id, wallet_id, amount::text AS amount, captured::text AS captured,
+       currency, period_start, period_end, status, period_days
+FROM holds
+WHERE lease_id = $1 AND status = 'open'
+ORDER BY period_start ASC, id ASC
+FOR UPDATE
+`
+
+type ListOpenHoldsByLeaseIDForUpdateRow struct {
+	ID          string
+	LeaseID     string
+	WalletID    string
+	Amount      string
+	Captured    string
+	Currency    string
+	PeriodStart pgtype.Timestamptz
+	PeriodEnd   pgtype.Timestamptz
+	Status      string
+	PeriodDays  int32
+}
+
+func (q *Queries) ListOpenHoldsByLeaseIDForUpdate(ctx context.Context, leaseID string) ([]ListOpenHoldsByLeaseIDForUpdateRow, error) {
+	rows, err := q.db.Query(ctx, listOpenHoldsByLeaseIDForUpdate, leaseID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOpenHoldsByLeaseIDForUpdateRow{}
+	for rows.Next() {
+		var i ListOpenHoldsByLeaseIDForUpdateRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.LeaseID,
+			&i.WalletID,
+			&i.Amount,
+			&i.Captured,
+			&i.Currency,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Status,
+			&i.PeriodDays,
 		); err != nil {
 			return nil, err
 		}

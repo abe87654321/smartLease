@@ -29,3 +29,11 @@ FROM leases
 WHERE agent_id = $1
   AND region_id = $2
   AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating');
+
+-- name: CountActiveLeasesForAgentExcluding :one
+SELECT count(*)::bigint AS count
+FROM leases
+WHERE agent_id = $1
+  AND region_id = $2
+  AND id <> $3
+  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating');

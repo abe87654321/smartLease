@@ -73,6 +73,15 @@ type Contract struct {
 	LedgerSeq pgtype.Int8
 }
 
+type ContractProposal struct {
+	ID        string
+	LeaseID   string
+	Body      []byte
+	Status    string
+	Deadline  pgtype.Timestamptz
+	CreatedAt pgtype.Timestamptz
+}
+
 type DeviceRequest struct {
 	DeviceCodeHash []byte
 	UserCode       string
@@ -116,6 +125,7 @@ type Hold struct {
 	PeriodEnd   pgtype.Timestamptz
 	Status      string
 	Captured    pgtype.Numeric
+	PeriodDays  int32
 }
 
 type HumanToken struct {
@@ -149,6 +159,7 @@ type Lease struct {
 	Version        int32
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
 }
 
 type LedgerEntry struct {
@@ -230,6 +241,14 @@ type RequestNonce struct {
 	AgentID string
 	Nonce   string
 	SeenAt  pgtype.Timestamptz
+}
+
+type SlaSample struct {
+	LeaseID string
+	At      pgtype.Timestamptz
+	Source  string
+	Up      bool
+	RttMs   pgtype.Numeric
 }
 
 type UsageBatch struct {

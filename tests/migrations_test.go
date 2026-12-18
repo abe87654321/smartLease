@@ -73,6 +73,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"endpoint_keys",
 		"ledger_entries",
 		"usage_batches",
+		"contract_proposals",
+		"sla_samples",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token

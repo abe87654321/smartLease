@@ -72,6 +72,10 @@ type CheckInput struct {
 	Policy   policy.Policy
 	Hold     money.Amount
 	Now      time.Time
+	// ExcludeLeaseID, when set, excludes that lease from the active-lease
+	// count. Renewal uses this because extending an existing lease does not
+	// consume an additional concurrent-lease slot.
+	ExcludeLeaseID string
 }
 
 // LimitsFromPolicy parses the caps from a validated policy using its currency.
@@ -285,10 +289,19 @@ func Check(ctx context.Context, tx pgx.Tx, in CheckInput) (Result, error) {
 	if err != nil {
 		return Result{}, err
 	}
-	activeLeases, err := q.CountActiveLeasesForAgent(ctx, db.CountActiveLeasesForAgentParams{
-		AgentID:  in.AgentID,
-		RegionID: in.RegionID,
-	})
+	var activeLeases int64
+	if in.ExcludeLeaseID != "" {
+		activeLeases, err = q.CountActiveLeasesForAgentExcluding(ctx, db.CountActiveLeasesForAgentExcludingParams{
+			AgentID:  in.AgentID,
+			RegionID: in.RegionID,
+			ID:       in.ExcludeLeaseID,
+		})
+	} else {
+		activeLeases, err = q.CountActiveLeasesForAgent(ctx, db.CountActiveLeasesForAgentParams{
+			AgentID:  in.AgentID,
+			RegionID: in.RegionID,
+		})
+	}
 	if err != nil {
 		return Result{}, err
 	}

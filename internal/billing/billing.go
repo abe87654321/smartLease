@@ -35,6 +35,9 @@ type ReserveInput struct {
 	Amount      money.Amount
 	PeriodStart time.Time
 	PeriodEnd   time.Time
+	// PeriodDays is the calendar-day length of this hold's period. Zero
+	// defaults to 1.
+	PeriodDays int
 }
 
 // Hold is the persisted open hold returned by Reserve.
@@ -60,6 +63,9 @@ func validateReserveInput(in ReserveInput) error {
 	}
 	if !in.PeriodEnd.After(in.PeriodStart) {
 		return fmt.Errorf("%w: period end must be after start", ErrInvalidInput)
+	}
+	if in.PeriodDays < 0 {
+		return fmt.Errorf("%w: period days must not be negative", ErrInvalidInput)
 	}
 	return nil
 }
@@ -111,6 +117,10 @@ func Reserve(ctx context.Context, tx pgx.Tx, in ReserveInput) (Hold, error) {
 			Got:      money.Currency(updated.Currency),
 		}
 	}
+	periodDays := in.PeriodDays
+	if periodDays == 0 {
+		periodDays = 1
+	}
 	if err := q.InsertHold(ctx, db.InsertHoldParams{
 		ID:          in.HoldID,
 		LeaseID:     in.LeaseID,
@@ -119,6 +129,7 @@ func Reserve(ctx context.Context, tx pgx.Tx, in ReserveInput) (Hold, error) {
 		PeriodStart: ts(in.PeriodStart),
 		PeriodEnd:   ts(in.PeriodEnd),
 		Amount:      in.Amount.ValueString(),
+		PeriodDays:  int32(periodDays),
 	}); err != nil {
 		return Hold{}, err
 	}
