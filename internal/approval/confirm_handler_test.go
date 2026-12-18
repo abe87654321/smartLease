@@ -163,6 +163,78 @@ func TestConfirmPagePasskeyApprovalMintsSingleUseHumanToken(t *testing.T) {
 	}
 }
 
+func TestConfirmRoutesCSRFAndStatusMappings(t *testing.T) {
+	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
+	store := newFakeApprovalStore()
+	svc := newTestService(t, store, &now)
+	codec, _ := NewSessionCodec([]byte(testSessionSecret), func() time.Time { return now })
+	h, err := NewHandler(HandlerConfig{Service: svc, Codec: codec, SecureCookies: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mux := http.NewServeMux()
+	h.Register(mux)
+	b := &testBrowser{t: t, mux: mux, codec: codec}
+	sess, _ := codec.New()
+	sess.UserID = "u_csrf"
+	cookie, _ := codec.Encode(sess)
+	b.cookie = cookie
+	b.csrf = sess.CSRF
+
+	// Missing CSRF header on every /confirm POST is rejected 403.
+	for _, path := range []string{
+		"/confirm/cf_1/login/begin", "/confirm/cf_1/login/finish",
+		"/confirm/cf_1/approve/begin", "/confirm/cf_1/approve/finish",
+	} {
+		rec := b.request(http.MethodPost, path, nil, "", false)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("POST %s without CSRF status=%d body=%s, want 403", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	subject := []byte(`{"action":"cap_raise","currency":"CNY","amount":"10.00"}`)
+	hash := sha256.Sum256(subject)
+	base := Confirmation{
+		AgentID: "ag_1", Kind: "cap_raise", Subject: subject, SubjectHash: hash,
+		CreatedAt: now, AgentName: "agent", AgentKeyFP: "ed25519:1234", WalletUserID: "u_csrf",
+	}
+	expired := base
+	expired.ID = "cf_expired"
+	expired.Status = ConfirmationPending
+	expired.Deadline = now.Add(-time.Minute)
+	approved := base
+	approved.ID = "cf_approved"
+	approved.Status = ConfirmationApproved
+	approved.Deadline = now.Add(time.Hour)
+	approved.ApprovedAt = now
+	otherUser := base
+	otherUser.ID = "cf_other_user"
+	otherUser.Status = ConfirmationPending
+	otherUser.Deadline = now.Add(time.Hour)
+	otherUser.WalletUserID = "u_other"
+	store.mu.Lock()
+	store.confirmations[expired.ID] = expired
+	store.confirmations[approved.ID] = approved
+	store.confirmations[otherUser.ID] = otherUser
+	store.mu.Unlock()
+
+	// Expired confirmation approve/begin -> 410 Gone.
+	rec := b.request(http.MethodPost, "/confirm/cf_expired/approve/begin", nil, "", true)
+	if rec.Code != http.StatusGone {
+		t.Errorf("expired approve/begin status=%d body=%s, want 410", rec.Code, rec.Body.String())
+	}
+	// Non-pending confirmation approve/begin -> 409 Conflict.
+	rec = b.request(http.MethodPost, "/confirm/cf_approved/approve/begin", nil, "", true)
+	if rec.Code != http.StatusConflict {
+		t.Errorf("non-pending approve/begin status=%d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	// Wrong-user confirmation approve/begin -> 404 Not Found.
+	rec = b.request(http.MethodPost, "/confirm/cf_other_user/approve/begin", nil, "", true)
+	if rec.Code != http.StatusNotFound {
+		t.Errorf("wrong-user approve/begin status=%d body=%s, want 404", rec.Code, rec.Body.String())
+	}
+}
+
 func TestConfirmApproveFinishRejectsWithoutPasskeyCeremony(t *testing.T) {
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 	store := newFakeApprovalStore()

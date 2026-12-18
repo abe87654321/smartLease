@@ -52,7 +52,7 @@ func (f *fakeConfirmStore) ConsumeHumanToken(_ context.Context, p approval.Consu
 		return approval.Confirmation{}, approval.ErrConfirmationNotFound
 	}
 	if c.AgentID != p.AgentID {
-		return approval.Confirmation{}, approval.ErrConfirmationForbidden
+		return approval.Confirmation{}, approval.ErrConfirmationNotFound
 	}
 	if !p.Now.Before(c.Deadline) {
 		return approval.Confirmation{}, approval.ErrConfirmationExpired
@@ -238,6 +238,12 @@ func TestConfirmationsAPIAndHumanTokenBinding(t *testing.T) {
 	}
 	if env.store.tokens[hex.EncodeToString(sha256sum(env.otherTokenForTest))].used {
 		t.Fatal("wrong-confirmation token was consumed")
+	}
+
+	// Same Idempotency-Key + different body -> 409 IDEMPOTENCY_KEY_REUSED.
+	status, body = approve("cf_own", env.validTokenForTest, "ag_confirm:app-2")
+	if status != http.StatusConflict || decodeAPIErrorCode(t, body) != apierr.CodeIdempotencyKeyReused {
+		t.Fatalf("idempotency mismatch status=%d body=%s, want 409 IDEMPOTENCY_KEY_REUSED", status, body)
 	}
 
 	// Expired token -> 410.

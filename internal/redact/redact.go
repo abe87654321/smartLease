@@ -28,8 +28,9 @@ var (
 	// dumps. The whole key token is captured and classified with
 	// IsSensitiveKey so prefixed/camelCase names are covered.
 	kvRe = regexp.MustCompile(`(?i)("?)([A-Za-z_][A-Za-z0-9_.-]*)("?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}&]+)`)
-	// Secret prefixes used by the platform: access/refresh/endpoint keys.
-	tokenPrefixRe = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_)[A-Za-z0-9_-]+`)
+	// Secret prefixes used by the platform: access/refresh/endpoint keys and
+	// single-use human approval tokens.
+	tokenPrefixRe = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qht_)[A-Za-z0-9_-]+`)
 )
 
 // sensitiveSegments are key-name words that indicate a secret/credential.

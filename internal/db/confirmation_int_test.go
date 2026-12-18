@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -162,7 +163,57 @@ func TestInt_SI16_HumanTokenBoundToConfirmation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ApproveConfirmation B: %v", err)
 	}
-	if _, err := svc.ConsumeHumanToken(ctx, cfB, "ag_other", tokenB); !errors.Is(err, approval.ErrConfirmationForbidden) {
-		t.Fatalf("wrong-agent token consume err = %v, want ErrConfirmationForbidden", err)
+	if _, err := svc.ConsumeHumanToken(ctx, cfB, "ag_other", tokenB); !errors.Is(err, approval.ErrConfirmationNotFound) {
+		t.Fatalf("wrong-agent token consume err = %v, want ErrConfirmationNotFound", err)
+	}
+
+	// Concurrent double-approval of one pending confirmation yields exactly one
+	// approved confirmation and exactly one minted human token.
+	cfConc := fmt.Sprintf("cf_conc_%d", suffix)
+	insertConfirmation(cfConc, now.Add(time.Hour), subject, subjectHash)
+	type mintOutcome struct {
+		conf  approval.Confirmation
+		token string
+		err   error
+	}
+	outcomes := make(chan mintOutcome, 2)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			conf, token, err := svc.ApproveConfirmation(ctx, userID, cfConc)
+			outcomes <- mintOutcome{conf: conf, token: token, err: err}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(outcomes)
+	okCount, errCount := 0, 0
+	var winnerToken string
+	for out := range outcomes {
+		if out.err == nil {
+			okCount++
+			winnerToken = out.token
+		} else {
+			errCount++
+			if !errors.Is(out.err, approval.ErrConfirmationNotPending) {
+				t.Fatalf("concurrent approve loser err = %v, want ErrConfirmationNotPending", out.err)
+			}
+		}
+	}
+	if okCount != 1 || errCount != 1 {
+		t.Fatalf("concurrent approve ok=%d err=%d, want 1/1", okCount, errCount)
+	}
+	var tokenCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM human_tokens WHERE confirmation_id = $1`, cfConc).Scan(&tokenCount); err != nil || tokenCount != 1 {
+		t.Fatalf("concurrent confirmation token rows = %d err=%v, want 1", tokenCount, err)
+	}
+	winnerHash := sha256.Sum256([]byte(winnerToken))
+	var storedWinnerHash []byte
+	if err := pool.QueryRow(ctx, `SELECT token_hash FROM human_tokens WHERE confirmation_id = $1`, cfConc).Scan(&storedWinnerHash); err != nil || string(storedWinnerHash) != string(winnerHash[:]) {
+		t.Fatalf("winner token hash mismatch err=%v", err)
 	}
 }

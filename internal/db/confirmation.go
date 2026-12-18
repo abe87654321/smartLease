@@ -133,7 +133,9 @@ func (s *Store) ConsumeHumanToken(ctx context.Context, params approval.ConsumeHu
 		return approval.Confirmation{}, err
 	}
 	if conf.AgentID != params.AgentID {
-		return approval.Confirmation{}, approval.ErrConfirmationForbidden
+		// Return the same not-found error as a missing confirmation so agents
+		// cannot use 404-vs-403 as an existence oracle (matches policy approve).
+		return approval.Confirmation{}, approval.ErrConfirmationNotFound
 	}
 	if !params.Now.Before(timeFrom(conf.Deadline)) {
 		return approval.Confirmation{}, approval.ErrConfirmationExpired
