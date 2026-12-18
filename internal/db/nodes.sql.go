@@ -282,6 +282,40 @@ func (q *Queries) InsertNode(ctx context.Context, arg InsertNodeParams) error {
 	return err
 }
 
+const listActiveEndpointKeyHashesForLease = `-- name: ListActiveEndpointKeyHashesForLease :many
+SELECT key_hash
+FROM endpoint_keys
+WHERE lease_id = $1
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > $2::timestamptz)
+ORDER BY created_at ASC, id ASC
+`
+
+type ListActiveEndpointKeyHashesForLeaseParams struct {
+	LeaseID string
+	Column2 pgtype.Timestamptz
+}
+
+func (q *Queries) ListActiveEndpointKeyHashesForLease(ctx context.Context, arg ListActiveEndpointKeyHashesForLeaseParams) ([][]byte, error) {
+	rows, err := q.db.Query(ctx, listActiveEndpointKeyHashesForLease, arg.LeaseID, arg.Column2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := [][]byte{}
+	for rows.Next() {
+		var key_hash []byte
+		if err := rows.Scan(&key_hash); err != nil {
+			return nil, err
+		}
+		items = append(items, key_hash)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const scheduleLeaseToNode = `-- name: ScheduleLeaseToNode :execrows
 UPDATE leases
 SET state = 'provisioning',

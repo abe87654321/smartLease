@@ -27,6 +27,8 @@ tags:
     description: Pricing and fit quotations
   - name: lease
     description: Lease drafts, confirmation gating and contract signing
+  - name: endpoint
+    description: Lease inference endpoint metadata and show-once API key lifecycle
   - name: wallet
     description: Wallet balance and transaction reads
   - name: reports
@@ -628,6 +630,136 @@ paths:
           $ref: '#/components/responses/Gone'
         '422':
           $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/endpoint:
+    get:
+      tags: [endpoint]
+      operationId: getLeaseEndpoint
+      summary: Get endpoint URL, model and key metadata (no secrets)
+      description: |
+        Returns the lease's inference endpoint URL, model, status and endpoint key
+        metadata (key ids, last-4, status, expiry/revocation timestamps). The
+        plaintext endpoint API key and its hash are never returned.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Endpoint metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndpointResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/endpoint/keys:
+    post:
+      tags: [endpoint]
+      operationId: createLeaseEndpointKey
+      summary: Create or rotate an endpoint API key (shown once)
+      description: |
+        Creates a new endpoint API key for the lease. If active keys already
+        exist this is a rotation: previous active keys get
+        expires_at = min(existing, now + overlap_seconds) (default 3600,
+        allowed 0..86400) and endpoint.key_rotated is emitted. The plaintext
+        api_key is returned only in this response; only its SHA-256 hash and
+        last-4 are stored, and persisted idempotency responses redact api_key.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateEndpointKeyRequest'
+      responses:
+        '201':
+          description: Endpoint API key created (api_key shown once)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EndpointKeyCreatedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/endpoint/keys/{key_id}:
+    delete:
+      tags: [endpoint]
+      operationId: revokeLeaseEndpointKey
+      summary: Revoke an endpoint API key immediately
+      description: |
+        Revokes one endpoint key immediately (DB revoked_at + endpoint.key_revoked).
+        Revoking an already-revoked key is idempotent; other keys and the lease
+        are unaffected.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: key_id
+          in: path
+          required: true
+          description: Endpoint key identifier (ek_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: Endpoint key revoked
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -1971,6 +2103,116 @@ components:
           type: string
           format: date-time
         retry_with:
+          type: string
+    EndpointKeyInfo:
+      type: object
+      additionalProperties: false
+      required: [key_id, last4, status, created_at]
+      properties:
+        key_id:
+          type: string
+        last4:
+          type: string
+          minLength: 4
+          maxLength: 4
+        status:
+          type: string
+          description: Key status; active, expired or revoked.
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
+        ip_allow:
+          type: array
+          items:
+            type: string
+    EndpointResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, url, model, status, keys]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        url:
+          type: string
+          format: uri
+        model:
+          type: string
+        status:
+          type: string
+          description: Lease state (provisioning, active, expiring, terminating, terminated, failed).
+        keys:
+          type: array
+          items:
+            $ref: '#/components/schemas/EndpointKeyInfo'
+    CreateEndpointKeyRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        overlap_seconds:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          default: 3600
+          description: Rotation overlap window for previous active keys.
+        expires_at:
+          type: string
+          format: date-time
+          description: Optional expiry for the new key (must be in the future).
+        ip_allow:
+          type: array
+          maxItems: 16
+          items:
+            type: string
+            description: CIDR prefix (stored as metadata; gateway enforcement requires end-client IP forwarding).
+    EndpointKeyCreatedResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, key_id, api_key, last4, status, created_at, url, model, lease_status]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        key_id:
+          type: string
+        api_key:
+          type: string
+          description: Plaintext endpoint API key; shown once and never retrievable again. Redacted from persisted idempotency responses.
+        last4:
+          type: string
+          minLength: 4
+          maxLength: 4
+        status:
+          type: string
+          description: Key status (active).
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        ip_allow:
+          type: array
+          items:
+            type: string
+        rotated_key_ids:
+          type: array
+          items:
+            type: string
+        url:
+          type: string
+          format: uri
+        model:
+          type: string
+        lease_status:
           type: string
     ReportResponse:
       type: object

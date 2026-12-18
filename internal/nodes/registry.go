@@ -166,6 +166,10 @@ type Assignment struct {
 	PeriodStart  time.Time `json:"period_start"`
 	PeriodEnd    time.Time `json:"period_end"`
 	State        string    `json:"state"`
+	// EndpointKeyHashes are the active endpoint API key SHA-256 hashes
+	// (lowercase hex) for this lease. Plaintext keys never leave the control
+	// plane; the node gateway compares against these hashes.
+	EndpointKeyHashes []string `json:"endpoint_key_hashes,omitempty"`
 }
 
 // NodeState is the desired-state response returned to a node agent.
@@ -372,7 +376,7 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 		node.Status = NodeStatusAvailable
 	}
 
-	assignment, err := loadAssignment(ctx, q, node.ID)
+	assignment, err := loadAssignment(ctx, q, node.ID, now)
 	if err != nil && !errors.Is(err, ErrAssignmentNotFound) {
 		return NodeState{}, err
 	}
@@ -472,7 +476,7 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 	}); err != nil {
 		return NodeState{}, err
 	}
-	assignment, err = loadAssignment(ctx, q, node.ID)
+	assignment, err = loadAssignment(ctx, q, node.ID, now)
 	if err != nil {
 		return NodeState{}, err
 	}
@@ -539,7 +543,7 @@ func (s *Service) DesiredState(ctx context.Context, nodeID string) (NodeState, e
 	if node.Status == NodeStatusDisabled {
 		return NodeState{}, ErrNodeDisabled
 	}
-	assignment, err := loadAssignment(ctx, q, node.ID)
+	assignment, err := loadAssignment(ctx, q, node.ID, s.now().UTC())
 	if err != nil && !errors.Is(err, ErrAssignmentNotFound) {
 		return NodeState{}, err
 	}
@@ -873,7 +877,7 @@ func (s *Service) FreeCounts(ctx context.Context) (map[string]int, error) {
 	return out, nil
 }
 
-func loadAssignment(ctx context.Context, q *db.Queries, nodeID string) (*Assignment, error) {
+func loadAssignment(ctx context.Context, q *db.Queries, nodeID string, now time.Time) (*Assignment, error) {
 	row, err := q.GetAssignmentForNode(ctx, nullableText(nodeID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -884,23 +888,38 @@ func loadAssignment(ctx context.Context, q *db.Queries, nodeID string) (*Assignm
 	if len(row.BodyHash) != sha256.Size {
 		return nil, fmt.Errorf("%w: stored contract body hash is invalid", ErrInvalidNode)
 	}
+	hashRows, err := q.ListActiveEndpointKeyHashesForLease(ctx, db.ListActiveEndpointKeyHashesForLeaseParams{
+		LeaseID: row.LeaseID,
+		Column2: ts(now),
+	})
+	if err != nil {
+		return nil, err
+	}
+	keyHashes := make([]string, 0, len(hashRows))
+	for _, h := range hashRows {
+		if len(h) != sha256.Size {
+			return nil, fmt.Errorf("%w: stored endpoint key hash is invalid", ErrInvalidNode)
+		}
+		keyHashes = append(keyHashes, hex.EncodeToString(h))
+	}
 	return &Assignment{
-		LeaseID:      row.LeaseID,
-		NodeID:       nodeID,
-		ContractID:   row.ContractID,
-		ContractHash: "sha256:" + hex.EncodeToString(row.BodyHash),
-		Region:       row.RegionID,
-		Currency:     row.Currency,
-		NodeClass:    row.NodeClass,
-		NodeTrust:    row.NodeTrust,
-		RecipeID:     row.RecipeID,
-		Model:        row.Model,
-		Quant:        row.Quant,
-		Engine:       row.Engine,
-		CtxIn:        int(row.CtxIn),
-		CtxOut:       int(row.CtxOut),
-		PeriodStart:  timeFrom(row.PeriodStart),
-		PeriodEnd:    timeFrom(row.PeriodEnd),
-		State:        row.State,
+		LeaseID:           row.LeaseID,
+		NodeID:            nodeID,
+		ContractID:        row.ContractID,
+		ContractHash:      "sha256:" + hex.EncodeToString(row.BodyHash),
+		Region:            row.RegionID,
+		Currency:          row.Currency,
+		NodeClass:         row.NodeClass,
+		NodeTrust:         row.NodeTrust,
+		RecipeID:          row.RecipeID,
+		Model:             row.Model,
+		Quant:             row.Quant,
+		Engine:            row.Engine,
+		CtxIn:             int(row.CtxIn),
+		CtxOut:            int(row.CtxOut),
+		PeriodStart:       timeFrom(row.PeriodStart),
+		PeriodEnd:         timeFrom(row.PeriodEnd),
+		State:             row.State,
+		EndpointKeyHashes: keyHashes,
 	}, nil
 }

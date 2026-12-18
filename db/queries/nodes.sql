@@ -73,6 +73,14 @@ SELECT EXISTS (
       AND payload->>'stage' = sqlc.arg(stage)::text
 );
 
+-- name: ListActiveEndpointKeyHashesForLease :many
+SELECT key_hash
+FROM endpoint_keys
+WHERE lease_id = $1
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > $2::timestamptz)
+ORDER BY created_at ASC, id ASC;
+
 -- name: GetAssignmentForNode :one
 SELECT l.id::text AS lease_id,
        COALESCE(l.contract_id, '')::text AS contract_id,

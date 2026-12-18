@@ -26,6 +26,7 @@ import (
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/nodes"
@@ -64,7 +65,8 @@ type Config struct {
 	NodeControlAddr      string
 	NodeControlTLSConfig *tls.Config
 
-	nodeRegistry freeCountProvider
+	nodeRegistry    freeCountProvider
+	endpointService endpointService
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -111,6 +113,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	}
 	norm.nodeRegistry = nodeSvc
 	store := db.NewStore(pool)
+	endpointSvc, err := endpointkeys.NewService(pool, endpointkeys.Config{Now: norm.Now})
+	if err != nil {
+		return nil, err
+	}
+	norm.endpointService = endpointSvc
 	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
 
@@ -219,7 +226,10 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	if err != nil {
 		return nil, err
 	}
-	idemMW, err := idempotency.New(idemStore, idempotency.Config{Now: cfg.Now})
+	idemMW, err := idempotency.New(idemStore, idempotency.Config{
+		Now:            cfg.Now,
+		RedactResponse: endpointkeys.RedactResponse,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -233,6 +243,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		policies:        policySvc,
 		leases:          leaseSvc,
 		nodes:           cfg.nodeRegistry,
+		endpoints:       cfg.endpointService,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
 		now:             cfg.Now,
@@ -268,6 +279,7 @@ type apiServer struct {
 	policies        *policy.Service
 	leases          leaseService
 	nodes           freeCountProvider
+	endpoints       endpointService
 	appBaseURL      string
 	devFakePayments bool
 	now             func() time.Time
