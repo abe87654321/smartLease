@@ -17,5 +17,22 @@ services:
       timeout: 3s
       retries: 10
 
+  # Dev-only in-region frps (DESIGN.md §2.3, IMPLEMENTATION.md §1). frps routes
+  # HTTPS proxies by SNI without terminating TLS; TLS terminates at the node
+  # gateway with a per-lease certificate. Only the SNI passthrough port (8443)
+  # and the TLS-enforced frpc link (7000) are exposed; production runs >=2 frps
+  # per region behind DNS failover (launch gate, not the dev compose).
+  frps:
+    image: ghcr.io/fatedier/frps:v0.72.1
+    command: ["-c", "/etc/frp/frps.toml"]
+    environment:
+      FRP_DEV_TOKEN: ${FRP_DEV_TOKEN:-dev-only-frps-token-change-me}
+    ports:
+      - "127.0.0.1:7000:7000"
+      - "127.0.0.1:8443:8443"
+    volumes:
+      - ./deploy/dev/frps/frps.toml:/etc/frp/frps.toml:ro
+    restart: unless-stopped
+
 volumes:
   postgres-data:

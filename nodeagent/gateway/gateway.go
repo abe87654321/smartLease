@@ -81,6 +81,9 @@ type leaseState struct {
 	upstream    *url.URL
 	usesDefault bool
 	throttled   bool
+	// domain, when non-empty, binds this lease's requests to the TLS SNI
+	// (per-lease endpoint domain) selected at the gateway listener.
+	domain string
 }
 
 // Gateway is the node-local TLS inference gateway.
@@ -225,7 +228,7 @@ func (g *Gateway) SetKeyHashes(leaseID string, hashes [][]byte) error {
 		return err
 	}
 	state, ok := g.leases[leaseID]
-	if !ok {
+	if !ok || state.upstream == nil {
 		if g.defaultUpstream == nil {
 			return errors.New("gateway: default upstream is not configured; use SetLease")
 		}
@@ -234,8 +237,12 @@ func (g *Gateway) SetKeyHashes(leaseID string, hashes [][]byte) error {
 				return fmt.Errorf("gateway: default upstream already bound to lease %q; use SetLease for per-lease upstream", otherLease)
 			}
 		}
-		state = &leaseState{upstream: g.defaultUpstream, usesDefault: true}
-		g.leases[leaseID] = state
+		if !ok {
+			state = &leaseState{}
+			g.leases[leaseID] = state
+		}
+		state.upstream = g.defaultUpstream
+		state.usesDefault = true
 	}
 	state.hashes = copied
 	return nil
@@ -284,6 +291,60 @@ func (g *Gateway) SetThrottled(leaseID string, throttled bool) {
 		g.leases[leaseID] = state
 	}
 	state.throttled = throttled
+}
+
+// SetLeaseDomain binds leaseID to its per-lease TLS SNI domain. When set, a
+// request authenticated with a lease's key is rejected unless the TLS
+// ServerName on the connection equals domain, so a key for lease A cannot be
+// used over lease B's virtual host. Layers may call this before or after
+// SetLease/SetKeyHashes; an empty or malformed domain is rejected.
+func (g *Gateway) SetLeaseDomain(leaseID, domain string) error {
+	if strings.TrimSpace(leaseID) == "" {
+		return errors.New("gateway: lease_id is required")
+	}
+	normalized := normalizeTLSName(domain)
+	if !validSNIDomain(normalized) {
+		return errors.New("gateway: invalid lease domain")
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state, ok := g.leases[leaseID]
+	if !ok {
+		state = &leaseState{}
+		g.leases[leaseID] = state
+	}
+	state.domain = normalized
+	return nil
+}
+
+func (g *Gateway) leaseDomain(leaseID string) string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if state, ok := g.leases[leaseID]; ok {
+		return state.domain
+	}
+	return ""
+}
+
+func normalizeTLSName(name string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
+}
+
+func validSNIDomain(domain string) bool {
+	if domain == "" || len(domain) > 253 || net.ParseIP(domain) != nil {
+		return false
+	}
+	for _, label := range strings.Split(domain, ".") {
+		if label == "" || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, r := range label {
+			if !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-') {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // RemoveLease drops all key hashes, upstream binding and throttle state for
@@ -378,6 +439,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !keyOK {
 		writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
 		return
+	}
+	if expectedDomain := g.leaseDomain(leaseID); expectedDomain != "" {
+		sni := ""
+		if r.TLS != nil {
+			sni = normalizeTLSName(r.TLS.ServerName)
+		}
+		if sni != expectedDomain {
+			writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
+			return
+		}
 	}
 	if throttled {
 		writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage cap reached for this lease"))

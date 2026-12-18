@@ -1,0 +1,27 @@
+# Dev-only frps configuration (IMPLEMENTATION.md §1: production frps fleet is
+# out of scope/stubbed). The token is supplied by docker-compose from the
+# environment; each node in a real deployment must use its own per-node
+# credential via the frps auth plugin/credential broker.
+bindAddr = "0.0.0.0"
+bindPort = 7000
+proxyBindAddr = "0.0.0.0"
+
+# HTTPS vhost port: frps routes by TLS SNI without terminating TLS, so this is
+# the TLS-passthrough path to the node gateway (DESIGN.md §2.3). No
+# vhostHTTPPort is configured: plaintext HTTP vhost routing is never enabled.
+vhostHTTPSPort = 8443
+
+auth.method = "token"
+auth.token = "{{ .Envs.FRP_DEV_TOKEN }}"
+
+# Only accept TLS connections from frpc on the tunnel control/data link.
+# NOTE: without transport.tls.certFile/keyFile, frps auto-generates a random
+# self-signed certificate on every start. Platform-generated frpc configs must
+# verify the frps certificate (trustedCaFile or useSystemCa), so a real dev
+# frpc needs a stable DevCA-issued cert mounted here (see A1-14 TDD evidence /
+# DECISIONS); the tests mount a DevCA certificate explicitly.
+transport.tls.force = true
+
+log.to = "console"
+log.level = "info"
+log.disablePrintColor = true
