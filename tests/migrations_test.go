@@ -135,6 +135,12 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_bad', 'cn-gd', 'dgx-spark-128g', 'same_city', 'bogus', 'cert-fp', 'active')`); err == nil {
 		t.Fatal("invalid node trust was accepted, want CHECK violation")
 	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_bad_status', 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-fp-2', 'bogus')`); err == nil {
+		t.Fatal("invalid node status was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_dup_cert', 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-fp', 'available')`); err == nil {
+		t.Fatal("duplicate node cert_fp was accepted, want UNIQUE violation")
+	}
 	mustExec(t, ctx, db, `INSERT INTO recipes (id, model, quant, engine, params, mem_required_gb) VALUES ('rc_1', 'DeepSeek-V4.1-Flash', 'fp8', 'vllm', '{}', 110)`)
 	mustExec(t, ctx, db, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end) VALUES ('ls_1', 'w_1', 'ag_1', 'cn-gd', 'nd_1', 'signed', now(), now() + interval '1 day')`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state) VALUES ('ls_bad', 'w_1', 'ag_1', 'cn-gd', 'bogus')`); err == nil {

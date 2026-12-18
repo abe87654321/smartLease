@@ -1,0 +1,476 @@
+package nodes_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"errors"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ql/compute-lease/internal/nodes"
+	"github.com/ql/compute-lease/internal/region"
+)
+
+func validNodeInput() nodes.RegisterInput {
+	return nodes.RegisterInput{
+		ID:            "nd_test1",
+		RegionID:      "cn-gd",
+		NodeClass:     "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity,
+		Trust:         nodes.TrustPlatform,
+		CertFp:        "sha256:" + strings.Repeat("ab", 32),
+	}
+}
+
+func TestNodeInputValidate(t *testing.T) {
+	cat := nodes.DefaultCatalog()
+	regions := region.DefaultRegistry()
+	valid := validNodeInput()
+	if err := valid.Validate(cat, regions); err != nil {
+		t.Fatalf("valid input rejected: %v", err)
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(*nodes.RegisterInput)
+	}{
+		{"empty id", func(in *nodes.RegisterInput) { in.ID = "" }},
+		{"bad id", func(in *nodes.RegisterInput) { in.ID = "bad id" }},
+		{"unknown region", func(in *nodes.RegisterInput) { in.RegionID = "zz-nowhere" }},
+		{"unknown node class", func(in *nodes.RegisterInput) { in.NodeClass = "missing" }},
+		{"invalid location class", func(in *nodes.RegisterInput) { in.LocationClass = "moon" }},
+		{"location class not offered for machine", func(in *nodes.RegisterInput) { in.LocationClass = nodes.LocationSameRegion }},
+		{"invalid trust", func(in *nodes.RegisterInput) { in.Trust = "third_party" }},
+		{"trust not offered for machine", func(in *nodes.RegisterInput) { in.Trust = nodes.TrustCommunity }},
+		{"empty cert fp", func(in *nodes.RegisterInput) { in.CertFp = "" }},
+		{"malformed cert fp", func(in *nodes.RegisterInput) { in.CertFp = "cert-fp" }},
+		{"short cert fp", func(in *nodes.RegisterInput) { in.CertFp = "sha256:abcd" }},
+		{"uppercase cert fp", func(in *nodes.RegisterInput) { in.CertFp = "sha256:" + strings.Repeat("AB", 32) }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			in := valid
+			tt.mutate(&in)
+			if err := in.Validate(cat, regions); !errors.Is(err, nodes.ErrInvalidNode) {
+				t.Fatalf("Validate() error = %v, want ErrInvalidNode", err)
+			}
+		})
+	}
+}
+
+func TestCertFingerprint(t *testing.T) {
+	ca := newTestCA(t)
+	cert := ca.issue(t, "client", true)
+	fp := nodes.CertFingerprint(cert)
+	sum := sha256.Sum256(cert.Raw)
+	want := "sha256:" + hex.EncodeToString(sum[:])
+	if fp != want {
+		t.Fatalf("CertFingerprint = %q, want %q", fp, want)
+	}
+	if len(fp) != len("sha256:")+64 {
+		t.Fatalf("fingerprint length = %d", len(fp))
+	}
+	if fp != nodes.CertFingerprint(cert) {
+		t.Fatal("CertFingerprint is not deterministic")
+	}
+}
+
+type fakeControlBackend struct {
+	authenticate func(context.Context, string) (nodes.Node, error)
+	heartbeat    func(context.Context, string, time.Duration) (nodes.NodeState, error)
+	desired      func(context.Context, string) (nodes.NodeState, error)
+	healthcheck  func(context.Context, string, string, bool) (nodes.HealthcheckResult, error)
+
+	lastNodeID  string
+	lastWait    time.Duration
+	lastLease   string
+	lastPassed  bool
+	healthCalls int
+}
+
+func (f *fakeControlBackend) Authenticate(ctx context.Context, certFp string) (nodes.Node, error) {
+	if f.authenticate != nil {
+		return f.authenticate(ctx, certFp)
+	}
+	return nodes.Node{}, nodes.ErrNodeNotFound
+}
+
+func (f *fakeControlBackend) Heartbeat(ctx context.Context, nodeID string, wait time.Duration) (nodes.NodeState, error) {
+	f.lastNodeID = nodeID
+	f.lastWait = wait
+	if f.heartbeat != nil {
+		return f.heartbeat(ctx, nodeID, wait)
+	}
+	return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusAvailable}, nil
+}
+
+func (f *fakeControlBackend) DesiredState(ctx context.Context, nodeID string) (nodes.NodeState, error) {
+	f.lastNodeID = nodeID
+	if f.desired != nil {
+		return f.desired(ctx, nodeID)
+	}
+	return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusAvailable}, nil
+}
+
+func (f *fakeControlBackend) ReportHealthcheck(ctx context.Context, nodeID, leaseID string, passed bool) (nodes.HealthcheckResult, error) {
+	f.lastNodeID = nodeID
+	f.lastLease = leaseID
+	f.lastPassed = passed
+	f.healthCalls++
+	if f.healthcheck != nil {
+		return f.healthcheck(ctx, nodeID, leaseID, passed)
+	}
+	return nodes.HealthcheckResult{LeaseID: leaseID, State: "active", Version: 3, LedgerSeq: 2}, nil
+}
+
+type testCA struct {
+	cert *x509.Certificate
+	key  *ecdsa.PrivateKey
+	pool *x509.CertPool
+}
+
+func newTestCA(t *testing.T) *testCA {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test-ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(cert)
+	return &testCA{cert: cert, key: key, pool: pool}
+}
+
+func (c *testCA) issue(t *testing.T, commonName string, client bool) *x509.Certificate {
+	t.Helper()
+	cert, _ := c.issueKeyPair(t, commonName, client)
+	return cert
+}
+
+func (c *testCA) issueKeyPair(t *testing.T, commonName string, client bool) (*x509.Certificate, tls.Certificate) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	if client {
+		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}
+	} else {
+		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		tmpl.DNSNames = []string{"localhost"}
+		tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, c.cert, &key.PublicKey, c.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	pair, err := tls.X509KeyPair(certPEM, keyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert, pair
+}
+
+func verifiedTLSRequest(method, path string, body []byte, cert *x509.Certificate, verified bool) *http.Request {
+	var r *http.Request
+	if body != nil {
+		r = httptest.NewRequest(method, path, bytes.NewReader(body))
+		r.Header.Set("Content-Type", "application/json")
+	} else {
+		r = httptest.NewRequest(method, path, nil)
+	}
+	r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+	if verified {
+		r.TLS.VerifiedChains = [][]*x509.Certificate{{cert}}
+	}
+	return r
+}
+
+func TestControlRequiresVerifiedClientCert(t *testing.T) {
+	ca := newTestCA(t)
+	known := ca.issue(t, "known-node", true)
+	unknown := ca.issue(t, "unknown-node", true)
+
+	backend := &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp == nodes.CertFingerprint(known) {
+				return nodes.Node{ID: "nd_known", CertFp: fp, Status: nodes.NodeStatusAvailable}, nil
+			}
+			return nodes.Node{}, nodes.ErrNodeNotFound
+		},
+	}
+	h, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name     string
+		request  func() *http.Request
+		wantCode int
+	}{
+		{
+			name: "no TLS",
+			request: func() *http.Request {
+				return httptest.NewRequest(http.MethodPost, "/node/v1/heartbeat", strings.NewReader(`{}`))
+			},
+			wantCode: http.StatusUnauthorized,
+		},
+		{
+			name: "unverified cert",
+			request: func() *http.Request {
+				return verifiedTLSRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{}`), known, false)
+			},
+			wantCode: http.StatusUnauthorized,
+		},
+		{
+			name: "unknown cert",
+			request: func() *http.Request {
+				return verifiedTLSRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{}`), unknown, true)
+			},
+			wantCode: http.StatusUnauthorized,
+		},
+		{
+			name: "known cert",
+			request: func() *http.Request {
+				return verifiedTLSRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{}`), known, true)
+			},
+			wantCode: http.StatusOK,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, tt.request())
+			if rec.Code != tt.wantCode {
+				t.Fatalf("status = %d body=%s, want %d", rec.Code, rec.Body.String(), tt.wantCode)
+			}
+		})
+	}
+	if backend.lastNodeID != "nd_known" {
+		t.Fatalf("backend node id = %q, want nd_known from certificate", backend.lastNodeID)
+	}
+}
+
+func TestControlEndpointsUseCertIdentity(t *testing.T) {
+	ca := newTestCA(t)
+	known := ca.issue(t, "known-node", true)
+	node := nodes.Node{ID: "nd_known", CertFp: nodes.CertFingerprint(known), Status: nodes.NodeStatusAvailable}
+	assignment := &nodes.Assignment{
+		LeaseID: "ls_1", ContractID: "ct_1", ContractHash: "sha256:" + strings.Repeat("ab", 32),
+		Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
+		RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+		CtxIn: 100000, CtxOut: 4096, State: "provisioning",
+		PeriodStart: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		PeriodEnd:   time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC),
+	}
+	backend := &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp != node.CertFp {
+				return nodes.Node{}, nodes.ErrNodeNotFound
+			}
+			return node, nil
+		},
+		heartbeat: func(_ context.Context, nodeID string, _ time.Duration) (nodes.NodeState, error) {
+			return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusAssigned, Assignment: assignment}, nil
+		},
+		desired: func(_ context.Context, nodeID string) (nodes.NodeState, error) {
+			return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusActive, Assignment: assignment}, nil
+		},
+		healthcheck: func(_ context.Context, nodeID, leaseID string, passed bool) (nodes.HealthcheckResult, error) {
+			if !passed {
+				return nodes.HealthcheckResult{}, nodes.ErrInvalidNode
+			}
+			return nodes.HealthcheckResult{LeaseID: leaseID, State: "active", Version: 3, LedgerSeq: 2}, nil
+		},
+	}
+	h, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{"wait_seconds":7}`), known, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("heartbeat status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if backend.lastNodeID != "nd_known" || backend.lastWait != 7*time.Second {
+		t.Fatalf("heartbeat call node=%q wait=%v", backend.lastNodeID, backend.lastWait)
+	}
+	var state nodes.NodeState
+	if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil {
+		t.Fatalf("decode heartbeat response: %v (%s)", err, rec.Body.String())
+	}
+	if state.SpecVersion != "1.1" || state.NodeID != "nd_known" || state.Assignment == nil || state.Assignment.LeaseID != "ls_1" {
+		t.Fatalf("heartbeat state = %+v", state)
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodGet, "/node/v1/desired-state", nil, known, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("desired-state status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/healthcheck", []byte(`{"lease_id":"ls_1","passed":true}`), known, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("healthcheck status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if backend.lastNodeID != "nd_known" || backend.lastLease != "ls_1" || !backend.lastPassed {
+		t.Fatalf("healthcheck call node=%q lease=%q passed=%v", backend.lastNodeID, backend.lastLease, backend.lastPassed)
+	}
+	var hc nodes.HealthcheckResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &hc); err != nil {
+		t.Fatalf("decode healthcheck response: %v", err)
+	}
+	if hc.State != "active" || hc.Version != 3 || hc.LedgerSeq != 2 {
+		t.Fatalf("healthcheck response = %+v", hc)
+	}
+
+	// Body-supplied node identity is rejected as an unknown field rather than
+	// being trusted.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{"node_id":"nd_other"}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("heartbeat with node_id status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/healthcheck", []byte(`{"lease_id":"","passed":true}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("healthcheck without lease status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+}
+
+func TestFakeNodeStepOverMTLS(t *testing.T) {
+	ca := newTestCA(t)
+	serverCert, serverPair := ca.issueKeyPair(t, "api", false)
+	clientCert, clientPair := ca.issueKeyPair(t, "fake-node", true)
+	_ = serverCert
+
+	assignmentProvisioning := &nodes.Assignment{
+		LeaseID: "ls_fake", ContractID: "ct_fake", ContractHash: "sha256:" + strings.Repeat("cd", 32),
+		Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
+		RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+		CtxIn: 100000, CtxOut: 4096, State: "provisioning",
+		PeriodStart: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+		PeriodEnd:   time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC),
+	}
+	active := *assignmentProvisioning
+	active.State = "active"
+	var backend *fakeControlBackend
+	backend = &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp != nodes.CertFingerprint(clientCert) {
+				return nodes.Node{}, nodes.ErrNodeNotFound
+			}
+			return nodes.Node{ID: "nd_fake", CertFp: fp, Status: nodes.NodeStatusAvailable}, nil
+		},
+		heartbeat: func(_ context.Context, nodeID string, _ time.Duration) (nodes.NodeState, error) {
+			if backend.healthCalls > 0 {
+				return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusActive, Assignment: &active}, nil
+			}
+			return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusAssigned, Assignment: assignmentProvisioning}, nil
+		},
+		desired: func(_ context.Context, nodeID string) (nodes.NodeState, error) {
+			return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusActive, Assignment: &active}, nil
+		},
+		healthcheck: func(_ context.Context, _ string, leaseID string, passed bool) (nodes.HealthcheckResult, error) {
+			if leaseID != "ls_fake" || !passed {
+				return nodes.HealthcheckResult{}, nodes.ErrInvalidNode
+			}
+			return nodes.HealthcheckResult{LeaseID: leaseID, State: "active", Version: 3, LedgerSeq: 2}, nil
+		},
+	}
+	handler, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(handler)
+	ts.Config.ErrorLog = log.New(io.Discard, "", 0)
+	ts.TLS = nodes.ServerTLSConfig(serverPair, ca.pool)
+	ts.StartTLS()
+	defer ts.Close()
+
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: nodes.ClientTLSConfig(clientPair, ca.pool, "localhost")}}
+	fake, err := nodes.NewFakeNode(nodes.FakeNodeConfig{BaseURL: ts.URL, Client: client})
+	if err != nil {
+		t.Fatal(err)
+	}
+	step, err := fake.Step(context.Background())
+	if err != nil {
+		t.Fatalf("Step: %v", err)
+	}
+	if !step.ReportedHealthcheck || step.Healthcheck == nil || step.Healthcheck.State != "active" {
+		t.Fatalf("first step = %+v", step)
+	}
+	if step.State.Assignment == nil || step.State.Assignment.State != "active" {
+		t.Fatalf("first step state = %+v", step.State)
+	}
+	if backend.healthCalls != 1 {
+		t.Fatalf("healthcheck calls = %d, want 1", backend.healthCalls)
+	}
+	step2, err := fake.Step(context.Background())
+	if err != nil {
+		t.Fatalf("second Step: %v", err)
+	}
+	if step2.ReportedHealthcheck || backend.healthCalls != 1 {
+		t.Fatalf("second step reported healthcheck=%v calls=%d, want false/1", step2.ReportedHealthcheck, backend.healthCalls)
+	}
+
+	// A client without a client certificate must not complete the mTLS
+	// handshake with the control server.
+	noCert := &http.Client{Transport: &http.Transport{TLSClientConfig: nodes.ClientTLSConfig(tls.Certificate{}, ca.pool, "localhost")}}
+	if _, err := noCert.Get(ts.URL + "/node/v1/desired-state"); err == nil {
+		t.Fatal("control server accepted a client without a certificate")
+	}
+}

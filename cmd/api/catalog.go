@@ -10,6 +10,7 @@ import (
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/region"
 )
 
@@ -69,7 +70,7 @@ func (s *apiServer) ListCatalogModels(w http.ResponseWriter, _ *http.Request) {
 }
 
 // ListCatalogMachines implements GET /v1/catalog/machines.
-func (s *apiServer) ListCatalogMachines(w http.ResponseWriter, _ *http.Request, params api.ListCatalogMachinesParams) {
+func (s *apiServer) ListCatalogMachines(w http.ResponseWriter, r *http.Request, params api.ListCatalogMachinesParams) {
 	regionID, err := regionQueryValue(params.Region)
 	if err != nil {
 		apierr.WriteError(w, badRequest(err.Error()))
@@ -79,6 +80,14 @@ func (s *apiServer) ListCatalogMachines(w http.ResponseWriter, _ *http.Request, 
 	if err != nil {
 		writeCatalogRegionError(w, err)
 		return
+	}
+	var freeCounts map[string]int
+	if s.nodes != nil {
+		freeCounts, err = s.nodes.FreeCounts(r.Context())
+		if err != nil {
+			apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+			return
+		}
 	}
 	out := make([]api.Machine, 0, len(machines))
 	for _, m := range machines {
@@ -96,6 +105,10 @@ func (s *apiServer) ListCatalogMachines(w http.ResponseWriter, _ *http.Request, 
 		if m.Description != "" {
 			desc := m.Description
 			item.Description = &desc
+		}
+		if freeCounts != nil {
+			free := freeCounts[nodes.FreeCountKey(m.Region, m.NodeClass)]
+			item.FreeCount = &free
 		}
 		out = append(out, item)
 	}

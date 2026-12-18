@@ -3,8 +3,10 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/lease"
+	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/payments"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
@@ -56,6 +59,18 @@ type Config struct {
 	// dev fallback requires an explicit DevEphemeralPlatformSigner opt-in.
 	PlatformSigner             contract.Signer
 	DevEphemeralPlatformSigner bool
+	// NodeControlAddr enables the mTLS node control-channel listener when
+	// non-empty. NodeControlTLSConfig requires verified client certificates.
+	NodeControlAddr      string
+	NodeControlTLSConfig *tls.Config
+
+	nodeRegistry freeCountProvider
+}
+
+// freeCountProvider supplies per-region/node-class free node counts for the
+// public catalog and lease quotes.
+type freeCountProvider interface {
+	FreeCounts(ctx context.Context) (map[string]int, error)
 }
 
 // NewHandler builds the full API + /link approval web handler backed by pool.
@@ -90,6 +105,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: norm.Now})
+	if err != nil {
+		return nil, err
+	}
+	norm.nodeRegistry = nodeSvc
 	store := db.NewStore(pool)
 	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
@@ -212,6 +232,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		wallets:         walletSvc,
 		policies:        policySvc,
 		leases:          leaseSvc,
+		nodes:           cfg.nodeRegistry,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
 		now:             cfg.Now,
@@ -246,6 +267,7 @@ type apiServer struct {
 	wallets         *wallet.Service
 	policies        *policy.Service
 	leases          leaseService
+	nodes           freeCountProvider
 	appBaseURL      string
 	devFakePayments bool
 	now             func() time.Time

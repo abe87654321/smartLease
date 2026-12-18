@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -18,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ql/compute-lease/internal/contract"
+	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/redact"
 )
 
@@ -79,16 +82,55 @@ func run(logger *slog.Logger) error {
 		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
 		logger.Info("api listening", "addr", addr)
 		errCh <- srv.ListenAndServe()
 	}()
+	var nodeSrv *http.Server
+	if cfg.NodeControlAddr != "" {
+		if cfg.NodeControlTLSConfig == nil {
+			return errors.New("node control channel requires NODE_CONTROL_TLS_CERT_FILE, NODE_CONTROL_TLS_KEY_FILE and NODE_CONTROL_CLIENT_CA_FILE")
+		}
+		nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: cfg.Now})
+		if err != nil {
+			return err
+		}
+		nodeHandler, err := nodes.NewControlHandler(nodeSvc)
+		if err != nil {
+			return err
+		}
+		nodeSrv = &http.Server{
+			Addr:              cfg.NodeControlAddr,
+			Handler:           nodeHandler,
+			TLSConfig:         cfg.NodeControlTLSConfig,
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       35 * time.Second,
+			WriteTimeout:      45 * time.Second,
+			IdleTimeout:       120 * time.Second,
+			MaxHeaderBytes:    1 << 20,
+		}
+		go func() {
+			ln, err := net.Listen("tcp", cfg.NodeControlAddr)
+			if err != nil {
+				errCh <- err
+				return
+			}
+			logger.Info("node control channel listening (mTLS)", "addr", cfg.NodeControlAddr)
+			errCh <- nodeSrv.Serve(tls.NewListener(ln, cfg.NodeControlTLSConfig))
+		}()
+	}
 	select {
 	case <-ctx.Done():
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		return srv.Shutdown(shutdownCtx)
+		shutdownErr := srv.Shutdown(shutdownCtx)
+		if nodeSrv != nil {
+			if err := nodeSrv.Shutdown(shutdownCtx); err != nil && shutdownErr == nil {
+				shutdownErr = err
+			}
+		}
+		return shutdownErr
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
@@ -145,6 +187,20 @@ func configFromEnv() (Config, error) {
 			return Config{}, errors.New("DEV_EPHEMERAL_PLATFORM_SIGNER must be true or false")
 		}
 		cfg.DevEphemeralPlatformSigner = enabled
+	}
+	if nodeAddr := strings.TrimSpace(os.Getenv("NODE_CONTROL_ADDR")); nodeAddr != "" {
+		certFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_CERT_FILE"))
+		keyFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_KEY_FILE"))
+		caFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_CLIENT_CA_FILE"))
+		if certFile == "" || keyFile == "" || caFile == "" {
+			return Config{}, errors.New("NODE_CONTROL_ADDR requires NODE_CONTROL_TLS_CERT_FILE, NODE_CONTROL_TLS_KEY_FILE and NODE_CONTROL_CLIENT_CA_FILE")
+		}
+		tlsCfg, err := nodes.LoadServerTLSConfig(certFile, keyFile, caFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("node control TLS: %w", err)
+		}
+		cfg.NodeControlAddr = nodeAddr
+		cfg.NodeControlTLSConfig = tlsCfg
 	}
 	return cfg, nil
 }

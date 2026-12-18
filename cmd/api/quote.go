@@ -6,6 +6,7 @@ import (
 
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
+	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
 )
@@ -166,6 +167,15 @@ func (s *apiServer) QuoteLease(w http.ResponseWriter, r *http.Request) {
 	if !q.GeneratedAt.IsZero() {
 		ts := q.GeneratedAt
 		out.GeneratedAt = &ts
+	}
+	if s.nodes != nil {
+		counts, err := s.nodes.FreeCounts(r.Context())
+		if err != nil {
+			apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+			return
+		}
+		free := counts[nodes.FreeCountKey(q.Region, q.NodeClass)]
+		out.FreeCount = &free
 	}
 	writeJSON(w, http.StatusOK, out)
 }

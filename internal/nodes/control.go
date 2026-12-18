@@ -1,0 +1,197 @@
+package nodes
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/ql/compute-lease/internal/apierr"
+)
+
+const maxControlBodyBytes = 8 << 10
+
+// ControlBackend is the control-channel contract implemented by Service.
+type ControlBackend interface {
+	Authenticate(ctx context.Context, certFp string) (Node, error)
+	Heartbeat(ctx context.Context, nodeID string, wait time.Duration) (NodeState, error)
+	DesiredState(ctx context.Context, nodeID string) (NodeState, error)
+	ReportHealthcheck(ctx context.Context, nodeID, leaseID string, passed bool) (HealthcheckResult, error)
+}
+
+type nodeContextKey struct{}
+
+// NodeFromContext returns the node authenticated from the mTLS client
+// certificate.
+func NodeFromContext(ctx context.Context) (Node, bool) {
+	n, ok := ctx.Value(nodeContextKey{}).(Node)
+	return n, ok
+}
+
+// NewControlHandler builds the mTLS-authenticated /node/v1/* control channel
+// handler. The node identity always comes from the verified client certificate,
+// never from request bodies.
+func NewControlHandler(backend ControlBackend) (http.Handler, error) {
+	if backend == nil {
+		return nil, errors.New("nodes: control backend is required")
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST /node/v1/heartbeat", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeControlError(w, badControlRequest("invalid request body"))
+			return
+		}
+		var req struct {
+			WaitSeconds int `json:"wait_seconds"`
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := decodeControlJSON(raw, &req); err != nil {
+				writeControlError(w, badControlRequest("invalid JSON request body"))
+				return
+			}
+		}
+		if req.WaitSeconds < 0 || time.Duration(req.WaitSeconds)*time.Second > MaxHeartbeatWait {
+			writeControlError(w, badControlRequest("wait_seconds must be between 0 and 25"))
+			return
+		}
+		state, err := backend.Heartbeat(r.Context(), node.ID, time.Duration(req.WaitSeconds)*time.Second)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusOK, state)
+	})
+	mux.HandleFunc("GET /node/v1/desired-state", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		state, err := backend.DesiredState(r.Context(), node.ID)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusOK, state)
+	})
+	mux.HandleFunc("POST /node/v1/healthcheck", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeControlError(w, badControlRequest("invalid request body"))
+			return
+		}
+		var req struct {
+			LeaseID string `json:"lease_id"`
+			Passed  bool   `json:"passed"`
+		}
+		if err := decodeControlJSON(raw, &req); err != nil {
+			writeControlError(w, badControlRequest("invalid JSON request body"))
+			return
+		}
+		req.LeaseID = strings.TrimSpace(req.LeaseID)
+		if req.LeaseID == "" {
+			writeControlError(w, badControlRequest("lease_id is required"))
+			return
+		}
+		res, err := backend.ReportHealthcheck(r.Context(), node.ID, req.LeaseID, req.Passed)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		res.SpecVersion = SpecVersion
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusOK, res)
+	})
+	return requireNodeCert(backend, mux), nil
+}
+
+func requireNodeCert(backend ControlBackend, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 || len(r.TLS.VerifiedChains) == 0 {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "verified node client certificate required"))
+			return
+		}
+		peer := r.TLS.PeerCertificates[0]
+		chain := r.TLS.VerifiedChains[0]
+		if len(chain) == 0 || !chain[0].Equal(peer) {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "verified node client certificate required"))
+			return
+		}
+		fp := CertFingerprint(peer)
+		node, err := backend.Authenticate(r.Context(), fp)
+		if err != nil {
+			if errors.Is(err, ErrNodeNotFound) || errors.Is(err, ErrNodeDisabled) {
+				writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate not recognized"))
+				return
+			}
+			writeControlError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+			return
+		}
+		ctx := context.WithValue(r.Context(), nodeContextKey{}, node)
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+func decodeControlJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		return errors.New("trailing data")
+	}
+	return nil
+}
+
+func badControlRequest(detail string) apierr.Error {
+	e := apierr.New(apierr.CodeInternal, detail)
+	e.HTTP = http.StatusBadRequest
+	return e
+}
+
+func mapControlError(err error) apierr.Error {
+	switch {
+	case errors.Is(err, ErrNodeNotFound), errors.Is(err, ErrNodeDisabled):
+		return apierr.New(apierr.CodeUnauthenticated, "node certificate not recognized")
+	case errors.Is(err, ErrAssignmentNotFound), errors.Is(err, ErrNodeNotAssigned):
+		e := apierr.New(apierr.CodeInternal, "lease assignment not found")
+		e.HTTP = http.StatusNotFound
+		return e
+	case errors.Is(err, ErrInvalidStateTransition):
+		return apierr.New(apierr.CodeInvalidStateTransition, "lease is not in the required state")
+	case errors.Is(err, ErrInvalidNode), errors.Is(err, ErrNodeConflict):
+		return badControlRequest("invalid node request")
+	default:
+		return apierr.New(apierr.CodeInternal, apierr.InternalDetail)
+	}
+}
+
+func writeControlError(w http.ResponseWriter, e apierr.Error) {
+	apierr.Write(w, e)
+}
+
+func writeControlJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}

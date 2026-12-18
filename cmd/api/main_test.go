@@ -102,6 +102,36 @@ func TestNewHandlerPlatformSignerGate(t *testing.T) {
 	}
 }
 
+func TestConfigFromEnvNodeControlRequiresMTLSFiles(t *testing.T) {
+	t.Setenv("APP_BASE_URL", "https://app.ql.example")
+	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("PLATFORM_SIGNING_KEY_FILE", "")
+	t.Setenv("DEV_EPHEMERAL_PLATFORM_SIGNER", "")
+	t.Setenv("NODE_CONTROL_ADDR", "")
+	t.Setenv("NODE_CONTROL_TLS_CERT_FILE", "")
+	t.Setenv("NODE_CONTROL_TLS_KEY_FILE", "")
+	t.Setenv("NODE_CONTROL_CLIENT_CA_FILE", "")
+
+	cfg, err := configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv without node control: %v", err)
+	}
+	if cfg.NodeControlAddr != "" || cfg.NodeControlTLSConfig != nil {
+		t.Fatalf("node control should be disabled by default: %+v", cfg)
+	}
+
+	t.Setenv("NODE_CONTROL_ADDR", "127.0.0.1:9443")
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted NODE_CONTROL_ADDR without TLS files")
+	}
+	t.Setenv("NODE_CONTROL_TLS_CERT_FILE", "missing-cert.pem")
+	t.Setenv("NODE_CONTROL_TLS_KEY_FILE", "missing-key.pem")
+	t.Setenv("NODE_CONTROL_CLIENT_CA_FILE", "missing-ca.pem")
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted missing node control TLS files")
+	}
+}
+
 func TestConfigFromEnvDevFakePayments(t *testing.T) {
 	t.Setenv("APP_BASE_URL", "https://app.ql.example")
 	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")

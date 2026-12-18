@@ -1,0 +1,188 @@
+package security
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/ql/compute-lease/internal/nodes"
+)
+
+type secNodeBackend struct {
+	nodesByFP map[string]nodes.Node
+	calls     int
+	lastNode  string
+	lastLease string
+}
+
+func (b *secNodeBackend) Authenticate(_ context.Context, fp string) (nodes.Node, error) {
+	n, ok := b.nodesByFP[fp]
+	if !ok {
+		return nodes.Node{}, nodes.ErrNodeNotFound
+	}
+	if n.Status == nodes.NodeStatusDisabled {
+		return nodes.Node{}, nodes.ErrNodeDisabled
+	}
+	return n, nil
+}
+
+func (b *secNodeBackend) Heartbeat(_ context.Context, nodeID string, _ time.Duration) (nodes.NodeState, error) {
+	b.calls++
+	b.lastNode = nodeID
+	return nodes.NodeState{SpecVersion: nodes.SpecVersion, NodeID: nodeID, Status: nodes.NodeStatusAvailable}, nil
+}
+
+func (b *secNodeBackend) DesiredState(_ context.Context, nodeID string) (nodes.NodeState, error) {
+	b.calls++
+	b.lastNode = nodeID
+	return nodes.NodeState{SpecVersion: nodes.SpecVersion, NodeID: nodeID, Status: nodes.NodeStatusAvailable}, nil
+}
+
+func (b *secNodeBackend) ReportHealthcheck(_ context.Context, nodeID, leaseID string, _ bool) (nodes.HealthcheckResult, error) {
+	b.calls++
+	b.lastNode = nodeID
+	b.lastLease = leaseID
+	return nodes.HealthcheckResult{LeaseID: leaseID, State: "active", Version: 3}, nil
+}
+
+func secTestCert(t *testing.T, commonName string) *x509.Certificate {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(time.Now().UnixNano()),
+		Subject:      pkix.Name{CommonName: commonName},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert, err := x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cert
+}
+
+func secNodeRequest(method, path string, body []byte, cert *x509.Certificate, verified bool) *http.Request {
+	var req *http.Request
+	if body != nil {
+		req = httptest.NewRequest(method, path, bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+	} else {
+		req = httptest.NewRequest(method, path, nil)
+	}
+	if cert != nil {
+		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{cert}}
+		if verified {
+			req.TLS.VerifiedChains = [][]*x509.Certificate{{cert}}
+		}
+	}
+	return req
+}
+
+// The node control channel is an internal mTLS surface: identity comes only
+// from a verified client certificate whose DER SHA-256 fingerprint is
+// registered, unknown and disabled nodes share the same 401 body, and request
+// bodies cannot override the node identity.
+func TestSec_NodeControlChannelRequiresVerifiedCertAndCertIdentity(t *testing.T) {
+	known := secTestCert(t, "known")
+	unknown := secTestCert(t, "unknown")
+	disabled := secTestCert(t, "disabled")
+	fp := func(c *x509.Certificate) string {
+		sum := sha256.Sum256(c.Raw)
+		return "sha256:" + hex.EncodeToString(sum[:])
+	}
+	backend := &secNodeBackend{nodesByFP: map[string]nodes.Node{
+		fp(known):    {ID: "nd_known", CertFp: fp(known), Status: nodes.NodeStatusAvailable},
+		fp(disabled): {ID: "nd_disabled", CertFp: fp(disabled), Status: nodes.NodeStatusDisabled},
+	}}
+	handler, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing TLS, unverified chain and unknown cert are all 401.
+	for _, tc := range []struct {
+		name string
+		req  *http.Request
+	}{
+		{"no TLS", secNodeRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{}`), nil, false)},
+		{"unverified cert", secNodeRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{}`), known, false)},
+		{"unknown cert", secNodeRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{}`), unknown, true)},
+	} {
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, tc.req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s: status=%d body=%s, want 401", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+	if backend.calls != 0 {
+		t.Fatalf("unauthenticated requests reached backend %d times", backend.calls)
+	}
+
+	// Unknown and disabled certificates return byte-identical 401 responses
+	// (no node existence oracle).
+	recUnknown := httptest.NewRecorder()
+	handler.ServeHTTP(recUnknown, secNodeRequest(http.MethodGet, "/node/v1/desired-state", nil, unknown, true))
+	recDisabled := httptest.NewRecorder()
+	handler.ServeHTTP(recDisabled, secNodeRequest(http.MethodGet, "/node/v1/desired-state", nil, disabled, true))
+	if recUnknown.Code != http.StatusUnauthorized || recDisabled.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown=%d disabled=%d, want 401/401", recUnknown.Code, recDisabled.Code)
+	}
+	if recUnknown.Body.String() != recDisabled.Body.String() {
+		t.Fatalf("unknown and disabled responses differ: %q vs %q", recUnknown.Body.String(), recDisabled.Body.String())
+	}
+
+	// Body-supplied node_id is rejected and never reaches the backend.
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{"node_id":"nd_other"}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("heartbeat with body node_id status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	if backend.calls != 0 || backend.lastNode != "" {
+		t.Fatalf("body node_id reached backend: calls=%d node=%q", backend.calls, backend.lastNode)
+	}
+
+	// Valid cert identity is used for heartbeat and healthcheck.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/heartbeat", []byte(`{}`), known, true))
+	if rec.Code != http.StatusOK || backend.lastNode != "nd_known" {
+		t.Fatalf("heartbeat status=%d backend node=%q body=%s", rec.Code, backend.lastNode, rec.Body.String())
+	}
+	var state nodes.NodeState
+	if err := json.Unmarshal(rec.Body.Bytes(), &state); err != nil || state.NodeID != "nd_known" {
+		t.Fatalf("heartbeat response = %+v err=%v", state, err)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/healthcheck", []byte(`{"lease_id":"ls_1","passed":true}`), known, true))
+	if rec.Code != http.StatusOK || backend.lastNode != "nd_known" || backend.lastLease != "ls_1" {
+		t.Fatalf("healthcheck status=%d node=%q lease=%q", rec.Code, backend.lastNode, backend.lastLease)
+	}
+
+	// The control handler does not expose agent /v1 routes.
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodGet, "/v1/wallet", nil, known, true))
+	if rec.Code != http.StatusNotFound && rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("control handler served /v1/wallet with status %d", rec.Code)
+	}
+}
