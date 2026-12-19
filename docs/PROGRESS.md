@@ -57,6 +57,9 @@
 | AUDIT-L2 | done | No working-directory config fallback (relative XDG rejected); loud stderr warning on plaintext/file-store downgrade with path+reason; Windows user-only DACL (`store_secure_windows.go`) for config dir/files; tests for relative-config rejection (ACL exercised by FileStore tests on Windows). |
 | AUDIT-M6 | done | Migration 0018 `lease_app` role (SELECT/INSERT-only ledger, no ownership; business tables DML; default privileges) + `docs/DB_ROLES.md` app login guidance; worker `ledger.verify` periodic full-chain verification with ALERT logs and advisory lock; migration test privilege assertions. |
 | AUDIT-M7 | done | MCP HTTP bearer auth token (`mcp-http-token` generated once next to credentials, 0600/ACL, constant-time check, fail-closed if unset); tests for missing/wrong token 401, host 403, token reuse/permissions; e2e A3 HTTP flow updated to present token. |
+| AUDIT-M4/M5 | acknowledged (owner/infra pending) | Dev frps shared token (M4) and retrievable webhook `secret_key` (M5) remain explicit known production-infrastructure items documented in `docs/AUDIT-M4-M5-INFRA.md` (per-node credentials + frps customDomains auth plugin; KMS envelope encryption with key separate from platform signing). No fake implementation; dev-only caveats remain. |
+| AUDIT-L4 | done (recorded) | First-period auto-renew falls back to ask/pending_confirmation (fail-closed); recorded in DESIGN §8.3 + DECISIONS. |
+| AUDIT-L5 | done (recorded) | Per-region ledger advisory lock accepted for launch as throughput ceiling; capacity/measurement note in DECISIONS. |
 Statuses: todo · in-progress · blocked (say why) · done (commit hash)
 
 ## Current status (2026-12-19)

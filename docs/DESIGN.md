@@ -477,8 +477,15 @@ T-24h: platform evaluates §5.4
   all conditions pass  → renew 1 day, hold 69 → lease.renewed → agent: "renewed 1 day, 66.40 last day"
   cost rose above 69   → pending_confirmation → agent relays QR → user approves or lets it expire
   user set mode "ask"  → pending_confirmation every time
+  first period / no completed prior period → pending_confirmation (fail closed; no auto-renew basis yet)
   stop_after reached   → expiring → terminated
 ```
+
+**First-period rule (audit L4):** a lease with no completed prior billing period
+never auto-renews on its first renewal opportunity; even under policy mode
+`auto` it falls back to `ask`/pending confirmation because the `if_last_period`
+cost condition has no measured completed period to evaluate. A 1-day trial
+therefore always needs one human tap before its first renewal.
 
 ### 8.4 Daily report
 

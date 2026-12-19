@@ -1,7 +1,10 @@
 # Dev-only frps configuration (IMPLEMENTATION.md §1: production frps fleet is
 # out of scope/stubbed). The token is supplied by docker-compose from the
 # environment; each node in a real deployment must use its own per-node
-# credential via the frps auth plugin/credential broker.
+# credential via the frps auth plugin/credential broker. Audit M4: a shared
+# token lets any node claim any customDomain; production additionally needs an
+# frps server plugin authorizing each customDomains registration per node
+# (see docs/AUDIT-M4-M5-INFRA.md).
 bindAddr = "0.0.0.0"
 bindPort = 7000
 proxyBindAddr = "0.0.0.0"
