@@ -21,6 +21,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	eventbus "github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/lease"
+	"github.com/ql/compute-lease/internal/ledger"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/sla"
@@ -37,9 +38,11 @@ const (
 	defaultSLASettleInterval       = time.Minute
 	defaultMigrationOfferInterval  = time.Minute
 	defaultGCInterval              = time.Hour
+	defaultLedgerVerifyInterval    = time.Hour
 	nonceRetention                 = 10 * time.Minute
 	idempotencyRetention           = 24 * time.Hour
 	gcJobLockKey                   = "worker:auth.gc"
+	ledgerVerifyJobLockKey         = "worker:ledger.verify"
 	billingJobLockKey              = "worker:billing.hourly"
 	usageJobLockKey                = "worker:usage.ingest"
 	renewalJobLockKey              = "worker:renewal.evaluate"
@@ -66,6 +69,7 @@ type Config struct {
 	SLASettleInterval       time.Duration
 	MigrationOfferInterval  time.Duration
 	GCInterval              time.Duration
+	LedgerVerifyInterval    time.Duration
 	Now                     func() time.Time
 	Logger                  *slog.Logger
 }
@@ -150,6 +154,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	ledgerVerifyInterval, err := parsePositiveDuration("LEDGER_VERIFY_INTERVAL", os.Getenv("LEDGER_VERIFY_INTERVAL"), defaultLedgerVerifyInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
@@ -164,6 +172,7 @@ func configFromEnv() (Config, error) {
 		SLASettleInterval:       slaSettleInterval,
 		MigrationOfferInterval:  migrationOfferInterval,
 		GCInterval:              gcInterval,
+		LedgerVerifyInterval:    ledgerVerifyInterval,
 		Now:                     time.Now,
 		Logger:                  slog.Default(),
 	}, nil
@@ -208,6 +217,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.GCInterval <= 0 {
 		cfg.GCInterval = defaultGCInterval
+	}
+	if cfg.LedgerVerifyInterval <= 0 {
+		cfg.LedgerVerifyInterval = defaultLedgerVerifyInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -263,7 +275,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"sla_probe_interval", cfg.SLAProbeInterval.String(),
 		"sla_settle_interval", cfg.SLASettleInterval.String(),
 		"migration_offer_interval", cfg.MigrationOfferInterval.String(),
-		"gc_interval", cfg.GCInterval.String())
+		"gc_interval", cfg.GCInterval.String(),
+		"ledger_verify_interval", cfg.LedgerVerifyInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -295,6 +308,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runGCTick(ctx, pool, store, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("auth.gc failed", "error", err)
 		}
+		if err := runLedgerVerifyTick(ctx, pool, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("ledger.verify failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -317,6 +333,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer migrationTicker.Stop()
 	gcTicker := time.NewTicker(cfg.GCInterval)
 	defer gcTicker.Stop()
+	ledgerVerifyTicker := time.NewTicker(cfg.LedgerVerifyInterval)
+	defer ledgerVerifyTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -361,8 +379,35 @@ func runLoop(ctx context.Context, cfg Config) error {
 			if err := runGCTick(ctx, pool, store, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("auth.gc failed", "error", err)
 			}
+		case <-ledgerVerifyTicker.C:
+			if err := runLedgerVerifyTick(ctx, pool, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("ledger.verify failed", "error", err)
+			}
 		}
 	}
+}
+
+// runLedgerVerifyTick re-verifies every region's hash chain and logs an
+// explicit alert per broken region (audit M6). It never mutates the ledger.
+func runLedgerVerifyTick(ctx context.Context, pool *pgxpool.Pool, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, ledgerVerifyJobLockKey, logger, func(ctx context.Context) error {
+		regions, err := db.New(pool).ListRegionIDs(ctx)
+		if err != nil {
+			return fmt.Errorf("list regions: %w", err)
+		}
+		var failures []error
+		for _, regionID := range regions {
+			tail, err := ledger.VerifyRegionTail(ctx, pool, regionID)
+			if err != nil {
+				logger.Error("ALERT ledger chain verification FAILED",
+					"region_id", regionID, "tail_seq", tail, "error", err)
+				failures = append(failures, fmt.Errorf("region %s: %w", regionID, err))
+				continue
+			}
+			logger.Debug("ledger.verify region ok", "region_id", regionID, "tail_seq", tail)
+		}
+		return errors.Join(failures...)
+	})
 }
 
 // runGCTick prunes expired signed-request nonces and idempotency records

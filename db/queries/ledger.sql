@@ -21,6 +21,14 @@ SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
 FROM ledger_entries
 WHERE region_id = $1 AND seq = $2;
 
+-- name: ListRegionIDs :many
+SELECT id FROM regions ORDER BY id;
+
+-- name: GetLedgerTailSeq :one
+SELECT COALESCE(MAX(seq), 0)::bigint AS tail_seq
+FROM ledger_entries
+WHERE region_id = $1;
+
 -- name: ListLedgerEntries :many
 SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
 FROM ledger_entries

@@ -335,6 +335,30 @@ func VerifyRegion(ctx context.Context, dbx db.DBTX, regionID string, fromSeq, to
 	return VerifyRange(entries, fromSeq, prevHash)
 }
 
+// VerifyRegionTail verifies the complete chain of regionID from genesis to
+// its current tail without taking row locks (safe for periodic worker checks).
+// An empty chain is valid and returns tail 0.
+func VerifyRegionTail(ctx context.Context, dbx db.DBTX, regionID string) (int64, error) {
+	if dbx == nil {
+		return 0, fmt.Errorf("%w: database handle is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(regionID) == "" {
+		return 0, fmt.Errorf("%w: region_id is required", ErrInvalidInput)
+	}
+	q := db.New(dbx)
+	tail, err := q.GetLedgerTailSeq(ctx, regionID)
+	if err != nil {
+		return 0, fmt.Errorf("ledger: read tail seq: %w", err)
+	}
+	if tail <= 0 {
+		return 0, nil
+	}
+	if err := VerifyRegion(ctx, dbx, regionID, 1, tail); err != nil {
+		return tail, err
+	}
+	return tail, nil
+}
+
 func entryFromRow(row db.LedgerEntry) (Entry, error) {
 	prevHash, err := hashFromBytes(row.PrevHash)
 	if err != nil {

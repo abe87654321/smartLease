@@ -63,6 +63,19 @@ func (q *Queries) GetLedgerEntryBySeq(ctx context.Context, arg GetLedgerEntryByS
 	return i, err
 }
 
+const getLedgerTailSeq = `-- name: GetLedgerTailSeq :one
+SELECT COALESCE(MAX(seq), 0)::bigint AS tail_seq
+FROM ledger_entries
+WHERE region_id = $1
+`
+
+func (q *Queries) GetLedgerTailSeq(ctx context.Context, regionID string) (int64, error) {
+	row := q.db.QueryRow(ctx, getLedgerTailSeq, regionID)
+	var tail_seq int64
+	err := row.Scan(&tail_seq)
+	return tail_seq, err
+}
+
 const insertLedgerEntry = `-- name: InsertLedgerEntry :exec
 INSERT INTO ledger_entries (
     region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
@@ -131,6 +144,30 @@ func (q *Queries) ListLedgerEntries(ctx context.Context, arg ListLedgerEntriesPa
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRegionIDs = `-- name: ListRegionIDs :many
+SELECT id FROM regions ORDER BY id
+`
+
+func (q *Queries) ListRegionIDs(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listRegionIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

@@ -109,6 +109,23 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	for _, table := range expectedTables {
 		assertTableExists(t, ctx, db, table, true)
 	}
+	// Audit M6: application role lease_app may read/insert the ledger but must
+	// not be able to update/delete/truncate it or own/drop its trigger.
+	var canSelect, canInsert, canUpdate, canDelete, canTruncate, isOwner bool
+	if err := db.QueryRowContext(ctx, `SELECT
+		has_table_privilege('lease_app','ledger_entries','SELECT'),
+		has_table_privilege('lease_app','ledger_entries','INSERT'),
+		has_table_privilege('lease_app','ledger_entries','UPDATE'),
+		has_table_privilege('lease_app','ledger_entries','DELETE'),
+		has_table_privilege('lease_app','ledger_entries','TRUNCATE'),
+		EXISTS (SELECT 1 FROM pg_tables WHERE schemaname='public' AND tablename='ledger_entries' AND tableowner='lease_app')`).
+		Scan(&canSelect, &canInsert, &canUpdate, &canDelete, &canTruncate, &isOwner); err != nil {
+		t.Fatalf("check lease_app ledger privileges: %v", err)
+	}
+	if !canSelect || !canInsert || canUpdate || canDelete || canTruncate || isOwner {
+		t.Fatalf("lease_app ledger privileges select=%v insert=%v update=%v delete=%v truncate=%v owner=%v",
+			canSelect, canInsert, canUpdate, canDelete, canTruncate, isOwner)
+	}
 
 	// Smoke-test the schema constraints that protect money and auth state.
 	mustExec(t, ctx, db, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled) VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true)`)
