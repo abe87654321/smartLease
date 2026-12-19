@@ -21,6 +21,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/sla"
 )
 
 func TestInt_RunBillingTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
@@ -217,6 +218,63 @@ func TestInt_RunWebhookTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "events.webhooks skipped") {
 		t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
+	}
+}
+
+func TestInt_RunSLAProbeAndSettleTicksSkipWhenAdvisoryLockHeld(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	svc, err := sla.NewService(pool, sla.Config{})
+	if err != nil {
+		t.Fatalf("sla.NewService: %v", err)
+	}
+	for _, tc := range []struct {
+		job  string
+		log  string
+		lock string
+		run  func(context.Context, *pgxpool.Pool, *sla.Service, *slog.Logger) error
+	}{
+		{"sla.probe", "sla.probe skipped", slaProbeJobLockKey, runSLAProbeTick},
+		{"sla.settle", "sla.settle skipped", slaSettleJobLockKey, runSLASettleTick},
+	} {
+		t.Run(tc.job, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			lockConn, err := pool.Acquire(ctx)
+			if err != nil {
+				t.Fatalf("acquire lock connection: %v", err)
+			}
+			defer lockConn.Release()
+			var locked bool
+			if err := lockConn.QueryRow(ctx,
+				`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, tc.lock).Scan(&locked); err != nil {
+				t.Fatalf("acquire test advisory lock: %v", err)
+			}
+			if !locked {
+				t.Fatal("test advisory lock was not acquired")
+			}
+			if err := tc.run(ctx, pool, svc, logger); err != nil {
+				t.Fatalf("%s while locked: %v", tc.job, err)
+			}
+			if !strings.Contains(buf.String(), tc.log) {
+				t.Fatalf("locked tick did not log skip: %s", buf.String())
+			}
+			var unlocked bool
+			if err := lockConn.QueryRow(ctx,
+				`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, tc.lock).Scan(&unlocked); err != nil {
+				t.Fatalf("release test advisory lock: %v", err)
+			}
+			if !unlocked {
+				t.Fatal("test advisory lock was not released")
+			}
+			buf.Reset()
+			if err := tc.run(ctx, pool, svc, logger); err != nil {
+				t.Fatalf("%s unlocked: %v", tc.job, err)
+			}
+			if strings.Contains(buf.String(), tc.log) {
+				t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
+			}
+		})
 	}
 }
 

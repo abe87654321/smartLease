@@ -23,6 +23,7 @@ import (
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/sla"
 )
 
 const (
@@ -32,24 +33,31 @@ const (
 	defaultLeaseTimerInterval      = time.Minute
 	defaultEventsRetentionInterval = time.Hour
 	defaultWebhookInterval         = 5 * time.Second
+	defaultSLAProbeInterval        = time.Minute
+	defaultSLASettleInterval       = time.Minute
 	billingJobLockKey              = "worker:billing.hourly"
 	usageJobLockKey                = "worker:usage.ingest"
 	renewalJobLockKey              = "worker:renewal.evaluate"
 	leaseTimerJobLockKey           = "worker:lease.timers"
 	eventsRetentionJobLockKey      = "worker:events.retention"
 	webhookJobLockKey              = "worker:events.webhooks"
+	slaProbeJobLockKey             = "worker:sla.probe"
+	slaSettleJobLockKey            = "worker:sla.settle"
 )
 
 // Config configures the worker process.
 type Config struct {
 	DatabaseURL             string
 	AppBaseURL              string
+	EndpointDomain          string
 	Interval                time.Duration
 	UsageInterval           time.Duration
 	RenewalInterval         time.Duration
 	LeaseTimerInterval      time.Duration
 	EventsRetentionInterval time.Duration
 	WebhookInterval         time.Duration
+	SLAProbeInterval        time.Duration
+	SLASettleInterval       time.Duration
 	Now                     func() time.Time
 	Logger                  *slog.Logger
 }
@@ -118,15 +126,26 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	slaProbeInterval, err := parsePositiveDuration("SLA_PROBE_INTERVAL", os.Getenv("SLA_PROBE_INTERVAL"), defaultSLAProbeInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	slaSettleInterval, err := parsePositiveDuration("SLA_SETTLE_INTERVAL", os.Getenv("SLA_SETTLE_INTERVAL"), defaultSLASettleInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
+		EndpointDomain:          strings.TrimSpace(os.Getenv("ENDPOINT_DOMAIN")),
 		Interval:                interval,
 		UsageInterval:           usageInterval,
 		RenewalInterval:         renewalInterval,
 		LeaseTimerInterval:      leaseTimerInterval,
 		EventsRetentionInterval: eventsRetentionInterval,
 		WebhookInterval:         webhookInterval,
+		SLAProbeInterval:        slaProbeInterval,
+		SLASettleInterval:       slaSettleInterval,
 		Now:                     time.Now,
 		Logger:                  slog.Default(),
 	}, nil
@@ -159,6 +178,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.WebhookInterval <= 0 {
 		cfg.WebhookInterval = defaultWebhookInterval
+	}
+	if cfg.SLAProbeInterval <= 0 {
+		cfg.SLAProbeInterval = defaultSLAProbeInterval
+	}
+	if cfg.SLASettleInterval <= 0 {
+		cfg.SLASettleInterval = defaultSLASettleInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -198,6 +223,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	slaSvc, err := sla.NewService(pool, sla.Config{Now: cfg.Now, EndpointDomain: cfg.EndpointDomain})
+	if err != nil {
+		return err
+	}
 
 	cfg.Logger.Info("worker started",
 		"billing_interval", cfg.Interval.String(),
@@ -205,7 +234,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"renewal_interval", cfg.RenewalInterval.String(),
 		"lease_timer_interval", cfg.LeaseTimerInterval.String(),
 		"events_retention_interval", cfg.EventsRetentionInterval.String(),
-		"webhook_interval", cfg.WebhookInterval.String())
+		"webhook_interval", cfg.WebhookInterval.String(),
+		"sla_probe_interval", cfg.SLAProbeInterval.String(),
+		"sla_settle_interval", cfg.SLASettleInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -225,6 +256,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runWebhookTick(ctx, pool, webhookSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("events.webhooks failed", "error", err)
 		}
+		if err := runSLAProbeTick(ctx, pool, slaSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("sla.probe failed", "error", err)
+		}
+		if err := runSLASettleTick(ctx, pool, slaSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("sla.settle failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -239,6 +276,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer eventsRetentionTicker.Stop()
 	webhookTicker := time.NewTicker(cfg.WebhookInterval)
 	defer webhookTicker.Stop()
+	slaProbeTicker := time.NewTicker(cfg.SLAProbeInterval)
+	defer slaProbeTicker.Stop()
+	slaSettleTicker := time.NewTicker(cfg.SLASettleInterval)
+	defer slaSettleTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -266,6 +307,14 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-webhookTicker.C:
 			if err := runWebhookTick(ctx, pool, webhookSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("events.webhooks failed", "error", err)
+			}
+		case <-slaProbeTicker.C:
+			if err := runSLAProbeTick(ctx, pool, slaSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("sla.probe failed", "error", err)
+			}
+		case <-slaSettleTicker.C:
+			if err := runSLASettleTick(ctx, pool, slaSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("sla.settle failed", "error", err)
 			}
 		}
 	}
@@ -393,6 +442,42 @@ func runEventsRetentionTick(ctx context.Context, pool *pgxpool.Pool, svc *eventb
 				"before", before.Format(time.RFC3339))
 		}
 		return nil
+	})
+}
+
+func runSLAProbeTick(ctx context.Context, pool *pgxpool.Pool, svc *sla.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, slaProbeJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunPlatformProbes(ctx)
+		for _, res := range results {
+			if res.StatusChanged || !res.Up {
+				logger.Info("sla.probe sample",
+					"lease_id", res.LeaseID,
+					"up", res.Up,
+					"inserted", res.Inserted,
+					"sla_status", res.SLAStatus,
+					"status_changed", res.StatusChanged)
+			}
+		}
+		return err
+	})
+}
+
+func runSLASettleTick(ctx context.Context, pool *pgxpool.Pool, svc *sla.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, slaSettleJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunSettlement(ctx)
+		for _, res := range results {
+			if res.CreditApplied {
+				logger.Info("sla.settle credit applied",
+					"lease_id", res.LeaseID,
+					"period_start", res.PeriodStart.Format(time.RFC3339),
+					"period_end", res.PeriodEnd.Format(time.RFC3339),
+					"credit_percent", res.CreditPercent.String(),
+					"credit_amount", res.CreditAmount.String(),
+					"charge_id", res.ChargeID,
+					"ledger_seq", res.LedgerSeq)
+			}
+		}
+		return err
 	})
 }
 

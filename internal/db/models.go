@@ -174,6 +174,15 @@ type LedgerEntry struct {
 	CreatedAt pgtype.Timestamptz
 }
 
+type MaintenanceWindow struct {
+	ID          string
+	RegionID    string
+	StartsAt    pgtype.Timestamptz
+	EndsAt      pgtype.Timestamptz
+	AnnouncedAt pgtype.Timestamptz
+	CreatedAt   pgtype.Timestamptz
+}
+
 type Node struct {
 	ID            string
 	RegionID      string
@@ -238,10 +247,30 @@ type Region struct {
 	Enabled      bool
 }
 
+type RegionMaintenanceBlackout struct {
+	RegionID string
+	Date     pgtype.Date
+	Reason   string
+}
+
 type RequestNonce struct {
 	AgentID string
 	Nonce   string
 	SeenAt  pgtype.Timestamptz
+}
+
+type SlaPeriodSettlement struct {
+	LeaseID       string
+	PeriodStart   pgtype.Timestamptz
+	PeriodEnd     pgtype.Timestamptz
+	Uptime        pgtype.Numeric
+	CreditPercent pgtype.Numeric
+	RentalAmount  pgtype.Numeric
+	CreditAmount  pgtype.Numeric
+	Currency      string
+	ChargeID      pgtype.Text
+	LedgerSeq     pgtype.Int8
+	SettledAt     pgtype.Timestamptz
 }
 
 type SlaSample struct {

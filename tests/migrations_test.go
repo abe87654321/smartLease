@@ -77,6 +77,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"sla_samples",
 		"webhook_subscriptions",
 		"webhook_deliveries",
+		"maintenance_windows",
+		"region_maintenance_blackouts",
+		"sla_period_settlements",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -172,6 +175,18 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	mustExec(t, ctx, db, `INSERT INTO webhook_deliveries (event_id, subscription_id, attempts, next_at, status, created_at) VALUES (1, 'whs_1', 0, now(), 'pending', now())`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO webhook_deliveries (event_id, subscription_id, attempts, next_at, status, created_at) VALUES (1, 'whs_1', 0, now(), 'bogus', now())`); err == nil {
 		t.Fatal("invalid webhook delivery status was accepted, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO maintenance_windows (id, region_id, starts_at, ends_at, announced_at, created_at) VALUES ('mw_1', 'cn-gd', now() + interval '3 days', now() + interval '3 days 2 hours', now(), now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO maintenance_windows (id, region_id, starts_at, ends_at, announced_at, created_at) VALUES ('mw_bad', 'cn-gd', now(), now(), now(), now())`); err == nil {
+		t.Fatal("maintenance window with ends_at <= starts_at was accepted, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO region_maintenance_blackouts (region_id, date, reason) VALUES ('cn-gd', '2026-12-24', 'holiday')`)
+	mustExec(t, ctx, db, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, currency, settled_at) VALUES ('ls_1', now(), now() + interval '1 day', 'CNY', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, credit_amount, currency, settled_at) VALUES ('ls_1', now(), now() + interval '1 day', -1, 'CNY', now())`); err == nil {
+		t.Fatal("negative SLA credit amount was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, currency, settled_at) VALUES ('ls_1', now(), now() + interval '1 day', 'CNY', now())`); err == nil {
+		t.Fatal("duplicate SLA period settlement was accepted, want PRIMARY KEY violation")
 	}
 
 	if err := goose.DownContext(ctx, db, dir); err != nil {

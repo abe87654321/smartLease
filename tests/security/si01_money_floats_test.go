@@ -39,6 +39,7 @@ func TestSec_SI01_NoFloatsInMoneyPackages(t *testing.T) {
 		"internal/pricing",
 		"internal/contract",
 		"internal/reports",
+		"internal/sla",
 	}
 	required := map[string]bool{"internal/money": true}
 	violations, err := scanMoneyPackages(root, packages, required)

@@ -35,6 +35,8 @@ tags:
     description: Reporting and trust surfaces
   - name: events
     description: Wallet-scoped outbox event polling and Server-Sent Events streaming
+  - name: sla
+    description: Client SLA probes and lease SLA status
 security:
   - bearerAuth: []
     agentSignature: []
@@ -1222,6 +1224,48 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/EventSubscriptionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/sla/probes:
+    post:
+      tags: [sla]
+      operationId: createSlaProbe
+      summary: Record a client-side SLA probe result
+      description: |
+        Records one client-side latency/uptime probe for an active or expiring
+        lease owned by the authenticated agent. Probes feed the dual-measurement
+        SLA rule: when platform and client uptime disagree by more than one
+        percentage point, the more favourable uptime applies for the period.
+        Timestamps must be within five minutes of server time. `rtt_ms` is
+        required when `up` is true and is an exact decimal string (never a
+        float). Samples are stored idempotently by (lease, timestamp, source).
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SlaProbeRequest'
+      responses:
+        '201':
+          description: Probe recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SlaProbeResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -3105,6 +3149,51 @@ components:
           type: string
         lease_status:
           type: string
+    SlaProbeRequest:
+      type: object
+      additionalProperties: false
+      required: [lease_id, up]
+      properties:
+        lease_id:
+          type: string
+          minLength: 1
+          maxLength: 200
+        at:
+          type: string
+          format: date-time
+          description: Optional client probe timestamp (defaults to server time; must be within 5 minutes).
+        up:
+          type: boolean
+        rtt_ms:
+          type: string
+          pattern: '^[0-9]+(?:\.[0-9]{1,6})?$'
+          description: Round-trip time in milliseconds; required when up is true.
+    SlaProbeResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, at, source, up, inserted, sla_status]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        at:
+          type: string
+          format: date-time
+        source:
+          type: string
+          description: Probe source (client).
+        up:
+          type: boolean
+        rtt_ms:
+          type: string
+          description: Round-trip time in milliseconds (present when reported).
+        inserted:
+          type: boolean
+          description: False when an identical (lease, at, source) sample already existed.
+        sla_status:
+          type: string
+          description: Lease SLA status after the probe (ok, degraded or breached).
     ReportResponse:
       type: object
       additionalProperties: false
