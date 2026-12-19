@@ -594,8 +594,8 @@ func TestGatewayUpstreamErrorsNegativeUsageNonJSONAndOverride(t *testing.T) {
 	defer func() { cancel(); <-errCh }()
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS13}}}
 	base := "https://" + ln.Addr().String()
-	do := func(path string, host string) (int, string) {
-		req, _ := http.NewRequest(http.MethodPost, base+path, strings.NewReader(`{"messages":[]}`))
+	do := func(method, path, host string) (int, string) {
+		req, _ := http.NewRequest(method, base+path, strings.NewReader(`{"messages":[]}`))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("Content-Type", "application/json")
 		if host != "" {
@@ -611,12 +611,12 @@ func TestGatewayUpstreamErrorsNegativeUsageNonJSONAndOverride(t *testing.T) {
 	}
 
 	// Upstream error status/body pass through, no batch.
-	code, body := do("/v1/chat/completions?case=error", "")
+	code, body := do(http.MethodPost, "/v1/chat/completions?case=error", "")
 	if code != http.StatusInternalServerError || !strings.Contains(body, "upstream boom") || len(sink.snapshot()) != 0 {
 		t.Fatalf("upstream error code=%d body=%s batches=%d", code, body, len(sink.snapshot()))
 	}
 	// Negative usage clamps to zero, still emits a batch with non-negative values.
-	code, body = do("/v1/chat/completions?case=negative", "")
+	code, body = do(http.MethodPost, "/v1/chat/completions?case=negative", "")
 	if code != http.StatusOK {
 		t.Fatalf("negative usage status=%d body=%s", code, body)
 	}
@@ -624,13 +624,13 @@ func TestGatewayUpstreamErrorsNegativeUsageNonJSONAndOverride(t *testing.T) {
 	if len(batches) != 1 || batches[0].TokensIn != 0 || batches[0].TokensOut != 3 || batches[0].TokensCache != 0 {
 		t.Fatalf("negative usage batch = %+v", batches)
 	}
-	// Non-JSON 2xx passes through without a batch.
-	code, body = do("/v1/chat/completions?case=nonjson", "")
+	// Non-JSON 2xx on the non-metered /v1/models metadata path passes through without a batch.
+	code, body = do(http.MethodGet, "/v1/models?case=nonjson", "")
 	if code != http.StatusOK || body != "hello" || len(sink.snapshot()) != 1 {
 		t.Fatalf("non-json code=%d body=%q batches=%d", code, body, len(sink.snapshot()))
 	}
 	// Forged Host header does not change upstream target.
-	code, body = do("/v1/chat/completions?case=ok&x=1", "evil.example")
+	code, body = do(http.MethodPost, "/v1/chat/completions?case=ok&x=1", "evil.example")
 	if code != http.StatusOK || len(sink.snapshot()) != 2 {
 		t.Fatalf("forged host code=%d body=%s batches=%d", code, body, len(sink.snapshot()))
 	}

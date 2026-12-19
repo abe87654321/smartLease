@@ -48,6 +48,10 @@ const (
 	// upstreamRequestTimeout bounds a detached upstream inference request so a
 	// client disconnect cannot leave generation running forever.
 	upstreamRequestTimeout = 10 * time.Minute
+	// defaultMaxInflightPerLease bounds concurrently active upstream requests
+	// per lease so a client cannot pin an unbounded number of runtime calls
+	// (audit review follow-up).
+	defaultMaxInflightPerLease = 16
 )
 
 // UsageBatch is one metered usage batch in the shape of the usage_batches
@@ -88,6 +92,9 @@ type Config struct {
 	// default body caps (audit L3); non-positive values use the defaults.
 	MaxRequestBodyBytes  int64
 	MaxResponseBodyBytes int64
+	// MaxInflightPerLease optionally overrides the default per-lease
+	// concurrent upstream request cap; non-positive uses the default.
+	MaxInflightPerLease int
 }
 
 type leaseState struct {
@@ -95,10 +102,13 @@ type leaseState struct {
 	upstream    *url.URL
 	usesDefault bool
 	throttled   bool
-	// meteringFailed is a sticky fail-closed flag set when a streaming
-	// response ended without a usage chunk. Control-plane throttle updates
-	// cannot clear it; only RemoveLease/rebinding resets the lease.
+	// meteringFailed is a sticky fail-closed flag set when a metered response
+	// lacked valid non-zero usage (or a stream ended without a usage chunk).
+	// Control-plane throttle updates cannot clear it; only
+	// RemoveLease/rebinding resets the lease.
 	meteringFailed bool
+	// inflight counts concurrent upstream requests for this lease.
+	inflight int
 	// domain, when non-empty, binds this lease's requests to the TLS SNI
 	// (per-lease endpoint domain) selected at the gateway listener.
 	domain string
@@ -115,6 +125,7 @@ type Gateway struct {
 	now             func() time.Time
 	maxRequestBody  int64
 	maxResponseBody int64
+	maxInflight     int
 
 	mu     sync.RWMutex
 	leases map[string]*leaseState
@@ -178,6 +189,10 @@ func New(cfg Config) (*Gateway, error) {
 	if maxResp <= 0 {
 		maxResp = maxResponseBodyBytes
 	}
+	maxInflight := cfg.MaxInflightPerLease
+	if maxInflight <= 0 {
+		maxInflight = defaultMaxInflightPerLease
+	}
 	return &Gateway{
 		nodeID:          cfg.NodeID,
 		listenAddr:      listenAddr,
@@ -188,6 +203,7 @@ func New(cfg Config) (*Gateway, error) {
 		now:             now,
 		maxRequestBody:  maxReq,
 		maxResponseBody: maxResp,
+		maxInflight:     maxInflight,
 		leases:          make(map[string]*leaseState),
 	}, nil
 }
@@ -200,6 +216,48 @@ func allowedInferencePath(path string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// allowedInferenceMethod restricts HTTP methods per allow-listed path (audit
+// review follow-up): inference paths accept POST only, /v1/models accepts GET.
+func allowedInferenceMethod(method, path string) bool {
+	if path == "/v1/models" {
+		return method == http.MethodGet
+	}
+	return method == http.MethodPost
+}
+
+// meteredInferencePath reports whether a 2xx response must contain valid
+// non-zero usage: /v1/models is a metadata read and is exempt.
+func meteredInferencePath(path string) bool {
+	switch path {
+	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings":
+		return true
+	default:
+		return false
+	}
+}
+
+func (g *Gateway) acquireLeaseSlot(leaseID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state, ok := g.leases[leaseID]
+	if !ok {
+		return false
+	}
+	if state.inflight >= g.maxInflight {
+		return false
+	}
+	state.inflight++
+	return true
+}
+
+func (g *Gateway) releaseLeaseSlot(leaseID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if state, ok := g.leases[leaseID]; ok && state.inflight > 0 {
+		state.inflight--
 	}
 }
 
@@ -501,12 +559,24 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, e)
 		return
 	}
+	if !allowedInferenceMethod(r.Method, r.URL.Path) {
+		e := apierr.New(apierr.CodeInternal, "method is not allowed on this inference path")
+		e.HTTP = http.StatusMethodNotAllowed
+		writeGatewayError(w, e)
+		return
+	}
 	if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
 		e := apierr.New(apierr.CodeInternal, "content-encoding is not supported")
 		e.HTTP = http.StatusUnsupportedMediaType
 		writeGatewayError(w, e)
 		return
 	}
+	if !g.acquireLeaseSlot(leaseID) {
+		writeGatewayError(w, apierr.New(apierr.CodeRateLimited, "too many concurrent inference requests for this lease",
+			"retry after an in-flight request completes"))
+		return
+	}
+	defer g.releaseLeaseSlot(leaseID)
 
 	reqBody, err := readLimitedBody(r.Body, g.maxRequestBody)
 	if err != nil {
@@ -566,6 +636,16 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		tokensIn, tokensOut, tokensCache, hasUsage := parseUsage(body)
+		if meteredInferencePath(r.URL.Path) {
+			// Non-streaming fail-closed symmetry with streaming (audit H2
+			// review follow-up): a 2xx inference response without valid
+			// non-zero usage must not be delivered unmetered.
+			if !hasUsage || tokensIn+tokensOut+tokensCache <= 0 {
+				g.flagMeteringFailure(leaseID)
+				writeBadGateway(w, "upstream usage missing or invalid")
+				return
+			}
+		}
 		if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
 			if err := g.emitUsage(r, leaseID, tokensIn, tokensOut, tokensCache, start, end); err != nil {
 				writeBadGateway(w, "usage metering failed")
@@ -626,17 +706,15 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 	if end.Before(start) {
 		end = start
 	}
-	if hasUsage {
-		if tokensIn+tokensOut+tokensCache > 0 {
-			if err := g.emitUsage(r, leaseID, tokensIn, tokensOut, tokensCache, start, end); err != nil {
-				g.flagMeteringFailure(leaseID)
-			}
+	if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
+		if err := g.emitUsage(r, leaseID, tokensIn, tokensOut, tokensCache, start, end); err != nil {
+			g.flagMeteringFailure(leaseID)
 		}
 		return
 	}
-	// A 2xx streamed response with no usage chunk means the upstream did not
-	// honour stream_options.include_usage. Fail closed: stop metering exposure
-	// by throttling the lease until an operator/control-plane clears it.
+	// A 2xx streamed response with no usage chunk (or an all-zero usage
+	// claim) means the upstream did not honour stream_options.include_usage.
+	// Fail closed with a sticky flag: only lease removal/rebinding clears it.
 	g.flagMeteringFailure(leaseID)
 }
 
