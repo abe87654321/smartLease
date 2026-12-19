@@ -45,6 +45,12 @@ func (f *fakeProber) Probe(_ context.Context, target ProbeTarget) ProbeOutcome {
 	return out
 }
 
+type funcProber func(context.Context, ProbeTarget) ProbeOutcome
+
+func (f funcProber) Probe(ctx context.Context, target ProbeTarget) ProbeOutcome {
+	return f(ctx, target)
+}
+
 func testContract(t *testing.T, walletID, agentID, contractID string, start time.Time) ([]byte, []byte) {
 	t.Helper()
 	reg := region.Region{ID: "cn-gd", Currency: "CNY", Timezone: "Asia/Shanghai", Jurisdiction: "CN", Enabled: true}
@@ -359,14 +365,15 @@ func TestInt_SLAClientProbeEvaluationDebounced(t *testing.T) {
 	if err != nil || !rec.Inserted {
 		t.Fatalf("first client probe = %+v err=%v", rec, err)
 	}
-	// Downtime samples arrive, but a client probe within the debounce interval
-	// must not trigger a full-period evaluation.
+	// Downtime samples arrive and a down client probe within the debounce
+	// interval would breach if evaluated (platform 100/200=0.5, client 1/2=0.5).
+	// It must not trigger a full-period evaluation.
 	insertSamples(t, ctx, pool, seed.leaseID, "platform", periodStart.Add(50*time.Minute), 100, false)
 	at2 := at1.Add(5 * time.Second)
 	rec, err = svc.RecordClientProbe(ctx, ClientProbeInput{
-		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: at2, Up: true, RTTMs: &rtt,
+		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: at2, Up: false,
 	})
-	if err != nil || !rec.Inserted || rec.StatusChanged || rec.SLAStatus != "ok" {
+	if err != nil || !rec.Inserted || rec.Up || rec.StatusChanged || rec.SLAStatus != "ok" {
 		t.Fatalf("debounced client probe = %+v err=%v", rec, err)
 	}
 	var status string
@@ -377,17 +384,94 @@ func TestInt_SLAClientProbeEvaluationDebounced(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla_breach' AND payload->>'lease_id' = $1`, seed.leaseID).Scan(&breaches); err != nil || breaches != 0 {
 		t.Fatalf("breach events after debounce = %d err=%v", breaches, err)
 	}
-	// After the debounce interval, the next client probe evaluates and breaches.
+	// After the debounce interval, the next (down) client probe evaluates:
+	// client 1/3 ≈ 0.333 vs platform 100/200 = 0.5 (diff > 1pp → higher = 0.5)
+	// → uptime below target → breached.
 	clock = now.Add(ClientProbeEvalMinInterval + time.Second)
 	at3 := at1.Add(ClientProbeEvalMinInterval + time.Second)
 	rec, err = svc.RecordClientProbe(ctx, ClientProbeInput{
-		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: at3, Up: true, RTTMs: &rtt,
+		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: at3, Up: false,
 	})
-	if err != nil || !rec.Inserted || !rec.StatusChanged || rec.SLAStatus != "breached" {
+	if err != nil || !rec.Inserted || rec.StatusChanged == false || rec.SLAStatus != "breached" {
 		t.Fatalf("post-debounce client probe = %+v err=%v", rec, err)
 	}
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla_breach' AND payload->>'lease_id' = $1`, seed.leaseID).Scan(&breaches); err != nil || breaches != 1 {
 		t.Fatalf("breach events after debounce interval = %d err=%v", breaches, err)
+	}
+}
+
+// Platform probe ticks always re-evaluate even within the client-probe debounce
+// interval, and a server clock rollback forces client-probe evaluation.
+func TestInt_SLAPlatformTickEvaluatesWithinDebounceAndClockRollback(t *testing.T) {
+	ctx := context.Background()
+	pool := openSLATestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	periodStart := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	periodEnd := periodStart.Add(24 * time.Hour)
+
+	// Lease J: platform tick within 30s of a client evaluation still evaluates.
+	leaseJ := seedSLALease(t, ctx, pool, suffix+"j", "0", periodStart, periodEnd, "open", "")
+	insertSamples(t, ctx, pool, leaseJ.leaseID, "platform", periodStart.Add(time.Hour), 100, true)
+	clock := now
+	svc, err := NewService(pool, Config{
+		Now: func() time.Time { return clock },
+		Prober: funcProber(func(_ context.Context, target ProbeTarget) ProbeOutcome {
+			if target.LeaseID == leaseJ.leaseID {
+				return ProbeOutcome{Up: false}
+			}
+			return ProbeOutcome{Up: true}
+		}),
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	// Client down probe sets evaluated_at=now (first evaluation; platform 1.0
+	// vs client 0.0 → higher platform 1.0 → ok).
+	rec, err := svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: leaseJ.agentID, WalletID: leaseJ.walletID, LeaseID: leaseJ.leaseID, At: now.Add(-time.Minute), Up: false,
+	})
+	if err != nil || rec.StatusChanged || rec.SLAStatus != "ok" {
+		t.Fatalf("lease J client probe = %+v err=%v", rec, err)
+	}
+	insertSamples(t, ctx, pool, leaseJ.leaseID, "platform", periodStart.Add(50*time.Minute), 100, false)
+	clock = now.Add(5 * time.Second) // still inside the 30s debounce window
+	results, err := svc.RunPlatformProbes(ctx)
+	if err != nil {
+		t.Fatalf("RunPlatformProbes: %v", err)
+	}
+	sawJ := false
+	for _, r := range results {
+		if r.LeaseID == leaseJ.leaseID {
+			sawJ = true
+			if !r.StatusChanged || r.SLAStatus != "breached" {
+				t.Fatalf("lease J platform tick = %+v, want breached change", r)
+			}
+		}
+	}
+	if !sawJ {
+		t.Fatal("lease J not probed by RunPlatformProbes")
+	}
+
+	// Lease K: server clock rollback forces client-probe evaluation even when
+	// the stored evaluated_at appears to be in the future.
+	leaseK := seedSLALease(t, ctx, pool, suffix+"k", "0", periodStart, periodEnd, "open", "")
+	insertSamples(t, ctx, pool, leaseK.leaseID, "platform", periodStart.Add(time.Hour), 100, true)
+	clock = now.Add(10 * time.Minute)
+	rtt := d("10")
+	rec, err = svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: leaseK.agentID, WalletID: leaseK.walletID, LeaseID: leaseK.leaseID, At: clock, Up: true, RTTMs: &rtt,
+	})
+	if err != nil || rec.StatusChanged || rec.SLAStatus != "ok" {
+		t.Fatalf("lease K first client probe = %+v err=%v", rec, err)
+	}
+	insertSamples(t, ctx, pool, leaseK.leaseID, "platform", periodStart.Add(50*time.Minute), 100, false)
+	clock = now // 10 minutes earlier than evaluated_at
+	rec, err = svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: leaseK.agentID, WalletID: leaseK.walletID, LeaseID: leaseK.leaseID, At: clock, Up: false,
+	})
+	if err != nil || !rec.StatusChanged || rec.SLAStatus != "breached" {
+		t.Fatalf("lease K clock-rollback probe = %+v err=%v, want immediate evaluation", rec, err)
 	}
 }
 
