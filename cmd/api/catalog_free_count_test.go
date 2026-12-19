@@ -109,7 +109,7 @@ func TestQuoteLeaseIncludesRegistryFreeCount(t *testing.T) {
 	})
 	nonce := make([]byte, 16)
 	_, _ = rand.Read(nonce)
-	sig := auth.SignRequest(priv, "ag_quote", http.MethodPost, "/v1/quotes/lease", raw, token, now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	sig := auth.SignRequest(priv, "ag_quote", "app.ql.example", http.MethodPost, "/v1/quotes/lease", raw, token, now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 	req := httptest.NewRequest(http.MethodPost, "/v1/quotes/lease", bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+token)

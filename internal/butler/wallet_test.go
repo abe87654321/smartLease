@@ -74,7 +74,7 @@ func (f *fakeWalletAPI) takeRequests() []walletAPIRequest {
 }
 
 func (f *fakeWalletAPI) verify(w http.ResponseWriter, r *http.Request, body []byte) bool {
-	if _, err := auth.VerifyRequestSignature(f.pub, r.Method, r.URL.RequestURI(), body, quoteTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(f.pub, r.Host, r.Method, r.URL.RequestURI(), body, quoteTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return false
 	}
@@ -149,6 +149,7 @@ func newSignedInWalletApp(t *testing.T, fake *fakeWalletAPI, clock *fakeClock, s
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	creds := Credentials{
 		AgentID: "ag_wallet_cli", AgentName: "wallet cli",
+		APIOrigin:       fake.URL(),
 		PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(priv.Seed()),
 		AccessToken:     quoteTestToken,
 		RefreshToken:    quoteTestRefresh,

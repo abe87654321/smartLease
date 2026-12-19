@@ -45,7 +45,12 @@ import (
 
 // Config configures the API and approval web server.
 type Config struct {
-	AppBaseURL         string
+	AppBaseURL string
+	// APIHost is the configured public API authority (host or host:port) that
+	// host-bound request signatures must match. When empty it defaults to the
+	// host of AppBaseURL; production should set PUBLIC_API_HOST when the API
+	// host differs from the approval page host.
+	APIHost            string
 	RPID               string
 	RPDisplayName      string
 	RPOrigins          []string
@@ -166,6 +171,10 @@ func normalizeConfig(cfg Config) (Config, error) {
 		return Config{}, errors.New("config: AppBaseURL must be an absolute http(s) URL")
 	}
 	cfg.AppBaseURL = strings.TrimRight(cfg.AppBaseURL, "/")
+	cfg.APIHost = auth.NormalizeHost(cfg.APIHost)
+	if cfg.APIHost == "" {
+		cfg.APIHost = auth.NormalizeHost(u.Host)
+	}
 	if cfg.RPID == "" {
 		cfg.RPID = u.Hostname()
 	}
@@ -213,12 +222,13 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	}
 	authSvc, err := auth.NewService(authStore, auth.Config{
 		AppBaseURL: cfg.AppBaseURL,
+		APIHost:    cfg.APIHost,
 		Now:        cfg.Now,
 	})
 	if err != nil {
 		return nil, err
 	}
-	authMW, err := auth.NewMiddleware(authStore, cfg.Now)
+	authMW, err := auth.NewMiddleware(authStore, cfg.Now, cfg.APIHost)
 	if err != nil {
 		return nil, err
 	}

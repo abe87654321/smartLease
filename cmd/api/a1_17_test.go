@@ -134,7 +134,7 @@ func (e *a117APIEnv) do(t *testing.T, method, path string, raw []byte, headers m
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	sig := auth.SignRequest(e.priv, e.agent, method, path, raw, e.token, e.now.Unix(), base64RawURL(nonce))
+	sig := auth.SignRequest(e.priv, e.agent, "app.ql.example", method, path, raw, e.token, e.now.Unix(), base64RawURL(nonce))
 	var body io.Reader
 	if raw != nil {
 		body = strings.NewReader(string(raw))

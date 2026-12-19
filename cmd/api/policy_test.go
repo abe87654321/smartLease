@@ -135,7 +135,7 @@ func (e *policyTestEnv) do(t *testing.T, method, path string, raw []byte, header
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	sig := auth.SignRequest(e.priv, e.agent, method, path, raw, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	sig := auth.SignRequest(e.priv, e.agent, "app.ql.example", method, path, raw, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 	var body io.Reader
 	if raw != nil {
 		body = bytes.NewReader(raw)

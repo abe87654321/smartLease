@@ -592,7 +592,7 @@ func TestMCPToolsReturnMachineErrorsAsToolResults(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Seed credentials so the call fails at the network layer.
-	seedClientCreds(t, store, fake)
+	seedClientCreds(t, store, fake, closedURL)
 	networkSrv, err := New(networkClient, Options{Logger: testLogger()})
 	if err != nil {
 		t.Fatal(err)
@@ -720,10 +720,10 @@ func TestMCPLogsDoNotLeakEndpointKey(t *testing.T) {
 	}
 }
 
-func seedClientCreds(t *testing.T, store butler.SecretStore, fake *fakeMCPAPI) {
+func seedClientCreds(t *testing.T, store butler.SecretStore, fake *fakeMCPAPI, apiOrigin string) {
 	t.Helper()
 	creds := butler.Credentials{
-		AgentID: "ag_mcp", AgentName: "mcp test agent",
+		AgentID: "ag_mcp", APIOrigin: apiOrigin, AgentName: "mcp test agent",
 		PrivateKeySeed:  encodeSeed(fake.priv.Seed()),
 		AccessToken:     fakeMCPToken,
 		AccessExpiresAt: fake.now.Add(time.Hour),

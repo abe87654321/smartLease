@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -38,11 +40,41 @@ type Client struct {
 	http         *api.ClientWithResponses
 	streamHTTP   *http.Client
 	baseURL      string
+	host         string
+	origin       string
 	store        SecretStore
 	now          func() time.Time
 	sleep        func(time.Duration)
 	pollInterval time.Duration
 	lockPath     string
+}
+
+func apiHostAndOrigin(baseURL string) (host, origin string, err error) {
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return "", "", errors.New("butler: API URL must be an absolute http(s) URL")
+	}
+	if u.User != nil {
+		return "", "", errors.New("butler: API URL must not contain userinfo")
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return "", "", errors.New("butler: API URL must not contain a query or fragment")
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if u.Scheme == "http" && !isLoopbackHostname(hostname) {
+		return "", "", errors.New("butler: plain http is only allowed for loopback API hosts; use https://")
+	}
+	host = strings.ToLower(u.Host)
+	origin = u.Scheme + "://" + host
+	return host, origin, nil
+}
+
+func isLoopbackHostname(hostname string) bool {
+	if hostname == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(hostname)
+	return ip != nil && ip.IsLoopback()
 }
 
 // NewClient builds an API client bound to store.
@@ -63,6 +95,10 @@ func NewClient(baseURL string, store SecretStore, httpClient *http.Client, now f
 	if baseURL == "" {
 		return nil, errors.New("butler: API URL is required")
 	}
+	host, origin, err := apiHostAndOrigin(baseURL)
+	if err != nil {
+		return nil, err
+	}
 	c, err := api.NewClientWithResponses(baseURL, api.WithHTTPClient(httpClient))
 	if err != nil {
 		return nil, err
@@ -75,9 +111,32 @@ func NewClient(baseURL string, store SecretStore, httpClient *http.Client, now f
 		Timeout: 0,
 	}
 	return &Client{
-		http: c, streamHTTP: streamHTTP, baseURL: baseURL,
+		http: c, streamHTTP: streamHTTP, baseURL: baseURL, host: host, origin: origin,
 		store: store, now: now, sleep: sleep, pollInterval: pollInterval, lockPath: lockPath,
 	}, nil
+}
+
+// loadCredentials loads the current credentials and refuses to use them with
+// any API origin other than the one they were bound to at login.
+func (c *Client) loadCredentials() (Credentials, error) {
+	creds, err := loadCurrentCredentials(c.store)
+	if err != nil {
+		return Credentials{}, err
+	}
+	if err := c.checkCredentialOrigin(creds); err != nil {
+		return Credentials{}, err
+	}
+	return creds, nil
+}
+
+func (c *Client) checkCredentialOrigin(creds Credentials) error {
+	if strings.TrimSpace(creds.APIOrigin) == "" {
+		return errors.New("butler: stored credentials are not bound to an API origin; run `butler auth login` again for this API")
+	}
+	if !strings.EqualFold(creds.APIOrigin, c.origin) {
+		return fmt.Errorf("butler: stored credentials are bound to %s; refusing to send them to %s; run `butler auth login` again for this API", creds.APIOrigin, c.origin)
+	}
+	return nil
 }
 
 func (c *Client) signedEditor(priv ed25519.PrivateKey, agentHeader, accessToken string) api.RequestEditorFn {
@@ -97,7 +156,7 @@ func (c *Client) signedEditor(priv ed25519.PrivateKey, agentHeader, accessToken 
 		if _, err := rand.Read(nonce); err != nil {
 			return err
 		}
-		sig := auth.SignRequest(priv, agentHeader, req.Method, path, body, accessToken, c.now().Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+		sig := auth.SignRequest(priv, agentHeader, req.URL.Host, req.Method, path, body, accessToken, c.now().Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 		if accessToken != "" {
 			req.Header.Set("Authorization", "Bearer "+accessToken)
 		}
@@ -239,7 +298,7 @@ func (c *Client) Login(ctx context.Context, agentName string, onPrompt func(Logi
 			if err := json.Unmarshal(pBody, &tok); err != nil || tok.AccessToken == "" || tok.RefreshToken == "" || tok.AgentId == "" {
 				return nil, &apiError{Status: pStatus, Body: pBody}
 			}
-			creds := newCredentials(agentName, priv, &tok, c.now())
+			creds := newCredentials(agentName, priv, &tok, c.now(), c.origin)
 			if err := saveCredentials(c.store, creds); err != nil {
 				return nil, err
 			}
@@ -342,6 +401,9 @@ func (c *Client) refreshIfNeeded(ctx context.Context, creds *Credentials, staleA
 	}
 	defer unlock()
 	if latest, lerr := loadCredentialsByID(c.store, creds.AgentID); lerr == nil {
+		if err := c.checkCredentialOrigin(latest); err != nil {
+			return err
+		}
 		if staleAccessToken != "" {
 			if latest.AccessToken != staleAccessToken {
 				*creds = latest
@@ -380,7 +442,7 @@ func (c *Client) listAgents(ctx context.Context, creds *Credentials) (*api.Agent
 
 // ListAgents returns all agents bound to the current agent's wallet.
 func (c *Client) ListAgents(ctx context.Context) (*api.AgentsResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +465,7 @@ type WhoAmIResult struct {
 // WhoAmI calls the authenticated agent list to confirm the current credential
 // is still accepted and returns the matching agent summary.
 func (c *Client) WhoAmI(ctx context.Context) (*WhoAmIResult, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -440,7 +502,7 @@ func (c *Client) WhoAmI(ctx context.Context) (*WhoAmIResult, error) {
 // RevokeAgent revokes an agent in the current wallet with a fresh
 // per-agent idempotency key.
 func (c *Client) RevokeAgent(ctx context.Context, agentID string) error {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return err
 	}

@@ -49,7 +49,7 @@ func (f *fakeReportsAPI) Close()      { f.server.Close() }
 func (f *fakeReportsAPI) URL() string { return f.server.URL }
 
 func (f *fakeReportsAPI) handleReport(w http.ResponseWriter, r *http.Request) {
-	if _, err := auth.VerifyRequestSignature(f.pub, r.Method, r.URL.RequestURI(), nil, reportsTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(f.pub, r.Host, r.Method, r.URL.RequestURI(), nil, reportsTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return
 	}
@@ -102,6 +102,7 @@ func newReportsCLI(t *testing.T, clock *fakeClock) (*App, *fakeReportsAPI, *sync
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	creds := Credentials{
 		AgentID: "ag_reports_cli", AgentName: "reports cli",
+		APIOrigin:       fake.URL(),
 		PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(priv.Seed()),
 		AccessToken:     reportsTestToken,
 		RefreshToken:    "qlr_reports_cli_refresh",

@@ -79,7 +79,7 @@ func TestSec_SI09_EndpointKeyShowOnceStoredHashed(t *testing.T) {
 		Scopes: []string{"read", "lease"}, ExpiresAt: now.Add(time.Hour),
 		AgentPubkey: pub, AgentStatus: "active",
 	}
-	authMW, err := auth.NewMiddleware(tokenStore, nowFunc)
+	authMW, err := auth.NewMiddleware(tokenStore, nowFunc, "example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -107,7 +107,7 @@ func TestSec_SI09_EndpointKeyShowOnceStoredHashed(t *testing.T) {
 		t.Helper()
 		raw := []byte(`{"overlap_seconds":0}`)
 		path := "/v1/leases/ls_1/endpoint/keys"
-		sig := auth.SignRequest(priv, agent, http.MethodPost, path, raw, token, now.Unix(), si04Nonce())
+		sig := auth.SignRequest(priv, agent, "example.com", http.MethodPost, path, raw, token, now.Unix(), si04Nonce())
 		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("X-QL-Agent-Sig", sig)

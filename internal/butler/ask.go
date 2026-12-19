@@ -18,7 +18,7 @@ import (
 // Ask calls POST /v1/reports/ask and returns the raw JSON response body. The
 // route is read-only, so it does not carry an Idempotency-Key.
 func (c *Client) Ask(ctx context.Context, question string) ([]byte, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}

@@ -102,7 +102,7 @@ func (e *slaAPIEnv) do(t *testing.T, method, path string, body []byte, headers m
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	sig := auth.SignRequest(e.priv, e.agent, method, path, body, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	sig := auth.SignRequest(e.priv, e.agent, "app.ql.example", method, path, body, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 	var rd io.Reader
 	if body != nil {
 		rd = bytes.NewReader(body)

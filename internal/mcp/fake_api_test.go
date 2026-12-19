@@ -130,7 +130,7 @@ func (f *fakeMCPAPI) verify(w http.ResponseWriter, r *http.Request, body []byte)
 		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "missing bearer token"))
 		return false
 	}
-	if _, err := auth.VerifyRequestSignature(f.pub, r.Method, r.URL.RequestURI(), body, fakeMCPToken, r.Header.Get("X-QL-Agent-Sig"), f.now); err != nil {
+	if _, err := auth.VerifyRequestSignature(f.pub, r.Host, r.Method, r.URL.RequestURI(), body, fakeMCPToken, r.Header.Get("X-QL-Agent-Sig"), f.now); err != nil {
 		apierr.WriteError(w, err)
 		return false
 	}
@@ -579,7 +579,7 @@ func newTestMCPClient(t *testing.T, fake *fakeMCPAPI, withCreds bool) *butler.Cl
 	store := butler.NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	if withCreds {
 		creds := butler.Credentials{
-			AgentID: "ag_mcp", AgentName: "mcp test agent",
+			AgentID: "ag_mcp", APIOrigin: fake.URL(), AgentName: "mcp test agent",
 			PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(fake.priv.Seed()),
 			AccessToken:     fakeMCPToken,
 			RefreshToken:    "",

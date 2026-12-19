@@ -91,7 +91,7 @@ func (f *fakeEventsAPI) verifyWithBody(w http.ResponseWriter, r *http.Request, b
 	f.mu.Lock()
 	pub := f.pub
 	f.mu.Unlock()
-	if _, err := auth.VerifyRequestSignature(pub, r.Method, r.URL.RequestURI(), body, eventsTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(pub, r.Host, r.Method, r.URL.RequestURI(), body, eventsTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return false
 	}
@@ -154,7 +154,7 @@ func (f *fakeEventsAPI) verify(w http.ResponseWriter, r *http.Request) bool {
 	f.mu.Lock()
 	pub := f.pub
 	f.mu.Unlock()
-	if _, err := auth.VerifyRequestSignature(pub, r.Method, r.URL.RequestURI(), nil, eventsTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(pub, r.Host, r.Method, r.URL.RequestURI(), nil, eventsTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return false
 	}
@@ -247,6 +247,7 @@ func newEventsCLI(t *testing.T, clock *fakeClock) (*App, *fakeEventsAPI, *syncBu
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	creds := Credentials{
 		AgentID: "ag_events_cli", AgentName: "events cli",
+		APIOrigin:       fake.URL(),
 		PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(priv.Seed()),
 		AccessToken:     eventsTestToken,
 		RefreshToken:    "qlr_events_cli_refresh",
@@ -627,6 +628,14 @@ func TestCLIWatchMarkdownOutputAndAPIError(t *testing.T) {
 		apierr.Write(w, apierr.New(apierr.CodeInvalidSignature, "bad signature"))
 	}))
 	defer errServer.Close()
+	creds, err := loadCurrentCredentials(app.Store)
+	if err != nil {
+		t.Fatalf("load creds: %v", err)
+	}
+	creds.APIOrigin = errServer.URL
+	if err := saveCredentials(app.Store, creds); err != nil {
+		t.Fatalf("save creds: %v", err)
+	}
 	out.Reset()
 	errOut.Reset()
 	if code := app.Run(context.Background(), []string{"--api", errServer.URL, "watch"}); code != ExitAPIError {

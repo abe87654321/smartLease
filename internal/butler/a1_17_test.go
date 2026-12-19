@@ -84,7 +84,7 @@ func (f *fakeA117API) verify(w http.ResponseWriter, r *http.Request, body []byte
 	f.mu.Lock()
 	pub := f.pub
 	f.mu.Unlock()
-	if _, err := auth.VerifyRequestSignature(pub, r.Method, r.URL.RequestURI(), body, a117TestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(pub, r.Host, r.Method, r.URL.RequestURI(), body, a117TestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return false
 	}
@@ -500,6 +500,7 @@ func newSignedInA117App(t *testing.T, fake *fakeA117API, clock *fakeClock) (*App
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	creds := Credentials{
 		AgentID: "ag_a117", AgentName: "a117 cli",
+		APIOrigin:       fake.URL(),
 		PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(priv.Seed()),
 		AccessToken:     a117TestToken,
 		RefreshToken:    "qlr_a117_refresh_token",

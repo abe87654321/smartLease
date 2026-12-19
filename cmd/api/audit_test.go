@@ -99,7 +99,7 @@ func (e *auditAPIEnv) do(t *testing.T, method, pathWithQuery string, signed bool
 		if _, err := rand.Read(nonce); err != nil {
 			t.Fatal(err)
 		}
-		sig := auth.SignRequest(e.priv, e.agent, method, pathWithQuery, nil, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+		sig := auth.SignRequest(e.priv, e.agent, "app.ql.example", method, pathWithQuery, nil, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 		req.Header.Set("Authorization", "Bearer "+e.token)
 		req.Header.Set("X-QL-Agent-Sig", sig)
 	}

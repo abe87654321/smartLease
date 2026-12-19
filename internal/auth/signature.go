@@ -25,20 +25,29 @@ func invalidSignature(detail string) apierr.Error {
 	return apierr.New(apierr.CodeInvalidSignature, detail)
 }
 
+// NormalizeHost canonicalises an HTTP authority (host or host:port) for
+// signature binding. Hostnames are case-insensitive; the port is preserved.
+func NormalizeHost(host string) string {
+	return strings.ToLower(strings.TrimSpace(host))
+}
+
 // SignRequest builds the X-QL-Agent-Sig header for a request using the
-// IMPLEMENTATION.md §6.1 signed string.
-func SignRequest(priv ed25519.PrivateKey, agent, method, path string, body []byte, accessToken string, ts int64, nonce string) string {
+// host-bound signature v2 signed string (IMPLEMENTATION.md §6.1 + audit H1).
+// host is the request authority (host or host:port) the request is addressed
+// to; the server verifies it against its configured public hostname.
+func SignRequest(priv ed25519.PrivateKey, agent, host, method, path string, body []byte, accessToken string, ts int64, nonce string) string {
 	bodyHash := sha256.Sum256(body)
-	signed := signedString(method, path, bodyHash[:], ts, nonce, accessToken)
+	signed := signedString(host, method, path, bodyHash[:], ts, nonce, accessToken)
 	sig := ed25519.Sign(priv, []byte(signed))
-	return fmt.Sprintf("v1; agent=%s; ts=%d; nonce=%s; sig=%s",
+	return fmt.Sprintf("v2; agent=%s; ts=%d; nonce=%s; sig=%s",
 		agent, ts, nonce, base64.RawURLEncoding.EncodeToString(sig))
 }
 
-func signedString(method, path string, bodyHash []byte, ts int64, nonce, accessToken string) string {
+func signedString(host, method, path string, bodyHash []byte, ts int64, nonce, accessToken string) string {
 	tokenHash := sha256.Sum256([]byte(accessToken))
 	return strings.Join([]string{
-		"v1",
+		"v2",
+		NormalizeHost(host),
 		method,
 		path,
 		hex.EncodeToString(bodyHash),
@@ -48,13 +57,13 @@ func signedString(method, path string, bodyHash []byte, ts int64, nonce, accessT
 	}, "\n")
 }
 
-// ParseSignatureHeader parses and validates the header syntax.
+// ParseSignatureHeader parses and validates the v2 header syntax.
 func ParseSignatureHeader(header string) (ParsedSignature, error) {
 	if strings.TrimSpace(header) == "" {
 		return ParsedSignature{}, invalidSignature("missing X-QL-Agent-Sig header")
 	}
 	parts := strings.Split(header, ";")
-	if len(parts) != 5 || strings.TrimSpace(parts[0]) != "v1" {
+	if len(parts) != 5 || strings.TrimSpace(parts[0]) != "v2" {
 		return ParsedSignature{}, invalidSignature("malformed agent signature header")
 	}
 	fields := make(map[string]string, 4)
@@ -103,9 +112,10 @@ func ParseSignatureHeader(header string) (ParsedSignature, error) {
 }
 
 // VerifyRequestSignature verifies the timestamp skew, Ed25519 signature and
-// header syntax for a request. accessToken is the opaque Bearer token the
-// request carries, or "" when none is present yet (device token poll).
-func VerifyRequestSignature(pubkey []byte, method, path string, body []byte, accessToken, header string, now time.Time) (ParsedSignature, error) {
+// header syntax for a request. host is the server's configured public
+// authority the signature must be bound to. accessToken is the opaque Bearer
+// token the request carries, or "" when none is present yet (device token poll).
+func VerifyRequestSignature(pubkey []byte, host, method, path string, body []byte, accessToken, header string, now time.Time) (ParsedSignature, error) {
 	sig, err := ParseSignatureHeader(header)
 	if err != nil {
 		return ParsedSignature{}, err
@@ -113,7 +123,7 @@ func VerifyRequestSignature(pubkey []byte, method, path string, body []byte, acc
 	if err := checkSignatureSkew(sig, now); err != nil {
 		return ParsedSignature{}, err
 	}
-	if err := verifyParsedSignature(pubkey, method, path, body, accessToken, sig); err != nil {
+	if err := verifyParsedSignature(pubkey, host, method, path, body, accessToken, sig); err != nil {
 		return ParsedSignature{}, err
 	}
 	return sig, nil
@@ -127,12 +137,12 @@ func checkSignatureSkew(sig ParsedSignature, now time.Time) error {
 	return nil
 }
 
-func verifyParsedSignature(pubkey []byte, method, path string, body []byte, accessToken string, sig ParsedSignature) error {
+func verifyParsedSignature(pubkey []byte, host, method, path string, body []byte, accessToken string, sig ParsedSignature) error {
 	if len(pubkey) != ed25519.PublicKeySize {
 		return invalidSignature("invalid agent public key")
 	}
 	bodyHash := sha256.Sum256(body)
-	signed := signedString(method, path, bodyHash[:], sig.Timestamp, sig.Nonce, accessToken)
+	signed := signedString(host, method, path, bodyHash[:], sig.Timestamp, sig.Nonce, accessToken)
 	if !ed25519.Verify(ed25519.PublicKey(pubkey), []byte(signed), sig.Signature) {
 		return invalidSignature("signature verification failed")
 	}

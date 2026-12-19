@@ -137,7 +137,7 @@ func (e *reportsAPIEnv) do(t *testing.T, method, pathWithQuery string, headers m
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	sig := auth.SignRequest(e.priv, e.agent, method, pathWithQuery, nil, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	sig := auth.SignRequest(e.priv, e.agent, "app.ql.example", method, pathWithQuery, nil, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 	req := httptest.NewRequest(method, pathWithQuery, nil)
 	req.Header.Set("Authorization", "Bearer "+e.token)
 	req.Header.Set("X-QL-Agent-Sig", sig)

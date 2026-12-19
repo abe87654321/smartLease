@@ -72,7 +72,7 @@ func newSI04Fixture(t *testing.T, now time.Time) *si04Fixture {
 		t.Fatal(err)
 	}
 	store := newSI04TokenStore()
-	mw, err := auth.NewMiddleware(store, func() time.Time { return now })
+	mw, err := auth.NewMiddleware(store, func() time.Time { return now }, "example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +112,7 @@ func (f *si04Fixture) requestWithSig(method, target string, body []byte, sigHead
 }
 
 func (f *si04Fixture) signedRequest(priv ed25519.PrivateKey, agent, method, target string, body []byte, ts int64) *http.Request {
-	sig := auth.SignRequest(priv, agent, method, target, body, f.token, ts, si04Nonce())
+	sig := auth.SignRequest(priv, agent, "example.com", method, target, body, f.token, ts, si04Nonce())
 	return f.requestWithSig(method, target, body, sig)
 }
 
@@ -277,7 +277,7 @@ func TestSec_SI05_ReplayedNonceRejected(t *testing.T) {
 	f := newSI04Fixture(t, now)
 	body := []byte(`{"node_class":"dgx-spark-128g"}`)
 	target := "/v1/quotes/lease?region=cn-gd"
-	sig := auth.SignRequest(f.priv, f.agent, http.MethodPost, target, body, f.token, now.Unix(), si04Nonce())
+	sig := auth.SignRequest(f.priv, f.agent, "example.com", http.MethodPost, target, body, f.token, now.Unix(), si04Nonce())
 	calls := 0
 	h := f.mw.Wrap(si04OKHandler(&calls))
 

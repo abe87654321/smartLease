@@ -59,19 +59,26 @@ func withPrincipal(ctx context.Context, p Principal) context.Context {
 // Middleware authenticates protected /v1 requests using an opaque Bearer
 // access token plus an X-QL-Agent-Sig signature (IMPLEMENTATION.md §6.1).
 type Middleware struct {
-	store TokenStore
-	now   func() time.Time
+	store      TokenStore
+	now        func() time.Time
+	publicHost string
 }
 
-// NewMiddleware builds the request authentication middleware.
-func NewMiddleware(store TokenStore, now func() time.Time) (*Middleware, error) {
+// NewMiddleware builds the request authentication middleware. publicHost is
+// the configured public API authority (host or host:port) that every signed
+// request must be bound to; it must never be derived from the request Host.
+func NewMiddleware(store TokenStore, now func() time.Time, publicHost string) (*Middleware, error) {
 	if store == nil {
 		return nil, errors.New("auth: token store is required")
 	}
 	if now == nil {
 		now = time.Now
 	}
-	return &Middleware{store: store, now: now}, nil
+	publicHost = NormalizeHost(publicHost)
+	if publicHost == "" {
+		return nil, errors.New("auth: public API host is required")
+	}
+	return &Middleware{store: store, now: now, publicHost: publicHost}, nil
 }
 
 // bearerExemptV1Routes are the only /v1 routes that do not use bearer-token
@@ -196,7 +203,7 @@ func (m *Middleware) authenticate(w http.ResponseWriter, r *http.Request, next h
 		apierr.WriteError(w, apierr.New(apierr.CodeReplayedRequest, "request nonce already used"))
 		return
 	}
-	if err := verifyParsedSignature(rec.AgentPubkey, r.Method, signedPath(r), body, token, sig); err != nil {
+	if err := verifyParsedSignature(rec.AgentPubkey, m.publicHost, r.Method, signedPath(r), body, token, sig); err != nil {
 		apierr.WriteError(w, err)
 		return
 	}

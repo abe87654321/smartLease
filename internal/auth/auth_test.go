@@ -100,29 +100,29 @@ func TestSignatureVerify(t *testing.T) {
 	nonceBytes := make([]byte, 16)
 	_, _ = rand.Read(nonceBytes)
 	nonce := base64.RawURLEncoding.EncodeToString(nonceBytes)
-	header := SignRequest(priv, "ag_pending", http.MethodPost, "/v1/oauth/token", body, "", now.Unix(), nonce)
+	header := SignRequest(priv, "ag_pending", "app.ql.example", http.MethodPost, "/v1/oauth/token", body, "", now.Unix(), nonce)
 
-	sig, err := VerifyRequestSignature(pub, http.MethodPost, "/v1/oauth/token", body, "", header, now)
+	sig, err := VerifyRequestSignature(pub, "app.ql.example", http.MethodPost, "/v1/oauth/token", body, "", header, now)
 	if err != nil {
 		t.Fatalf("valid signature rejected: %v", err)
 	}
 	if sig.Agent != "ag_pending" || sig.Nonce != nonce || sig.Timestamp != now.Unix() {
 		t.Errorf("parsed signature = %+v", sig)
 	}
-	if _, err := VerifyRequestSignature(pub, http.MethodPost, "/v1/oauth/token", append(body, ' '), "", header, now); err == nil {
+	if _, err := VerifyRequestSignature(pub, "app.ql.example", http.MethodPost, "/v1/oauth/token", append(body, ' '), "", header, now); err == nil {
 		t.Error("tampered body accepted")
 	} else {
 		wantCode(t, err, apierr.CodeInvalidSignature, http.StatusUnauthorized)
 	}
-	if _, err := VerifyRequestSignature(pub, http.MethodPost, "/v1/oauth/token", body, "some-token", header, now); err == nil {
+	if _, err := VerifyRequestSignature(pub, "app.ql.example", http.MethodPost, "/v1/oauth/token", body, "some-token", header, now); err == nil {
 		t.Error("access token mismatch accepted")
 	}
-	if _, err := VerifyRequestSignature(pub, http.MethodPost, "/v1/oauth/token", body, "", header, now.Add(301*time.Second)); err == nil {
+	if _, err := VerifyRequestSignature(pub, "app.ql.example", http.MethodPost, "/v1/oauth/token", body, "", header, now.Add(301*time.Second)); err == nil {
 		t.Error("skew > 300s accepted")
 	} else {
 		wantCode(t, err, apierr.CodeClockSkew, http.StatusUnauthorized)
 	}
-	if _, err := VerifyRequestSignature(pub, http.MethodPost, "/v1/oauth/token", body, "", "bogus", now); err == nil {
+	if _, err := VerifyRequestSignature(pub, "app.ql.example", http.MethodPost, "/v1/oauth/token", body, "", "bogus", now); err == nil {
 		t.Error("malformed header accepted")
 	} else {
 		wantCode(t, err, apierr.CodeInvalidSignature, http.StatusUnauthorized)
@@ -252,7 +252,7 @@ func TestPollTokenPendingAndValidation(t *testing.T) {
 		_, _ = rand.Read(b)
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
-	header := SignRequest(priv, "ag_pending", http.MethodPost, "/v1/oauth/token", body, "", now.Unix(), nonce())
+	header := SignRequest(priv, "ag_pending", "app.ql.example", http.MethodPost, "/v1/oauth/token", body, "", now.Unix(), nonce())
 
 	res, err := svc.PollToken(context.Background(), "devcode", body, header)
 	if err != nil {
@@ -271,7 +271,7 @@ func TestPollTokenPendingAndValidation(t *testing.T) {
 
 	// Unknown device code.
 	otherBody := []byte(`{"device_code":"unknown"}`)
-	otherHeader := SignRequest(priv, "ag_pending", http.MethodPost, "/v1/oauth/token", otherBody, "", now.Unix(), nonce())
+	otherHeader := SignRequest(priv, "ag_pending", "app.ql.example", http.MethodPost, "/v1/oauth/token", otherBody, "", now.Unix(), nonce())
 	if _, err := svc.PollToken(context.Background(), "unknown", otherBody, otherHeader); err == nil {
 		t.Fatal("unknown device code accepted")
 	} else {
@@ -281,7 +281,7 @@ func TestPollTokenPendingAndValidation(t *testing.T) {
 	// Expired pending request returns 400 CONFIRMATION_EXPIRED and marks it expired.
 	now = now.Add(11 * time.Minute)
 	expBody := []byte(`{"device_code":"devcode"}`)
-	expHeader := SignRequest(priv, "ag_pending", http.MethodPost, "/v1/oauth/token", expBody, "", now.Unix(), nonce())
+	expHeader := SignRequest(priv, "ag_pending", "app.ql.example", http.MethodPost, "/v1/oauth/token", expBody, "", now.Unix(), nonce())
 	if _, err := svc.PollToken(context.Background(), "devcode", expBody, expHeader); err == nil {
 		t.Fatal("expired device code accepted")
 	} else {
@@ -326,7 +326,7 @@ func TestPollTokenApprovedIssuesTokens(t *testing.T) {
 	}
 	nonceBytes := make([]byte, 16)
 	_, _ = rand.Read(nonceBytes)
-	header := SignRequest(priv, "ag_pending", http.MethodPost, "/v1/oauth/token", body, "", now.Unix(), base64.RawURLEncoding.EncodeToString(nonceBytes))
+	header := SignRequest(priv, "ag_pending", "app.ql.example", http.MethodPost, "/v1/oauth/token", body, "", now.Unix(), base64.RawURLEncoding.EncodeToString(nonceBytes))
 
 	res, err := svc.PollToken(context.Background(), "devcode", body, header)
 	if err != nil {
@@ -371,7 +371,7 @@ func TestPollTokenApprovedIssuesTokens(t *testing.T) {
 	body2 := []byte(`{"device_code":"devcode"}`)
 	nonce2 := make([]byte, 16)
 	_, _ = rand.Read(nonce2)
-	header2 := SignRequest(priv, "ag_pending", http.MethodPost, "/v1/oauth/token", body2, "", now.Unix(), base64.RawURLEncoding.EncodeToString(nonce2))
+	header2 := SignRequest(priv, "ag_pending", "app.ql.example", http.MethodPost, "/v1/oauth/token", body2, "", now.Unix(), base64.RawURLEncoding.EncodeToString(nonce2))
 	if _, err := svc.PollToken(context.Background(), "devcode", body2, header2); err == nil {
 		t.Fatal("consumed device code issued tokens twice")
 	} else {

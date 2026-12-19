@@ -123,7 +123,7 @@ func TestInt_EndpointKeysEndToEndShowOnceRedactedInDB(t *testing.T) {
 		if _, err := rand.Read(nonce); err != nil {
 			t.Fatal(err)
 		}
-		sig := auth.SignRequest(priv, agentID, method, path, raw, token, now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+		sig := auth.SignRequest(priv, agentID, "app.ql.example", method, path, raw, token, now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 		var rdr io.Reader
 		if raw != nil {
 			rdr = bytes.NewReader(raw)

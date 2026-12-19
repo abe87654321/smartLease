@@ -43,7 +43,7 @@ type EventPage struct {
 
 // ListEvents calls GET /v1/events with optional cursor and limit.
 func (c *Client) ListEvents(ctx context.Context, after *int64, limit *int) (*EventPage, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -75,7 +75,7 @@ func (c *Client) ListEvents(ctx context.Context, after *int64, limit *int) (*Eve
 // CreateEventSubscription calls POST /v1/events/subscriptions with a fresh
 // per-agent idempotency key. The response carries the webhook secret once.
 func (c *Client) CreateEventSubscription(ctx context.Context, req api.EventSubscriptionRequest) (*api.EventSubscriptionCreatedResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -107,7 +107,7 @@ func (c *Client) CreateEventSubscription(ctx context.Context, req api.EventSubsc
 
 // ListEventSubscriptions calls GET /v1/events/subscriptions.
 func (c *Client) ListEventSubscriptions(ctx context.Context) (*api.EventSubscriptionListResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +129,7 @@ func (c *Client) ListEventSubscriptions(ctx context.Context) (*api.EventSubscrip
 
 // RevokeEventSubscription calls DELETE /v1/events/subscriptions/{id}.
 func (c *Client) RevokeEventSubscription(ctx context.Context, subscriptionID string) (*api.EventSubscriptionResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -162,7 +162,7 @@ func (c *Client) WatchEvents(ctx context.Context, after int64, onEvent func(Even
 	if onEvent == nil {
 		return errors.New("butler: event callback is required")
 	}
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return err
 	}

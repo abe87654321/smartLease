@@ -17,7 +17,7 @@ import (
 
 // TriggerDeploy calls POST /v1/leases/{id}/deploy.
 func (c *Client) TriggerDeploy(ctx context.Context, leaseID string) (*api.DeployStatusResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -43,7 +43,7 @@ func (c *Client) TriggerDeploy(ctx context.Context, leaseID string) (*api.Deploy
 
 // GetDeployStatus calls GET /v1/leases/{id}/deploy.
 func (c *Client) GetDeployStatus(ctx context.Context, leaseID string) (*api.DeployStatusResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}

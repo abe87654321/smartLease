@@ -64,7 +64,7 @@ func (e *quoteTestEnv) post(t *testing.T, path string, body any) (int, []byte) {
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	sig := auth.SignRequest(e.priv, "ag_quote", http.MethodPost, path, raw, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	sig := auth.SignRequest(e.priv, "ag_quote", "app.ql.example", http.MethodPost, path, raw, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+e.token)
@@ -188,7 +188,7 @@ func TestQuoteLeaseEndpointErrors(t *testing.T) {
 	nonce := make([]byte, 16)
 	_, _ = rand.Read(nonce)
 	badBody := []byte("{bad")
-	sig := auth.SignRequest(env.priv, "ag_quote", http.MethodPost, "/v1/quotes/lease", badBody, env.token, env.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	sig := auth.SignRequest(env.priv, "ag_quote", "app.ql.example", http.MethodPost, "/v1/quotes/lease", badBody, env.token, env.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 	req = httptest.NewRequest(http.MethodPost, "/v1/quotes/lease", bytes.NewReader(badBody))
 	req.Header.Set("Authorization", "Bearer "+env.token)
 	req.Header.Set("X-QL-Agent-Sig", sig)

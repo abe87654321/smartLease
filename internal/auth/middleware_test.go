@@ -73,7 +73,7 @@ func newMWFixture(t *testing.T) *mwFixture {
 		t.Fatal(err)
 	}
 	store := newMWStore()
-	mw, err := NewMiddleware(store, func() time.Time { return now })
+	mw, err := NewMiddleware(store, func() time.Time { return now }, "example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +111,7 @@ func (f *mwFixture) handler() http.Handler {
 func (f *mwFixture) signedHeader(priv ed25519.PrivateKey, agent, method, path string, body []byte, ts int64) string {
 	nonce := make([]byte, 16)
 	_, _ = rand.Read(nonce)
-	return SignRequest(priv, agent, method, path, body, f.token, ts, base64.RawURLEncoding.EncodeToString(nonce))
+	return SignRequest(priv, agent, "example.com", method, path, body, f.token, ts, base64.RawURLEncoding.EncodeToString(nonce))
 }
 
 func (f *mwFixture) request(method, target string, body []byte, authz, sig string) *http.Request {
@@ -274,7 +274,7 @@ func TestMiddlewareRejectsInvalidRequests(t *testing.T) {
 		{"access token binding tampered", nil, func(_ *testing.T, f *mwFixture) *http.Request {
 			nonce := make([]byte, 16)
 			_, _ = rand.Read(nonce)
-			sig := SignRequest(f.priv, f.agentID, http.MethodGet, "/v1/wallet", nil, "qla_different_valid_token", f.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+			sig := SignRequest(f.priv, f.agentID, "example.com", http.MethodGet, "/v1/wallet", nil, "qla_different_valid_token", f.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 			return f.request(http.MethodGet, "/v1/wallet", nil, "Bearer "+f.token, sig)
 		}, apierr.CodeInvalidSignature, http.StatusUnauthorized},
 	}
@@ -372,8 +372,8 @@ func TestMiddlewareRejectsInvalidRequests(t *testing.T) {
 			ExpiresAt: f.now.Add(time.Hour), AgentPubkey: pub2, AgentStatus: "active",
 		}
 		nonce := "AAAAAAAAAAAAAAAAAAAAAA"
-		sig1 := SignRequest(f.priv, f.agentID, http.MethodGet, "/v1/wallet", nil, f.token, f.now.Unix(), nonce)
-		sig2 := SignRequest(priv2, "ag_second", http.MethodGet, "/v1/wallet", nil, token2, f.now.Unix(), nonce)
+		sig1 := SignRequest(f.priv, f.agentID, "example.com", http.MethodGet, "/v1/wallet", nil, f.token, f.now.Unix(), nonce)
+		sig2 := SignRequest(priv2, "ag_second", "example.com", http.MethodGet, "/v1/wallet", nil, token2, f.now.Unix(), nonce)
 		h := f.mw.Wrap(f.handler())
 
 		rec := httptest.NewRecorder()

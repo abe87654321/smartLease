@@ -63,7 +63,7 @@ func (f *fakeQuoteAPI) takeRequests() []quoteRequest {
 }
 
 func (f *fakeQuoteAPI) verify(w http.ResponseWriter, r *http.Request, body []byte) bool {
-	if _, err := auth.VerifyRequestSignature(f.pub, r.Method, r.URL.RequestURI(), body, quoteTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(f.pub, r.Host, r.Method, r.URL.RequestURI(), body, quoteTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return false
 	}
@@ -180,6 +180,7 @@ func newSignedInQuoteApp(t *testing.T, fake *fakeQuoteAPI, clock *fakeClock, std
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	creds := Credentials{
 		AgentID: "ag_quote_cli", AgentName: "quote cli",
+		APIOrigin:       fake.URL(),
 		PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(priv.Seed()),
 		AccessToken:     quoteTestToken,
 		RefreshToken:    quoteTestRefresh,

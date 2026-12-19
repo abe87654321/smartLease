@@ -154,6 +154,7 @@ func configFromEnv() (Config, error) {
 	}
 	cfg := Config{
 		AppBaseURL:    appBase,
+		APIHost:       strings.TrimSpace(os.Getenv("PUBLIC_API_HOST")),
 		SessionSecret: secret,
 		SecureCookies: strings.ToLower(strings.TrimSpace(os.Getenv("SECURE_COOKIES"))) != "false",
 	}

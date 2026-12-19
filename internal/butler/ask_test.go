@@ -65,7 +65,7 @@ func (f *fakeAskAPI) setResponse(status int, body string) {
 
 func (f *fakeAskAPI) handleAsk(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
-	if _, err := auth.VerifyRequestSignature(f.pub, r.Method, r.URL.RequestURI(), body, askTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(f.pub, r.Host, r.Method, r.URL.RequestURI(), body, askTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return
 	}
@@ -100,6 +100,7 @@ func newAskCLI(t *testing.T, clock *fakeClock) (*App, *fakeAskAPI, *syncBuffer, 
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	creds := Credentials{
 		AgentID: "ag_ask_cli", AgentName: "ask cli",
+		APIOrigin:       fake.URL(),
 		PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(priv.Seed()),
 		AccessToken:     askTestToken,
 		RefreshToken:    "qlr_ask_cli_refresh",

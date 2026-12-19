@@ -21,7 +21,7 @@ import (
 // RecordSLAProbe records one client-side probe via POST /v1/sla/probes with a
 // fresh per-agent idempotency key.
 func (c *Client) RecordSLAProbe(ctx context.Context, req api.SlaProbeRequest) (*api.SlaProbeResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}

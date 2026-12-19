@@ -137,7 +137,12 @@ type Store interface {
 
 // Config configures the auth service. Zero durations/interval use defaults.
 type Config struct {
-	AppBaseURL   string
+	AppBaseURL string
+	// APIHost is the configured public API authority (host or host:port) that
+	// host-bound request signatures are verified against. When empty it defaults
+	// to the host of AppBaseURL; production should set PUBLIC_API_HOST
+	// explicitly when the API host differs from the approval page host.
+	APIHost      string
 	Now          func() time.Time
 	DeviceTTL    time.Duration
 	AccessTTL    time.Duration
@@ -161,6 +166,10 @@ func NewService(store Store, cfg Config) (*Service, error) {
 		return nil, fmt.Errorf("auth: AppBaseURL must be an absolute http(s) URL")
 	}
 	cfg.AppBaseURL = strings.TrimRight(cfg.AppBaseURL, "/")
+	cfg.APIHost = NormalizeHost(cfg.APIHost)
+	if cfg.APIHost == "" {
+		cfg.APIHost = NormalizeHost(u.Host)
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -355,7 +364,7 @@ func (s *Service) PollToken(ctx context.Context, deviceCode string, body []byte,
 		return PollResult{}, internalErr()
 	}
 	now := s.cfg.Now()
-	sig, err := VerifyRequestSignature(req.AgentPubkey, http.MethodPost, "/v1/oauth/token", body, "", signatureHeader, now)
+	sig, err := VerifyRequestSignature(req.AgentPubkey, s.cfg.APIHost, http.MethodPost, "/v1/oauth/token", body, "", signatureHeader, now)
 	if err != nil {
 		return PollResult{}, err
 	}
@@ -450,7 +459,7 @@ func (s *Service) RefreshToken(ctx context.Context, refreshToken string, body []
 		return TokenGrant{}, internalErr()
 	}
 	now := s.cfg.Now()
-	sig, err := VerifyRequestSignature(rec.AgentPubkey, http.MethodPost, "/v1/oauth/refresh", body, "", signatureHeader, now)
+	sig, err := VerifyRequestSignature(rec.AgentPubkey, s.cfg.APIHost, http.MethodPost, "/v1/oauth/refresh", body, "", signatureHeader, now)
 	if err != nil {
 		return TokenGrant{}, err
 	}

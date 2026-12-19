@@ -13,7 +13,12 @@ import (
 
 // Credentials are the locally stored agent key and token pair.
 type Credentials struct {
-	AgentID         string    `json:"agent_id"`
+	AgentID string `json:"agent_id"`
+	// APIOrigin binds these credentials to the API origin (scheme://host) they
+	// were issued for. Requests are refused for any other origin so a signed
+	// request captured by a hostile mirror cannot be replayed against the real
+	// API (audit H1).
+	APIOrigin       string    `json:"api_origin,omitempty"`
 	AgentName       string    `json:"agent_name,omitempty"`
 	PrivateKeySeed  string    `json:"private_key_seed"`
 	AccessToken     string    `json:"access_token"`
@@ -32,9 +37,10 @@ func (c Credentials) privateKey() (ed25519.PrivateKey, error) {
 	return ed25519.NewKeyFromSeed(seed), nil
 }
 
-func newCredentials(agentName string, priv ed25519.PrivateKey, tok *api.TokenResponse, now time.Time) Credentials {
+func newCredentials(agentName string, priv ed25519.PrivateKey, tok *api.TokenResponse, now time.Time, apiOrigin string) Credentials {
 	c := Credentials{
 		AgentID:         tok.AgentId,
+		APIOrigin:       apiOrigin,
 		AgentName:       agentName,
 		PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(priv.Seed()),
 		AccessToken:     tok.AccessToken,

@@ -31,7 +31,7 @@ func newIdempotencyKey(creds Credentials) (string, error) {
 // CreateLease calls POST /v1/leases. A 202 response returns the pending
 // confirmation summary instead of a draft.
 func (c *Client) CreateLease(ctx context.Context, req api.CreateLeaseRequest) (*api.LeaseResponse, *api.PendingConfirmationResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -70,7 +70,7 @@ func (c *Client) CreateLease(ctx context.Context, req api.CreateLeaseRequest) (*
 // SignLease signs the contract hash with the stored agent key and calls
 // POST /v1/leases/{id}/sign with a fresh idempotency key.
 func (c *Client) SignLease(ctx context.Context, leaseID, contractHash string) (*api.LeaseResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +123,7 @@ func decodeContractHash(s string) ([32]byte, error) {
 
 // ListLeases calls GET /v1/leases.
 func (c *Client) ListLeases(ctx context.Context) (*api.LeaseListResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +145,7 @@ func (c *Client) ListLeases(ctx context.Context) (*api.LeaseListResponse, error)
 
 // GetLease calls GET /v1/leases/{id}.
 func (c *Client) GetLease(ctx context.Context, leaseID string) (*api.LeaseDetailResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -167,7 +167,7 @@ func (c *Client) GetLease(ctx context.Context, leaseID string) (*api.LeaseDetail
 
 // GetLeaseContract calls GET /v1/leases/{id}/contract.
 func (c *Client) GetLeaseContract(ctx context.Context, leaseID string) (*api.LeaseContractResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -189,7 +189,7 @@ func (c *Client) GetLeaseContract(ctx context.Context, leaseID string) (*api.Lea
 
 // RenewLease calls POST /v1/leases/{id}/renew.
 func (c *Client) RenewLease(ctx context.Context, leaseID, confirmationID, humanToken string) (*api.LeaseRenewalResponse, *api.PendingConfirmationResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -236,7 +236,7 @@ func (c *Client) RenewLease(ctx context.Context, leaseID, confirmationID, humanT
 
 // CancelLease calls POST /v1/leases/{id}/cancel.
 func (c *Client) CancelLease(ctx context.Context, leaseID string) (*api.LeaseCancelResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -262,7 +262,7 @@ func (c *Client) CancelLease(ctx context.Context, leaseID string) (*api.LeaseCan
 
 // MigrateLease calls POST /v1/leases/{id}/migrate.
 func (c *Client) MigrateLease(ctx context.Context, leaseID string) (*api.LeaseMigrateResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}

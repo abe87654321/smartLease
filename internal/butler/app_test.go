@@ -115,7 +115,7 @@ func (f *fakeAPI) handleToken(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	pub := f.pub
 	f.mu.Unlock()
-	if _, err := auth.VerifyRequestSignature(pub, http.MethodPost, "/v1/oauth/token", body, "", r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(pub, r.Host, http.MethodPost, "/v1/oauth/token", body, "", r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return
 	}
@@ -156,7 +156,7 @@ func (f *fakeAPI) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	pub, agentID := f.pub, f.agentID
 	f.mu.Unlock()
-	if _, err := auth.VerifyRequestSignature(pub, http.MethodPost, "/v1/oauth/refresh", body, "", r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(pub, r.Host, http.MethodPost, "/v1/oauth/refresh", body, "", r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return
 	}
@@ -220,7 +220,7 @@ func (f *fakeAPI) verifyProtected(w http.ResponseWriter, r *http.Request, path s
 		apierr.Write(w, apierr.New(apierr.CodeTokenExpired, "expired"))
 		return "", false
 	}
-	if _, err := auth.VerifyRequestSignature(pub, r.Method, path, body, token, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(pub, r.Host, r.Method, path, body, token, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return "", false
 	}

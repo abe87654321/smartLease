@@ -113,7 +113,7 @@ func TestSec_SI13_IdempotencyScopedPerAgentAndBodyMismatch(t *testing.T) {
 			AgentPubkey: tok.pub, AgentStatus: "active",
 		}
 	}
-	authMW, err := auth.NewMiddleware(tokenStore, nowFunc)
+	authMW, err := auth.NewMiddleware(tokenStore, nowFunc, "example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -136,7 +136,7 @@ func TestSec_SI13_IdempotencyScopedPerAgentAndBodyMismatch(t *testing.T) {
 	send := func(agent string, priv ed25519.PrivateKey, token, body, key string) *httptest.ResponseRecorder {
 		t.Helper()
 		raw := []byte(body)
-		sig := auth.SignRequest(priv, agent, http.MethodPost, "/v1/wallet/topup", raw, token, now.Unix(), si04Nonce())
+		sig := auth.SignRequest(priv, agent, "example.com", http.MethodPost, "/v1/wallet/topup", raw, token, now.Unix(), si04Nonce())
 		req := httptest.NewRequest(http.MethodPost, "/v1/wallet/topup", bytes.NewReader(raw))
 		req.Header.Set("Authorization", "Bearer "+token)
 		req.Header.Set("X-QL-Agent-Sig", sig)

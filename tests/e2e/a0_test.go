@@ -534,7 +534,7 @@ func TestInt_A015FreshAgentCLI(t *testing.T) {
 	if _, err := rand.Read(nonce); err != nil {
 		t.Fatal(err)
 	}
-	badSig := auth.SignRequest(attackerPriv, creds.AgentID, http.MethodGet, "/v1/wallet", nil, creds.AccessToken, time.Now().Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	badSig := auth.SignRequest(attackerPriv, creds.AgentID, strings.TrimPrefix(apiURL, "http://"), http.MethodGet, "/v1/wallet", nil, creds.AccessToken, time.Now().Unix(), base64.RawURLEncoding.EncodeToString(nonce))
 	status, body = doTheft(badSig)
 	if status != http.StatusUnauthorized || !strings.Contains(body, `"code":"INVALID_SIGNATURE"`) {
 		t.Errorf("token with attacker signature: status=%d body=%s, want 401 INVALID_SIGNATURE", status, body)

@@ -225,7 +225,7 @@ func (f *refreshFixture) body(token string) []byte {
 func (f *refreshFixture) signWithNonce(priv ed25519.PrivateKey, body []byte, ts int64) string {
 	nonceBytes := make([]byte, 16)
 	_, _ = rand.Read(nonceBytes)
-	return SignRequest(priv, f.agentID, http.MethodPost, "/v1/oauth/refresh", body, "", ts, base64.RawURLEncoding.EncodeToString(nonceBytes))
+	return SignRequest(priv, f.agentID, "app.ql.example", http.MethodPost, "/v1/oauth/refresh", body, "", ts, base64.RawURLEncoding.EncodeToString(nonceBytes))
 }
 
 func TestRefreshTokenRotatesPair(t *testing.T) {
@@ -312,7 +312,7 @@ func TestRefreshTokenValidationAndErrors(t *testing.T) {
 		body := f.body(f.initialToken)
 		nonceBytes := make([]byte, 16)
 		_, _ = rand.Read(nonceBytes)
-		header := SignRequest(f.priv, "ag_other", http.MethodPost, "/v1/oauth/refresh", body, "", f.now.Unix(), base64.RawURLEncoding.EncodeToString(nonceBytes))
+		header := SignRequest(f.priv, "ag_other", "app.ql.example", http.MethodPost, "/v1/oauth/refresh", body, "", f.now.Unix(), base64.RawURLEncoding.EncodeToString(nonceBytes))
 		_, err := f.svc.RefreshToken(context.Background(), f.initialToken, body, header)
 		wantCode(t, err, apierr.CodeInvalidSignature, http.StatusUnauthorized)
 	})

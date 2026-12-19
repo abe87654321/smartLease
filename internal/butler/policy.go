@@ -20,7 +20,7 @@ import (
 
 // GetPolicy calls GET /v1/policy.
 func (c *Client) GetPolicy(ctx context.Context) (*api.PolicyResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (c *Client) GetPolicy(ctx context.Context) (*api.PolicyResponse, error) {
 
 // ProposePolicy calls POST /v1/policy/proposals.
 func (c *Client) ProposePolicy(ctx context.Context, req api.PolicyProposalRequest) (*api.PolicyProposalResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}

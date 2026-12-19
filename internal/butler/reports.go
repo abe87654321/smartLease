@@ -18,7 +18,7 @@ func (c *Client) GetReport(ctx context.Context, typ reports.Type, from, to, form
 	if _, err := reports.ParseType(string(typ)); err != nil {
 		return nil, err
 	}
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}

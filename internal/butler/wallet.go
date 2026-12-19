@@ -19,7 +19,7 @@ import (
 
 // GetWallet calls GET /v1/wallet for the current agent's wallet.
 func (c *Client) GetWallet(ctx context.Context) (*api.Wallet, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (c *Client) GetWallet(ctx context.Context) (*api.Wallet, error) {
 // TopupWallet credits the current agent's wallet with a fresh per-agent
 // idempotency key.
 func (c *Client) TopupWallet(ctx context.Context, amount api.Money) (*api.Wallet, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}

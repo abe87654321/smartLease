@@ -305,11 +305,12 @@ Indexes: add for every foreign key and for `leases(state, period_end)`, `events(
 
 ### 6.1 Request signature (`X-QL-Agent-Sig`)
 
-Header: `X-QL-Agent-Sig: v1; agent=ag_…; ts=<unix>; nonce=<base64url 16B>; sig=<base64url>`
+Header: `X-QL-Agent-Sig: v2; agent=ag_…; ts=<unix>; nonce=<base64url 16B>; sig=<base64url>`
 
-Signed string (UTF-8, `\n`-joined):
+Signed string (UTF-8, `\n`-joined; audit H1 adds the host binding):
 ```
-v1
+v2
+<host[:port] lowercase: the API authority the request is addressed to>
 <METHOD>
 <path + '?' + raw query, or path>
 <hex sha256(body)>
@@ -317,7 +318,7 @@ v1
 <nonce>
 <hex sha256(access token)>
 ```
-Verify: token lookup → agent active → `|now − ts| ≤ 300 s` → `INSERT INTO request_nonces` succeeds (conflict = replay → 401 `REPLAYED_REQUEST`) → ed25519 verify with agent pubkey. Nonces older than 10 min are purged by the worker.
+Verify: token lookup → agent active → `|now − ts| ≤ 300 s` → ed25519 verify with agent pubkey against the server's configured public host (`PUBLIC_API_HOST`, default host of `APP_BASE_URL`; never the request Host header) → `INSERT INTO request_nonces` succeeds (conflict = replay → 401 `REPLAYED_REQUEST`). Nonces older than 10 min are purged by the worker. The CLI binds stored credentials to the API origin recorded at login and refuses plain `http://` for non-loopback hosts; legacy `v1` signatures are rejected.
 
 ### 6.2 Tokens
 - access token: 32 random bytes, base64url, prefix `qla_`; store sha256; TTL 1h.

@@ -149,7 +149,7 @@ func (s *si08Store) InsertNonce(_ context.Context, agentKey, nonce string, _ tim
 func si08Sign(priv ed25519.PrivateKey, body []byte, ts int64) string {
 	nonce := make([]byte, 16)
 	_, _ = rand.Read(nonce)
-	return auth.SignRequest(priv, "ag_si08", http.MethodPost, "/v1/oauth/refresh", body, "", ts, base64.RawURLEncoding.EncodeToString(nonce))
+	return auth.SignRequest(priv, "ag_si08", "app.ql.example", http.MethodPost, "/v1/oauth/refresh", body, "", ts, base64.RawURLEncoding.EncodeToString(nonce))
 }
 
 // SI-8: reuse of an old refresh token freezes the agent, revokes the whole

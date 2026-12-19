@@ -18,7 +18,7 @@ import (
 
 // QuoteLease calls POST /v1/quotes/lease with a signed agent request.
 func (c *Client) QuoteLease(ctx context.Context, req api.QuoteLeaseRequest) (*api.LeaseQuote, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +44,7 @@ func (c *Client) QuoteLease(ctx context.Context, req api.QuoteLeaseRequest) (*ap
 
 // QuoteDeploy calls POST /v1/quotes/deploy with a signed agent request.
 func (c *Client) QuoteDeploy(ctx context.Context, req api.QuoteDeployRequest) (*api.DeployQuote, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}

@@ -55,7 +55,7 @@ func (f *fakeAuditAPI) handleList(w http.ResponseWriter, r *http.Request) {
 	fail := f.fail
 	f.queries = append(f.queries, r.URL.RawQuery)
 	f.mu.Unlock()
-	if _, err := auth.VerifyRequestSignature(pub, r.Method, r.URL.RequestURI(), nil, auditTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+	if _, err := auth.VerifyRequestSignature(pub, r.Host, r.Method, r.URL.RequestURI(), nil, auditTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
 		apierr.WriteError(w, err)
 		return
 	}
@@ -95,6 +95,7 @@ func newAuditCLI(t *testing.T, clock *fakeClock) (*App, *fakeAuditAPI, *syncBuff
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	creds := Credentials{
 		AgentID: "ag_events_cli", AgentName: "audit cli",
+		APIOrigin:       fake.URL(),
 		PrivateKeySeed:  base64.RawURLEncoding.EncodeToString(priv.Seed()),
 		AccessToken:     auditTestToken,
 		RefreshToken:    "qlr_audit_cli_refresh",

@@ -19,7 +19,7 @@ import (
 
 // GetEndpoint calls GET /v1/leases/{id}/endpoint.
 func (c *Client) GetEndpoint(ctx context.Context, leaseID string) (*api.EndpointResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -41,7 +41,7 @@ func (c *Client) GetEndpoint(ctx context.Context, leaseID string) (*api.Endpoint
 
 // CreateEndpointKey calls POST /v1/leases/{id}/endpoint/keys (create or rotate).
 func (c *Client) CreateEndpointKey(ctx context.Context, leaseID string, req api.CreateEndpointKeyRequest) (*api.EndpointKeyCreatedResponse, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
@@ -71,7 +71,7 @@ func (c *Client) CreateEndpointKey(ctx context.Context, leaseID string, req api.
 
 // RevokeEndpointKey calls DELETE /v1/leases/{id}/endpoint/keys/{key_id}.
 func (c *Client) RevokeEndpointKey(ctx context.Context, leaseID, keyID string) error {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return err
 	}

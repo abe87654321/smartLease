@@ -41,7 +41,7 @@ type AuditPage struct {
 
 // ListAudit calls GET /v1/audit with optional filters and cursor parameters.
 func (c *Client) ListAudit(ctx context.Context, since, agentID string, after *int64, limit *int) (*AuditPage, error) {
-	creds, err := loadCurrentCredentials(c.store)
+	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
 	}
