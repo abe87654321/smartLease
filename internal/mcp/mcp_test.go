@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/butler"
+	"github.com/ql/compute-lease/internal/redact"
 )
 
 var testNow = time.Date(2026, 12, 19, 3, 0, 0, 0, time.UTC)
@@ -356,7 +358,7 @@ func TestMCPToolsFlowAllDESIGN102Tools(t *testing.T) {
 	fake.setPendingCreate(false)
 	_, created := callToolOK(t, cs, "lease.create", map[string]any{
 		"region": "cn-gd", "node_class": "dgx-spark-128g", "recipe_id": "rc-12",
-		"period_days": 1, "confirmation_id": "cf_mcp_1",
+		"period_days": 1, "confirmation_id": "cf_mcp_1", "human_token": "qht_create_token",
 		"renewal": map[string]any{
 			"mode": "ask", "renew_period_days": 1,
 			"max_cost_per_renewal": map[string]any{"amount": "80.00", "currency": "CNY"},
@@ -379,7 +381,7 @@ func TestMCPToolsFlowAllDESIGN102Tools(t *testing.T) {
 	if err := json.Unmarshal(createReqs[0].Body, &retryBody); err != nil {
 		t.Fatal(err)
 	}
-	if retryBody["confirmation_id"] != "cf_mcp_1" {
+	if retryBody["confirmation_id"] != "cf_mcp_1" || retryBody["human_token"] != "qht_create_token" {
 		t.Errorf("retry body = %s", createReqs[0].Body)
 	}
 	retryRenewal, _ := retryBody["renewal"].(map[string]any)
@@ -400,6 +402,15 @@ func TestMCPToolsFlowAllDESIGN102Tools(t *testing.T) {
 	if renewal["action"] != "not_due" {
 		t.Errorf("lease.renew = %v", renewal)
 	}
+	fake.setPendingRenew(true)
+	_, pendingRenewal := callToolOK(t, cs, "lease.renew", map[string]any{
+		"lease_id": "ls_mcp_1", "confirmation_id": "cf_renew_1", "human_token": "qht_renew_token",
+	})
+	if pendingRenewal["status"] != "pending_confirmation" || pendingRenewal["confirmation_id"] != "cf_renew_1" ||
+		pendingRenewal["verification_uri"] == "" || pendingRenewal["qr"] == "" {
+		t.Errorf("pending lease.renew = %v", pendingRenewal)
+	}
+	fake.setPendingRenew(false)
 	_, cancel := callToolOK(t, cs, "lease.cancel", map[string]any{"lease_id": "ls_mcp_1"})
 	if cancel["state"] != "terminated" {
 		t.Errorf("lease.cancel = %v", cancel)
@@ -412,7 +423,31 @@ func TestMCPToolsFlowAllDESIGN102Tools(t *testing.T) {
 	if deployStatus["status"] != "ready" || len(deployStatus["stages"].([]any)) != 2 {
 		t.Errorf("deploy.status = %v", deployStatus)
 	}
-	fake.take()
+	leaseReqs := fake.take()
+	if len(leaseReqs) != 7 {
+		t.Fatalf("lease read/renew/cancel/deploy requests = %d: %+v", len(leaseReqs), leaseReqs)
+	}
+	if leaseReqs[2].Path != "/v1/leases/ls_mcp_1/renew" || leaseReqs[3].Path != "/v1/leases/ls_mcp_1/renew" {
+		t.Fatalf("renew requests = %+v", leaseReqs[2:4])
+	}
+	var plainRenewBody, approvedRenewBody map[string]any
+	if err := json.Unmarshal(leaseReqs[2].Body, &plainRenewBody); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(leaseReqs[3].Body, &approvedRenewBody); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := plainRenewBody["confirmation_id"]; ok {
+		t.Errorf("plain renew body unexpectedly carries confirmation_id: %s", leaseReqs[2].Body)
+	}
+	if approvedRenewBody["confirmation_id"] != "cf_renew_1" || approvedRenewBody["human_token"] != "qht_renew_token" {
+		t.Errorf("approved renew body = %s", leaseReqs[3].Body)
+	}
+	for _, r := range leaseReqs {
+		if r.Method != http.MethodGet && (r.Path == "/v1/leases/ls_mcp_1/renew" || r.Path == "/v1/leases/ls_mcp_1/cancel" || r.Path == "/v1/leases/ls_mcp_1/deploy") && r.IdempotencyKey == "" {
+			t.Errorf("lease write %s %s missing Idempotency-Key", r.Method, r.Path)
+		}
+	}
 
 	// --- Endpoint metadata and key lifecycle ---
 	_, endpoint := callToolOK(t, cs, "endpoint.get", map[string]any{"lease_id": "ls_mcp_1"})
@@ -662,6 +697,26 @@ func TestMCPResources(t *testing.T) {
 	}
 	if reqs := fake.take(); len(reqs) != 0 {
 		t.Errorf("invalid resource reads reached API: %+v", reqs)
+	}
+}
+
+func TestMCPLogsDoNotLeakEndpointKey(t *testing.T) {
+	fake := newFakeMCPAPI(t, testNow)
+	client := newTestMCPClient(t, fake, true)
+	var logs bytes.Buffer
+	logger := redact.NewLogger(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})
+	srv, err := New(client, Options{Logger: logger})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := connectInMemory(t, srv)
+	_, created := callToolOK(t, cs, "endpoint.key_create", map[string]any{"lease_id": "ls_mcp_1"})
+	apiKey, _ := created["api_key"].(string)
+	if apiKey == "" || !strings.HasPrefix(apiKey, "qlk_") {
+		t.Fatalf("endpoint.key_create result = %v", created)
+	}
+	if out := logs.String(); strings.Contains(out, apiKey) || strings.Contains(out, "qlk_") {
+		t.Fatalf("MCP logger leaked endpoint key plaintext:\n%s", out)
 	}
 }
 

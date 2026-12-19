@@ -129,4 +129,36 @@ func TestMCPHTTPStreamableTransportAndLocalhostProtection(t *testing.T) {
 	if resp.StatusCode != http.StatusForbidden {
 		t.Errorf("cross-origin status = %d, want 403", resp.StatusCode)
 	}
+
+	// Stateless mode has no GET SSE stream (405); a GET with a bad Host is still rejected.
+	req, err = http.NewRequest(http.MethodGet, ts.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Origin", "https://evil.example")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET stream: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Errorf("stateless GET status = %d, want 405", resp.StatusCode)
+	}
+	req, err = http.NewRequest(http.MethodGet, ts.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = "evil.example"
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET bad Host: %v", err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden {
+		t.Errorf("bad Host GET status = %d, want 403", resp.StatusCode)
+	}
 }

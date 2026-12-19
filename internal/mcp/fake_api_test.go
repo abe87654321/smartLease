@@ -42,6 +42,7 @@ type fakeMCPAPI struct {
 	mu               sync.Mutex
 	reqs             []recordedRequest
 	pendingCreate    bool
+	pendingRenew     bool
 	deniedLeaseGetID string
 }
 
@@ -87,6 +88,12 @@ func (f *fakeMCPAPI) setPendingCreate(v bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.pendingCreate = v
+}
+
+func (f *fakeMCPAPI) setPendingRenew(v bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pendingRenew = v
 }
 
 func (f *fakeMCPAPI) setDeniedLeaseGet(id string) {
@@ -424,6 +431,22 @@ func (f *fakeMCPAPI) handleGetContract(w http.ResponseWriter, r *http.Request) {
 func (f *fakeMCPAPI) handleRenewLease(w http.ResponseWriter, r *http.Request) {
 	body, _ := readBody(r)
 	if !f.verify(w, r, body) {
+		return
+	}
+	f.mu.Lock()
+	pending := f.pendingRenew
+	f.mu.Unlock()
+	if pending {
+		writeFakeJSON(w, http.StatusAccepted, api.PendingConfirmationResponse{
+			SpecVersion: api.N11, Status: api.PendingConfirmation,
+			ReasonCode:      "RENEWAL_REQUIRES_CONFIRMATION",
+			Note:            api.Note{Untrusted: false, Text: "renewal requires approval"},
+			ConfirmationId:  "cf_renew_1",
+			Qr:              "data:image/png;base64,BBBB",
+			VerificationUri: "https://app.ql.example/confirm/cf_renew_1",
+			Deadline:        f.now.Add(15 * time.Minute),
+			RetryWith:       "GET /v1/confirmations/cf_renew_1",
+		})
 		return
 	}
 	writeFakeJSON(w, http.StatusOK, api.LeaseRenewalResponse{

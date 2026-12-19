@@ -197,8 +197,10 @@ func readOnlyTool(name, title, description string) *sdk.Tool {
 	}
 }
 
+const writeRetryNote = " Each call uses a fresh per-agent Idempotency-Key; after an ambiguous failure do not blind-retry: inspect state first (e.g. lease.list, endpoint.get, events.poll)."
+
 func writeTool(name, title, description string) *sdk.Tool {
-	return &sdk.Tool{Name: name, Title: title, Description: description}
+	return &sdk.Tool{Name: name, Title: title, Description: description + writeRetryNote}
 }
 
 func (s *Server) registerTools(srv *sdk.Server) {
