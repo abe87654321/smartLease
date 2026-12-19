@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -332,6 +333,9 @@ type pendingSubject struct {
 	PolicyVersion      int    `json:"policy_version"`
 	PolicyHash         string `json:"policy_hash"`
 	TermStart          string `json:"term_start"`
+	// CapReasons records the cap reason code(s) the human approved; signing
+	// may bypass only these cap failures (audit M3).
+	CapReasons []string `json:"cap_reasons,omitempty"`
 }
 
 func buildPendingSubject(sub pendingSubject) ([]byte, [32]byte, error) {
@@ -367,7 +371,8 @@ func pendingSubjectsMatch(a, b pendingSubject) bool {
 		a.PolicyID == b.PolicyID &&
 		a.PolicyVersion == b.PolicyVersion &&
 		a.PolicyHash == b.PolicyHash &&
-		a.TermStart == b.TermStart
+		a.TermStart == b.TermStart &&
+		slices.Equal(a.CapReasons, b.CapReasons)
 }
 
 func parsePendingSubject(data []byte) (pendingSubject, [32]byte, error) {
@@ -407,6 +412,13 @@ func capReasonCode(err error) string {
 	default:
 		return ""
 	}
+}
+
+func capReasonsForErr(err error) []string {
+	if code := capReasonCode(err); code != "" {
+		return []string{code}
+	}
+	return nil
 }
 
 func (s *Service) regionFor(id string) (region.Region, error) {
@@ -702,6 +714,12 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 	if capsErr != nil && !isCapResolvable(capsErr) {
 		return CreateResult{}, capsErr
 	}
+	freshCapReasons := capReasonsForErr(capsErr)
+	if hasConfirmation && len(freshCapReasons) > 0 && !slices.Equal(storedSubject.CapReasons, freshCapReasons) {
+		// The human approved different cap reason(s); require a fresh
+		// confirmation instead of bypassing an unapproved cap (audit M3).
+		return CreateResult{}, ErrConfirmationMismatch
+	}
 	pendingNeeded := capsErr != nil && !hasConfirmation
 
 	reg, err := s.regionFor(in.Region)
@@ -744,6 +762,10 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 	if !capsRes.MonthToDateAfter.Valid() {
 		return CreateResult{}, fmt.Errorf("%w: cap result missing month-to-date", ErrInvalidInput)
 	}
+	subCapReasons := freshCapReasons
+	if hasConfirmation {
+		subCapReasons = append([]string(nil), storedSubject.CapReasons...)
+	}
 	sub := pendingSubject{
 		Action:             "create_lease",
 		AgentID:            agent.ID,
@@ -763,6 +785,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		PolicyVersion:      int(policyRow.Version),
 		PolicyHash:         "sha256:" + hex.EncodeToString(policyRow.BodyHash),
 		TermStart:          termStart.In(loc).Format(time.RFC3339),
+		CapReasons:         subCapReasons,
 	}
 	subjectBytes, subjectHash, err := buildPendingSubject(sub)
 	if err != nil {
@@ -772,6 +795,19 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		// Stored subject hash was already verified above; compare the
 		// decision-relevant fields used to reconstruct the contract.
 		if !pendingSubjectsMatch(storedSubject, sub) {
+			return CreateResult{}, ErrConfirmationMismatch
+		}
+		// The approved month-to-date ceiling must not be exceeded by later
+		// spending; otherwise require a fresh confirmation (audit M3).
+		approvedAfter, err := money.Parse(storedSubject.MonthToDateAfter, walletCurrency)
+		if err != nil || !approvedAfter.Valid() || approvedAfter.IsNegative() {
+			return CreateResult{}, ErrConfirmationMismatch
+		}
+		cmp, err := capsRes.MonthToDateAfter.Cmp(approvedAfter)
+		if err != nil {
+			return CreateResult{}, ErrConfirmationMismatch
+		}
+		if cmp > 0 {
 			return CreateResult{}, ErrConfirmationMismatch
 		}
 		if token := strings.TrimSpace(in.HumanToken); token != "" {
@@ -1101,6 +1137,43 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 		return SignResult{}, ErrInvalidSignature
 	}
 
+	var (
+		confirmed                bool
+		approvedCapReasons       []string
+		approvedMonthToDateAfter money.Amount
+	)
+	if leaseRow.ConfirmationID.Valid && strings.TrimSpace(leaseRow.ConfirmationID.String) != "" {
+		confRow, err := q.GetConfirmationForApprovalForUpdate(ctx, leaseRow.ConfirmationID.String)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return SignResult{}, ErrConfirmationMismatch
+			}
+			return SignResult{}, err
+		}
+		if confRow.AgentID != in.AgentID || confRow.Kind != "create_lease" {
+			return SignResult{}, ErrConfirmationMismatch
+		}
+		storedSub, storedHash, err := parsePendingSubject(confRow.Subject)
+		if err != nil {
+			return SignResult{}, err
+		}
+		if len(confRow.SubjectHash) != 32 ||
+			subtle.ConstantTimeCompare(storedHash[:], confRow.SubjectHash) != 1 {
+			return SignResult{}, ErrConfirmationMismatch
+		}
+		if storedSub.AgentID != agent.ID || storedSub.WalletID != walletID ||
+			storedSub.ContractID != contractRow.ID || storedSub.ContractHash != contractHashStr ||
+			storedSub.Amount != holdAmount.ValueString() {
+			return SignResult{}, ErrConfirmationMismatch
+		}
+		approvedMonthToDateAfter, err = money.Parse(storedSub.MonthToDateAfter, walletCurrency)
+		if err != nil || !approvedMonthToDateAfter.Valid() || approvedMonthToDateAfter.IsNegative() {
+			return SignResult{}, ErrConfirmationMismatch
+		}
+		approvedCapReasons = append([]string(nil), storedSub.CapReasons...)
+		confirmed = true
+	}
+
 	policyRow, err := q.GetLatestPolicyForAgentForUpdate(ctx, in.AgentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -1112,7 +1185,7 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 	if err != nil {
 		return SignResult{}, fmt.Errorf("%w: stored policy invalid: %v", ErrInvalidInput, err)
 	}
-	_, capsErr := caps.Check(ctx, tx, caps.CheckInput{
+	capsRes, capsErr := caps.Check(ctx, tx, caps.CheckInput{
 		AgentID:  agent.ID,
 		WalletID: walletID,
 		RegionID: leaseRow.RegionID,
@@ -1124,12 +1197,27 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 		if !isCapResolvable(capsErr) {
 			return SignResult{}, capsErr
 		}
-		confirmed := leaseRow.ConfirmationID.Valid && strings.TrimSpace(leaseRow.ConfirmationID.String) != ""
 		if !confirmed {
 			return SignResult{}, capsErr
 		}
-		// Human approval covered this exact contract; billing.Reserve below
-		// still enforces that the wallet has enough available balance.
+		// Skip only the cap reason(s) the human explicitly approved; any
+		// other cap failure still blocks signing (audit M3).
+		reason := capReasonCode(capsErr)
+		if reason == "" || !slices.Contains(approvedCapReasons, reason) {
+			return SignResult{}, capsErr
+		}
+	}
+	if confirmed {
+		// The approved month-to-date figure is a ceiling: if later spending
+		// raised month-to-date-after above what the human saw, require a new
+		// confirmation. billing.Reserve below still enforces available balance.
+		cmp, err := capsRes.MonthToDateAfter.Cmp(approvedMonthToDateAfter)
+		if err != nil {
+			return SignResult{}, ErrConfirmationMismatch
+		}
+		if cmp > 0 {
+			return SignResult{}, fmt.Errorf("%w: month-to-date after hold exceeds approved amount", ErrConfirmationMismatch)
+		}
 	}
 
 	holdID, err := newID("hd", now)

@@ -313,6 +313,11 @@ func TestSubjectMatchingIgnoresMonthToDateAfter(t *testing.T) {
 	if pendingSubjectsMatch(a, b) {
 		t.Fatal("pendingSubjectsMatch accepted Amount change")
 	}
+	b = a
+	b.CapReasons = []string{ReasonOverMonthlyCap}
+	if pendingSubjectsMatch(a, b) {
+		t.Fatal("pendingSubjectsMatch accepted CapReasons change")
+	}
 
 	ra := renewalSubject{
 		Action: "renew", AgentID: "ag_1", WalletID: "w_1", Region: "cn-gd",

@@ -471,24 +471,25 @@ func TestInt_OverCapConfirmationRetrySucceedsOnce(t *testing.T) {
 		t.Fatalf("confirmation subject_hash mismatch")
 	}
 	var subject struct {
-		Action             string `json:"action"`
-		AgentID            string `json:"agent_id"`
-		WalletID           string `json:"wallet_id"`
-		Region             string `json:"region"`
-		Currency           string `json:"currency"`
-		NodeClass          string `json:"node_class"`
-		Model              string `json:"model"`
-		RecipeID           string `json:"recipe_id"`
-		PeriodDays         string `json:"period_days"`
-		Amount             string `json:"amount"`
-		MonthToDateAfter   string `json:"month_to_date_after"`
-		ContractID         string `json:"contract_id"`
-		ContractHash       string `json:"contract_hash"`
-		ContractHashPrefix string `json:"contract_hash_prefix"`
-		PolicyID           string `json:"policy_id"`
-		PolicyVersion      int    `json:"policy_version"`
-		PolicyHash         string `json:"policy_hash"`
-		TermStart          string `json:"term_start"`
+		Action             string   `json:"action"`
+		AgentID            string   `json:"agent_id"`
+		WalletID           string   `json:"wallet_id"`
+		Region             string   `json:"region"`
+		Currency           string   `json:"currency"`
+		NodeClass          string   `json:"node_class"`
+		Model              string   `json:"model"`
+		RecipeID           string   `json:"recipe_id"`
+		PeriodDays         string   `json:"period_days"`
+		Amount             string   `json:"amount"`
+		MonthToDateAfter   string   `json:"month_to_date_after"`
+		ContractID         string   `json:"contract_id"`
+		ContractHash       string   `json:"contract_hash"`
+		ContractHashPrefix string   `json:"contract_hash_prefix"`
+		PolicyID           string   `json:"policy_id"`
+		PolicyVersion      int      `json:"policy_version"`
+		PolicyHash         string   `json:"policy_hash"`
+		TermStart          string   `json:"term_start"`
+		CapReasons         []string `json:"cap_reasons"`
 	}
 	if err := json.Unmarshal(canonicalSubject, &subject); err != nil {
 		t.Fatalf("decode subject: %v", err)
@@ -499,7 +500,8 @@ func TestInt_OverCapConfirmationRetrySucceedsOnce(t *testing.T) {
 		subject.Amount != "69" || subject.MonthToDateAfter != "69" || !strings.HasPrefix(subject.ContractID, "ct_") ||
 		!strings.HasPrefix(subject.ContractHash, "sha256:") || !strings.HasPrefix(subject.ContractHashPrefix, "sha256:") ||
 		subject.PolicyID != f.policyID || subject.PolicyVersion != 1 ||
-		!strings.HasPrefix(subject.PolicyHash, "sha256:") || subject.TermStart != "2026-12-18T10:00:00+08:00" {
+		!strings.HasPrefix(subject.PolicyHash, "sha256:") || subject.TermStart != "2026-12-18T10:00:00+08:00" ||
+		len(subject.CapReasons) != 1 || subject.CapReasons[0] != "OVER_PER_LEASE_CAP" {
 		t.Fatalf("subject = %+v", subject)
 	}
 	var confEventPayload string
@@ -1491,4 +1493,116 @@ func openLeaseTestPool(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func TestInt_ConfirmedLeaseCapBypassIsNarrowAndMonthToDateCeiling(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	now := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+
+	setupPending := func(t *testing.T, suffix string) (leaseFixture, *lease.Service, lease.CreateInput) {
+		t.Helper()
+		pol := leaseTestPolicy()
+		pol.Caps.SpendPerMonthMax = "100.00"
+		f := seedLeaseFixture(t, ctx, pool, suffix, "1000.00", pol, now)
+		clockNow := now
+		svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+		dummyLease := "ls_dummy_" + suffix
+		if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end)
+			VALUES ($1, $2, $3, 'cn-gd', 'terminated', $4, $5)`, dummyLease, f.walletID, f.agentID, now, now.Add(time.Hour)); err != nil {
+			t.Fatalf("seed dummy lease: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+			VALUES ($1, $2, 'rental_hour', 40, 'CNY', $3, $4, 0)`, "ch_prior_"+suffix, dummyLease, now, now.Add(time.Hour)); err != nil {
+			t.Fatalf("seed prior charge: %v", err)
+		}
+		in := leaseCreateInput(f)
+		pending, err := svc.Create(ctx, in)
+		if err != nil || !pending.Pending || pending.ReasonCode != lease.ReasonOverMonthlyCap {
+			t.Fatalf("Create pending = %+v err=%v", pending, err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`, pending.ConfirmationID, now); err != nil {
+			t.Fatal(err)
+		}
+		in.ConfirmationID = pending.ConfirmationID
+		return f, svc, in
+	}
+
+	t.Run("unapproved cap reason still blocks signing", func(t *testing.T) {
+		suffix := fmt.Sprintf("capnarrow_%d", time.Now().UnixNano())
+		f, svc, in := setupPending(t, suffix)
+		dummyLease := "ls_dummy_" + suffix
+		draft, err := svc.Create(ctx, in)
+		if err != nil || draft.Pending {
+			t.Fatalf("confirmed draft = %+v err=%v", draft, err)
+		}
+		// Remove the charge so the monthly cap passes, then add two active
+		// leases so signing hits MAX_CONCURRENT_LEASES (not the approved
+		// OVER_MONTHLY_CAP reason).
+		if _, err := pool.Exec(ctx, `DELETE FROM charges WHERE lease_id = $1`, dummyLease); err != nil {
+			t.Fatalf("delete prior charge: %v", err)
+		}
+		for i := 0; i < 2; i++ {
+			id := fmt.Sprintf("ls_active_%s_%d", suffix, i)
+			if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end)
+				VALUES ($1, $2, $3, 'cn-gd', 'signed', $4, $5)`, id, f.walletID, f.agentID, now, now.Add(24*time.Hour)); err != nil {
+				t.Fatalf("seed active lease: %v", err)
+			}
+		}
+		sig := lesseeSignature(t, draft.Contract, f.lesseePriv, now)
+		if _, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig}); !errors.Is(err, caps.ErrMaxConcurrentLeases) {
+			t.Fatalf("sign with unapproved cap reason err = %v, want ErrMaxConcurrentLeases", err)
+		}
+		var state string
+		if err := pool.QueryRow(ctx, `SELECT state FROM leases WHERE id = $1`, draft.LeaseID).Scan(&state); err != nil || state != "draft" {
+			t.Fatalf("state after rejected sign = %q err=%v", state, err)
+		}
+		var holds int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, draft.LeaseID).Scan(&holds); err != nil || holds != 0 {
+			t.Fatalf("holds after rejected sign = %d err=%v", holds, err)
+		}
+	})
+
+	t.Run("month-to-date above approved ceiling rejected on create retry", func(t *testing.T) {
+		suffix := fmt.Sprintf("capmtdcreate_%d", time.Now().UnixNano())
+		_, svc, in := setupPending(t, suffix)
+		dummyLease := "ls_dummy_" + suffix
+		if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+			VALUES ($1, $2, 'rental_hour', 10, 'CNY', $3, $4, 0)`, "ch_later_"+suffix, dummyLease, now.Add(time.Hour), now.Add(2*time.Hour)); err != nil {
+			t.Fatalf("seed later charge: %v", err)
+		}
+		if _, err := svc.Create(ctx, in); !errors.Is(err, lease.ErrConfirmationMismatch) {
+			t.Fatalf("create retry with higher MTD err = %v, want ErrConfirmationMismatch", err)
+		}
+		var status string
+		if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, in.ConfirmationID).Scan(&status); err != nil || status != "approved" {
+			t.Fatalf("confirmation status = %q err=%v, want approved (not consumed)", status, err)
+		}
+	})
+
+	t.Run("month-to-date above approved ceiling rejected on sign", func(t *testing.T) {
+		suffix := fmt.Sprintf("capmtdsign_%d", time.Now().UnixNano())
+		f, svc, in := setupPending(t, suffix)
+		dummyLease := "ls_dummy_" + suffix
+		draft, err := svc.Create(ctx, in)
+		if err != nil || draft.Pending {
+			t.Fatalf("confirmed draft = %+v err=%v", draft, err)
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+			VALUES ($1, $2, 'rental_hour', 15, 'CNY', $3, $4, 0)`, "ch_later_"+suffix, dummyLease, now.Add(time.Hour), now.Add(2*time.Hour)); err != nil {
+			t.Fatalf("seed later charge: %v", err)
+		}
+		sig := lesseeSignature(t, draft.Contract, f.lesseePriv, now)
+		if _, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig}); !errors.Is(err, lease.ErrConfirmationMismatch) {
+			t.Fatalf("sign with higher MTD err = %v, want ErrConfirmationMismatch", err)
+		}
+		var state string
+		if err := pool.QueryRow(ctx, `SELECT state FROM leases WHERE id = $1`, draft.LeaseID).Scan(&state); err != nil || state != "draft" {
+			t.Fatalf("state after rejected sign = %q err=%v", state, err)
+		}
+		var holds int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM holds WHERE lease_id = $1`, draft.LeaseID).Scan(&holds); err != nil || holds != 0 {
+			t.Fatalf("holds after rejected sign = %d err=%v", holds, err)
+		}
+	})
 }

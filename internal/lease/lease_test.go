@@ -258,6 +258,31 @@ func TestPendingSubjectCanonicalAndChangeSensitive(t *testing.T) {
 	}
 }
 
+func TestPendingSubjectIncludesCapReasons(t *testing.T) {
+	a := samplePendingSubject()
+	a.CapReasons = []string{ReasonOverMonthlyCap}
+	b := samplePendingSubject()
+	b.CapReasons = []string{ReasonOverMonthlyCap}
+	if !pendingSubjectsMatch(a, b) {
+		t.Fatal("pendingSubjectsMatch rejected identical cap reasons")
+	}
+	b.CapReasons = []string{ReasonMaxConcurrent}
+	if pendingSubjectsMatch(a, b) {
+		t.Fatal("pendingSubjectsMatch accepted different cap reasons")
+	}
+	_, hashA, err := buildPendingSubject(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, hashB, err := buildPendingSubject(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hashA == hashB {
+		t.Fatal("different cap reasons produced same subject hash")
+	}
+}
+
 func TestNewServiceValidation(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
