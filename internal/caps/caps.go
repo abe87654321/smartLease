@@ -48,7 +48,8 @@ type Limits struct {
 
 // State is the locked/current snapshot used by Evaluate.
 type State struct {
-	// MonthToDate is charges in the local billing month + open holds for the
+	// MonthToDate is actual consumption charges (rental_hour + usage) in the
+	// local billing month + open holds for the
 	// agent (excluding the new hold being evaluated).
 	MonthToDate     money.Amount
 	ActiveLeases    int

@@ -47,6 +47,7 @@
 | AUDIT-H1 | done | Host-bound signature v2 (`host` in signed string, server verifies configured `PUBLIC_API_HOST` defaulting to `APP_BASE_URL` host, never request Host), CLI stores `api_origin` at login and refuses mismatched origins/legacy creds/plain `http://` non-loopback; `TestSec_HostBoundSignatureRejectsCapturedHost`, `TestSec_CLIRefusesCredentialOriginMismatchAndPlainHTTP`; all existing sign/verify call sites updated. |
 
 | AUDIT-H2 | done | Gateway streaming metering: incremental SSE pass-through with per-chunk flush, forced `stream_options.include_usage=true`, final usage chunk parsed, detached bounded upstream context so client disconnect still meters, missing usage chunk throttles lease fail-closed; request/response body caps; tests for streaming, mid-stream client disconnect, missing usage chunk. |
+| AUDIT-M2 | done | Monthly cap query counts `rental_hour` + `usage` only; `credit`/`refund` rows excluded (decision recorded); integration regression seeds 250 credit + 10 refund and asserts MTD stays 100.00 and cap edge passes. |
 Statuses: todo · in-progress · blocked (say why) · done (commit hash)
 
 ## Current status (2026-12-19)

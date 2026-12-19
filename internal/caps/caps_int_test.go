@@ -229,6 +229,15 @@ func TestInt_CapsCheckLocalMonthAndCounts(t *testing.T) {
 		time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC), time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC)); err != nil {
 		t.Fatalf("seed new charge: %v", err)
 	}
+	// SLA credit/refund adjustments are stored as positive charge rows but must
+	// not consume monthly-cap headroom (audit M2).
+	if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+		VALUES ($1, $2, 'credit', 250, 'CNY', $3, $4, 5), ($5, $2, 'refund', 10, 'CNY', $3, $4, 6)`,
+		fmt.Sprintf("ch_credit_%d", suffix), leaseID,
+		time.Date(2026, 12, 31, 16, 30, 0, 0, time.UTC), time.Date(2026, 12, 31, 17, 0, 0, 0, time.UTC),
+		fmt.Sprintf("ch_refund_%d", suffix)); err != nil {
+		t.Fatalf("seed credit/refund charges: %v", err)
+	}
 	if _, err := pool.Exec(ctx, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status)
 		VALUES ($1, $2, $3, 60, 'CNY', $4, $5, 'open'), ($6, $2, $3, 500, 'CNY', $4, $5, 'released')`,
 		fmt.Sprintf("hd_open_%d", suffix), leaseID, walletID, now, now.Add(time.Hour), fmt.Sprintf("hd_rel_%d", suffix)); err != nil {
