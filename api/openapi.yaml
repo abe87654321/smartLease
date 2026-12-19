@@ -1329,6 +1329,13 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Report'
+        '304':
+          description: Not modified (ETag matches If-None-Match)
+          headers:
+            ETag:
+              description: Entity tag for cheap polling
+              schema:
+                type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1352,6 +1359,13 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Report'
+        '304':
+          description: Not modified (ETag matches If-None-Match)
+          headers:
+            ETag:
+              description: Entity tag for cheap polling
+              schema:
+                type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1375,6 +1389,13 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Report'
+        '304':
+          description: Not modified (ETag matches If-None-Match)
+          headers:
+            ETag:
+              description: Entity tag for cheap polling
+              schema:
+                type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1398,6 +1419,13 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Report'
+        '304':
+          description: Not modified (ETag matches If-None-Match)
+          headers:
+            ETag:
+              description: Entity tag for cheap polling
+              schema:
+                type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1421,6 +1449,13 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Report'
+        '304':
+          description: Not modified (ETag matches If-None-Match)
+          headers:
+            ETag:
+              description: Entity tag for cheap polling
+              schema:
+                type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -1444,6 +1479,13 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/Report'
+        '304':
+          description: Not modified (ETag matches If-None-Match)
+          headers:
+            ETag:
+              description: Entity tag for cheap polling
+              schema:
+                type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':

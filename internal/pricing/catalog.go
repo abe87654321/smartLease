@@ -198,6 +198,7 @@ type Catalog struct {
 	touByRegion     map[string][]TOUSchedule
 	touByID         map[string]TOUSchedule
 	listRates       map[string]ListRate
+	baseline        map[string]BaselinePrice
 }
 
 // SeedModels returns the illustrative development seed of models.
@@ -595,6 +596,28 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 		listRateByKey[key] = lr
 	}
 
+	// Baseline reference prices are only attached when both the region and the
+	// model exist in this catalog, so custom catalogs keep building cleanly.
+	baseline := make(map[string]BaselinePrice)
+	for _, bp := range SeedBaselinePrices() {
+		if _, ok := modelByID[bp.Model]; !ok {
+			continue
+		}
+		reg, err := regions.Get(bp.Region)
+		if err != nil {
+			continue
+		}
+		for _, amt := range []money.Amount{bp.Per1MIn, bp.Per1MOut, bp.Per1MCache} {
+			if amt.Currency() != reg.Currency || !amt.IsPositive() {
+				return nil, fmt.Errorf("%w: baseline price %s/%s invalid", ErrInvalidCatalog, bp.Region, bp.Model)
+			}
+		}
+		if bp.Source == "" || bp.AsOf == "" {
+			return nil, fmt.Errorf("%w: baseline price %s/%s missing source or as_of", ErrInvalidCatalog, bp.Region, bp.Model)
+		}
+		baseline[bp.Region+"\x00"+bp.Model] = bp
+	}
+
 	return &Catalog{
 		regions:         regions,
 		nodeCatalog:     nodeCatalog,
@@ -607,6 +630,7 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 		touByRegion:     touByRegion,
 		touByID:         touByID,
 		listRates:       listRateByKey,
+		baseline:        baseline,
 	}, nil
 }
 

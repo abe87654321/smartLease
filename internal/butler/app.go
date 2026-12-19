@@ -157,6 +157,7 @@ func (a *App) newRootCommand() *cobra.Command {
 	root.AddCommand(a.newWalletCommand(opts))
 	root.AddCommand(a.newEventsCommand(opts))
 	root.AddCommand(a.newWatchCommand(opts))
+	root.AddCommand(a.newReportsCommand(opts))
 	return root
 }
 

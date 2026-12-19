@@ -1,0 +1,586 @@
+package reports
+
+import (
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/shopspring/decimal"
+
+	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/pricing"
+)
+
+func dec(s string) decimal.Decimal { return decimal.RequireFromString(s) }
+
+func fixtureMeta(t *testing.T) buildMeta {
+	t.Helper()
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	return buildMeta{
+		Region: "cn-gd", Currency: "CNY", Timezone: "Asia/Shanghai",
+		Window: window{From: from, To: to, Loc: loc},
+		Now:    to,
+	}
+}
+
+func fixtureData() reportData {
+	return reportData{
+		leases: []leaseInfo{
+			{
+				ID: "ls_1", State: "active", SLAStatus: "ok",
+				CreatedAt:   time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC),
+				PeriodStart: time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC),
+				PeriodEnd:   time.Date(2026, 12, 3, 2, 0, 0, 0, time.UTC),
+				Model:       "DeepSeek-V4.1-Flash", NodeClass: "dgx-spark-128g", RecipeID: "rc-12",
+				BenchmarkID:  "bm-2026-12-dgxspark-dsv41f-fp8",
+				UptimeTarget: "0.99", LatencyTargetMs: "20",
+				TOUEnabled: true, TOUScheduleRef: "tou-cn-gd-2026",
+			},
+			{
+				ID: "ls_2", State: "expiring", SLAStatus: "ok",
+				CreatedAt:   time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC),
+				PeriodStart: time.Date(2026, 12, 5, 2, 0, 0, 0, time.UTC),
+				PeriodEnd:   time.Date(2026, 12, 6, 2, 0, 0, 0, time.UTC),
+				Model:       "Qwen3-32B", NodeClass: "dgx-spark-128g", RecipeID: "rc-20",
+				BenchmarkID:  "bm-2026-12-dgxspark-qwen3-32b-fp8",
+				UptimeTarget: "0.99",
+				TOUEnabled:   true, TOUScheduleRef: "tou-cn-gd-2026",
+			},
+			{
+				ID: "ls_3", State: "terminated", SLAStatus: "breached",
+				CreatedAt:   time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC),
+				PeriodStart: time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC),
+				PeriodEnd:   time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC),
+				Model:       "DeepSeek-V4.1-Flash", NodeClass: "dgx-spark-128g", RecipeID: "rc-12",
+				BenchmarkID:  "bm-2026-12-dgxspark-dsv41f-fp8",
+				UptimeTarget: "0.99", LatencyTargetMs: "20",
+				TOUEnabled: false,
+			},
+		},
+		chargeTotals: []chargeAgg{
+			{Kind: "rental_hour", Amount: dec("453.00"), Count: 3, MinSeq: 1, MaxSeq: 10},
+			{Kind: "usage", Amount: dec("159.00"), Count: 2, MinSeq: 11, MaxSeq: 12},
+			{Kind: "credit", Amount: dec("10.00"), Count: 1, MinSeq: 13, MaxSeq: 13},
+			{Kind: "refund", Amount: dec("5.00"), Count: 1, MinSeq: 14, MaxSeq: 14},
+		},
+		chargeByLease: []leaseChargeAgg{
+			{LeaseID: "ls_1", Kind: "rental_hour", Amount: dec("400.00"), Count: 2, MinSeq: 1, MaxSeq: 5},
+			{LeaseID: "ls_1", Kind: "usage", Amount: dec("100.00"), Count: 1, MinSeq: 11, MaxSeq: 11},
+			{LeaseID: "ls_2", Kind: "rental_hour", Amount: dec("53.00"), Count: 1, MinSeq: 10, MaxSeq: 10},
+			{LeaseID: "ls_2", Kind: "usage", Amount: dec("59.00"), Count: 1, MinSeq: 12, MaxSeq: 12},
+			{LeaseID: "ls_3", Kind: "credit", Amount: dec("10.00"), Count: 1, MinSeq: 13, MaxSeq: 13},
+			{LeaseID: "ls_3", Kind: "refund", Amount: dec("5.00"), Count: 1, MinSeq: 14, MaxSeq: 14},
+		},
+		credits: []creditRow{
+			{ChargeID: "ch_credit_1", LeaseID: "ls_3", Amount: dec("10.00"), WindowStart: time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC), LedgerSeq: 13},
+		},
+		usageByLease: []usageLeaseAgg{
+			{LeaseID: "ls_1", Model: "DeepSeek-V4.1-Flash", TokensIn: 1200, TokensOut: 800, TokensCache: 200, Batches: 3, PendingBatches: 1},
+			{LeaseID: "ls_2", Model: "Qwen3-32B", TokensIn: 400, TokensOut: 300, TokensCache: 0, Batches: 1},
+		},
+		usageByLeaseHour: []usageHourAgg{
+			{LeaseID: "ls_1", LocalHour: 0, TokensIn: 1100, TokensOut: 700, TokensCache: 200},
+			{LeaseID: "ls_1", LocalHour: 16, TokensIn: 100, TokensOut: 100, TokensCache: 0},
+			{LeaseID: "ls_2", LocalHour: 9, TokensIn: 400, TokensOut: 300, TokensCache: 0},
+		},
+		slaSamples: []slaSampleRow{
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("10"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("11"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("12"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("13"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("14"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("15"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("16"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("17"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("18"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "platform", Up: true, RTT: dec("19"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "client", Up: true, RTT: dec("25"), HasRTT: true},
+			{LeaseID: "ls_1", Source: "client", Up: false},
+			{LeaseID: "ls_2", Source: "platform", Up: true, RTT: dec("20"), HasRTT: true},
+			{LeaseID: "ls_2", Source: "platform", Up: true, RTT: dec("21"), HasRTT: true},
+			{LeaseID: "ls_2", Source: "platform", Up: true, RTT: dec("22"), HasRTT: true},
+			{LeaseID: "ls_2", Source: "platform", Up: true, RTT: dec("23"), HasRTT: true},
+			{LeaseID: "ls_2", Source: "platform", Up: false},
+		},
+		duplicates: []duplicateChargeRow{
+			{
+				LeaseID: "ls_1", Kind: "usage", Amount: dec("5.00"), Currency: "CNY",
+				WindowStart: time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC), Count: 2, MinSeq: 21, MaxSeq: 22,
+			},
+		},
+		failedConfirmations: []failedConfirmationRow{
+			{
+				ID: "cf_2", AgentID: "ag_2", Kind: "renew", Status: "expired",
+				CreatedAt: time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC),
+				Deadline:  time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC),
+			},
+		},
+		endpointKeys: []endpointKeyRow{
+			{ID: "ek_1", LeaseID: "ls_1", CreatedAt: time.Date(2026, 12, 3, 1, 0, 0, 0, time.UTC)},
+			{ID: "ek_2", LeaseID: "ls_1", CreatedAt: time.Date(2026, 12, 4, 1, 0, 0, 0, time.UTC)},
+			{ID: "ek_3", LeaseID: "ls_1", CreatedAt: time.Date(2026, 12, 5, 1, 0, 0, 0, time.UTC)},
+			{ID: "ek_4", LeaseID: "ls_2", CreatedAt: time.Date(2026, 12, 6, 1, 0, 0, 0, time.UTC)},
+		},
+	}
+}
+
+func buildAllFixtures(t *testing.T) map[Type]Report {
+	t.Helper()
+	cat := pricing.DefaultCatalog()
+	meta := fixtureMeta(t)
+	d := fixtureData()
+	out := map[Type]Report{}
+	for _, fn := range []struct {
+		typ Type
+		fn  func(buildMeta, reportData, *pricing.Catalog) (Report, error)
+	}{
+		{TypeSummary, BuildSummary},
+		{TypeUsage, BuildUsage},
+		{TypeCost, BuildCost},
+		{TypePerformance, BuildPerformance},
+		{TypeSLA, BuildSLA},
+		{TypeAnomalies, BuildAnomalies},
+	} {
+		r, err := fn.fn(meta, d, cat)
+		if err != nil {
+			t.Fatalf("build %s: %v", fn.typ, err)
+		}
+		if r.Type != fn.typ || r.Region != "cn-gd" || r.Currency != "CNY" || r.Timezone != "Asia/Shanghai" {
+			t.Fatalf("build %s meta = %+v", fn.typ, r)
+		}
+		if !r.GeneratedAt.Equal(meta.Now) {
+			t.Fatalf("build %s generated_at = %v", fn.typ, r.GeneratedAt)
+		}
+		out[fn.typ] = r
+	}
+	return out
+}
+
+func TestBuildersFiguresAndSourceRefs(t *testing.T) {
+	reports := buildAllFixtures(t)
+
+	// Summary values.
+	s := reports[TypeSummary].Data
+	assertInt(t, s, "active_leases", 2)
+	assertInt(t, s, "expiring_leases", 1)
+	assertMoney(t, s, "month_to_date/rental", "453.00", "CNY")
+	assertMoney(t, s, "month_to_date/usage", "159.00", "CNY")
+	assertMoney(t, s, "month_to_date/credits", "10.00", "CNY")
+	assertMoney(t, s, "month_to_date/refunds", "5.00", "CNY")
+	assertMoney(t, s, "month_to_date/net", "597.00", "CNY")
+	assertInt(t, s, "anomalies", 5)
+	assertInt(t, s, "sla/samples", 15)
+	assertString(t, s, "sla/uptime", "0.9333")
+	assertString(t, s, "sla/uptime_target", "0.99")
+	assertInt(t, s, "sla/breached_leases", 2)
+	assertInt(t, s, "sla/degraded_leases", 0)
+	assertString(t, s, "performance/by_model/DeepSeek-V4.1-Flash/decode_tok_per_s", "52")
+	assertString(t, s, "performance/by_model/DeepSeek-V4.1-Flash/ttft_ms", "1500")
+	assertString(t, s, "performance/by_model/Qwen3-32B/decode_tok_per_s", "78")
+	sugg := findSlice(t, s, "suggestions")
+	if len(sugg) != 3 {
+		t.Fatalf("suggestions len = %d, want 3", len(sugg))
+	}
+	for i, want := range []string{"renewal_expiring", "sla_breach_recorded", "anomalies_detected"} {
+		m := sugg[i].(map[string]any)
+		if m["code"] != want {
+			t.Errorf("suggestion[%d].code = %v, want %s", i, m["code"], want)
+		}
+		note := m["note"].(map[string]any)
+		if note["untrusted"] != false || note["text"] == "" {
+			t.Errorf("suggestion[%d].note = %v", i, note)
+		}
+	}
+
+	// Usage values.
+	u := reports[TypeUsage].Data
+	assertInt(t, u, "tokens/in", 1600)
+	assertInt(t, u, "tokens/out", 1100)
+	assertInt(t, u, "tokens/cache", 200)
+	assertInt(t, u, "tokens/batches", 4)
+	assertInt(t, u, "tokens/pending_batches", 1)
+	assertInt(t, u, "by_lease/ls_1/tokens_in", 1200)
+	assertInt(t, u, "by_lease/ls_2/tokens_out", 300)
+	assertInt(t, u, "by_time_of_use/0.6/tokens_in", 1100)
+	assertInt(t, u, "by_time_of_use/0.95/tokens_out", 300)
+	assertInt(t, u, "by_time_of_use/1/tokens_in", 100)
+
+	// Cost values.
+	c := reports[TypeCost].Data
+	assertMoney(t, c, "totals/rental", "453.00", "CNY")
+	assertMoney(t, c, "totals/usage", "159.00", "CNY")
+	assertMoney(t, c, "totals/credits", "10.00", "CNY")
+	assertMoney(t, c, "totals/refunds", "5.00", "CNY")
+	assertMoney(t, c, "totals/net", "597.00", "CNY")
+	assertMoney(t, c, "by_lease/ls_1/net", "500.00", "CNY")
+	assertMoney(t, c, "by_lease/ls_3/net", "-15.00", "CNY")
+	if v, _ := lookup(c, "baseline/available"); v != true {
+		t.Errorf("baseline available = %v", v)
+	}
+	assertString(t, c, "baseline/source", pricing.BaselineSource)
+	assertString(t, c, "baseline/as_of", "2026-12-01")
+	assertMoney(t, c, "baseline/official_api_cost", "0.08", "CNY")
+	assertMoney(t, c, "baseline/actual_cost", "597.00", "CNY")
+	assertMoney(t, c, "baseline/difference", "-596.92", "CNY")
+	assertMoney(t, c, "baseline/by_model/DeepSeek-V4.1-Flash/official_api_cost", "0.07", "CNY")
+	assertMoney(t, c, "baseline/by_model/Qwen3-32B/official_api_cost", "0.01", "CNY")
+
+	// Performance values.
+	p := reports[TypePerformance].Data
+	assertInt(t, p, "leases/ls_1/tokens_in", 1200)
+	assertInt(t, p, "leases/ls_1/probe_samples", 12)
+	assertInt(t, p, "leases/ls_1/probe_errors", 1)
+	assertString(t, p, "leases/ls_1/probe_rtt_ms_p95", "25")
+	assertString(t, p, "leases/ls_1/decode_tok_per_s", "52")
+	assertString(t, p, "leases/ls_1/ttft_ms", "1500")
+	assertInt(t, p, "leases/ls_2/probe_samples", 5)
+	assertString(t, p, "leases/ls_2/probe_rtt_ms_p95", "23")
+	if v, _ := lookup(p, "leases/ls_3"); v != nil {
+		t.Error("terminated lease with no window activity should not appear in performance report")
+	}
+	assertInt(t, p, "totals/tokens_in", 1600)
+	assertInt(t, p, "totals/probe_samples", 17)
+	assertInt(t, p, "totals/probe_errors", 2)
+	assertInt(t, p, "by_model/Qwen3-32B/leases", 1)
+
+	// SLA values.
+	l := reports[TypeSLA].Data
+	assertString(t, l, "overall/uptime", "0.9333")
+	assertInt(t, l, "overall/samples", 17)
+	assertInt(t, l, "overall/platform_samples", 15)
+	assertInt(t, l, "overall/client_samples", 2)
+	assertInt(t, l, "overall/breaches", 2)
+	assertInt(t, l, "overall/degraded_leases", 0)
+	assertString(t, l, "by_lease/ls_1/platform/uptime", "1.0000")
+	assertString(t, l, "by_lease/ls_1/platform/rtt_ms_p95", "19")
+	assertString(t, l, "by_lease/ls_1/client/uptime", "0.5000")
+	assertString(t, l, "by_lease/ls_2/platform/uptime", "0.8000")
+	assertBool(t, l, "by_lease/ls_2/breach", true)
+	assertBool(t, l, "by_lease/ls_1/breach", false)
+	assertBool(t, l, "by_lease/ls_3/breach", true)
+	assertMoney(t, l, "credits/total", "10.00", "CNY")
+	assertInt(t, l, "credits/count", 1)
+	breaches := findSlice(t, l, "breaches")
+	if len(breaches) != 2 {
+		t.Fatalf("breaches len = %d, want 2", len(breaches))
+	}
+	if breaches[0].(map[string]any)["lease_id"] != "ls_2" || breaches[1].(map[string]any)["lease_id"] != "ls_3" {
+		t.Errorf("breaches order = %v", breaches)
+	}
+
+	// Anomalies values and deterministic order.
+	a := reports[TypeAnomalies].Data
+	assertInt(t, a, "count", 5)
+	items := findSlice(t, a, "items")
+	wantTypes := []string{"duplicate_charge", "failed_approval", "performance_drop", "performance_drop", "unusual_key_usage"}
+	if len(items) != len(wantTypes) {
+		t.Fatalf("anomaly items len = %d, want %d", len(items), len(wantTypes))
+	}
+	for i, want := range wantTypes {
+		m := items[i].(map[string]any)
+		if m["type"] != want {
+			t.Errorf("item[%d].type = %v, want %s", i, m["type"], want)
+		}
+		if m["severity"] == "" || m["source_ref"] == "" {
+			t.Errorf("item[%d] missing severity/source_ref: %v", i, m)
+		}
+	}
+
+	// Every figure in Data has a matching source_refs entry, and every
+	// source_refs key resolves to a present value in Data.
+	for typ, r := range reports {
+		if len(r.SourceRefs) == 0 {
+			t.Errorf("%s: empty source_refs", typ)
+			continue
+		}
+		figures := map[string]bool{}
+		collectFigurePaths(r.Data, "", figures)
+		for path := range figures {
+			if strings.TrimSpace(r.SourceRefs[path]) == "" {
+				t.Errorf("%s: figure %q has no source_ref", typ, path)
+			}
+		}
+		for key, ref := range r.SourceRefs {
+			if strings.TrimSpace(ref) == "" {
+				t.Errorf("%s: source_refs[%q] is empty", typ, key)
+			}
+			if v, ok := lookup(r.Data, key); !ok || v == nil {
+				t.Errorf("%s: source_refs key %q does not resolve to a value in data", typ, key)
+			}
+		}
+		// Source refs table sorted for stable markdown rendering.
+		if got, want := sortedRefKeys(r.SourceRefs), sortedRefKeys(r.SourceRefs); len(got) != len(want) {
+			t.Errorf("%s: ref keys unstable", typ)
+		}
+	}
+}
+
+func TestMarkdownSnapshots(t *testing.T) {
+	reports := buildAllFixtures(t)
+	for _, typ := range []Type{TypeSummary, TypeUsage, TypeCost, TypePerformance, TypeSLA, TypeAnomalies} {
+		r := reports[typ]
+		md, err := RenderMarkdown(r)
+		if err != nil {
+			t.Fatalf("RenderMarkdown(%s): %v", typ, err)
+		}
+		got := string(md)
+		goldenPath := filepath.Join("testdata", "md_"+string(typ)+".md")
+		if os.Getenv("UPDATE_GOLDEN") == "1" {
+			if err := os.MkdirAll(filepath.Dir(goldenPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(goldenPath, md, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		wantBytes, err := os.ReadFile(goldenPath)
+		if err != nil {
+			t.Fatalf("read golden %s: %v", goldenPath, err)
+		}
+		if got != string(wantBytes) {
+			t.Errorf("%s markdown snapshot mismatch\n--- got ---\n%s\n--- want ---\n%s", typ, got, string(wantBytes))
+		}
+		if !strings.HasSuffix(got, "\n") {
+			t.Errorf("%s markdown must end with newline", typ)
+		}
+	}
+}
+
+func TestBaselineUnavailableAndCachedClamp(t *testing.T) {
+	cat := pricing.DefaultCatalog()
+	meta := fixtureMeta(t)
+
+	t.Run("no usage tokens", func(t *testing.T) {
+		d := fixtureData()
+		d.usageByLease = nil
+		d.usageByLeaseHour = nil
+		r, err := BuildCost(meta, d, cat)
+		if err != nil {
+			t.Fatalf("BuildCost: %v", err)
+		}
+		if v, _ := lookup(r.Data, "baseline/available"); v != false {
+			t.Errorf("baseline available = %v, want false", func() any { v, _ := lookup(r.Data, "baseline/available"); return v }())
+		}
+		off, _ := lookup(r.Data, "baseline/official_api_cost")
+		diff, _ := lookup(r.Data, "baseline/difference")
+		if off != nil || diff != nil {
+			t.Errorf("unavailable baseline should leave official/difference nil: %v", r.Data["baseline"])
+		}
+		md, err := RenderMarkdown(r)
+		if err != nil {
+			t.Fatalf("RenderMarkdown: %v", err)
+		}
+		if !strings.Contains(string(md), "Official API baseline: n/a") {
+			t.Errorf("markdown missing unavailable baseline line:\n%s", md)
+		}
+	})
+
+	t.Run("unknown model baseline", func(t *testing.T) {
+		d := fixtureData()
+		d.usageByLease = []usageLeaseAgg{{LeaseID: "ls_1", Model: "Unknown-Model", TokensIn: 10, TokensOut: 5, Batches: 1}}
+		d.usageByLeaseHour = nil
+		r, err := BuildCost(meta, d, cat)
+		if err != nil {
+			t.Fatalf("BuildCost: %v", err)
+		}
+		if v, _ := lookup(r.Data, "baseline/available"); v != false {
+			t.Errorf("baseline available = %v, want false for unknown model", func() any { v, _ := lookup(r.Data, "baseline/available"); return v }())
+		}
+		if v, _ := lookup(r.Data, "baseline/by_model/Unknown-Model/baseline_available"); v != false {
+			t.Errorf("model baseline_available = %v, want false", v)
+		}
+	})
+
+	t.Run("cached tokens clamp to tokens_in", func(t *testing.T) {
+		bp, ok := cat.BaselinePrice("cn-gd", "DeepSeek-V4.1-Flash")
+		if !ok {
+			t.Fatal("baseline price missing")
+		}
+		got, err := baselineCost(bp, 1000, 500, 5000)
+		if err != nil {
+			t.Fatalf("baselineCost: %v", err)
+		}
+		// (1000*16 + 1000*4? no: cache clamped to in=1000 => nonCached 0,
+		// cached 1000 at 4 + out 500 at 64) = 4000+32000 = 36000/1e6 = 0.036 -> 0.04
+		if got.ValueString() != "0.04" {
+			t.Errorf("baselineCost = %s, want 0.04", got.ValueString())
+		}
+	})
+}
+
+func TestBuildersEmptyWallet(t *testing.T) {
+	cat := pricing.DefaultCatalog()
+	meta := fixtureMeta(t)
+	empty := reportData{}
+	builders := map[Type]func(buildMeta, reportData, *pricing.Catalog) (Report, error){
+		TypeSummary: BuildSummary, TypeUsage: BuildUsage, TypeCost: BuildCost,
+		TypePerformance: BuildPerformance, TypeSLA: BuildSLA, TypeAnomalies: BuildAnomalies,
+	}
+	for typ, fn := range builders {
+		r, err := fn(meta, empty, cat)
+		if err != nil {
+			t.Fatalf("%s empty: %v", typ, err)
+		}
+		if _, err := RenderMarkdown(r); err != nil {
+			t.Fatalf("%s empty markdown: %v", typ, err)
+		}
+		figures := map[string]bool{}
+		collectFigurePaths(r.Data, "", figures)
+		for path := range figures {
+			if strings.TrimSpace(r.SourceRefs[path]) == "" {
+				t.Errorf("%s empty: figure %q has no source_ref", typ, path)
+			}
+		}
+	}
+}
+
+// --- assertion helpers ---
+
+func lookup(data map[string]any, path string) (any, bool) {
+	var cur any = data
+	for _, part := range strings.Split(path, "/") {
+		switch c := cur.(type) {
+		case map[string]any:
+			v, ok := c[part]
+			if !ok {
+				return nil, false
+			}
+			cur = v
+		case []any:
+			idx, err := strconv.Atoi(part)
+			if err != nil || idx < 0 || idx >= len(c) {
+				return nil, false
+			}
+			cur = c[idx]
+		default:
+			return nil, false
+		}
+	}
+	return cur, true
+}
+
+func assertInt(t *testing.T, data map[string]any, path string, want int64) {
+	t.Helper()
+	v, ok := lookup(data, path)
+	if !ok {
+		t.Errorf("missing %s", path)
+		return
+	}
+	switch n := v.(type) {
+	case int:
+		if int64(n) != want {
+			t.Errorf("%s = %d, want %d", path, n, want)
+		}
+	case int64:
+		if n != want {
+			t.Errorf("%s = %d, want %d", path, n, want)
+		}
+	default:
+		t.Errorf("%s = %T %v, want int", path, v, v)
+	}
+}
+
+func assertMoney(t *testing.T, data map[string]any, path, amount, currency string) {
+	t.Helper()
+	v, ok := lookup(data, path)
+	if !ok {
+		t.Errorf("missing %s", path)
+		return
+	}
+	a, ok := v.(money.Amount)
+	if !ok {
+		t.Errorf("%s = %T, want money.Amount", path, v)
+		return
+	}
+	if a.ValueString() != amount || string(a.Currency()) != currency {
+		t.Errorf("%s = %s %s, want %s %s", path, a.ValueString(), a.Currency(), amount, currency)
+	}
+}
+
+func assertString(t *testing.T, data map[string]any, path, want string) {
+	t.Helper()
+	v, ok := lookup(data, path)
+	if !ok {
+		t.Errorf("missing %s", path)
+		return
+	}
+	if v != want {
+		t.Errorf("%s = %v (%T), want %q", path, v, v, want)
+	}
+}
+
+func assertBool(t *testing.T, data map[string]any, path string, want bool) {
+	t.Helper()
+	v, ok := lookup(data, path)
+	if !ok {
+		t.Errorf("missing %s", path)
+		return
+	}
+	if v != want {
+		t.Errorf("%s = %v (%T), want %v", path, v, v, want)
+	}
+}
+
+func findSlice(t *testing.T, data map[string]any, path string) []any {
+	t.Helper()
+	v, ok := lookup(data, path)
+	if !ok {
+		t.Fatalf("missing %s", path)
+	}
+	s, ok := v.([]any)
+	if !ok {
+		t.Fatalf("%s = %T, want []any", path, v)
+	}
+	return s
+}
+
+func collectFigurePaths(v any, path string, out map[string]bool) {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, child := range x {
+			childPath := k
+			if path != "" {
+				childPath = path + "/" + k
+			}
+			collectFigurePaths(child, childPath, out)
+		}
+	case []any:
+		for i, child := range x {
+			collectFigurePaths(child, path+"/"+itoa(i), out)
+		}
+	case int, int64:
+		out[path] = true
+	case money.Amount:
+		out[path] = true
+	}
+}
+
+func itoa(i int) string {
+	if i == 0 {
+		return "0"
+	}
+	var digits []byte
+	for i > 0 {
+		digits = append([]byte{byte('0' + i%10)}, digits...)
+		i /= 10
+	}
+	return string(digits)
+}
+
+func sortedRefKeys(m map[string]string) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}

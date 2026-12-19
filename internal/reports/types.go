@@ -1,0 +1,73 @@
+// Package reports builds wallet-scoped, source-referenced reports from the
+// control-plane billing, usage, lease and SLA data (DESIGN.md §6.1).
+package reports
+
+import (
+	"errors"
+	"fmt"
+	"time"
+)
+
+// Type is one of the six report endpoints in DESIGN.md §6.1.
+type Type string
+
+const (
+	TypeSummary     Type = "summary"
+	TypeUsage       Type = "usage"
+	TypeCost        Type = "cost"
+	TypePerformance Type = "performance"
+	TypeSLA         Type = "sla"
+	TypeAnomalies   Type = "anomalies"
+)
+
+var (
+	// ErrInvalidInput is returned for malformed service inputs.
+	ErrInvalidInput = errors.New("reports: invalid input")
+	// ErrInvalidWindow is returned when from/to cannot be parsed or form an
+	// empty or reversed reporting window.
+	ErrInvalidWindow = errors.New("reports: invalid window")
+	// ErrUnsupportedType is returned for an unknown report type.
+	ErrUnsupportedType = errors.New("reports: unsupported report type")
+	// ErrWalletNotFound is returned when the principal's wallet does not exist.
+	ErrWalletNotFound = errors.New("reports: wallet not found")
+)
+
+// ParseType parses and validates a report type name.
+func ParseType(s string) (Type, error) {
+	t := Type(s)
+	if !t.Valid() {
+		return "", fmt.Errorf("%w: %q", ErrUnsupportedType, s)
+	}
+	return t, nil
+}
+
+// Valid reports whether t is a supported report type.
+func (t Type) Valid() bool {
+	switch t {
+	case TypeSummary, TypeUsage, TypeCost, TypePerformance, TypeSLA, TypeAnomalies:
+		return true
+	default:
+		return false
+	}
+}
+
+// Query selects the report to generate for one wallet.
+type Query struct {
+	WalletID string
+	Type     Type
+	From     string
+	To       string
+}
+
+// Report is the generated report content rendered as JSON or Markdown. Data and
+// SourceRefs map onto api.ReportResponse; every number in Data has a matching
+// SourceRefs entry keyed by its dot-separated data path.
+type Report struct {
+	Type        Type
+	Region      string
+	Currency    string
+	Timezone    string
+	GeneratedAt time.Time
+	Data        map[string]any
+	SourceRefs  map[string]string
+}

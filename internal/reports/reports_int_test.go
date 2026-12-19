@@ -1,0 +1,300 @@
+package reports
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/postgres"
+
+	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/pricing"
+)
+
+func openReportsTestPool(t *testing.T) *pgxpool.Pool {
+	t.Helper()
+	ctx := context.Background()
+	dsn := os.Getenv("TEST_DATABASE_URL")
+	if dsn == "" {
+		pg, err := postgres.Run(ctx, "postgres:16",
+			postgres.WithDatabase("compute_lease"),
+			postgres.WithUsername("lease"),
+			postgres.WithPassword("lease"),
+			postgres.BasicWaitStrategies(),
+		)
+		if err != nil {
+			t.Fatalf("start postgres container: %v", err)
+		}
+		testcontainers.CleanupContainer(t, pg)
+		dsn, err = pg.ConnectionString(ctx, "sslmode=disable")
+		if err != nil {
+			t.Fatalf("postgres connection string: %v", err)
+		}
+	}
+	sqlDB, err := sql.Open("pgx", dsn)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer sqlDB.Close()
+	if err := goose.SetDialect("postgres"); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpContext(ctx, sqlDB, filepath.Join("..", "..", "db", "migrations")); err != nil {
+		t.Fatalf("goose up: %v", err)
+	}
+	pool, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("pgxpool.New: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	return pool
+}
+
+func mustExec(t *testing.T, pool *pgxpool.Pool, sqlText string, args ...any) {
+	t.Helper()
+	if _, err := pool.Exec(context.Background(), sqlText, args...); err != nil {
+		t.Fatalf("exec %q: %v", sqlText, err)
+	}
+}
+
+func contractBody(id, model, recipe, benchmark string) string {
+	return fmt.Sprintf(`{
+		"contract_id": %q,
+		"workload": {"model": %q, "recipe_id": %q, "benchmark_id": %q},
+		"parties": {"lessor": {"node_class": "dgx-spark-128g"}},
+		"pricing": {"rental": {"time_of_use": {"enabled": true, "schedule_ref": "tou-cn-gd-2026"}}},
+		"sla": {"uptime_target": 0.99, "latency": {"network_rtt_p95_ms": 20}}
+	}`, id, model, recipe, benchmark)
+}
+
+func TestInt_ReportsWalletScopingAndFigures(t *testing.T) {
+	ctx := context.Background()
+	pool := openReportsTestPool(t)
+	suffix := fmt.Sprintf("rpt_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) // 2026-12-18 18:00 Asia/Shanghai
+	w1, w2 := "w_r1_"+suffix, "w_r2_"+suffix
+	u1, u2 := "u_r1_"+suffix, "u_r2_"+suffix
+	ag1, ag2 := "ag_r1_"+suffix, "ag_r2_"+suffix
+	ls1, ls2, ls3, lsOther := "ls_r1_"+suffix, "ls_r2_"+suffix, "ls_r3_"+suffix, "ls_ro_"+suffix
+
+	mustExec(t, pool, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`)
+	mustExec(t, pool, `INSERT INTO users (id, created_at) VALUES ($1, $2), ($3, $2)`, u1, now, u2)
+	mustExec(t, pool, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES
+		($1, $2, 'cn-gd', 'CNY', 500, 0), ($3, $4, 'cn-gd', 'CNY', 500, 0)`, w1, u1, w2, u2)
+	mustExec(t, pool, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at) VALUES
+		($1, $2, 'agent1', '\x01', $3, 'active', $4),
+		($5, $6, 'agent2', '\x02', $7, 'active', $4)`,
+		ag1, w1, "fp1_"+suffix, now, ag2, w2, "fp2_"+suffix)
+
+	periodStart := time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC)
+	periodEnd := time.Date(2027, 1, 2, 2, 0, 0, 0, time.UTC)
+	insertLease := func(id, wallet, agent, state, slaStatus string, contractID, model, recipe, bench string) {
+		mustExec(t, pool, `INSERT INTO leases
+			(id, wallet_id, agent_id, region_id, contract_id, state, sla_status, period_start, period_end, created_at)
+			VALUES ($1, $2, $3, 'cn-gd', $4, $5, $6, $7, $8, $7)`,
+			id, wallet, agent, contractID, state, slaStatus, periodStart, periodEnd)
+		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, body, body_hash)
+			VALUES ($1, $2, $3::jsonb, sha256($3::bytea))`, contractID, id, contractBody(contractID, model, recipe, bench))
+	}
+	insertLease(ls1, w1, ag1, "active", "ok", "ct_r1_"+suffix, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8")
+	insertLease(ls2, w1, ag1, "expiring", "ok", "ct_r2_"+suffix, "Qwen3-32B", "rc-20", "bm-2026-12-dgxspark-qwen3-32b-fp8")
+	insertLease(ls3, w1, ag1, "terminated", "breached", "ct_r3_"+suffix, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8")
+	insertLease(lsOther, w2, ag2, "active", "ok", "ct_ro_"+suffix, "Qwen3-32B", "rc-20", "bm-2026-12-dgxspark-qwen3-32b-fp8")
+
+	// Charges in window for w1 and w2; plus an out-of-window charge on ls1.
+	winStart := time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC)
+	insertCharge := func(id, leaseID, kind, amount string, seq int64, start time.Time) {
+		mustExec(t, pool, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+			VALUES ($1, $2, $3, $4::numeric, 'CNY', $5, $6, $7)`, id, leaseID, kind, amount, start, start.Add(time.Hour), seq)
+	}
+	insertCharge("ch_r1_rent_"+suffix, ls1, "rental_hour", "40.00", 1, winStart)
+	insertCharge("ch_r1_use_"+suffix, ls1, "usage", "10.00", 2, winStart)
+	insertCharge("ch_r1_dup1_"+suffix, ls1, "usage", "5.00", 3, winStart.Add(2*time.Hour))
+	insertCharge("ch_r1_dup2_"+suffix, ls1, "usage", "5.00", 4, winStart.Add(2*time.Hour))
+	insertCharge("ch_r2_rent_"+suffix, ls2, "rental_hour", "20.00", 5, winStart)
+	insertCharge("ch_r3_credit_"+suffix, ls3, "credit", "3.00", 6, winStart)
+	insertCharge("ch_r3_refund_"+suffix, ls3, "refund", "2.00", 7, winStart)
+	insertCharge("ch_ro_rent_"+suffix, lsOther, "rental_hour", "999.00", 8, winStart)
+	insertCharge("ch_r1_old_"+suffix, ls1, "rental_hour", "777.00", 9, time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC))
+
+	// Usage batches: local hours 0 and 9 for ls1; one pending; one batch for ls2;
+	// a large w2 batch; an out-of-window batch.
+	h0 := time.Date(2026, 12, 17, 16, 30, 0, 0, time.UTC) // Dec 18 00:30 local
+	h9 := time.Date(2026, 12, 17, 1, 0, 0, 0, time.UTC)   // Dec 17 09:00 local
+	insertUsage := func(node, batch, leaseID string, in, out, cache int64, start time.Time, ingested *time.Time) {
+		mustExec(t, pool, `INSERT INTO usage_batches
+			(node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, ingested_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			node, batch, leaseID, in, out, cache, start, start.Add(time.Minute), ingested)
+	}
+	insertedAt := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
+	insertUsage("nd1", "b1", ls1, 1000, 500, 200, h0, &insertedAt)
+	insertUsage("nd1", "b2", ls1, 100, 50, 0, h9, nil)
+	insertUsage("nd1", "b3", ls2, 400, 300, 0, h9, &insertedAt)
+	insertUsage("nd1", "b_other", lsOther, 900000, 800000, 0, h0, &insertedAt)
+	insertUsage("nd1", "b_old", ls1, 50000, 50000, 0, time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC), &insertedAt)
+
+	insertSample := func(leaseID, source string, up bool, rtt *string, at time.Time) {
+		mustExec(t, pool, `INSERT INTO sla_samples (lease_id, at, source, up, rtt_ms)
+			VALUES ($1, $2, $3, $4, $5::numeric)`, leaseID, at, source, up, rtt)
+	}
+	rtt10, rtt20 := "10", "20"
+	insertSample(ls1, "platform", true, &rtt10, winStart)
+	insertSample(ls1, "platform", true, &rtt20, winStart.Add(time.Minute))
+	insertSample(ls2, "platform", false, nil, winStart.Add(2*time.Minute))
+	insertSample(lsOther, "platform", true, &rtt10, winStart)
+
+	// Failed confirmations: one in w1, one in w2.
+	mustExec(t, pool, `INSERT INTO confirmations (id, agent_id, kind, subject, subject_hash, status, deadline, created_at) VALUES
+		($1, $2, 'create_lease', '{}', '\x00', 'denied', $4, $3),
+		($5, $6, 'renew', '{}', '\x00', 'expired', $4, $3)`,
+		"cf_r1_"+suffix, ag1, winStart, winStart.Add(time.Hour), "cf_ro_"+suffix, ag2)
+
+	// Endpoint keys: 3 active for ls1, 1 for lsOther.
+	keyTime := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		mustExec(t, pool, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at)
+			VALUES ($1, $2, sha256($1::bytea), 'abcd', $3)`, fmt.Sprintf("ek_r1_%d_%s", i, suffix), ls1, keyTime)
+	}
+	mustExec(t, pool, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at)
+		VALUES ($1, $2, sha256($1::bytea), 'abcd', $3)`, "ek_ro_"+suffix, lsOther, keyTime)
+
+	cat := pricing.DefaultCatalog()
+	clock := now
+	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	gen := func(typ Type, wallet string) Report {
+		t.Helper()
+		r, err := svc.Generate(ctx, Query{WalletID: wallet, Type: typ})
+		if err != nil {
+			t.Fatalf("Generate(%s, %s): %v", typ, wallet, err)
+		}
+		if !r.GeneratedAt.Equal(now) || r.Region != "cn-gd" || r.Currency != "CNY" || r.Timezone != "Asia/Shanghai" {
+			t.Fatalf("Generate(%s) meta = %+v", typ, r)
+		}
+		return r
+	}
+
+	summary := gen(TypeSummary, w1)
+	assertInt(t, summary.Data, "active_leases", 2)
+	assertInt(t, summary.Data, "expiring_leases", 1)
+	assertMoney(t, summary.Data, "month_to_date/rental", "60.00", "CNY") // 40 + 20, excludes old & w2
+	assertMoney(t, summary.Data, "month_to_date/usage", "20.00", "CNY")  // 10 + 5 + 5
+	assertMoney(t, summary.Data, "month_to_date/credits", "3.00", "CNY")
+	assertMoney(t, summary.Data, "month_to_date/refunds", "2.00", "CNY")
+	assertMoney(t, summary.Data, "month_to_date/net", "75.00", "CNY")
+
+	usageRep := gen(TypeUsage, w1)
+	assertInt(t, usageRep.Data, "tokens/in", 1500)
+	assertInt(t, usageRep.Data, "tokens/out", 850)
+	assertInt(t, usageRep.Data, "tokens/cache", 200)
+	assertInt(t, usageRep.Data, "tokens/batches", 3)
+	assertInt(t, usageRep.Data, "tokens/pending_batches", 1)
+	assertInt(t, usageRep.Data, "by_time_of_use/0.6/tokens_in", 1000)
+	assertInt(t, usageRep.Data, "by_time_of_use/0.95/tokens_in", 500)
+	if v, _ := lookup(usageRep.Data, "by_lease/"+lsOther); v != nil {
+		t.Fatal("usage report leaked other wallet lease")
+	}
+
+	costRep := gen(TypeCost, w1)
+	assertMoney(t, costRep.Data, "totals/rental", "60.00", "CNY")
+	assertMoney(t, costRep.Data, "totals/net", "75.00", "CNY")
+	if v, _ := lookup(costRep.Data, "by_lease/"+lsOther); v != nil {
+		t.Fatal("cost report leaked other wallet lease")
+	}
+	if v, _ := lookup(costRep.Data, "baseline/available"); v != true {
+		t.Fatalf("baseline available = %v, want true", v)
+	}
+	// Expected official baseline: DeepSeek (1,100 in of which 200 cached, 550 out)
+	// and Qwen (400 in, 300 out).
+	ds, _ := cat.BaselinePrice("cn-gd", "DeepSeek-V4.1-Flash")
+	qw, _ := cat.BaselinePrice("cn-gd", "Qwen3-32B")
+	dsCost, err := baselineCost(ds, 1100, 550, 200)
+	if err != nil {
+		t.Fatal(err)
+	}
+	qwCost, err := baselineCost(qw, 400, 300, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantOfficial := dsCost.Decimal().Add(qwCost.Decimal())
+	official, _ := lookup(costRep.Data, "baseline/official_api_cost")
+	gotOfficial, ok := official.(money.Amount)
+	if !ok {
+		t.Fatalf("baseline official_api_cost type = %T", official)
+	}
+	if gotOfficial.ValueString() != wantOfficial.StringFixed(2) {
+		t.Errorf("baseline official = %s, want %s", gotOfficial.ValueString(), wantOfficial.StringFixed(2))
+	}
+
+	perf := gen(TypePerformance, w1)
+	assertInt(t, perf.Data, "leases/"+ls1+"/tokens_in", 1100)
+	assertInt(t, perf.Data, "leases/"+ls1+"/probe_samples", 2)
+	if v, _ := lookup(perf.Data, "leases/"+lsOther); v != nil {
+		t.Fatal("performance report leaked other wallet lease")
+	}
+
+	sla := gen(TypeSLA, w1)
+	assertInt(t, sla.Data, "overall/samples", 3)
+	assertInt(t, sla.Data, "overall/platform_samples", 3)
+	assertString(t, sla.Data, "overall/uptime", "0.6667")
+	assertInt(t, sla.Data, "overall/breaches", 2) // ls2 observed + ls3 status
+	assertMoney(t, sla.Data, "credits/total", "3.00", "CNY")
+	assertInt(t, sla.Data, "credits/count", 1)
+	if v, _ := lookup(sla.Data, "by_lease/"+lsOther); v != nil {
+		t.Fatal("sla report leaked other wallet lease")
+	}
+
+	anom := gen(TypeAnomalies, w1)
+	assertInt(t, anom.Data, "count", 5) // duplicate, failed approval, 2 perf drops, 3 active keys
+	items := findSlice(t, anom.Data, "items")
+	for _, raw := range items {
+		m := raw.(map[string]any)
+		if m["lease_id"] == lsOther || m["confirmation_id"] == "cf_ro_"+suffix || m["agent_id"] == ag2 {
+			t.Fatalf("anomalies leaked other wallet item: %v", m)
+		}
+	}
+
+	// Wallet 2 sees none of wallet 1's rows.
+	w2Summary := gen(TypeSummary, w2)
+	assertInt(t, w2Summary.Data, "active_leases", 1)
+	assertMoney(t, w2Summary.Data, "month_to_date/rental", "999.00", "CNY")
+	w2Anom := gen(TypeAnomalies, w2)
+	assertInt(t, w2Anom.Data, "count", 0)
+
+	// ETag stable across generated_at ticks when data is unchanged.
+	etag1 := summary.ETag("json")
+	clock = now.Add(time.Hour)
+	summaryLater, err := svc.Generate(ctx, Query{WalletID: w1, Type: TypeSummary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summaryLater.ETag("json") != etag1 {
+		t.Error("ETag changed when only generated_at changed")
+	}
+	clock = now
+
+	// Input validation and error mapping.
+	if _, err := svc.Generate(ctx, Query{WalletID: w1, Type: TypeUsage, From: "bad"}); !errors.Is(err, ErrInvalidWindow) {
+		t.Errorf("bad window err = %v", err)
+	}
+	if _, err := svc.Generate(ctx, Query{WalletID: "w_missing_" + suffix, Type: TypeSummary}); !errors.Is(err, ErrWalletNotFound) {
+		t.Errorf("missing wallet err = %v", err)
+	}
+	if _, err := svc.Generate(ctx, Query{WalletID: w1, Type: Type("bogus")}); !errors.Is(err, ErrUnsupportedType) {
+		t.Errorf("bad type err = %v", err)
+	}
+}

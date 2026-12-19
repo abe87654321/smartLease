@@ -36,6 +36,7 @@ import (
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/ratelimit"
 	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/reports"
 	"github.com/ql/compute-lease/internal/requestid"
 	"github.com/ql/compute-lease/internal/wallet"
 )
@@ -70,6 +71,7 @@ type Config struct {
 	endpointService endpointService
 	events          eventService
 	webhooks        webhookService
+	reports         reportService
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -131,6 +133,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.webhooks = webhookSvc
+	reportSvc, err := reports.NewService(pool, catalog, reports.Config{Now: norm.Now})
+	if err != nil {
+		return nil, err
+	}
+	norm.reports = reportSvc
 	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
 
@@ -264,6 +271,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		endpoints:       cfg.endpointService,
 		events:          cfg.events,
 		webhooks:        cfg.webhooks,
+		reports:         cfg.reports,
 		authMW:          authMW,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
@@ -303,6 +311,7 @@ type apiServer struct {
 	endpoints       endpointService
 	events          eventService
 	webhooks        webhookService
+	reports         reportService
 	authMW          *auth.Middleware
 	appBaseURL      string
 	devFakePayments bool
@@ -510,23 +519,5 @@ func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.A
 
 // Remaining v1 routes are implemented in later tasks.
 func (s *apiServer) ListWalletTransactions(w http.ResponseWriter, r *http.Request, params api.ListWalletTransactionsParams) {
-	s.notImplemented(w)
-}
-func (s *apiServer) GetReportAnomalies(w http.ResponseWriter, r *http.Request, params api.GetReportAnomaliesParams) {
-	s.notImplemented(w)
-}
-func (s *apiServer) GetReportCost(w http.ResponseWriter, r *http.Request, params api.GetReportCostParams) {
-	s.notImplemented(w)
-}
-func (s *apiServer) GetReportPerformance(w http.ResponseWriter, r *http.Request, params api.GetReportPerformanceParams) {
-	s.notImplemented(w)
-}
-func (s *apiServer) GetReportSLA(w http.ResponseWriter, r *http.Request, params api.GetReportSLAParams) {
-	s.notImplemented(w)
-}
-func (s *apiServer) GetReportSummary(w http.ResponseWriter, r *http.Request, params api.GetReportSummaryParams) {
-	s.notImplemented(w)
-}
-func (s *apiServer) GetReportUsage(w http.ResponseWriter, r *http.Request, params api.GetReportUsageParams) {
 	s.notImplemented(w)
 }
