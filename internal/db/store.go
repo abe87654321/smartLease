@@ -130,6 +130,11 @@ func (s *Store) InsertNonce(ctx context.Context, agentKey, nonce string, seenAt 
 	return rows > 0, nil
 }
 
+// DeleteExpiredNonces removes nonce rows seen before cutoff (worker GC).
+func (s *Store) DeleteExpiredNonces(ctx context.Context, cutoff time.Time) (int64, error) {
+	return s.q.DeleteExpiredNonces(ctx, ts(cutoff))
+}
+
 // CompleteDeviceAuthorization implements auth.Store atomically under a row lock.
 func (s *Store) CompleteDeviceAuthorization(ctx context.Context, params auth.CompleteParams) (auth.Completion, error) {
 	tx, err := s.pool.Begin(ctx)

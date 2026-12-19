@@ -207,4 +207,20 @@ func TestInt_IdempotencyStore(t *testing.T) {
 	if err != nil || removed < 1 {
 		t.Errorf("DeleteExpiredIdempotency removed=%d err=%v, want >=1", removed, err)
 	}
+
+	// Audit L1 worker GC: nonces older than 10 minutes are pruned while fresh
+	// nonces remain for replay detection.
+	if inserted, err := store.InsertNonce(ctx, agent, "gc-old-nonce", now.Add(-11*time.Minute)); err != nil || !inserted {
+		t.Fatalf("InsertNonce old = %v, %v", inserted, err)
+	}
+	if inserted, err := store.InsertNonce(ctx, agent, "gc-fresh-nonce", now.Add(-5*time.Minute)); err != nil || !inserted {
+		t.Fatalf("InsertNonce fresh = %v, %v", inserted, err)
+	}
+	removedNonces, err := store.DeleteExpiredNonces(ctx, now.Add(-10*time.Minute))
+	if err != nil || removedNonces < 1 {
+		t.Errorf("DeleteExpiredNonces removed=%d err=%v, want >=1", removedNonces, err)
+	}
+	if replay, err := store.InsertNonce(ctx, agent, "gc-fresh-nonce", now); err != nil || replay {
+		t.Errorf("fresh nonce deleted by GC: insert replay=%v err=%v", replay, err)
+	}
 }

@@ -23,6 +23,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("SLA_SETTLE_INTERVAL", "")
 	t.Setenv("MIGRATION_OFFER_INTERVAL", "")
 	t.Setenv("ENDPOINT_DOMAIN", "")
+	t.Setenv("GC_INTERVAL", "")
 	cfg, err := configFromEnv()
 	if err != nil {
 		t.Fatalf("configFromEnv defaults: %v", err)
@@ -35,6 +36,7 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.SLAProbeInterval != defaultSLAProbeInterval ||
 		cfg.SLASettleInterval != defaultSLASettleInterval ||
 		cfg.MigrationOfferInterval != defaultMigrationOfferInterval ||
+		cfg.GCInterval != defaultGCInterval ||
 		cfg.AppBaseURL != "https://app.ql.example" ||
 		cfg.DatabaseURL == "" || cfg.Now == nil {
 		t.Fatalf("config defaults = %+v", cfg)
@@ -50,6 +52,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("SLA_SETTLE_INTERVAL", "90s")
 	t.Setenv("MIGRATION_OFFER_INTERVAL", "2m")
 	t.Setenv("ENDPOINT_DOMAIN", "ep.example.test")
+	t.Setenv("GC_INTERVAL", "30m")
 	t.Setenv("APP_BASE_URL", "https://app.example.test")
 	cfg, err = configFromEnv()
 	if err != nil {
@@ -60,12 +63,13 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.WebhookInterval != 2*time.Second ||
 		cfg.SLAProbeInterval != 45*time.Second || cfg.SLASettleInterval != 90*time.Second ||
 		cfg.MigrationOfferInterval != 2*time.Minute ||
+		cfg.GCInterval != 30*time.Minute ||
 		cfg.EndpointDomain != "ep.example.test" ||
 		cfg.AppBaseURL != "https://app.example.test" {
 		t.Fatalf("custom config = %+v", cfg)
 	}
 
-	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL"} {
+	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL"} {
 		for _, bad := range []string{"garbage", "0s", "-5s"} {
 			t.Setenv("BILLING_INTERVAL", "")
 			t.Setenv("USAGE_INTERVAL", "")
@@ -76,6 +80,7 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("SLA_PROBE_INTERVAL", "")
 			t.Setenv("SLA_SETTLE_INTERVAL", "")
 			t.Setenv("MIGRATION_OFFER_INTERVAL", "")
+			t.Setenv("GC_INTERVAL", "")
 			t.Setenv(env, bad)
 			if _, err := configFromEnv(); err == nil {
 				t.Errorf("configFromEnv accepted %s=%q", env, bad)

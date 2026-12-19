@@ -335,13 +335,14 @@ func TestMiddlewareRejectsInvalidRequests(t *testing.T) {
 		}
 	})
 
-	t.Run("bad signature consumes nonce before verification", func(t *testing.T) {
+	t.Run("bad signature does not consume nonce", func(t *testing.T) {
 		f := newMWFixture(t)
 		goodBody := []byte(`{"a":1}`)
 		badBody := []byte(`{"a":2}`)
 		target := "/v1/quotes/lease?x=1"
-		// Header signed over goodBody, first sent with badBody (fails verify
-		// after the nonce was stored), then replayed with goodBody.
+		// Header signed over goodBody, first sent with badBody (verification
+		// fails before any nonce row is inserted; audit L1), then the same
+		// signature is accepted for goodBody and replayed afterwards.
 		sig := f.signedHeader(f.priv, f.agentID, http.MethodPost, target, goodBody, f.now.Unix())
 		h := f.mw.Wrap(f.handler())
 		rec := httptest.NewRecorder()
@@ -349,13 +350,21 @@ func TestMiddlewareRejectsInvalidRequests(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized || errCodeOf(t, rec) != apierr.CodeInvalidSignature {
 			t.Fatalf("tampered request status=%d body=%s", rec.Code, rec.Body.String())
 		}
+		if len(f.store.nonces) != 0 {
+			t.Fatalf("invalid signature inserted nonce rows: %v", f.store.nonces)
+		}
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, f.request(http.MethodPost, target, goodBody, "Bearer "+f.token, sig))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("valid request after bad-signature attempt status=%d body=%s", rec.Code, rec.Body.String())
+		}
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, f.request(http.MethodPost, target, goodBody, "Bearer "+f.token, sig))
 		if rec.Code != http.StatusUnauthorized || errCodeOf(t, rec) != apierr.CodeReplayedRequest {
 			t.Fatalf("reused nonce status=%d body=%s", rec.Code, rec.Body.String())
 		}
-		if f.nextCalls != 0 {
-			t.Errorf("handler called %d times", f.nextCalls)
+		if f.nextCalls != 1 {
+			t.Errorf("handler called %d times, want 1", f.nextCalls)
 		}
 	})
 

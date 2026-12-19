@@ -36,6 +36,10 @@ const (
 	defaultSLAProbeInterval        = time.Minute
 	defaultSLASettleInterval       = time.Minute
 	defaultMigrationOfferInterval  = time.Minute
+	defaultGCInterval              = time.Hour
+	nonceRetention                 = 10 * time.Minute
+	idempotencyRetention           = 24 * time.Hour
+	gcJobLockKey                   = "worker:auth.gc"
 	billingJobLockKey              = "worker:billing.hourly"
 	usageJobLockKey                = "worker:usage.ingest"
 	renewalJobLockKey              = "worker:renewal.evaluate"
@@ -61,6 +65,7 @@ type Config struct {
 	SLAProbeInterval        time.Duration
 	SLASettleInterval       time.Duration
 	MigrationOfferInterval  time.Duration
+	GCInterval              time.Duration
 	Now                     func() time.Time
 	Logger                  *slog.Logger
 }
@@ -141,6 +146,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	gcInterval, err := parsePositiveDuration("GC_INTERVAL", os.Getenv("GC_INTERVAL"), defaultGCInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
@@ -154,6 +163,7 @@ func configFromEnv() (Config, error) {
 		SLAProbeInterval:        slaProbeInterval,
 		SLASettleInterval:       slaSettleInterval,
 		MigrationOfferInterval:  migrationOfferInterval,
+		GCInterval:              gcInterval,
 		Now:                     time.Now,
 		Logger:                  slog.Default(),
 	}, nil
@@ -196,6 +206,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if cfg.MigrationOfferInterval <= 0 {
 		cfg.MigrationOfferInterval = defaultMigrationOfferInterval
 	}
+	if cfg.GCInterval <= 0 {
+		cfg.GCInterval = defaultGCInterval
+	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("parse database config: %w", err)
@@ -226,11 +239,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	eventsSvc, err := eventbus.NewService(db.NewStore(pool), nil, eventbus.Config{Now: cfg.Now})
+	store := db.NewStore(pool)
+	eventsSvc, err := eventbus.NewService(store, nil, eventbus.Config{Now: cfg.Now})
 	if err != nil {
 		return err
 	}
-	webhookSvc, err := eventbus.NewWebhookService(db.NewStore(pool), eventbus.WebhookConfig{Now: cfg.Now, Logger: cfg.Logger})
+	webhookSvc, err := eventbus.NewWebhookService(store, eventbus.WebhookConfig{Now: cfg.Now, Logger: cfg.Logger})
 	if err != nil {
 		return err
 	}
@@ -248,7 +262,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"webhook_interval", cfg.WebhookInterval.String(),
 		"sla_probe_interval", cfg.SLAProbeInterval.String(),
 		"sla_settle_interval", cfg.SLASettleInterval.String(),
-		"migration_offer_interval", cfg.MigrationOfferInterval.String())
+		"migration_offer_interval", cfg.MigrationOfferInterval.String(),
+		"gc_interval", cfg.GCInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -277,6 +292,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runMigrationOfferTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("migration.offer failed", "error", err)
 		}
+		if err := runGCTick(ctx, pool, store, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("auth.gc failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -297,6 +315,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer slaSettleTicker.Stop()
 	migrationTicker := time.NewTicker(cfg.MigrationOfferInterval)
 	defer migrationTicker.Stop()
+	gcTicker := time.NewTicker(cfg.GCInterval)
+	defer gcTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -337,8 +357,34 @@ func runLoop(ctx context.Context, cfg Config) error {
 			if err := runMigrationOfferTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("migration.offer failed", "error", err)
 			}
+		case <-gcTicker.C:
+			if err := runGCTick(ctx, pool, store, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("auth.gc failed", "error", err)
+			}
 		}
 	}
+}
+
+// runGCTick prunes expired signed-request nonces and idempotency records
+// (audit L1). Nonces beyond the 300s skew window are still retained for 10
+// minutes; idempotency records follow the 24h TTL.
+func runGCTick(ctx context.Context, pool *pgxpool.Pool, store *db.Store, now time.Time, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, gcJobLockKey, logger, func(ctx context.Context) error {
+		nonces, err := store.DeleteExpiredNonces(ctx, now.Add(-nonceRetention))
+		if err != nil {
+			return fmt.Errorf("delete expired nonces: %w", err)
+		}
+		idem, err := store.DeleteExpiredIdempotency(ctx, now.Add(-idempotencyRetention))
+		if err != nil {
+			return fmt.Errorf("delete expired idempotency: %w", err)
+		}
+		if nonces > 0 || idem > 0 {
+			logger.Info("auth.gc pruned rows",
+				"request_nonces_deleted", nonces,
+				"idempotency_deleted", idem)
+		}
+		return nil
+	})
 }
 
 // runJobWithLock runs fn while holding a session-level advisory lock for job,

@@ -29,6 +29,19 @@ func (q *Queries) ApproveDeviceRequest(ctx context.Context, arg ApproveDeviceReq
 	return err
 }
 
+const deleteExpiredNonces = `-- name: DeleteExpiredNonces :execrows
+DELETE FROM request_nonces
+WHERE seen_at < $1
+`
+
+func (q *Queries) DeleteExpiredNonces(ctx context.Context, seenAt pgtype.Timestamptz) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteExpiredNonces, seenAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const freezeAgentForRefreshReuse = `-- name: FreezeAgentForRefreshReuse :execrows
 UPDATE agents
 SET status = 'frozen', frozen_reason = $2

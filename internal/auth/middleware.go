@@ -194,6 +194,14 @@ func (m *Middleware) authenticate(w http.ResponseWriter, r *http.Request, next h
 		apierr.WriteError(w, err)
 		return
 	}
+	// Verify the signature before consuming a nonce row (audit L1): an
+	// attacker with only an access token cannot grow request_nonces with
+	// invalid signatures. Valid signatures still consume their nonce exactly
+	// once, so replay detection is unchanged.
+	if err := verifyParsedSignature(rec.AgentPubkey, m.publicHost, r.Method, signedPath(r), body, token, sig); err != nil {
+		apierr.WriteError(w, err)
+		return
+	}
 	inserted, err := m.store.InsertNonce(r.Context(), rec.AgentID, sig.Nonce, now)
 	if err != nil {
 		apierr.WriteError(w, internalErr())
@@ -201,10 +209,6 @@ func (m *Middleware) authenticate(w http.ResponseWriter, r *http.Request, next h
 	}
 	if !inserted {
 		apierr.WriteError(w, apierr.New(apierr.CodeReplayedRequest, "request nonce already used"))
-		return
-	}
-	if err := verifyParsedSignature(rec.AgentPubkey, m.publicHost, r.Method, signedPath(r), body, token, sig); err != nil {
-		apierr.WriteError(w, err)
 		return
 	}
 

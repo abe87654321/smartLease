@@ -58,6 +58,10 @@ INSERT INTO request_nonces (agent_id, nonce, seen_at)
 VALUES ($1, $2, $3)
 ON CONFLICT (agent_id, nonce) DO NOTHING;
 
+-- name: DeleteExpiredNonces :execrows
+DELETE FROM request_nonces
+WHERE seen_at < $1;
+
 -- name: InsertAccessToken :exec
 INSERT INTO access_tokens (token_hash, agent_id, scopes, expires_at)
 VALUES ($1, $2, $3, $4);
