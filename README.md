@@ -8,7 +8,7 @@
 ![Go](https://img.shields.io/badge/Go-1.26.12-00ADD8?style=for-the-badge&logo=go&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
 ![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-21D4A2?style=for-the-badge&logo=openapiinitiative&logoColor=0B0E0D)
-![Status](https://img.shields.io/badge/A1-8%2F18-FFB000?style=for-the-badge)
+![Status](https://img.shields.io/badge/Progress-A0--A2%20done%20%C2%B7%20A3%202%2F3-FFB000?style=for-the-badge)
 
 **Your agent rents the GPU. The ledger keeps the receipt.**
 
@@ -92,7 +92,11 @@ flowchart LR
 | Lease | draft create, over-cap `202 pending_confirmation`, approve → retry once, sign + hold + ledger + event | ✅ |
 | State machine | full DESIGN §4.2 transition table with optimistic concurrency (`version`) | ✅ |
 | Wallet | balance read + dev-only Fake top-up through idempotency middleware | ✅ |
-| Next | hourly/TOU billing, renewal evaluator, nodeagent/frp, endpoint keys, reports, events, MCP | 🚧 A1-09 → A3 |
+| Billing + renewal | hourly/TOU charges, holds/captures, cancel refunds, renewal off/ask/auto, grace timers | ✅ |
+| Nodes + tunnel | mTLS node control, supervisor (dev-cpu/Docker), gateway, frpc SNI tunnel, show-once endpoint keys | ✅ |
+| Reports + events + SLA | six wallet reports JSON/MD + ETag/source_refs, SSE/poll/webhooks, SLA probes/credits/maintenance, audit | ✅ |
+| MCP + ask | MCP stdio/HTTP 20 tools + resources, `reports/ask` read-only report tools (generated/untrusted, SI-19) | ✅ |
+| Next | opencode / Claude Code integration examples | 🚧 A3-03 |
 
 ---
 
@@ -312,14 +316,15 @@ docs/
 
 ```text
 A0  access + read-only      ██████████  15 / 15  done
-A1  contracts + leases      ████░░░░░░   8 / 18  in progress
-A2  events + reports + SLA  ░░░░░░░░░░   0 / 7   next
-A3  MCP + NL reports        ░░░░░░░░░░   0 / 3   later
+A1  contracts + leases      ██████████  18 / 18  done
+A2  events + reports + SLA  ██████████   7 / 7   done
+A3  MCP + NL reports        ███████░░░   2 / 3   in progress
 ```
 
-- **Completed in A1:** `A1-01` schema/ledger immutability, `A1-02` ledger append/verify, `A1-03` policy versions/proposals, `A1-04` confirmations/human tokens, `A1-05` caps, `A1-06` contract builder/signing key, `A1-07` lease draft/sign/holds/pending confirmation, `A1-08` lease state machine with optimistic concurrency.
-- **Next:** `A1-09` hourly billing, TOU, min billable hour, period close, cancel refunds.
-- **Open owner decisions** (`docs/IMPLEMENTATION.md` §12): launch regions + price schedules, production domains/certs, production KMS/HSM, payment providers, `reports/ask` LLM, retention periods. Current seeds/prices are illustrative placeholders.
+- **Completed in A3:** `A3-01` MCP server (stdio + streamable HTTP, DESIGN §10.2 tools/resources, no approval tool), `A3-02` `reports/ask` (read-only wallet report tools, generated/untrusted answers with `source_ref`, row isolation, SI-19; deterministic local model behind `AskModel` seam pending §12.5 provider choice).
+- **Next:** `A3-03` opencode / Claude Code config examples in `docs/integrations/`.
+- **Open owner decisions** (`docs/IMPLEMENTATION.md` §12): launch regions + price schedules, production domains/certs, production KMS/HSM, payment providers, `reports/ask` LLM provider/hosting, retention periods. Current seeds/prices are illustrative placeholders.
+- **Verification note:** local `gofmt`/`go vet`/`staticcheck`/`govulncheck`, unit and security suites pass; Docker/Postgres integration/e2e suites (`make test-int`) run in CI `make check`.
 
 ---
 
