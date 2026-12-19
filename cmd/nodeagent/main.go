@@ -1,6 +1,9 @@
-// Command nodeagent runs the node-agent control-channel loop. In A1-11 this
-// is the fake node used for tests/development: it heartbeats over mTLS,
-// receives its lease assignment and reports a passing healthcheck.
+// Command nodeagent runs the node-agent control-channel loop. NODE_MODE=fake
+// (default, tests/development) heartbeats over mTLS, receives its lease
+// assignment and reports a passing healthcheck. NODE_MODE=real (audit H3)
+// additionally assembles the real data plane: HTTP runtime supervisor, per-lease
+// TLS gateway with key hashes/throttle/usage sink back to the control channel,
+// and the frpc tunnel supervisor/config process.
 package main
 
 import (
@@ -11,6 +14,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -18,11 +23,17 @@ import (
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/nodeagent/supervisor"
+	"github.com/ql/compute-lease/nodeagent/tunnel"
 )
 
 const (
 	defaultHeartbeatInterval = 5 * time.Second
 	defaultRuntime           = "dev-cpu"
+	defaultMode              = "fake"
+	defaultGatewayAddr       = "127.0.0.1:0"
+	defaultGatewayUpstream   = "http://127.0.0.1:9"
+	defaultNodeID            = "nodeagent"
+	defaultTunnelPort        = 7000
 )
 
 // Config configures the node agent process.
@@ -36,8 +47,26 @@ type Config struct {
 	Runtime           string
 	VLLMImage         string
 	DockerBinary      string
-	Now               func() time.Time
-	Logger            *slog.Logger
+	// Mode is "fake" (control-channel fake node + supervisor) or "real"
+	// (also gateway, tunnel and usage sink wiring; audit H3).
+	Mode               string
+	NodeID             string
+	GatewayAddr        string
+	GatewayUpstreamURL string
+	EndpointDomain     string
+	LeaseCertDir       string
+	TunnelConfigPath   string
+	TunnelTokenFile    string
+	TunnelServerAddr   string
+	TunnelServerPort   int
+	TunnelTrustedCA    string
+	TunnelUseSystemCA  bool
+	TunnelServerName   string
+	FRPCBinary         string
+	Now                func() time.Time
+	Logger             *slog.Logger
+	// tunnelLauncher overrides the frpc process launcher in tests.
+	tunnelLauncher tunnel.Launcher
 }
 
 func main() {
@@ -99,19 +128,97 @@ func configFromEnv() (Config, error) {
 	if runtimeName == "docker" && vllmImage == "" {
 		return Config{}, errors.New("NODE_VLLM_IMAGE is required when NODE_RUNTIME=docker")
 	}
-	return Config{
-		APIURL:            apiURL,
-		CertFile:          certFile,
-		KeyFile:           keyFile,
-		CAFile:            caFile,
-		ServerName:        strings.TrimSpace(os.Getenv("NODE_SERVER_NAME")),
-		HeartbeatInterval: interval,
-		Runtime:           runtimeName,
-		VLLMImage:         vllmImage,
-		DockerBinary:      dockerBinary,
-		Now:               time.Now,
-		Logger:            slog.Default(),
-	}, nil
+	mode := strings.ToLower(strings.TrimSpace(os.Getenv("NODE_MODE")))
+	if mode == "" {
+		mode = defaultMode
+	}
+	if mode != "fake" && mode != "real" {
+		return Config{}, errors.New("NODE_MODE must be fake or real")
+	}
+	cfg := Config{
+		APIURL:             apiURL,
+		CertFile:           certFile,
+		KeyFile:            keyFile,
+		CAFile:             caFile,
+		ServerName:         strings.TrimSpace(os.Getenv("NODE_SERVER_NAME")),
+		HeartbeatInterval:  interval,
+		Runtime:            runtimeName,
+		VLLMImage:          vllmImage,
+		DockerBinary:       dockerBinary,
+		Mode:               mode,
+		NodeID:             strings.TrimSpace(os.Getenv("NODE_ID")),
+		GatewayAddr:        strings.TrimSpace(os.Getenv("NODE_GATEWAY_ADDR")),
+		GatewayUpstreamURL: strings.TrimSpace(os.Getenv("NODE_GATEWAY_UPSTREAM_URL")),
+		EndpointDomain:     strings.TrimSpace(os.Getenv("NODE_ENDPOINT_DOMAIN")),
+		LeaseCertDir:       strings.TrimSpace(os.Getenv("NODE_LEASE_CERT_DIR")),
+		TunnelConfigPath:   strings.TrimSpace(os.Getenv("NODE_TUNNEL_CONFIG")),
+		TunnelTokenFile:    strings.TrimSpace(os.Getenv("NODE_TUNNEL_TOKEN_FILE")),
+		TunnelServerAddr:   strings.TrimSpace(os.Getenv("NODE_TUNNEL_SERVER_ADDR")),
+		TunnelTrustedCA:    strings.TrimSpace(os.Getenv("NODE_TUNNEL_CA_FILE")),
+		TunnelServerName:   strings.TrimSpace(os.Getenv("NODE_TUNNEL_SERVER_NAME")),
+		FRPCBinary:         strings.TrimSpace(os.Getenv("NODE_FRPC_BIN")),
+		Now:                time.Now,
+		Logger:             slog.Default(),
+	}
+	if cfg.NodeID == "" {
+		cfg.NodeID = defaultNodeID
+	}
+	if cfg.GatewayAddr == "" {
+		cfg.GatewayAddr = defaultGatewayAddr
+	}
+	if cfg.GatewayUpstreamURL == "" {
+		cfg.GatewayUpstreamURL = defaultGatewayUpstream
+	}
+	if cfg.EndpointDomain == "" {
+		cfg.EndpointDomain = tunnel.DefaultEndpointDomain
+	}
+	if cfg.FRPCBinary == "" {
+		cfg.FRPCBinary = tunnel.DefaultFRPCBinary
+	}
+	if cfg.Mode == "real" {
+		if cfg.LeaseCertDir == "" {
+			return Config{}, errors.New("NODE_LEASE_CERT_DIR is required when NODE_MODE=real")
+		}
+		if !filepath.IsAbs(cfg.LeaseCertDir) {
+			return Config{}, errors.New("NODE_LEASE_CERT_DIR must be an absolute path")
+		}
+		if cfg.TunnelConfigPath == "" || cfg.TunnelTokenFile == "" {
+			return Config{}, errors.New("NODE_TUNNEL_CONFIG and NODE_TUNNEL_TOKEN_FILE are required when NODE_MODE=real")
+		}
+		if !filepath.IsAbs(cfg.TunnelConfigPath) || !filepath.IsAbs(cfg.TunnelTokenFile) {
+			return Config{}, errors.New("NODE_TUNNEL_CONFIG and NODE_TUNNEL_TOKEN_FILE must be absolute paths")
+		}
+		if cfg.TunnelServerAddr == "" {
+			return Config{}, errors.New("NODE_TUNNEL_SERVER_ADDR is required when NODE_MODE=real")
+		}
+		portRaw := strings.TrimSpace(os.Getenv("NODE_TUNNEL_SERVER_PORT"))
+		port := defaultTunnelPort
+		if portRaw != "" {
+			parsed, err := strconv.Atoi(portRaw)
+			if err != nil || parsed < 1 || parsed > 65535 {
+				return Config{}, errors.New("NODE_TUNNEL_SERVER_PORT must be between 1 and 65535")
+			}
+			port = parsed
+		}
+		cfg.TunnelServerPort = port
+		if cfg.TunnelTrustedCA == "" {
+			raw := strings.ToLower(strings.TrimSpace(os.Getenv("NODE_TUNNEL_USE_SYSTEM_CA")))
+			if raw != "" {
+				v, err := strconv.ParseBool(raw)
+				if err != nil {
+					return Config{}, errors.New("NODE_TUNNEL_USE_SYSTEM_CA must be true or false")
+				}
+				cfg.TunnelUseSystemCA = v
+			}
+		}
+		if cfg.TunnelTrustedCA == "" && !cfg.TunnelUseSystemCA {
+			return Config{}, errors.New("NODE_TUNNEL_CA_FILE or NODE_TUNNEL_USE_SYSTEM_CA=true is required when NODE_MODE=real")
+		}
+		if _, err := tunnel.LeaseDomain("ls_check", "cn-gd", cfg.EndpointDomain); err != nil {
+			return Config{}, errors.New("NODE_ENDPOINT_DOMAIN is invalid")
+		}
+	}
+	return cfg, nil
 }
 
 type stageReporter struct {
@@ -136,6 +243,24 @@ func runNode(ctx context.Context, cfg Config) error {
 	if cfg.HeartbeatInterval <= 0 {
 		cfg.HeartbeatInterval = defaultHeartbeatInterval
 	}
+	if cfg.Mode == "" {
+		cfg.Mode = defaultMode
+	}
+	if cfg.NodeID == "" {
+		cfg.NodeID = defaultNodeID
+	}
+	if cfg.GatewayAddr == "" {
+		cfg.GatewayAddr = defaultGatewayAddr
+	}
+	if cfg.GatewayUpstreamURL == "" {
+		cfg.GatewayUpstreamURL = defaultGatewayUpstream
+	}
+	if cfg.EndpointDomain == "" {
+		cfg.EndpointDomain = tunnel.DefaultEndpointDomain
+	}
+	if cfg.FRPCBinary == "" {
+		cfg.FRPCBinary = tunnel.DefaultFRPCBinary
+	}
 	tlsCfg, err := nodes.LoadClientTLSConfig(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName)
 	if err != nil {
 		return err
@@ -149,21 +274,14 @@ func runNode(ctx context.Context, cfg Config) error {
 	if runtimeName == "" {
 		runtimeName = defaultRuntime
 	}
-	var rt supervisor.Runtime
-	switch runtimeName {
-	case "dev-cpu":
-		rt = supervisor.NewDevCPURuntime()
-	case "docker":
-		rt, err = supervisor.NewDockerRuntime(supervisor.DockerConfig{
-			Binary: cfg.DockerBinary,
-			Image:  cfg.VLLMImage,
-		})
-		if err != nil {
-			return err
-		}
-	default:
-		return errors.New("NODE_RUNTIME must be dev-cpu or docker")
+	rt, err := newRuntime(cfg, runtimeName)
+	if err != nil {
+		return err
 	}
+	if cfg.Mode == "real" {
+		return runRealNode(ctx, cfg, fake, rt)
+	}
+	cfg.Logger.Warn("nodeagent running in development fake mode: gateway, tunnel and usage sink are NOT wired; set NODE_MODE=real for the data plane")
 	sup, err := supervisor.New(rt, stageReporter{fake: fake, logger: cfg.Logger})
 	if err != nil {
 		return err
@@ -177,6 +295,7 @@ func runNode(ctx context.Context, cfg Config) error {
 		return err
 	})
 	cfg.Logger.Info("nodeagent started",
+		"mode", cfg.Mode,
 		"api_url", cfg.APIURL,
 		"heartbeat_interval", cfg.HeartbeatInterval.String(),
 		"runtime", runtimeName)

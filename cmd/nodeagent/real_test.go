@@ -1,0 +1,493 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"encoding/json"
+	"encoding/pem"
+	"fmt"
+	"io"
+	"log/slog"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ql/compute-lease/internal/nodes"
+	"github.com/ql/compute-lease/nodeagent/tunnel"
+)
+
+func TestConfigFromEnvRealModeRequiresDataPlaneSettings(t *testing.T) {
+	t.Setenv("NODE_API_URL", "https://127.0.0.1:9443")
+	t.Setenv("NODE_CERT_FILE", "node.pem")
+	t.Setenv("NODE_KEY_FILE", "node-key.pem")
+	t.Setenv("NODE_CA_FILE", "ca.pem")
+	t.Setenv("NODE_MODE", "bogus")
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted bogus NODE_MODE")
+	}
+	t.Setenv("NODE_MODE", "real")
+	// Missing real-mode settings fail closed.
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted real mode without tunnel/cert settings")
+	}
+	t.Setenv("NODE_LEASE_CERT_DIR", t.TempDir())
+	t.Setenv("NODE_TUNNEL_CONFIG", filepath.Join(t.TempDir(), "frpc.json"))
+	t.Setenv("NODE_TUNNEL_TOKEN_FILE", filepath.Join(t.TempDir(), "token"))
+	t.Setenv("NODE_TUNNEL_SERVER_ADDR", "frps.example.test")
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted real mode without tunnel TLS verification")
+	}
+	t.Setenv("NODE_TUNNEL_USE_SYSTEM_CA", "notabool")
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted invalid NODE_TUNNEL_USE_SYSTEM_CA")
+	}
+	t.Setenv("NODE_TUNNEL_USE_SYSTEM_CA", "true")
+	cfg, err := configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv real: %v", err)
+	}
+	if cfg.Mode != "real" || cfg.GatewayAddr != defaultGatewayAddr || cfg.TunnelServerPort != defaultTunnelPort ||
+		cfg.EndpointDomain != tunnel.DefaultEndpointDomain || cfg.FRPCBinary != tunnel.DefaultFRPCBinary ||
+		!cfg.TunnelUseSystemCA || cfg.NodeID != defaultNodeID {
+		t.Fatalf("real config = %+v", cfg)
+	}
+}
+
+func TestDecodeEndpointKeyHashes(t *testing.T) {
+	sum := sha256.Sum256([]byte("qlk_cn-gd_test"))
+	got, err := decodeEndpointKeyHashes([]string{hex.EncodeToString(sum[:])})
+	if err != nil || len(got) != 1 || !bytes.Equal(got[0], sum[:]) {
+		t.Fatalf("decode hashes = %x err=%v", got, err)
+	}
+	for _, bad := range []string{"zz", "abcd", strings.Repeat("00", 31)} {
+		if _, err := decodeEndpointKeyHashes([]string{bad}); err == nil {
+			t.Fatalf("decode accepted bad hash %q", bad)
+		}
+	}
+}
+
+type fakeProcess struct {
+	done chan struct{}
+	once sync.Once
+}
+
+func (p *fakeProcess) Wait() error { <-p.done; return nil }
+func (p *fakeProcess) Stop() error { p.once.Do(func() { close(p.done) }); return nil }
+func (p *fakeProcess) Kill() error { p.once.Do(func() { close(p.done) }); return nil }
+
+type fakeLauncher struct {
+	mu    sync.Mutex
+	args  [][]string
+	procs []*fakeProcess
+}
+
+func (l *fakeLauncher) Start(_ context.Context, _ string, args ...string) (tunnel.Process, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.args = append(l.args, append([]string(nil), args...))
+	p := &fakeProcess{done: make(chan struct{})}
+	l.procs = append(l.procs, p)
+	return p, nil
+}
+
+func (l *fakeLauncher) calls() [][]string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([][]string, len(l.args))
+	for i := range l.args {
+		out[i] = append([]string(nil), l.args[i]...)
+	}
+	return out
+}
+
+func testLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+type realTestPKI struct {
+	caFile, serverCert, serverKey, clientCert, clientKey string
+	serverTLS                                            *tls.Config
+	clientCertFile, clientKeyFile                        string
+}
+
+func newRealTestPKI(t *testing.T, dir string) *realTestPKI {
+	t.Helper()
+	now := time.Now()
+	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "real-test-ca"},
+		NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, BasicConstraintsValid: true, IsCA: true,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		t.Fatal(err)
+	}
+	caFile := filepath.Join(dir, "ca.pem")
+	writePEM(t, caFile, "CERTIFICATE", caDER)
+
+	issue := func(name string, server bool) (certFile, keyFile string) {
+		key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eku := x509.ExtKeyUsageClientAuth
+		if server {
+			eku = x509.ExtKeyUsageServerAuth
+		}
+		tmpl := &x509.Certificate{
+			SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: name},
+			NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour),
+			KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+			ExtKeyUsage: []x509.ExtKeyUsage{eku},
+		}
+		if server {
+			tmpl.DNSNames = []string{"localhost"}
+			tmpl.IPAddresses = []net.IP{net.ParseIP("127.0.0.1")}
+		}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, caCert, &key.PublicKey, caKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		keyDER, err := x509.MarshalECPrivateKey(key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		certFile = filepath.Join(dir, name+".crt")
+		keyFile = filepath.Join(dir, name+".key")
+		writePEM(t, certFile, "CERTIFICATE", der)
+		writePEM(t, keyFile, "EC PRIVATE KEY", keyDER)
+		return certFile, keyFile
+	}
+	serverCert, serverKey := issue("server", true)
+	clientCert, clientKey := issue("client", false)
+	pool := x509.NewCertPool()
+	pool.AddCert(caCert)
+	serverPair, err := tls.LoadX509KeyPair(serverCert, serverKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientPool := x509.NewCertPool()
+	clientPool.AddCert(caCert)
+	return &realTestPKI{
+		caFile: caFile, serverCert: serverCert, serverKey: serverKey, clientCert: clientCert, clientKey: clientKey,
+		serverTLS: &tls.Config{
+			Certificates: []tls.Certificate{serverPair},
+			ClientAuth:   tls.RequireAndVerifyClientCert,
+			ClientCAs:    clientPool,
+			MinVersion:   tls.VersionTLS12,
+		},
+		clientCertFile: clientCert, clientKeyFile: clientKey,
+	}
+}
+
+func writePEM(t *testing.T, path, typ string, der []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: typ, Bytes: der}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+type realControl struct {
+	mu            sync.Mutex
+	hashes        []string
+	throttled     bool
+	batches       chan nodes.UsageBatchInput
+	leasesHandler *nodes.Assignment
+}
+
+func (c *realControl) assignment(state string) *nodes.Assignment {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return &nodes.Assignment{
+		LeaseID: "ls_real", NodeID: "nd_real", ContractID: "ct_real", ContractHash: "sha256:" + strings.Repeat("ab", 32),
+		Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
+		RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+		CtxIn: 4096, CtxOut: 512, State: state,
+		EndpointKeyHashes: append([]string(nil), c.hashes...), UsageThrottled: c.throttled,
+	}
+}
+
+func (c *realControl) handler() http.Handler {
+	mux := http.NewServeMux()
+	write := func(w http.ResponseWriter, v any) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(v)
+	}
+	mux.HandleFunc("POST /node/v1/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
+		c.mu.Lock()
+		deployed := c.leasesHandler != nil
+		if deployed {
+			state := c.leasesHandler.State
+			hashes := append([]string(nil), c.hashes...)
+			throttled := c.throttled
+			c.mu.Unlock()
+			write(w, nodes.NodeState{
+				SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: nodes.NodeStatusActive,
+				Assignment: &nodes.Assignment{
+					LeaseID: "ls_real", NodeID: "nd_real", ContractID: "ct_real", ContractHash: "sha256:" + strings.Repeat("ab", 32),
+					Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
+					RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+					CtxIn: 4096, CtxOut: 512, State: state, EndpointKeyHashes: hashes, UsageThrottled: throttled,
+				},
+			})
+			return
+		}
+		hashes := append([]string(nil), c.hashes...)
+		c.mu.Unlock()
+		write(w, nodes.NodeState{
+			SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: nodes.NodeStatusAssigned,
+			Assignment: &nodes.Assignment{
+				LeaseID: "ls_real", NodeID: "nd_real", ContractID: "ct_real", ContractHash: "sha256:" + strings.Repeat("ab", 32),
+				Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
+				RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+				CtxIn: 4096, CtxOut: 512, State: "provisioning", EndpointKeyHashes: hashes,
+			},
+		})
+	})
+	mux.HandleFunc("POST /node/v1/deploy-stage", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			LeaseID string `json:"lease_id"`
+			Stage   string `json:"stage"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		write(w, nodes.DeployStageResult{SpecVersion: nodes.SpecVersion, LeaseID: req.LeaseID, Stage: req.Stage, State: "provisioning"})
+	})
+	mux.HandleFunc("POST /node/v1/healthcheck", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			LeaseID string `json:"lease_id"`
+			Passed  bool   `json:"passed"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Passed {
+			c.mu.Lock()
+			assign := c.assignmentLocked("active")
+			c.leasesHandler = assign
+			c.mu.Unlock()
+			write(w, nodes.HealthcheckResult{SpecVersion: nodes.SpecVersion, LeaseID: req.LeaseID, State: "active", Version: 1})
+			return
+		}
+		write(w, nodes.HealthcheckResult{SpecVersion: nodes.SpecVersion, LeaseID: req.LeaseID, State: "failed", Version: 1})
+	})
+	mux.HandleFunc("GET /node/v1/desired-state", func(w http.ResponseWriter, _ *http.Request) {
+		c.mu.Lock()
+		assign := c.assignmentLocked("active")
+		c.leasesHandler = assign
+		c.mu.Unlock()
+		write(w, nodes.NodeState{SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: nodes.NodeStatusActive, Assignment: assign})
+	})
+	mux.HandleFunc("POST /node/v1/usage-batches", func(w http.ResponseWriter, r *http.Request) {
+		var batch nodes.UsageBatchInput
+		if err := json.NewDecoder(r.Body).Decode(&batch); err != nil {
+			http.Error(w, "bad body", http.StatusBadRequest)
+			return
+		}
+		select {
+		case c.batches <- batch:
+		default:
+		}
+		write(w, nodes.UsageBatchResult{SpecVersion: nodes.SpecVersion, LeaseID: batch.LeaseID, BatchID: batch.BatchID, Accepted: true})
+	})
+	return mux
+}
+
+func (c *realControl) assignmentLocked(state string) *nodes.Assignment {
+	return &nodes.Assignment{
+		LeaseID: "ls_real", NodeID: "nd_real", ContractID: "ct_real", ContractHash: "sha256:" + strings.Repeat("ab", 32),
+		Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
+		RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+		CtxIn: 4096, CtxOut: 512, State: state,
+		EndpointKeyHashes: append([]string(nil), c.hashes...), UsageThrottled: c.throttled,
+	}
+}
+
+func TestRealNodeAgentWiresGatewayTunnelAndUsageSink(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	pki := newRealTestPKI(t, dir)
+	const endpointKey = "qlk_cn-gd_REAL_NODEAGENT_TEST_KEY_0123456789"
+	sum := sha256.Sum256([]byte(endpointKey))
+	control := &realControl{hashes: []string{hex.EncodeToString(sum[:])}, batches: make(chan nodes.UsageBatchInput, 4)}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: control.handler(), TLSConfig: pki.serverTLS}
+	tlsLn := tls.NewListener(ln, pki.serverTLS)
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	// Pre-place the per-lease certificate (pluggable filesystem provider seam).
+	leaseCA, err := tunnel.NewDevCA(time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := leaseCA.IssueLeaseCert("ls_real", "cn-gd", tunnel.DefaultEndpointDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := filepath.Join(dir, "lease-certs")
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "ls-real.crt"), certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "ls-real.key"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(dir, "frpc.token")
+	if err := os.WriteFile(tokenFile, []byte("test-frpc-token-0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frpcConfig := filepath.Join(dir, "frpc.json")
+	launcher := &fakeLauncher{}
+	cfg := Config{
+		APIURL: "https://" + ln.Addr().String(), CertFile: pki.clientCertFile, KeyFile: pki.clientKeyFile,
+		CAFile: pki.caFile, ServerName: "localhost", HeartbeatInterval: 50 * time.Millisecond,
+		Runtime: "dev-cpu", Mode: "real", NodeID: "nd_real", GatewayAddr: "127.0.0.1:0",
+		GatewayUpstreamURL: defaultGatewayUpstream, EndpointDomain: tunnel.DefaultEndpointDomain,
+		LeaseCertDir: certDir, TunnelConfigPath: frpcConfig, TunnelTokenFile: tokenFile,
+		TunnelServerAddr: "frps.dev.test", TunnelServerPort: 7000, TunnelTrustedCA: pki.caFile,
+		TunnelServerName: "frps.dev.test", FRPCBinary: "frpc", Now: time.Now, Logger: testLogger(),
+		tunnelLauncher: launcher,
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- runNode(runCtx, cfg) }()
+	defer func() {
+		runCancel()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			t.Error("real nodeagent did not stop")
+		}
+	}()
+
+	// Wait until the tunnel supervisor has launched frpc for the lease proxy.
+	// Windows rejects rename over an open file, so do not poll the config file
+	// while the supervisor may be rewriting it; wait for launch calls to settle.
+	deadline := time.Now().Add(10 * time.Second)
+	for len(launcher.calls()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("frpc was never launched: calls=%v", launcher.calls())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	firstCall := time.Now()
+	for len(launcher.calls()) < 2 && time.Since(firstCall) < 500*time.Millisecond {
+		time.Sleep(20 * time.Millisecond)
+	}
+	raw, rerr := os.ReadFile(frpcConfig)
+	if rerr != nil {
+		t.Fatalf("read frpc config: %v", rerr)
+	}
+	var doc struct {
+		Proxies []struct {
+			CustomDomains []string `json:"customDomains"`
+			LocalIP       string   `json:"localIP"`
+			LocalPort     int      `json:"localPort"`
+		} `json:"proxies"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Proxies) != 1 {
+		t.Fatalf("frpc config missing lease proxy: %s err=%v", raw, err)
+	}
+	localPort := doc.Proxies[0].LocalPort
+	proxyDomain := doc.Proxies[0].CustomDomains[0]
+	if doc.Proxies[0].LocalIP != "127.0.0.1" {
+		t.Fatalf("frpc proxy localIP = %q", doc.Proxies[0].LocalIP)
+	}
+	if proxyDomain != "ls-real.cn-gd.ep.ql.example" {
+		t.Fatalf("proxy domain = %q", proxyDomain)
+	}
+	if calls := launcher.calls(); len(calls) == 0 || len(calls[0]) < 2 || calls[0][0] != "-c" {
+		t.Fatalf("frpc launcher calls = %v", calls)
+	}
+
+	// Wait until the gateway accepts requests with the pushed key hash.
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs: leaseCA.CertPool(), ServerName: proxyDomain, MinVersion: tls.VersionTLS12,
+	}}}
+	gatewayURL := fmt.Sprintf("https://127.0.0.1:%d/v1/chat/completions", localPort)
+	call := func() (int, []byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL,
+			strings.NewReader(`{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"hello real node"}]}`))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+endpointKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, raw, nil
+	}
+	var status int
+	var body []byte
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		var cerr error
+		status, body, cerr = call()
+		if cerr == nil && status == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("gateway request did not succeed: status=%d body=%s err=%v", status, body, cerr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(string(body), "dev-cpu ok") || !strings.Contains(string(body), `"usage"`) {
+		t.Fatalf("gateway response = %s", body)
+	}
+	select {
+	case batch := <-control.batches:
+		if batch.LeaseID != "ls_real" || batch.BatchID == "" || batch.TokensIn <= 0 || batch.TokensOut <= 0 {
+			t.Fatalf("usage batch = %+v", batch)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("gateway usage batch did not reach control channel")
+	}
+
+	// Cap throttle flag pushed via desired state is applied by the gateway.
+	control.mu.Lock()
+	control.throttled = true
+	control.mu.Unlock()
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		status, body, err = call()
+		if err == nil && status == http.StatusTooManyRequests && strings.Contains(string(body), "CAP_REACHED") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("throttle not applied: status=%d body=%s err=%v", status, body, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
