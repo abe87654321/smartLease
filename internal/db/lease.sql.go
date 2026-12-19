@@ -190,7 +190,7 @@ func (q *Queries) GetLeaseAgentContextForUpdate(ctx context.Context, id string) 
 
 const getLeaseByID = `-- name: GetLeaseByID :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days
+       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled
 FROM leases
 WHERE id = $1
 `
@@ -213,13 +213,14 @@ func (q *Queries) GetLeaseByID(ctx context.Context, id string) (Lease, error) {
 		&i.ConfirmationID,
 		&i.CreatedAt,
 		&i.PeriodDays,
+		&i.UsageThrottled,
 	)
 	return i, err
 }
 
 const getLeaseByIDForUpdate = `-- name: GetLeaseByIDForUpdate :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days
+       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled
 FROM leases
 WHERE id = $1
 FOR UPDATE
@@ -243,6 +244,7 @@ func (q *Queries) GetLeaseByIDForUpdate(ctx context.Context, id string) (Lease, 
 		&i.ConfirmationID,
 		&i.CreatedAt,
 		&i.PeriodDays,
+		&i.UsageThrottled,
 	)
 	return i, err
 }
@@ -500,15 +502,32 @@ WHERE l.state = 'active'
 ORDER BY l.id
 `
 
-func (q *Queries) ListActiveLeasesForRenewal(ctx context.Context, now pgtype.Timestamptz) ([]Lease, error) {
+type ListActiveLeasesForRenewalRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+}
+
+func (q *Queries) ListActiveLeasesForRenewal(ctx context.Context, now pgtype.Timestamptz) ([]ListActiveLeasesForRenewalRow, error) {
 	rows, err := q.db.Query(ctx, listActiveLeasesForRenewal, now)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Lease{}
+	items := []ListActiveLeasesForRenewalRow{}
 	for rows.Next() {
-		var i Lease
+		var i ListActiveLeasesForRenewalRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.WalletID,
@@ -544,15 +563,32 @@ WHERE state = 'expiring'
 ORDER BY id
 `
 
-func (q *Queries) ListExpiringLeasesForTimers(ctx context.Context) ([]Lease, error) {
+type ListExpiringLeasesForTimersRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+}
+
+func (q *Queries) ListExpiringLeasesForTimers(ctx context.Context) ([]ListExpiringLeasesForTimersRow, error) {
 	rows, err := q.db.Query(ctx, listExpiringLeasesForTimers)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []Lease{}
+	items := []ListExpiringLeasesForTimersRow{}
 	for rows.Next() {
-		var i Lease
+		var i ListExpiringLeasesForTimersRow
 		if err := rows.Scan(
 			&i.ID,
 			&i.WalletID,

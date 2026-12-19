@@ -155,6 +155,11 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES ('ch_2', 'ls_1', 'rental_hour', 2.875, 'CNY', (SELECT window_start FROM charges WHERE id = 'ch_1'), now() + interval '2 hours', 2)`); err == nil {
 		t.Fatal("duplicate charge for same lease/kind/window was accepted, want UNIQUE violation")
 	}
+	// Two usage charges may share (lease_id, window_start) after 0012 (the
+	// table-wide unique window constraint covers rental_hour only); migration
+	// down must still succeed with such rows present.
+	mustExec(t, ctx, db, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES ('ch_u1', 'ls_1', 'usage', 1.00, 'CNY', '2026-12-18T00:00:00Z', '2026-12-18T00:00:01Z', 1)`)
+	mustExec(t, ctx, db, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES ('ch_u2', 'ls_1', 'usage', 1.00, 'CNY', '2026-12-18T00:00:00Z', '2026-12-18T00:00:02Z', 2)`)
 	mustExec(t, ctx, db, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at) VALUES ('ek_1', 'ls_1', '\x01', 'abcd', now())`)
 	mustExec(t, ctx, db, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at) VALUES ('cn-gd', 1, 'lease.signed', 'ls_1', '{}', '\x00', '\x01', now())`)
 	mustExec(t, ctx, db, `INSERT INTO usage_batches (node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_1', 'b_1', 'ls_1', 10, 20, 0, now(), now() + interval '1 minute')`)

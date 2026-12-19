@@ -170,6 +170,9 @@ type Assignment struct {
 	// (lowercase hex) for this lease. Plaintext keys never leave the control
 	// plane; the node gateway compares against these hashes.
 	EndpointKeyHashes []string `json:"endpoint_key_hashes,omitempty"`
+	// UsageThrottled is the usage-cap throttle flag; when true the node
+	// gateway must answer 429 CAP_REACHED for this lease.
+	UsageThrottled bool `json:"usage_throttled,omitempty"`
 }
 
 // NodeState is the desired-state response returned to a node agent.
@@ -921,5 +924,6 @@ func loadAssignment(ctx context.Context, q *db.Queries, nodeID string, now time.
 		PeriodEnd:         timeFrom(row.PeriodEnd),
 		State:             row.State,
 		EndpointKeyHashes: keyHashes,
+		UsageThrottled:    row.UsageThrottled,
 	}, nil
 }

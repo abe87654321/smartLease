@@ -58,6 +58,15 @@ func (f *FakeNode) ReportDeployStage(ctx context.Context, leaseID, stage string)
 	}, nil)
 }
 
+// ReportUsageBatch posts one metered usage batch to the control channel.
+func (f *FakeNode) ReportUsageBatch(ctx context.Context, batch UsageBatchInput) (UsageBatchResult, error) {
+	var res UsageBatchResult
+	if err := f.doJSON(ctx, http.MethodPost, "/node/v1/usage-batches", batch, &res); err != nil {
+		return UsageBatchResult{}, err
+	}
+	return res, nil
+}
+
 // FakeNodeStep is the result of one fake node poll/healthcheck cycle.
 type FakeNodeStep struct {
 	State               NodeState

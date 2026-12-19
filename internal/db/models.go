@@ -160,6 +160,7 @@ type Lease struct {
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
 	PeriodDays     int32
+	UsageThrottled bool
 }
 
 type LedgerEntry struct {
@@ -252,14 +253,17 @@ type SlaSample struct {
 }
 
 type UsageBatch struct {
-	NodeID      string
-	BatchID     string
-	LeaseID     pgtype.Text
-	TokensIn    pgtype.Int8
-	TokensOut   pgtype.Int8
-	TokensCache pgtype.Int8
-	WindowStart pgtype.Timestamptz
-	WindowEnd   pgtype.Timestamptz
+	NodeID         string
+	BatchID        string
+	LeaseID        pgtype.Text
+	TokensIn       pgtype.Int8
+	TokensOut      pgtype.Int8
+	TokensCache    pgtype.Int8
+	WindowStart    pgtype.Timestamptz
+	WindowEnd      pgtype.Timestamptz
+	IngestedAt     pgtype.Timestamptz
+	ChargeID       pgtype.Text
+	AbsorbedAmount pgtype.Numeric
 }
 
 type User struct {

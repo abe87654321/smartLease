@@ -1,5 +1,6 @@
 // Command worker runs background jobs against PostgreSQL with advisory locks
-// (IMPLEMENTATION.md §4.2): billing.hourly, renewal.evaluate and lease.timers.
+// (IMPLEMENTATION.md §4.2): billing.hourly, usage.ingest, renewal.evaluate and
+// lease.timers.
 package main
 
 import (
@@ -24,9 +25,11 @@ import (
 
 const (
 	defaultBillingInterval    = 5 * time.Minute
+	defaultUsageInterval      = time.Minute
 	defaultRenewalInterval    = 5 * time.Minute
 	defaultLeaseTimerInterval = time.Minute
 	billingJobLockKey         = "worker:billing.hourly"
+	usageJobLockKey           = "worker:usage.ingest"
 	renewalJobLockKey         = "worker:renewal.evaluate"
 	leaseTimerJobLockKey      = "worker:lease.timers"
 )
@@ -36,6 +39,7 @@ type Config struct {
 	DatabaseURL        string
 	AppBaseURL         string
 	Interval           time.Duration
+	UsageInterval      time.Duration
 	RenewalInterval    time.Duration
 	LeaseTimerInterval time.Duration
 	Now                func() time.Time
@@ -86,6 +90,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	usageInterval, err := parsePositiveDuration("USAGE_INTERVAL", os.Getenv("USAGE_INTERVAL"), defaultUsageInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	renewalInterval, err := parsePositiveDuration("RENEWAL_INTERVAL", os.Getenv("RENEWAL_INTERVAL"), defaultRenewalInterval)
 	if err != nil {
 		return Config{}, err
@@ -98,6 +106,7 @@ func configFromEnv() (Config, error) {
 		DatabaseURL:        dsn,
 		AppBaseURL:         appBase,
 		Interval:           interval,
+		UsageInterval:      usageInterval,
 		RenewalInterval:    renewalInterval,
 		LeaseTimerInterval: leaseTimerInterval,
 		Now:                time.Now,
@@ -117,6 +126,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.Interval <= 0 {
 		cfg.Interval = defaultBillingInterval
+	}
+	if cfg.UsageInterval <= 0 {
+		cfg.UsageInterval = defaultUsageInterval
 	}
 	if cfg.RenewalInterval <= 0 {
 		cfg.RenewalInterval = defaultRenewalInterval
@@ -157,11 +169,15 @@ func runLoop(ctx context.Context, cfg Config) error {
 
 	cfg.Logger.Info("worker started",
 		"billing_interval", cfg.Interval.String(),
+		"usage_interval", cfg.UsageInterval.String(),
 		"renewal_interval", cfg.RenewalInterval.String(),
 		"lease_timer_interval", cfg.LeaseTimerInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
+		}
+		if err := runUsageIngestTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("usage.ingest failed", "error", err)
 		}
 		if err := runRenewalTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("renewal.evaluate failed", "error", err)
@@ -173,6 +189,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
 	defer billingTicker.Stop()
+	usageTicker := time.NewTicker(cfg.UsageInterval)
+	defer usageTicker.Stop()
 	renewalTicker := time.NewTicker(cfg.RenewalInterval)
 	defer renewalTicker.Stop()
 	leaseTimerTicker := time.NewTicker(cfg.LeaseTimerInterval)
@@ -184,6 +202,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-billingTicker.C:
 			if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("billing.hourly failed", "error", err)
+			}
+		case <-usageTicker.C:
+			if err := runUsageIngestTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("usage.ingest failed", "error", err)
 			}
 		case <-renewalTicker.C:
 			if err := runRenewalTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
@@ -224,6 +246,26 @@ func runJobWithLock(ctx context.Context, pool *pgxpool.Pool, job string, logger 
 		}
 	}()
 	return fn(ctx)
+}
+
+func runUsageIngestTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, usageJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunUsageIngest(ctx)
+		for _, res := range results {
+			logger.Info("usage.ingest charged batch",
+				"node_id", res.NodeID,
+				"batch_id", res.BatchID,
+				"lease_id", res.LeaseID,
+				"tokens_in", res.TokensIn,
+				"tokens_out", res.TokensOut,
+				"tokens_cache", res.TokensCache,
+				"charged", res.Charged.String(),
+				"absorbed", res.Absorbed.String(),
+				"throttled", res.Throttled,
+				"events", res.Events)
+		}
+		return err
+	})
 }
 
 func runBillingTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Service, logger *slog.Logger) error {

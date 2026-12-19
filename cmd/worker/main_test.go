@@ -14,19 +14,22 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://lease:lease@localhost:5432/compute_lease")
 	t.Setenv("APP_BASE_URL", "")
 	t.Setenv("BILLING_INTERVAL", "")
+	t.Setenv("USAGE_INTERVAL", "")
 	t.Setenv("RENEWAL_INTERVAL", "")
 	t.Setenv("LEASE_TIMER_INTERVAL", "")
 	cfg, err := configFromEnv()
 	if err != nil {
 		t.Fatalf("configFromEnv defaults: %v", err)
 	}
-	if cfg.Interval != defaultBillingInterval || cfg.RenewalInterval != defaultRenewalInterval ||
+	if cfg.Interval != defaultBillingInterval || cfg.UsageInterval != defaultUsageInterval ||
+		cfg.RenewalInterval != defaultRenewalInterval ||
 		cfg.LeaseTimerInterval != defaultLeaseTimerInterval || cfg.AppBaseURL != "https://app.ql.example" ||
 		cfg.DatabaseURL == "" || cfg.Now == nil {
 		t.Fatalf("config defaults = %+v", cfg)
 	}
 
 	t.Setenv("BILLING_INTERVAL", "30s")
+	t.Setenv("USAGE_INTERVAL", "45s")
 	t.Setenv("RENEWAL_INTERVAL", "2m")
 	t.Setenv("LEASE_TIMER_INTERVAL", "15s")
 	t.Setenv("APP_BASE_URL", "https://app.example.test")
@@ -34,14 +37,15 @@ func TestConfigFromEnv(t *testing.T) {
 	if err != nil {
 		t.Fatalf("configFromEnv custom: %v", err)
 	}
-	if cfg.Interval != 30*time.Second || cfg.RenewalInterval != 2*time.Minute ||
+	if cfg.Interval != 30*time.Second || cfg.UsageInterval != 45*time.Second || cfg.RenewalInterval != 2*time.Minute ||
 		cfg.LeaseTimerInterval != 15*time.Second || cfg.AppBaseURL != "https://app.example.test" {
 		t.Fatalf("custom config = %+v", cfg)
 	}
 
-	for _, env := range []string{"BILLING_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL"} {
+	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL"} {
 		for _, bad := range []string{"garbage", "0s", "-5s"} {
 			t.Setenv("BILLING_INTERVAL", "")
+			t.Setenv("USAGE_INTERVAL", "")
 			t.Setenv("RENEWAL_INTERVAL", "")
 			t.Setenv("LEASE_TIMER_INTERVAL", "")
 			t.Setenv(env, bad)

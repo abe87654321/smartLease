@@ -110,9 +110,12 @@ func newBillingID(prefix string, now time.Time) (string, error) {
 }
 
 // RunHourly charges every completed hour not yet charged for active leases and
-// closes leases whose period has ended. It is idempotent: the unique charge
-// window key plus the lease/hold row locks ensure reruns never double-charge
-// or double-release.
+// closes leases whose period has ended. It is idempotent: the
+// ListRentalChargeWindows pre-check, the partial unique index on rental_hour
+// charges (lease_id, window_start), and the lease/hold row locks ensure reruns
+// never double-charge or double-release. Other charge kinds (usage/credit/
+// refund) do not share that window uniqueness and need their own guards (usage
+// uses usage_batches.ingested_at/charge_id).
 func (s *Service) RunHourly(ctx context.Context) ([]Settlement, error) {
 	now := s.now().UTC()
 	q := db.New(s.db)

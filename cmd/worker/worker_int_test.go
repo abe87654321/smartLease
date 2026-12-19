@@ -68,6 +68,51 @@ func TestInt_RunBillingTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 	}
 }
 
+func TestInt_RunUsageIngestTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{})
+	if err != nil {
+		t.Fatalf("billing.NewService: %v", err)
+	}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, usageJobLockKey).Scan(&locked); err != nil {
+		t.Fatalf("acquire test advisory lock: %v", err)
+	}
+	if !locked {
+		t.Fatal("test advisory lock was not acquired")
+	}
+	if err := runUsageIngestTick(ctx, pool, svc, logger); err != nil {
+		t.Fatalf("runUsageIngestTick while locked: %v", err)
+	}
+	if !strings.Contains(buf.String(), "usage.ingest skipped") {
+		t.Fatalf("locked tick did not log skip: %s", buf.String())
+	}
+	var unlocked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, usageJobLockKey).Scan(&unlocked); err != nil {
+		t.Fatalf("release test advisory lock: %v", err)
+	}
+	if !unlocked {
+		t.Fatal("test advisory lock was not released")
+	}
+	buf.Reset()
+	if err := runUsageIngestTick(ctx, pool, svc, logger); err != nil {
+		t.Fatalf("runUsageIngestTick unlocked: %v", err)
+	}
+	if strings.Contains(buf.String(), "usage.ingest skipped") {
+		t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
+	}
+}
+
 func openWorkerTestPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
 	ctx := context.Background()

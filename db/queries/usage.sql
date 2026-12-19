@@ -1,0 +1,72 @@
+-- Usage metering ingest, charging and usage-cap queries.
+
+-- name: InsertUsageBatch :execrows
+INSERT INTO usage_batches (
+    node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8
+)
+ON CONFLICT (node_id, batch_id) DO NOTHING;
+
+-- name: ListPendingUsageBatches :many
+SELECT node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+FROM usage_batches
+WHERE ingested_at IS NULL
+ORDER BY window_start ASC, node_id ASC, batch_id ASC
+LIMIT sqlc.arg(limit_count)::int;
+
+-- name: GetPendingUsageBatchForUpdate :one
+SELECT node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+FROM usage_batches
+WHERE node_id = $1
+  AND batch_id = $2
+  AND ingested_at IS NULL
+FOR UPDATE SKIP LOCKED;
+
+-- name: MarkUsageBatchIngested :execrows
+UPDATE usage_batches
+SET ingested_at = $3,
+    charge_id = sqlc.narg(charge_id),
+    absorbed_amount = sqlc.arg(absorbed_amount)::text::numeric
+WHERE node_id = $1
+  AND batch_id = $2
+  AND ingested_at IS NULL;
+
+-- name: ChargeWalletBalance :one
+UPDATE wallets
+SET balance = balance - sqlc.arg(amount)::text::numeric
+WHERE id = $1
+  AND balance >= sqlc.arg(amount)::text::numeric
+RETURNING id, user_id, region_id, currency, balance::text AS balance, held::text AS held;
+
+-- name: GetLeaseUsageChargesInWindow :one
+SELECT COALESCE(SUM(amount), 0)::text AS total
+FROM charges
+WHERE lease_id = sqlc.arg(lease_id)::text
+  AND kind = 'usage'
+  AND currency = sqlc.arg(currency)::text
+  AND window_start >= sqlc.arg(period_start)::timestamptz
+  AND window_start < sqlc.arg(period_end)::timestamptz;
+
+-- name: HasCapEvent :one
+SELECT EXISTS (
+    SELECT 1 FROM events
+    WHERE type = sqlc.arg(event_type)::text
+      AND payload->>'scope_key' = sqlc.arg(scope_key)::text
+);
+
+-- name: InsertEventIfAbsent :execrows
+INSERT INTO events (wallet_id, agent_id, type, payload, created_at)
+VALUES ($1, sqlc.narg('agent_id'), $2, $3, $4)
+ON CONFLICT DO NOTHING;
+
+-- name: SetLeaseUsageThrottled :exec
+UPDATE leases
+SET usage_throttled = $2
+WHERE id = $1;
+
+-- name: ListLeasesForUsageCaps :many
+SELECT id, wallet_id, agent_id, region_id, state
+FROM leases
+WHERE state IN ('active', 'expiring', 'provisioning', 'terminating')
+ORDER BY id;

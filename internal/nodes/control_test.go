@@ -105,6 +105,7 @@ type fakeControlBackend struct {
 	lastStage   string
 	lastPassed  bool
 	healthCalls int
+	usageBatch  func(nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error)
 }
 
 func (f *fakeControlBackend) Authenticate(ctx context.Context, certFp string) (nodes.Node, error) {
@@ -150,6 +151,15 @@ func (f *fakeControlBackend) ReportDeployStage(ctx context.Context, nodeID, leas
 		return f.deployStage(ctx, nodeID, leaseID, stage)
 	}
 	return nodes.DeployStageResult{LeaseID: leaseID, Stage: stage, State: "provisioning", Version: 2}, nil
+}
+
+func (f *fakeControlBackend) ReportUsageBatch(_ context.Context, nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error) {
+	f.lastNodeID = nodeID
+	f.lastLease = batch.LeaseID
+	if f.usageBatch != nil {
+		return f.usageBatch(nodeID, batch)
+	}
+	return nodes.UsageBatchResult{SpecVersion: nodes.SpecVersion, LeaseID: batch.LeaseID, BatchID: batch.BatchID, Accepted: true}, nil
 }
 
 type testCA struct {

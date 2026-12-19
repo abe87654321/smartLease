@@ -194,6 +194,7 @@ type Catalog struct {
 	benchmarks      map[string]Benchmark
 	benchmarkByPair map[string]Benchmark
 	usage           []UsagePrice
+	usageByID       map[string]UsagePrice
 	touByRegion     map[string][]TOUSchedule
 	touByID         map[string]TOUSchedule
 	listRates       map[string]ListRate
@@ -471,7 +472,9 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 
 	usageSeenID := make(map[string]struct{}, len(usage))
 	usageSeenRegionModel := make(map[string]struct{}, len(usage))
-	for _, u := range usage {
+	usageByID := make(map[string]UsagePrice, len(usage))
+	for i := range usage {
+		u := usage[i]
 		if !idPattern.MatchString(u.ID) {
 			return nil, fmt.Errorf("%w: bad id %q", ErrInvalidUsagePrice, u.ID)
 		}
@@ -502,6 +505,9 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 			return nil, fmt.Errorf("%w: duplicate usage price for %s/%s", ErrInvalidUsagePrice, u.Region, u.Model)
 		}
 		usageSeenRegionModel[key] = struct{}{}
+		u.ValidFrom = u.ValidFrom.UTC()
+		usage[i] = u
+		usageByID[u.ID] = u
 	}
 	sortedUsage := append([]UsagePrice(nil), usage...)
 	sort.Slice(sortedUsage, func(i, j int) bool {
@@ -597,6 +603,7 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 		benchmarks:      benchByID,
 		benchmarkByPair: benchByPair,
 		usage:           sortedUsage,
+		usageByID:       usageByID,
 		touByRegion:     touByRegion,
 		touByID:         touByID,
 		listRates:       listRateByKey,
@@ -774,6 +781,19 @@ func (c *Catalog) TokenMarket(regionID string) ([]UsagePrice, error) {
 		out = append(out, u)
 	}
 	return out, nil
+}
+
+// UsagePriceByID looks up a versioned usage price by its immutable ID. It is
+// used by billing to honor the usage price_ref pinned in a signed contract.
+func (c *Catalog) UsagePriceByID(id string) (UsagePrice, error) {
+	if c == nil {
+		return UsagePrice{}, fmt.Errorf("%w: pricing catalog is nil", ErrInvalidQuote)
+	}
+	u, ok := c.usageByID[id]
+	if !ok {
+		return UsagePrice{}, fmt.Errorf("%w: unknown usage price %q", ErrInvalidQuote, id)
+	}
+	return u, nil
 }
 
 // TOUSchedule returns the latest schedule for regionID that is valid at time

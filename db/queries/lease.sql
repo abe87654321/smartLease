@@ -17,13 +17,13 @@ FOR UPDATE OF a;
 
 -- name: GetLeaseByID :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days
+       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled
 FROM leases
 WHERE id = $1;
 
 -- name: GetLeaseByIDForUpdate :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days
+       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled
 FROM leases
 WHERE id = $1
 FOR UPDATE;

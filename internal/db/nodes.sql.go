@@ -68,14 +68,31 @@ type FindSignedLeaseForNodeForUpdateParams struct {
 	LocationClass string
 }
 
-func (q *Queries) FindSignedLeaseForNodeForUpdate(ctx context.Context, arg FindSignedLeaseForNodeForUpdateParams) (Lease, error) {
+type FindSignedLeaseForNodeForUpdateRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+}
+
+func (q *Queries) FindSignedLeaseForNodeForUpdate(ctx context.Context, arg FindSignedLeaseForNodeForUpdateParams) (FindSignedLeaseForNodeForUpdateRow, error) {
 	row := q.db.QueryRow(ctx, findSignedLeaseForNodeForUpdate,
 		arg.RegionID,
 		arg.NodeClass,
 		arg.NodeTrust,
 		arg.LocationClass,
 	)
-	var i Lease
+	var i FindSignedLeaseForNodeForUpdateRow
 	err := row.Scan(
 		&i.ID,
 		&i.WalletID,
@@ -104,6 +121,7 @@ SELECT l.id::text AS lease_id,
        l.period_start,
        l.period_end,
        l.state,
+       l.usage_throttled,
        (c.body->'parties'->'lessor'->>'node_class')::text AS node_class,
        (c.body->'parties'->'lessor'->>'node_trust')::text AS node_trust,
        (c.body->'workload'->>'recipe_id')::text AS recipe_id,
@@ -121,22 +139,23 @@ LIMIT 1
 `
 
 type GetAssignmentForNodeRow struct {
-	LeaseID     string
-	ContractID  string
-	BodyHash    []byte
-	RegionID    string
-	Currency    string
-	PeriodStart pgtype.Timestamptz
-	PeriodEnd   pgtype.Timestamptz
-	State       string
-	NodeClass   string
-	NodeTrust   string
-	RecipeID    string
-	Model       string
-	Quant       string
-	Engine      string
-	CtxIn       int32
-	CtxOut      int32
+	LeaseID        string
+	ContractID     string
+	BodyHash       []byte
+	RegionID       string
+	Currency       string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	State          string
+	UsageThrottled bool
+	NodeClass      string
+	NodeTrust      string
+	RecipeID       string
+	Model          string
+	Quant          string
+	Engine         string
+	CtxIn          int32
+	CtxOut         int32
 }
 
 func (q *Queries) GetAssignmentForNode(ctx context.Context, nodeID pgtype.Text) (GetAssignmentForNodeRow, error) {
@@ -151,6 +170,7 @@ func (q *Queries) GetAssignmentForNode(ctx context.Context, nodeID pgtype.Text) 
 		&i.PeriodStart,
 		&i.PeriodEnd,
 		&i.State,
+		&i.UsageThrottled,
 		&i.NodeClass,
 		&i.NodeTrust,
 		&i.RecipeID,
