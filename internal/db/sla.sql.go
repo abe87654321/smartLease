@@ -66,6 +66,17 @@ func (q *Queries) GetLatestHoldPeriodForLease(ctx context.Context, leaseID strin
 	return i, err
 }
 
+const getLeaseSlaEvaluatedAt = `-- name: GetLeaseSlaEvaluatedAt :one
+SELECT evaluated_at FROM sla_evaluation_state WHERE lease_id = $1
+`
+
+func (q *Queries) GetLeaseSlaEvaluatedAt(ctx context.Context, leaseID string) (pgtype.Timestamptz, error) {
+	row := q.db.QueryRow(ctx, getLeaseSlaEvaluatedAt, leaseID)
+	var evaluated_at pgtype.Timestamptz
+	err := row.Scan(&evaluated_at)
+	return evaluated_at, err
+}
+
 const getSlaPeriodSettlement = `-- name: GetSlaPeriodSettlement :one
 SELECT lease_id, period_start, period_end, uptime::text AS uptime,
        credit_percent::text AS credit_percent, rental_amount::text AS rental_amount,
@@ -218,6 +229,7 @@ SELECT DISTINCT h.lease_id, h.period_start, h.period_end
 FROM holds h
 JOIN leases l ON l.id = h.lease_id
 WHERE h.period_end <= $1::timestamptz
+  AND h.status <> 'open'
   AND l.contract_id IS NOT NULL
   AND NOT EXISTS (
     SELECT 1
@@ -504,6 +516,22 @@ func (q *Queries) ListWalletsWithLeasesInRegion(ctx context.Context, regionID st
 		return nil, err
 	}
 	return items, nil
+}
+
+const markLeaseSlaEvaluated = `-- name: MarkLeaseSlaEvaluated :exec
+INSERT INTO sla_evaluation_state (lease_id, evaluated_at)
+VALUES ($1, $2)
+ON CONFLICT (lease_id) DO UPDATE SET evaluated_at = EXCLUDED.evaluated_at
+`
+
+type MarkLeaseSlaEvaluatedParams struct {
+	LeaseID     string
+	EvaluatedAt pgtype.Timestamptz
+}
+
+func (q *Queries) MarkLeaseSlaEvaluated(ctx context.Context, arg MarkLeaseSlaEvaluatedParams) error {
+	_, err := q.db.Exec(ctx, markLeaseSlaEvaluated, arg.LeaseID, arg.EvaluatedAt)
+	return err
 }
 
 const updateLeaseSLAStatus = `-- name: UpdateLeaseSLAStatus :execrows

@@ -235,9 +235,17 @@ func TestValidateProbe(t *testing.T) {
 	if err := ValidateProbe(skewed, now, false, nil); !errors.Is(err, ErrProbeClockSkew) {
 		t.Errorf("old probe err = %v", err)
 	}
+	future := now.Add(6 * time.Minute)
+	if err := ValidateProbe(future, now, false, nil); !errors.Is(err, ErrProbeClockSkew) {
+		t.Errorf("future probe err = %v, want ErrProbeClockSkew", err)
+	}
 	okAt := now.Add(-4 * time.Minute)
 	if err := ValidateProbe(okAt, now, false, nil); err != nil {
 		t.Errorf("skew within 5m rejected: %v", err)
+	}
+	okFuture := now.Add(4 * time.Minute)
+	if err := ValidateProbe(okFuture, now, false, nil); err != nil {
+		t.Errorf("future skew within 5m rejected: %v", err)
 	}
 }
 

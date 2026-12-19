@@ -253,6 +253,7 @@ func TestCreateSlaProbeValidationAndErrors(t *testing.T) {
 		{"not probeable", sla.ErrLeaseNotProbeable, http.StatusConflict, "INVALID_STATE_TRANSITION"},
 		{"region mismatch", &region.RegionMismatchError{Expected: "cn-gd", Got: "us-east"}, http.StatusUnprocessableEntity, "REGION_MISMATCH"},
 		{"contract invalid", sla.ErrContractInvalid, http.StatusInternalServerError, "INTERNAL"},
+		{"contract not found", sla.ErrContractNotFound, http.StatusInternalServerError, "INTERNAL"},
 	}
 	for i, tc := range errCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -268,7 +269,7 @@ func TestCreateSlaProbeValidationAndErrors(t *testing.T) {
 			if !bytes.Contains(body, []byte(`"`+tc.want+`"`)) {
 				t.Errorf("body = %s, want code %s", body, tc.want)
 			}
-			if tc.code == http.StatusInternalServerError && bytes.Contains(body, []byte("body_hash")) {
+			if tc.code == http.StatusInternalServerError && (bytes.Contains(body, []byte("body_hash")) || bytes.Contains(body, []byte("contract"))) {
 				t.Errorf("internal error leaked contract detail: %s", body)
 			}
 		})

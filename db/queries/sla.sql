@@ -74,6 +74,7 @@ SELECT DISTINCT h.lease_id, h.period_start, h.period_end
 FROM holds h
 JOIN leases l ON l.id = h.lease_id
 WHERE h.period_end <= sqlc.arg(now)::timestamptz
+  AND h.status <> 'open'
   AND l.contract_id IS NOT NULL
   AND NOT EXISTS (
     SELECT 1
@@ -84,6 +85,14 @@ WHERE h.period_end <= sqlc.arg(now)::timestamptz
   )
 ORDER BY h.lease_id, h.period_start
 LIMIT sqlc.arg(limit_count)::int;
+
+-- name: GetLeaseSlaEvaluatedAt :one
+SELECT evaluated_at FROM sla_evaluation_state WHERE lease_id = $1;
+
+-- name: MarkLeaseSlaEvaluated :exec
+INSERT INTO sla_evaluation_state (lease_id, evaluated_at)
+VALUES ($1, $2)
+ON CONFLICT (lease_id) DO UPDATE SET evaluated_at = EXCLUDED.evaluated_at;
 
 -- name: GetSlaPeriodSettlement :one
 SELECT lease_id, period_start, period_end, uptime::text AS uptime,

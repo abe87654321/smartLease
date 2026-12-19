@@ -28,6 +28,11 @@ const (
 	sourcePlatform = "platform"
 	sourceClient   = "client"
 	maxSettleBatch = 500
+
+	// ClientProbeEvalMinInterval bounds how often client probes can trigger a
+	// full current-period SLA re-evaluation under the lease lock. Platform
+	// probe ticks always evaluate.
+	ClientProbeEvalMinInterval = 30 * time.Second
 )
 
 // DB is the database handle required by the SLA service.
@@ -324,6 +329,11 @@ func (s *Service) evaluateStatusTx(ctx context.Context, q *db.Queries, leaseRow 
 		Old: old, New: res.Status, Result: res, PeriodStart: start, PeriodEnd: end,
 		Changed: old != res.Status,
 	}
+	if err := q.MarkLeaseSlaEvaluated(ctx, db.MarkLeaseSlaEvaluatedParams{
+		LeaseID: leaseRow.ID, EvaluatedAt: ts(now),
+	}); err != nil {
+		return statusChange{}, err
+	}
 	if !change.Changed {
 		return change, nil
 	}
@@ -455,12 +465,24 @@ func (s *Service) RecordClientProbe(ctx context.Context, in ClientProbeInput) (P
 		rec.SLAStatus = "ok"
 	}
 	if inserted > 0 {
-		change, err := s.evaluateStatusTx(ctx, q, leaseRow, c, now)
-		if err != nil {
+		var lastEval time.Time
+		lastEvalRaw, err := q.GetLeaseSlaEvaluatedAt(ctx, leaseRow.ID)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return ProbeRecord{}, err
 		}
-		rec.StatusChanged = change.Changed
-		rec.SLAStatus = change.New
+		if err == nil {
+			lastEval = timeFrom(lastEvalRaw)
+		}
+		// Debounce client-probe-triggered full-period scans; platform probe
+		// ticks always evaluate. Clock rollback also forces an evaluation.
+		if lastEval.IsZero() || now.Before(lastEval) || now.Sub(lastEval) >= ClientProbeEvalMinInterval {
+			change, err := s.evaluateStatusTx(ctx, q, leaseRow, c, now)
+			if err != nil {
+				return ProbeRecord{}, err
+			}
+			rec.StatusChanged = change.Changed
+			rec.SLAStatus = change.New
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return ProbeRecord{}, err
@@ -598,15 +620,26 @@ func (s *Service) ScheduleMaintenance(ctx context.Context, in MaintenanceInput) 
 	if in.StartsAt.IsZero() || in.EndsAt.IsZero() || !in.EndsAt.After(in.StartsAt) {
 		return MaintenanceWindowResult{}, fmt.Errorf("%w: starts_at and ends_at are required with ends_at after starts_at", ErrInvalidInput)
 	}
-	q0 := db.New(s.db)
-	tz, err := q0.GetRegionTimezone(ctx, regionID)
+	now := s.now().UTC()
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return MaintenanceWindowResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	// Serialize maintenance scheduling per region so the monthly-hour budget
+	// and blackout/valley checks cannot race.
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "sla:maintenance:"+regionID); err != nil {
+		return MaintenanceWindowResult{}, fmt.Errorf("sla: lock maintenance region: %w", err)
+	}
+	q := db.New(tx)
+	tz, err := q.GetRegionTimezone(ctx, regionID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return MaintenanceWindowResult{}, fmt.Errorf("%w: unknown region %q", ErrInvalidInput, regionID)
 		}
 		return MaintenanceWindowResult{}, err
 	}
-	existingRows, err := q0.ListMaintenanceWindowsByRegion(ctx, regionID)
+	existingRows, err := q.ListMaintenanceWindowsByRegion(ctx, regionID)
 	if err != nil {
 		return MaintenanceWindowResult{}, err
 	}
@@ -616,7 +649,7 @@ func (s *Service) ScheduleMaintenance(ctx context.Context, in MaintenanceInput) 
 			ID: row.ID, Start: timeFrom(row.StartsAt), End: timeFrom(row.EndsAt), AnnouncedAt: timeFrom(row.AnnouncedAt),
 		})
 	}
-	blackoutRows, err := q0.ListRegionMaintenanceBlackouts(ctx, regionID)
+	blackoutRows, err := q.ListRegionMaintenanceBlackouts(ctx, regionID)
 	if err != nil {
 		return MaintenanceWindowResult{}, err
 	}
@@ -624,19 +657,11 @@ func (s *Service) ScheduleMaintenance(ctx context.Context, in MaintenanceInput) 
 	for _, date := range blackoutRows {
 		blackouts[date] = true
 	}
-	now := s.now().UTC()
 	reg := region.Region{ID: regionID, Timezone: tz}
 	if err := ValidateMaintenanceWindow(reg, in.StartsAt, in.EndsAt, now, existing, blackouts,
 		DefaultMaintenanceNoticeHours, DefaultMaxMaintenanceHoursPerMonth); err != nil {
 		return MaintenanceWindowResult{}, err
 	}
-
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return MaintenanceWindowResult{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	q := db.New(tx)
 	id, err := newSLAID("mw", now)
 	if err != nil {
 		return MaintenanceWindowResult{}, err
@@ -891,7 +916,7 @@ func (s *Service) settlePeriod(ctx context.Context, leaseID string, periodStart,
 		}
 		if err := q.InsertEvent(ctx, db.InsertEventParams{
 			WalletID: leaseRow.WalletID, AgentID: nullableText(leaseRow.AgentID),
-			Type: "sla_breach", Payload: eventPayload, CreatedAt: ts(now),
+			Type: "sla.credit", Payload: eventPayload, CreatedAt: ts(now),
 		}); err != nil {
 			return SettlementResult{}, false, err
 		}

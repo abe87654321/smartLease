@@ -259,6 +259,11 @@ type RequestNonce struct {
 	SeenAt  pgtype.Timestamptz
 }
 
+type SlaEvaluationState struct {
+	LeaseID     string
+	EvaluatedAt pgtype.Timestamptz
+}
+
 type SlaPeriodSettlement struct {
 	LeaseID       string
 	PeriodStart   pgtype.Timestamptz

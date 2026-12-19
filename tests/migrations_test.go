@@ -80,6 +80,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"maintenance_windows",
 		"region_maintenance_blackouts",
 		"sla_period_settlements",
+		"sla_evaluation_state",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token

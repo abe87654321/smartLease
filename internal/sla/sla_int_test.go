@@ -156,7 +156,7 @@ type slaSeed struct {
 	holdID     string
 }
 
-func seedSLALease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix string, balance string, periodStart, periodEnd time.Time, rental string) slaSeed {
+func seedSLALease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix string, balance string, periodStart, periodEnd time.Time, holdStatus, rental string) slaSeed {
 	t.Helper()
 	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
 		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
@@ -184,8 +184,8 @@ func seedSLALease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix 
 			VALUES ($1, $2, $3, 'cn-gd', $4, 'active', 'ok', $5, $6, $5, 1)`,
 			[]any{seed.leaseID, seed.walletID, seed.agentID, seed.contractID, periodStart, periodEnd}},
 		{`INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status, period_days)
-			VALUES ($1, $2, $3, 69.00, 'CNY', $4, $5, 'open', 1)`,
-			[]any{seed.holdID, seed.leaseID, seed.walletID, periodStart, periodEnd}},
+			VALUES ($1, $2, $3, 69.00, 'CNY', $4, $5, $6, 1)`,
+			[]any{seed.holdID, seed.leaseID, seed.walletID, periodStart, periodEnd, holdStatus}},
 	}
 	for _, st := range stmts {
 		if _, err := pool.Exec(ctx, st.sql, st.args...); err != nil {
@@ -228,7 +228,7 @@ func TestInt_SLAProbesStatusEventsAndClientProbes(t *testing.T) {
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	periodStart := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 	periodEnd := periodStart.Add(24 * time.Hour)
-	seed := seedSLALease(t, ctx, pool, suffix, "0", periodStart, periodEnd, "")
+	seed := seedSLALease(t, ctx, pool, suffix, "0", periodStart, periodEnd, "open", "")
 
 	clock := now
 	rttUp := d("12.5")
@@ -310,12 +310,84 @@ func TestInt_SLAProbesStatusEventsAndClientProbes(t *testing.T) {
 	if _, err := svc.RecordClientProbe(ctx, ClientProbeInput{
 		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: now.Add(-10 * time.Minute), Up: false,
 	}); !errors.Is(err, ErrProbeClockSkew) {
-		t.Errorf("skewed client probe err = %v, want ErrProbeClockSkew", err)
+		t.Errorf("past skewed client probe err = %v, want ErrProbeClockSkew", err)
+	}
+	if _, err := svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: now.Add(10 * time.Minute), Up: false,
+	}); !errors.Is(err, ErrProbeClockSkew) {
+		t.Errorf("future skewed client probe err = %v, want ErrProbeClockSkew", err)
+	}
+	// Cross-wallet probe: same agent id with another wallet (or another
+	// wallet's agent) must not see the lease.
+	if _, err := svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: seed.agentID, WalletID: "w_other_wallet", LeaseID: seed.leaseID, Up: false,
+	}); !errors.Is(err, ErrLeaseNotFound) {
+		t.Errorf("cross-wallet probe err = %v, want ErrLeaseNotFound", err)
+	}
+	if _, err := svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: "ag_other_wallet", WalletID: seed.walletID, LeaseID: seed.leaseID, Up: false,
+	}); !errors.Is(err, ErrLeaseNotFound) {
+		t.Errorf("other-wallet agent probe err = %v, want ErrLeaseNotFound", err)
 	}
 	if _, err := svc.RecordClientProbe(ctx, ClientProbeInput{
 		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, Up: true,
 	}); !errors.Is(err, ErrInvalidRTT) {
 		t.Errorf("up without rtt err = %v, want ErrInvalidRTT", err)
+	}
+}
+
+func TestInt_SLAClientProbeEvaluationDebounced(t *testing.T) {
+	ctx := context.Background()
+	pool := openSLATestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	periodStart := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	periodEnd := periodStart.Add(24 * time.Hour)
+	seed := seedSLALease(t, ctx, pool, suffix, "0", periodStart, periodEnd, "open", "")
+	insertSamples(t, ctx, pool, seed.leaseID, "platform", periodStart.Add(time.Hour), 100, true)
+
+	clock := now
+	svc, err := NewService(pool, Config{Now: func() time.Time { return clock }})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	rtt := d("10")
+	at1 := now.Add(-2 * time.Minute)
+	rec, err := svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: at1, Up: true, RTTMs: &rtt,
+	})
+	if err != nil || !rec.Inserted {
+		t.Fatalf("first client probe = %+v err=%v", rec, err)
+	}
+	// Downtime samples arrive, but a client probe within the debounce interval
+	// must not trigger a full-period evaluation.
+	insertSamples(t, ctx, pool, seed.leaseID, "platform", periodStart.Add(50*time.Minute), 100, false)
+	at2 := at1.Add(5 * time.Second)
+	rec, err = svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: at2, Up: true, RTTMs: &rtt,
+	})
+	if err != nil || !rec.Inserted || rec.StatusChanged || rec.SLAStatus != "ok" {
+		t.Fatalf("debounced client probe = %+v err=%v", rec, err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT sla_status FROM leases WHERE id = $1`, seed.leaseID).Scan(&status); err != nil || status != "ok" {
+		t.Fatalf("lease status after debounced probe = %q err=%v, want ok", status, err)
+	}
+	var breaches int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla_breach' AND payload->>'lease_id' = $1`, seed.leaseID).Scan(&breaches); err != nil || breaches != 0 {
+		t.Fatalf("breach events after debounce = %d err=%v", breaches, err)
+	}
+	// After the debounce interval, the next client probe evaluates and breaches.
+	clock = now.Add(ClientProbeEvalMinInterval + time.Second)
+	at3 := at1.Add(ClientProbeEvalMinInterval + time.Second)
+	rec, err = svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, At: at3, Up: true, RTTMs: &rtt,
+	})
+	if err != nil || !rec.Inserted || !rec.StatusChanged || rec.SLAStatus != "breached" {
+		t.Fatalf("post-debounce client probe = %+v err=%v", rec, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla_breach' AND payload->>'lease_id' = $1`, seed.leaseID).Scan(&breaches); err != nil || breaches != 1 {
+		t.Fatalf("breach events after debounce interval = %d err=%v", breaches, err)
 	}
 }
 
@@ -326,7 +398,7 @@ func TestInt_SLAMaintenanceNotices(t *testing.T) {
 	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 	periodStart := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 	periodEnd := periodStart.Add(30 * 24 * time.Hour)
-	seed := seedSLALease(t, ctx, pool, suffix, "0", periodStart, periodEnd, "")
+	seed := seedSLALease(t, ctx, pool, suffix, "0", periodStart, periodEnd, "open", "")
 
 	clock := now
 	svc, err := NewService(pool, Config{Now: func() time.Time { return clock }})
@@ -385,6 +457,49 @@ func TestInt_SLAMaintenanceNotices(t *testing.T) {
 	if _, err := svc.ScheduleMaintenance(ctx, MaintenanceInput{RegionID: "cn-gd", StartsAt: start3, EndsAt: start3.Add(time.Hour)}); !errors.Is(err, ErrMaintenanceConstraint) {
 		t.Errorf("over budget err = %v", err)
 	}
+
+	// Concurrent scheduling in a fresh month: one pre-existing 2h window plus
+	// two concurrent 2h requests must allow exactly one (monthly budget 4h).
+	jan4 := time.Date(2027, 1, 4, 2, 0, 0, 0, local)
+	if _, err := svc.ScheduleMaintenance(ctx, MaintenanceInput{RegionID: "cn-gd", StartsAt: jan4, EndsAt: jan4.Add(2 * time.Hour)}); err != nil {
+		t.Fatalf("seed January window: %v", err)
+	}
+	var wg sync.WaitGroup
+	startCh := make(chan struct{})
+	errCh := make(chan error, 2)
+	for _, day := range []int{5, 6} {
+		day := day
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			s := time.Date(2027, 1, day, 2, 0, 0, 0, local)
+			_, err := svc.ScheduleMaintenance(ctx, MaintenanceInput{RegionID: "cn-gd", StartsAt: s, EndsAt: s.Add(2 * time.Hour)})
+			errCh <- err
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+	var success, constraint int
+	for err := range errCh {
+		switch {
+		case err == nil:
+			success++
+		case errors.Is(err, ErrMaintenanceConstraint):
+			constraint++
+		default:
+			t.Errorf("concurrent maintenance err = %v", err)
+		}
+	}
+	if success != 1 || constraint != 1 {
+		t.Fatalf("concurrent maintenance success=%d constraint=%d, want 1/1", success, constraint)
+	}
+	var janWindows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM maintenance_windows
+		WHERE region_id = 'cn-gd' AND starts_at >= '2027-01-01T00:00:00Z' AND starts_at < '2027-02-01T00:00:00Z'`).Scan(&janWindows); err != nil || janWindows != 2 {
+		t.Fatalf("January maintenance windows = %d err=%v, want 2", janWindows, err)
+	}
 }
 
 func TestInt_SLASettlementCreditsTiersMaintenanceAndIdempotency(t *testing.T) {
@@ -396,21 +511,21 @@ func TestInt_SLASettlementCreditsTiersMaintenanceAndIdempotency(t *testing.T) {
 	periodEnd := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
 
 	// Lease A: 97/100 uptime -> 25% of 100.00 = 25.00; balance 50 -> 75.
-	leaseA := seedSLALease(t, ctx, pool, base+"a", "50", periodStart, periodEnd, "100.00")
+	leaseA := seedSLALease(t, ctx, pool, base+"a", "50", periodStart, periodEnd, "released", "100.00")
 	insertSamples(t, ctx, pool, leaseA.leaseID, "platform", periodStart.Add(time.Hour), 97, true)
 	insertSamples(t, ctx, pool, leaseA.leaseID, "platform", periodStart.Add(50*time.Minute), 3, false)
 	// Lease B: 90/100 -> 50% of 69.00 = 34.50.
-	leaseB := seedSLALease(t, ctx, pool, base+"b", "0", periodStart, periodEnd, "69.00")
+	leaseB := seedSLALease(t, ctx, pool, base+"b", "0", periodStart, periodEnd, "released", "69.00")
 	insertSamples(t, ctx, pool, leaseB.leaseID, "platform", periodStart.Add(time.Hour), 90, true)
 	insertSamples(t, ctx, pool, leaseB.leaseID, "platform", periodStart.Add(50*time.Minute), 10, false)
 	// Lease C: 99.5% -> no credit.
-	leaseC := seedSLALease(t, ctx, pool, base+"c", "10", periodStart, periodEnd, "69.00")
+	leaseC := seedSLALease(t, ctx, pool, base+"c", "10", periodStart, periodEnd, "released", "69.00")
 	insertSamples(t, ctx, pool, leaseC.leaseID, "platform", periodStart.Add(time.Hour), 199, true)
 	insertSamples(t, ctx, pool, leaseC.leaseID, "platform", periodStart.Add(50*time.Minute), 1, false)
 	// Lease D: no samples -> no credit, uptime null.
-	leaseD := seedSLALease(t, ctx, pool, base+"d", "10", periodStart, periodEnd, "69.00")
+	leaseD := seedSLALease(t, ctx, pool, base+"d", "10", periodStart, periodEnd, "released", "69.00")
 	// Lease E: announced maintenance excludes downtime -> uptime 1.0 -> no credit.
-	leaseE := seedSLALease(t, ctx, pool, base+"e", "10", periodStart, periodEnd, "69.00")
+	leaseE := seedSLALease(t, ctx, pool, base+"e", "10", periodStart, periodEnd, "released", "69.00")
 	insertSamples(t, ctx, pool, leaseE.leaseID, "platform", periodStart.Add(6*time.Hour), 2, true)
 	insertSamples(t, ctx, pool, leaseE.leaseID, "platform", periodStart.Add(8*time.Hour), 5, false)
 	if _, err := pool.Exec(ctx, `INSERT INTO maintenance_windows (id, region_id, starts_at, ends_at, announced_at, created_at)
@@ -419,7 +534,7 @@ func TestInt_SLASettlementCreditsTiersMaintenanceAndIdempotency(t *testing.T) {
 		t.Fatalf("seed announced maintenance: %v", err)
 	}
 	// Lease F: late-announced maintenance does NOT exclude downtime -> 50% credit.
-	leaseF := seedSLALease(t, ctx, pool, base+"f", "10", periodStart, periodEnd, "10.00")
+	leaseF := seedSLALease(t, ctx, pool, base+"f", "10", periodStart, periodEnd, "released", "10.00")
 	insertSamples(t, ctx, pool, leaseF.leaseID, "platform", periodStart.Add(6*time.Hour), 2, true)
 	insertSamples(t, ctx, pool, leaseF.leaseID, "platform", periodStart.Add(9*time.Hour), 8, false)
 	if _, err := pool.Exec(ctx, `INSERT INTO maintenance_windows (id, region_id, starts_at, ends_at, announced_at, created_at)
@@ -427,6 +542,11 @@ func TestInt_SLASettlementCreditsTiersMaintenanceAndIdempotency(t *testing.T) {
 		"mw_late_"+base, periodStart.Add(8*time.Hour), periodStart.Add(10*time.Hour), periodStart.Add(1*time.Hour)); err != nil {
 		t.Fatalf("seed late maintenance: %v", err)
 	}
+	// Lease H: billing has not closed this period's hold yet (hold still open,
+	// final rental hour not written). SLA settlement must wait for billing.
+	leaseH := seedSLALease(t, ctx, pool, base+"h", "0", periodStart, periodEnd, "open", "68.28")
+	insertSamples(t, ctx, pool, leaseH.leaseID, "platform", periodStart.Add(time.Hour), 90, true)
+	insertSamples(t, ctx, pool, leaseH.leaseID, "platform", periodStart.Add(50*time.Minute), 10, false)
 
 	svc, err := NewService(pool, Config{Now: func() time.Time { return now }})
 	if err != nil {
@@ -460,6 +580,40 @@ func TestInt_SLASettlementCreditsTiersMaintenanceAndIdempotency(t *testing.T) {
 	}
 	checkCredit(leaseE.leaseID, "0", "0.00", false)
 	checkCredit(leaseF.leaseID, "0.50", "5.00", true)
+	if _, ok := byLease[leaseH.leaseID]; ok {
+		t.Fatalf("lease H with open hold was settled before billing closed the period: %+v", byLease[leaseH.leaseID])
+	}
+	var hSettlements int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sla_period_settlements WHERE lease_id = $1`, leaseH.leaseID).Scan(&hSettlements); err != nil || hSettlements != 0 {
+		t.Fatalf("lease H settlements before billing close = %d err=%v, want 0", hSettlements, err)
+	}
+
+	// Once billing closes the hold and writes the final hour's charge (68.28 +
+	// 0.72 = 69.00), settlement applies 50% to the full rental (34.50, not
+	// 34.14 from the partial total).
+	if _, err := pool.Exec(ctx, `UPDATE holds SET status = 'captured' WHERE id = $1`, leaseH.holdID); err != nil {
+		t.Fatalf("close lease H hold: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
+		VALUES ($1, $2, 'rental_hour', 0.72, 'CNY', $3, $4, 3)`,
+		"ch_final_"+base, leaseH.leaseID, periodStart.Add(23*time.Hour), periodStart.Add(24*time.Hour)); err != nil {
+		t.Fatalf("insert lease H final hour charge: %v", err)
+	}
+	hResults, err := svc.RunSettlement(ctx)
+	if err != nil {
+		t.Fatalf("RunSettlement after closing lease H hold: %v", err)
+	}
+	if len(hResults) != 1 || hResults[0].LeaseID != leaseH.leaseID {
+		t.Fatalf("post-close settlement results = %+v, want lease H only", hResults)
+	}
+	rh := hResults[0]
+	if !rh.CreditPercent.Equal(d("0.50")) || rh.CreditAmount.ValueString() != "34.50" || rh.RentalAmount.ValueString() != "69.00" || !rh.CreditApplied {
+		t.Fatalf("lease H settlement = %+v, want full-rental 50%% credit 34.50", rh)
+	}
+	var hBalance string
+	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, leaseH.walletID).Scan(&hBalance); err != nil || hBalance != "34.500000" {
+		t.Fatalf("lease H wallet balance = %q err=%v, want 34.500000", hBalance, err)
+	}
 
 	// Wallet A credited exactly once; charge, ledger, event, audit, settlement.
 	var balance string
@@ -477,9 +631,14 @@ func TestInt_SLASettlementCreditsTiersMaintenanceAndIdempotency(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT kind FROM ledger_entries WHERE region_id = 'cn-gd' AND seq = $1`, ra.LedgerSeq).Scan(&ledgerKind); err != nil || ledgerKind != "sla.credit" {
 		t.Fatalf("ledger entry = %q err=%v, want sla.credit", ledgerKind, err)
 	}
-	var creditEvents int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla_breach' AND payload->>'reason' = 'sla_credit' AND payload->>'lease_id' = $1 AND (payload->>'credit_amount'->>'amount') = '25.00'`, leaseA.leaseID).Scan(&creditEvents); err != nil || creditEvents != 1 {
+	var creditEvents, breachEvents int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla.credit' AND payload->>'reason' = 'sla_credit' AND payload->>'lease_id' = $1 AND (payload->>'credit_amount'->>'amount') = '25.00'`, leaseA.leaseID).Scan(&creditEvents); err != nil || creditEvents != 1 {
 		t.Fatalf("credit events = %d err=%v", creditEvents, err)
+	}
+	// Lease A never had a status flip during the period; settlement must not
+	// fabricate a duplicate sla_breach event.
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla_breach' AND payload->>'lease_id' = $1`, leaseA.leaseID).Scan(&breachEvents); err != nil || breachEvents != 0 {
+		t.Fatalf("lease A sla_breach events = %d err=%v, want 0", breachEvents, err)
 	}
 	var audits int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'sla.credit' AND ledger_seq = $1`, ra.LedgerSeq).Scan(&audits); err != nil || audits != 1 {
@@ -498,9 +657,12 @@ func TestInt_SLASettlementCreditsTiersMaintenanceAndIdempotency(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, leaseA.walletID).Scan(&balance); err != nil || balance != "75.000000" {
 		t.Fatalf("wallet A balance after rerun = %q err=%v", balance, err)
 	}
+	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, leaseH.walletID).Scan(&hBalance); err != nil || hBalance != "34.500000" {
+		t.Fatalf("lease H wallet balance after rerun = %q err=%v, want 34.500000", hBalance, err)
+	}
 
 	// Concurrent settlement of a fresh lease credits exactly once.
-	leaseG := seedSLALease(t, ctx, pool, base+"g", "0", periodStart, periodEnd, "100.00")
+	leaseG := seedSLALease(t, ctx, pool, base+"g", "0", periodStart, periodEnd, "released", "100.00")
 	insertSamples(t, ctx, pool, leaseG.leaseID, "platform", periodStart.Add(time.Hour), 90, true)
 	insertSamples(t, ctx, pool, leaseG.leaseID, "platform", periodStart.Add(50*time.Minute), 10, false)
 	var wg sync.WaitGroup
