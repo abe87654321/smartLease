@@ -18,32 +18,37 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/db"
+	eventbus "github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 )
 
 const (
-	defaultBillingInterval    = 5 * time.Minute
-	defaultUsageInterval      = time.Minute
-	defaultRenewalInterval    = 5 * time.Minute
-	defaultLeaseTimerInterval = time.Minute
-	billingJobLockKey         = "worker:billing.hourly"
-	usageJobLockKey           = "worker:usage.ingest"
-	renewalJobLockKey         = "worker:renewal.evaluate"
-	leaseTimerJobLockKey      = "worker:lease.timers"
+	defaultBillingInterval         = 5 * time.Minute
+	defaultUsageInterval           = time.Minute
+	defaultRenewalInterval         = 5 * time.Minute
+	defaultLeaseTimerInterval      = time.Minute
+	defaultEventsRetentionInterval = time.Hour
+	billingJobLockKey              = "worker:billing.hourly"
+	usageJobLockKey                = "worker:usage.ingest"
+	renewalJobLockKey              = "worker:renewal.evaluate"
+	leaseTimerJobLockKey           = "worker:lease.timers"
+	eventsRetentionJobLockKey      = "worker:events.retention"
 )
 
 // Config configures the worker process.
 type Config struct {
-	DatabaseURL        string
-	AppBaseURL         string
-	Interval           time.Duration
-	UsageInterval      time.Duration
-	RenewalInterval    time.Duration
-	LeaseTimerInterval time.Duration
-	Now                func() time.Time
-	Logger             *slog.Logger
+	DatabaseURL             string
+	AppBaseURL              string
+	Interval                time.Duration
+	UsageInterval           time.Duration
+	RenewalInterval         time.Duration
+	LeaseTimerInterval      time.Duration
+	EventsRetentionInterval time.Duration
+	Now                     func() time.Time
+	Logger                  *slog.Logger
 }
 
 func main() {
@@ -102,15 +107,20 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	eventsRetentionInterval, err := parsePositiveDuration("EVENTS_RETENTION_INTERVAL", os.Getenv("EVENTS_RETENTION_INTERVAL"), defaultEventsRetentionInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
-		DatabaseURL:        dsn,
-		AppBaseURL:         appBase,
-		Interval:           interval,
-		UsageInterval:      usageInterval,
-		RenewalInterval:    renewalInterval,
-		LeaseTimerInterval: leaseTimerInterval,
-		Now:                time.Now,
-		Logger:             slog.Default(),
+		DatabaseURL:             dsn,
+		AppBaseURL:              appBase,
+		Interval:                interval,
+		UsageInterval:           usageInterval,
+		RenewalInterval:         renewalInterval,
+		LeaseTimerInterval:      leaseTimerInterval,
+		EventsRetentionInterval: eventsRetentionInterval,
+		Now:                     time.Now,
+		Logger:                  slog.Default(),
 	}, nil
 }
 
@@ -135,6 +145,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.LeaseTimerInterval <= 0 {
 		cfg.LeaseTimerInterval = defaultLeaseTimerInterval
+	}
+	if cfg.EventsRetentionInterval <= 0 {
+		cfg.EventsRetentionInterval = defaultEventsRetentionInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -166,12 +179,17 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	eventsSvc, err := eventbus.NewService(db.NewStore(pool), nil, eventbus.Config{Now: cfg.Now})
+	if err != nil {
+		return err
+	}
 
 	cfg.Logger.Info("worker started",
 		"billing_interval", cfg.Interval.String(),
 		"usage_interval", cfg.UsageInterval.String(),
 		"renewal_interval", cfg.RenewalInterval.String(),
-		"lease_timer_interval", cfg.LeaseTimerInterval.String())
+		"lease_timer_interval", cfg.LeaseTimerInterval.String(),
+		"events_retention_interval", cfg.EventsRetentionInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -185,6 +203,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runLeaseTimerTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("lease.timers failed", "error", err)
 		}
+		if err := runEventsRetentionTick(ctx, pool, eventsSvc, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("events.retention failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -195,6 +216,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer renewalTicker.Stop()
 	leaseTimerTicker := time.NewTicker(cfg.LeaseTimerInterval)
 	defer leaseTimerTicker.Stop()
+	eventsRetentionTicker := time.NewTicker(cfg.EventsRetentionInterval)
+	defer eventsRetentionTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -214,6 +237,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-leaseTimerTicker.C:
 			if err := runLeaseTimerTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("lease.timers failed", "error", err)
+			}
+		case <-eventsRetentionTicker.C:
+			if err := runEventsRetentionTick(ctx, pool, eventsSvc, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("events.retention failed", "error", err)
 			}
 		}
 	}
@@ -304,6 +331,22 @@ func runRenewalTick(ctx context.Context, pool *pgxpool.Pool, svc *lease.Service,
 				"ledger_seq", res.LedgerSeq)
 		}
 		return err
+	})
+}
+
+func runEventsRetentionTick(ctx context.Context, pool *pgxpool.Pool, svc *eventbus.Service, now time.Time, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, eventsRetentionJobLockKey, logger, func(ctx context.Context) error {
+		before := now.UTC().Add(-eventbus.Retention)
+		deleted, err := svc.Prune(ctx, before)
+		if err != nil {
+			return err
+		}
+		if deleted > 0 {
+			logger.Info("events.retention pruned events",
+				"deleted", deleted,
+				"before", before.Format(time.RFC3339))
+		}
+		return nil
 	})
 }
 

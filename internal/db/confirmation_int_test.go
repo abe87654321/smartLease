@@ -106,6 +106,19 @@ func TestInt_SI16_HumanTokenBoundToConfirmation(t *testing.T) {
 	if storedStatus != approval.ConfirmationApproved || !storedApproved.Valid || !storedApproved.Time.Equal(now) {
 		t.Fatalf("stored confirmation A status=%q approved=%v", storedStatus, storedApproved)
 	}
+	// Passkey approval writes the outbox event and audit row in the same tx.
+	var approvedEventPayload []byte
+	if err := pool.QueryRow(ctx, `SELECT payload FROM events
+		WHERE wallet_id = $1 AND agent_id = $2 AND type = 'confirmation.approved'
+		  AND payload->>'confirmation_id' = $3`,
+		walletID, agentID, cfA).Scan(&approvedEventPayload); err != nil {
+		t.Fatalf("query confirmation.approved event: %v", err)
+	}
+	var approvedAudit int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log
+		WHERE agent_id = $1 AND user_id = $2 AND action = 'confirmation.approved'`, agentID, userID).Scan(&approvedAudit); err != nil || approvedAudit < 1 {
+		t.Fatalf("confirmation.approved audit rows = %d err=%v, want >=1", approvedAudit, err)
+	}
 
 	// Token bound to confirmation A must not redeem confirmation B.
 	if _, err := svc.ConsumeHumanToken(ctx, cfB, agentID, tokenA); !errors.Is(err, approval.ErrConfirmationMismatch) {
@@ -210,6 +223,12 @@ func TestInt_SI16_HumanTokenBoundToConfirmation(t *testing.T) {
 	var tokenCount int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM human_tokens WHERE confirmation_id = $1`, cfConc).Scan(&tokenCount); err != nil || tokenCount != 1 {
 		t.Fatalf("concurrent confirmation token rows = %d err=%v, want 1", tokenCount, err)
+	}
+	var concApprovedEvents int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events
+		WHERE wallet_id = $1 AND agent_id = $2 AND type = 'confirmation.approved'
+		  AND payload->>'confirmation_id' = $3`, walletID, agentID, cfConc).Scan(&concApprovedEvents); err != nil || concApprovedEvents != 1 {
+		t.Fatalf("concurrent confirmation.approved events = %d err=%v, want 1", concApprovedEvents, err)
 	}
 	winnerHash := sha256.Sum256([]byte(winnerToken))
 	var storedWinnerHash []byte

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -17,6 +18,8 @@ import (
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 
 	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/pricing"
 )
 
@@ -110,6 +113,65 @@ func TestInt_RunUsageIngestTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 	}
 	if strings.Contains(buf.String(), "usage.ingest skipped") {
 		t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
+	}
+}
+
+func TestInt_RunEventsRetentionTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	svc, err := events.NewService(db.NewStore(pool), nil, events.Config{})
+	if err != nil {
+		t.Fatalf("events.NewService: %v", err)
+	}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, eventsRetentionJobLockKey).Scan(&locked); err != nil {
+		t.Fatalf("acquire test advisory lock: %v", err)
+	}
+	if !locked {
+		t.Fatal("test advisory lock was not acquired")
+	}
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	if err := runEventsRetentionTick(ctx, pool, svc, now, logger); err != nil {
+		t.Fatalf("runEventsRetentionTick while locked: %v", err)
+	}
+	if !strings.Contains(buf.String(), "events.retention skipped") {
+		t.Fatalf("locked tick did not log skip: %s", buf.String())
+	}
+	var unlocked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, eventsRetentionJobLockKey).Scan(&unlocked); err != nil {
+		t.Fatalf("release test advisory lock: %v", err)
+	}
+	if !unlocked {
+		t.Fatal("test advisory lock was not released")
+	}
+	// Seed an 8-day-old event and a fresh one; the unlocked tick prunes only the old one.
+	if _, err := pool.Exec(ctx, `INSERT INTO events (wallet_id, type, payload, created_at)
+		VALUES ('w_ret_old', 'lease.signed', '{}'::jsonb, $1), ('w_ret_new', 'lease.signed', '{}'::jsonb, $2)`,
+		now.Add(-8*24*time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatalf("seed retention events: %v", err)
+	}
+	buf.Reset()
+	if err := runEventsRetentionTick(ctx, pool, svc, now, logger); err != nil {
+		t.Fatalf("runEventsRetentionTick unlocked: %v", err)
+	}
+	if strings.Contains(buf.String(), "events.retention skipped") {
+		t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
+	}
+	var oldCount, newCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = 'w_ret_old'`).Scan(&oldCount); err != nil || oldCount != 0 {
+		t.Fatalf("old retention events = %d err=%v, want 0", oldCount, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = 'w_ret_new'`).Scan(&newCount); err != nil || newCount != 1 {
+		t.Fatalf("new retention events = %d err=%v, want 1", newCount, err)
 	}
 }
 

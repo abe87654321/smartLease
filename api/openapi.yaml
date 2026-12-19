@@ -33,6 +33,8 @@ tags:
     description: Wallet balance and transaction reads
   - name: reports
     description: Reporting and trust surfaces
+  - name: events
+    description: Wallet-scoped outbox event polling and Server-Sent Events streaming
 security:
   - bearerAuth: []
     agentSignature: []
@@ -1072,6 +1074,66 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/events:
+    get:
+      tags: [events]
+      operationId: listEvents
+      summary: Poll wallet events after a cursor
+      description: |
+        Returns wallet-scoped events committed to the outbox after the cursor,
+        oldest first. Cursor-based polling is retained for 7 days. Use the
+        returned next_cursor as the next after value.
+      parameters:
+        - $ref: '#/components/parameters/EventAfterQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Event page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/events/stream:
+    get:
+      tags: [events]
+      operationId: streamEvents
+      summary: Stream wallet events over Server-Sent Events
+      description: |
+        Opens a text/event-stream response. Each event carries id: <event_id>,
+        event: <type> and data: <Event JSON>. Reconnects resume from the
+        Last-Event-ID header (takes precedence) or the after query parameter;
+        the server listens on PostgreSQL events_new NOTIFY and polls as a
+        fallback. Idle streams receive keepalive comment frames.
+      parameters:
+        - $ref: '#/components/parameters/EventAfterQuery'
+        - $ref: '#/components/parameters/LastEventID'
+      responses:
+        '200':
+          description: Server-Sent Events stream of wallet events
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/wallet:
     get:
       tags: [wallet]
@@ -1363,6 +1425,24 @@ components:
         type: string
         enum: [json, md]
         default: json
+    EventAfterQuery:
+      name: after
+      in: query
+      required: false
+      description: Last seen event id cursor; returns events with id greater than after.
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+        default: 0
+    LastEventID:
+      name: Last-Event-ID
+      in: header
+      required: false
+      description: Standard SSE resume cursor (event id); takes precedence over after.
+      schema:
+        type: string
+        pattern: '^[0-9]+$'
   responses:
     BadRequest:
       description: Malformed request or validation error
@@ -1884,6 +1964,51 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentSummary'
+    Event:
+      type: object
+      additionalProperties: false
+      required: [spec_version, id, type, payload, created_at]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Monotonic event cursor.
+        type:
+          type: string
+          minLength: 1
+          description: Event type from the DESIGN.md §6.3 catalog.
+        agent_id:
+          type: string
+          description: Acting agent when the event is agent-scoped.
+        payload:
+          type: object
+          additionalProperties: true
+          description: Server-built event payload; never agent-supplied instructions.
+        created_at:
+          type: string
+          format: date-time
+    EventsResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, events, next_cursor, has_more]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        events:
+          type: array
+          items:
+            $ref: '#/components/schemas/Event'
+        next_cursor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Cursor to pass as after on the next poll.
+        has_more:
+          type: boolean
+          description: True when another page is immediately available.
     Model:
       type: object
       additionalProperties: false

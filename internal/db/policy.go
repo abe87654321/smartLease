@@ -96,6 +96,27 @@ func (s *Store) CreateProposal(ctx context.Context, params policy.CreateProposal
 	}); err != nil {
 		return err
 	}
+	confirmationPayload, err := json.Marshal(struct {
+		ConfirmationID string `json:"confirmation_id"`
+		Kind           string `json:"kind"`
+		ProposalID     string `json:"proposal_id"`
+	}{
+		ConfirmationID: params.ConfirmationID,
+		Kind:           "policy_change",
+		ProposalID:     params.ProposalID,
+	})
+	if err != nil {
+		return err
+	}
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  params.WalletID,
+		AgentID:   nullableText(params.AgentID),
+		Type:      "confirmation.created",
+		Payload:   confirmationPayload,
+		CreatedAt: ts(params.CreatedAt),
+	}); err != nil {
+		return err
+	}
 	payload, err := json.Marshal(struct {
 		ProposalID      string `json:"proposal_id"`
 		PolicyID        string `json:"policy_id"`

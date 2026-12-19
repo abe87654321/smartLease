@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 
 	"github.com/jackc/pgx/v5"
@@ -94,6 +95,32 @@ func (s *Store) ApproveConfirmation(ctx context.Context, params approval.Approve
 		ConfirmationID: conf.ID,
 		UserID:         params.UserID,
 		ExpiresAt:      ts(params.ExpiresAt),
+	}); err != nil {
+		return approval.Confirmation{}, err
+	}
+	eventPayload, err := json.Marshal(struct {
+		ConfirmationID string `json:"confirmation_id"`
+		Kind           string `json:"kind"`
+	}{ConfirmationID: conf.ID, Kind: conf.Kind})
+	if err != nil {
+		return approval.Confirmation{}, err
+	}
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  agent.WalletID,
+		AgentID:   nullableText(conf.AgentID),
+		Type:      "confirmation.approved",
+		Payload:   eventPayload,
+		CreatedAt: ts(params.Now),
+	}); err != nil {
+		return approval.Confirmation{}, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(conf.AgentID),
+		UserID:       nullableText(params.UserID),
+		Action:       "confirmation.approved",
+		ParamsDigest: nil,
+		Result:       nullableText("approved"),
+		CreatedAt:    ts(params.Now),
 	}); err != nil {
 		return approval.Confirmation{}, err
 	}

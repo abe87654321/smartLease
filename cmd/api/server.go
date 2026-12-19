@@ -27,6 +27,7 @@ import (
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
+	eventbus "github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/nodes"
@@ -67,6 +68,7 @@ type Config struct {
 
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
+	events          eventService
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -118,6 +120,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.endpointService = endpointSvc
+	eventSvc, err := eventbus.NewService(store, eventbus.NewPGSubscriber(pool), eventbus.Config{Now: norm.Now})
+	if err != nil {
+		return nil, err
+	}
+	norm.events = eventSvc
 	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
 
@@ -244,6 +251,8 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		leases:          leaseSvc,
 		nodes:           cfg.nodeRegistry,
 		endpoints:       cfg.endpointService,
+		events:          cfg.events,
+		authMW:          authMW,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
 		now:             cfg.Now,
@@ -280,6 +289,8 @@ type apiServer struct {
 	leases          leaseService
 	nodes           freeCountProvider
 	endpoints       endpointService
+	events          eventService
+	authMW          *auth.Middleware
 	appBaseURL      string
 	devFakePayments bool
 	now             func() time.Time

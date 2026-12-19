@@ -118,6 +118,12 @@ func TestInt_PolicyProposalLifecycle(t *testing.T) {
 		agentID).Scan(&proposedAudit); err != nil || proposedAudit != 1 {
 		t.Fatalf("policy.proposed audit = %d err=%v", proposedAudit, err)
 	}
+	var confirmationCreated int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events
+		WHERE wallet_id = $1 AND agent_id = $2 AND type = 'confirmation.created'
+		  AND payload->>'confirmation_id' = $3`, walletID, agentID, res.ConfirmationID).Scan(&confirmationCreated); err != nil || confirmationCreated != 1 {
+		t.Fatalf("confirmation.created events for policy proposal = %d err=%v, want 1", confirmationCreated, err)
+	}
 
 	// Agent credentials cannot approve without a human token.
 	if _, err := svc.Approve(ctx, res.ProposalID, agentID, ""); !errors.Is(err, policy.ErrHumanApprovalRequired) {

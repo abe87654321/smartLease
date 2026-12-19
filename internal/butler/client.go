@@ -36,6 +36,8 @@ func (e *networkError) Unwrap() error { return e.err }
 // adding request signatures, automatic refresh and credential storage.
 type Client struct {
 	http         *api.ClientWithResponses
+	streamHTTP   *http.Client
+	baseURL      string
 	store        SecretStore
 	now          func() time.Time
 	sleep        func(time.Duration)
@@ -65,7 +67,17 @@ func NewClient(baseURL string, store SecretStore, httpClient *http.Client, now f
 	if err != nil {
 		return nil, err
 	}
-	return &Client{http: c, store: store, now: now, sleep: sleep, pollInterval: pollInterval, lockPath: lockPath}, nil
+	streamHTTP := &http.Client{
+		Transport:     httpClient.Transport,
+		CheckRedirect: httpClient.CheckRedirect,
+		Jar:           httpClient.Jar,
+		// SSE streams are long-lived; never apply the request timeout to them.
+		Timeout: 0,
+	}
+	return &Client{
+		http: c, streamHTTP: streamHTTP, baseURL: baseURL,
+		store: store, now: now, sleep: sleep, pollInterval: pollInterval, lockPath: lockPath,
+	}, nil
 }
 
 func (c *Client) signedEditor(priv ed25519.PrivateKey, agentHeader, accessToken string) api.RequestEditorFn {

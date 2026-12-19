@@ -34,9 +34,10 @@ type TokenStore interface {
 
 // Principal is the authenticated agent attached to a protected request.
 type Principal struct {
-	AgentID  string
-	WalletID string
-	Scopes   []string
+	AgentID   string
+	WalletID  string
+	Scopes    []string
+	ExpiresAt time.Time
 }
 
 type principalKey struct{}
@@ -110,39 +111,63 @@ func (m *Middleware) Wrap(next http.Handler) http.Handler {
 	})
 }
 
+// CheckToken re-validates the bearer access token and agent status for an
+// already-authenticated long-lived connection (SSE) without consuming a new
+// request nonce. Returns the current principal or the same auth error a fresh
+// protected request would receive.
+func (m *Middleware) CheckToken(ctx context.Context, r *http.Request) (Principal, error) {
+	token, ok := parseBearer(r.Header.Get("Authorization"))
+	if !ok {
+		return Principal{}, apierr.New(apierr.CodeUnauthenticated, "missing or invalid bearer token")
+	}
+	rec, err := m.lookupToken(ctx, token)
+	if err != nil {
+		return Principal{}, err
+	}
+	return Principal{
+		AgentID:   rec.AgentID,
+		WalletID:  rec.WalletID,
+		Scopes:    append([]string(nil), rec.Scopes...),
+		ExpiresAt: rec.ExpiresAt,
+	}, nil
+}
+
+func (m *Middleware) lookupToken(ctx context.Context, token string) (TokenRecord, error) {
+	hash := sha256.Sum256([]byte(token))
+	rec, err := m.store.GetAccessTokenByHash(ctx, hash[:])
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return TokenRecord{}, apierr.New(apierr.CodeUnauthenticated, "invalid access token")
+		}
+		return TokenRecord{}, internalErr()
+	}
+	if !m.now().Before(rec.ExpiresAt) {
+		return TokenRecord{}, apierr.New(apierr.CodeTokenExpired, "access token expired")
+	}
+	switch rec.AgentStatus {
+	case "active":
+	case "frozen":
+		return TokenRecord{}, apierr.New(apierr.CodeAgentFrozen, "agent is frozen", "run `butler auth login` to re-bind this agent")
+	case "revoked":
+		return TokenRecord{}, apierr.New(apierr.CodeAgentRevoked, "agent is revoked", "run `butler auth login` to re-bind this agent")
+	default:
+		return TokenRecord{}, apierr.New(apierr.CodeAgentRevoked, "agent is not active")
+	}
+	return rec, nil
+}
+
 func (m *Middleware) authenticate(w http.ResponseWriter, r *http.Request, next http.Handler) {
 	token, ok := parseBearer(r.Header.Get("Authorization"))
 	if !ok {
 		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "missing or invalid bearer token"))
 		return
 	}
-	hash := sha256.Sum256([]byte(token))
-	rec, err := m.store.GetAccessTokenByHash(r.Context(), hash[:])
+	rec, err := m.lookupToken(r.Context(), token)
 	if err != nil {
-		if errors.Is(err, ErrNotFound) {
-			apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "invalid access token"))
-			return
-		}
-		apierr.WriteError(w, internalErr())
+		apierr.WriteError(w, err)
 		return
 	}
 	now := m.now()
-	if !now.Before(rec.ExpiresAt) {
-		apierr.WriteError(w, apierr.New(apierr.CodeTokenExpired, "access token expired"))
-		return
-	}
-	switch rec.AgentStatus {
-	case "active":
-	case "frozen":
-		apierr.WriteError(w, apierr.New(apierr.CodeAgentFrozen, "agent is frozen", "run `butler auth login` to re-bind this agent"))
-		return
-	case "revoked":
-		apierr.WriteError(w, apierr.New(apierr.CodeAgentRevoked, "agent is revoked", "run `butler auth login` to re-bind this agent"))
-		return
-	default:
-		apierr.WriteError(w, apierr.New(apierr.CodeAgentRevoked, "agent is not active"))
-		return
-	}
 
 	sig, err := ParseSignatureHeader(r.Header.Get("X-QL-Agent-Sig"))
 	if err != nil {
@@ -177,9 +202,10 @@ func (m *Middleware) authenticate(w http.ResponseWriter, r *http.Request, next h
 	}
 
 	ctx := withPrincipal(r.Context(), Principal{
-		AgentID:  rec.AgentID,
-		WalletID: rec.WalletID,
-		Scopes:   append([]string(nil), rec.Scopes...),
+		AgentID:   rec.AgentID,
+		WalletID:  rec.WalletID,
+		Scopes:    append([]string(nil), rec.Scopes...),
+		ExpiresAt: rec.ExpiresAt,
 	})
 	next.ServeHTTP(w, r.WithContext(ctx))
 }
