@@ -54,9 +54,6 @@ func (q *Queries) CountActiveLeasesForAgentExcluding(ctx context.Context, arg Co
 }
 
 const getCapsMonthlyCharges = `-- name: GetCapsMonthlyCharges :one
--- Monthly spend cap counts actual consumption only (rental_hour + usage).
--- Positive credit/refund rows are adjustments and must not consume cap
--- headroom (audit M2).
 SELECT COALESCE(SUM(c.amount), 0)::text AS total
 FROM charges c
 JOIN leases l ON l.id = c.lease_id
@@ -76,6 +73,9 @@ type GetCapsMonthlyChargesParams struct {
 	WindowStart_2 pgtype.Timestamptz
 }
 
+// Monthly spend cap counts actual consumption only (rental_hour + usage).
+// Positive credit/refund rows are adjustments and must not consume cap
+// headroom (audit M2).
 func (q *Queries) GetCapsMonthlyCharges(ctx context.Context, arg GetCapsMonthlyChargesParams) (string, error) {
 	row := q.db.QueryRow(ctx, getCapsMonthlyCharges,
 		arg.AgentID,

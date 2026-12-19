@@ -142,6 +142,14 @@ func TestCreateAndRevokeValidateInputsBeforeDatabase(t *testing.T) {
 			}
 		})
 	}
+	if _, err := svc.CreateKey(context.Background(), endpointkeys.CreateInput{
+		LeaseID: "ls", AgentID: "ag", WalletID: "w", IPAllow: []netip.Prefix{prefix},
+	}); !errors.Is(err, endpointkeys.ErrIPAllowUnsupported) {
+		t.Fatalf("valid ip_allow error = %v, want ErrIPAllowUnsupported", err)
+	}
+	if beginner.calls != 0 {
+		t.Fatalf("ip_allow rejection reached database: calls=%d", beginner.calls)
+	}
 	// Boundary overlap values (0 and 24h) are valid input and reach the DB.
 	for _, okOverlap := range []*time.Duration{&maxOverlap, func() *time.Duration { z := time.Duration(0); return &z }()} {
 		_, _ = svc.CreateKey(context.Background(), endpointkeys.CreateInput{

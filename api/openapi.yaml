@@ -3227,6 +3227,7 @@ components:
           format: date-time
         ip_allow:
           type: array
+          description: Reserved historical metadata; new non-empty allow-lists are rejected (audit M1).
           items:
             type: string
     EndpointResponse:
@@ -3267,9 +3268,10 @@ components:
         ip_allow:
           type: array
           maxItems: 16
+          description: Reserved; non-empty values are rejected with 400 until node gateway client-IP forwarding enables enforcement (audit M1).
           items:
             type: string
-            description: CIDR prefix (stored as metadata; gateway enforcement requires end-client IP forwarding).
+            description: CIDR prefix (not accepted for enforcement yet).
     EndpointKeyCreatedResponse:
       type: object
       additionalProperties: false
@@ -3299,6 +3301,7 @@ components:
           format: date-time
         ip_allow:
           type: array
+          description: Reserved; always absent/empty while non-empty ip_allow requests are rejected (audit M1).
           items:
             type: string
         rotated_key_ids:

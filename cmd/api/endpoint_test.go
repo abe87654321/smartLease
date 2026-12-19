@@ -188,6 +188,7 @@ func TestGetLeaseEndpointMetadata(t *testing.T) {
 		{"lease missing", endpointkeys.ErrLeaseNotFound, http.StatusNotFound, apierr.CodeInternal},
 		{"agent frozen", endpointkeys.ErrAgentNotActive, http.StatusForbidden, apierr.CodeAgentFrozen},
 		{"invalid", endpointkeys.ErrInvalidInput, http.StatusBadRequest, apierr.CodeInternal},
+		{"ip_allow unsupported", endpointkeys.ErrIPAllowUnsupported, http.StatusBadRequest, apierr.CodeInternal},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -212,7 +213,7 @@ func TestCreateLeaseEndpointKeyShowOnceAndRedactedReplay(t *testing.T) {
 		APIKey: secret, URL: "https://ls-1.cn-gd.ep.ql.example", Model: "DeepSeek-V4.1-Flash",
 		LeaseStatus: "active", RotatedKeyIDs: []string{"ek_old"},
 	}
-	reqBody := []byte(`{"overlap_seconds":0,"ip_allow":["10.0.0.0/8"]}`)
+	reqBody := []byte(`{"overlap_seconds":0}`)
 	idemHeaders := map[string]string{"Idempotency-Key": "ag_endpoint:key-1"}
 	status, body := env.do(t, http.MethodPost, "/v1/leases/ls_1/endpoint/keys", reqBody, idemHeaders)
 	if status != http.StatusCreated {
@@ -243,8 +244,17 @@ func TestCreateLeaseEndpointKeyShowOnceAndRedactedReplay(t *testing.T) {
 	}
 	in := env.svc.createInputs[0]
 	if in.LeaseID != "ls_1" || in.AgentID != env.agent || in.WalletID != env.wallet ||
-		in.Overlap == nil || *in.Overlap != 0 || len(in.IPAllow) != 1 || in.IPAllow[0].String() != "10.0.0.0/8" {
+		in.Overlap == nil || *in.Overlap != 0 || len(in.IPAllow) != 0 {
 		t.Fatalf("create input = %+v", in)
+	}
+	// Non-empty ip_allow is rejected explicitly until gateway enforcement exists (audit M1).
+	status, body = env.do(t, http.MethodPost, "/v1/leases/ls_1/endpoint/keys",
+		[]byte(`{"ip_allow":["10.0.0.0/8"]}`), map[string]string{"Idempotency-Key": "ag_endpoint:ipallow-rejected"})
+	if status != http.StatusBadRequest || !strings.Contains(string(body), "ip_allow is not enforced") {
+		t.Fatalf("ip_allow rejection status=%d body=%s", status, body)
+	}
+	if len(env.svc.createInputs) != 1 {
+		t.Fatalf("rejected ip_allow request reached service: calls=%d", len(env.svc.createInputs))
 	}
 
 	// Same Idempotency-Key + same body replays a redacted response and does not

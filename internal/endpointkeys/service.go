@@ -210,6 +210,9 @@ func (s *Service) CreateKey(ctx context.Context, in CreateInput) (CreateResult, 
 	if err != nil {
 		return CreateResult{}, err
 	}
+	if len(ipAllow) > 0 {
+		return CreateResult{}, ErrIPAllowUnsupported
+	}
 
 	tx, err := s.db.Begin(ctx)
 	if err != nil {

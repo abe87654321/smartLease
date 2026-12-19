@@ -6,7 +6,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"net/netip"
 	"strings"
 	"time"
 
@@ -133,15 +132,15 @@ func (s *apiServer) CreateLeaseEndpointKey(w http.ResponseWriter, r *http.Reques
 		d := time.Duration(secs) * time.Second
 		in.Overlap = &d
 	}
-	if req.IpAllow != nil {
-		for _, rawPrefix := range *req.IpAllow {
-			pfx, err := netip.ParsePrefix(strings.TrimSpace(rawPrefix))
-			if err != nil {
-				apierr.WriteError(w, badRequest("ip_allow entries must be valid CIDR prefixes"))
-				return
-			}
-			in.IPAllow = append(in.IPAllow, pfx)
-		}
+	if req.IpAllow != nil && len(*req.IpAllow) > 0 {
+		// Audit M1: behind frp the gateway sees only frpc's loopback address,
+		// so an allow-list cannot be enforced yet. Reject it explicitly rather
+		// than storing metadata that gives users false protection.
+		e := apierr.New(apierr.CodeInternal, "ip_allow is not enforced yet and is rejected",
+			"remove ip_allow from this request; IP allow-lists will be accepted after node gateway client-IP forwarding is enabled")
+		e.HTTP = http.StatusBadRequest
+		apierr.Write(w, e)
+		return
 	}
 	res, err := s.endpoints.CreateKey(r.Context(), in)
 	if err != nil {
@@ -213,6 +212,11 @@ func (s *apiServer) RevokeLeaseEndpointKey(w http.ResponseWriter, r *http.Reques
 
 func writeEndpointError(w http.ResponseWriter, err error) {
 	switch {
+	case errors.Is(err, endpointkeys.ErrIPAllowUnsupported):
+		e := apierr.New(apierr.CodeInternal, "ip_allow is not enforced yet and is rejected",
+			"remove ip_allow from this request; IP allow-lists will be accepted after node gateway client-IP forwarding is enabled")
+		e.HTTP = http.StatusBadRequest
+		apierr.Write(w, e)
 	case errors.Is(err, endpointkeys.ErrInvalidInput):
 		apierr.WriteError(w, badRequest("invalid endpoint key request"))
 	case errors.Is(err, endpointkeys.ErrLeaseNotFound):

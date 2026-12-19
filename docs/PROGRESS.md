@@ -50,6 +50,7 @@
 | AUDIT-M2 | done | Monthly cap query counts `rental_hour` + `usage` only; `credit`/`refund` rows excluded (decision recorded); integration regression seeds 250 credit + 10 refund and asserts MTD stays 100.00 and cap edge passes. |
 | AUDIT-M3 | done | `create_lease` subject stores `cap_reasons`; Sign verifies linked consumed confirmation subject/hash/contract binding and bypasses only approved reason codes; approved `month_to_date_after` enforced as ceiling at Create retry and Sign (`ErrConfirmationMismatch` otherwise); unit + integration tests (unapproved concurrent cap rejected at sign, higher MTD rejected at retry/sign). |
 | AUDIT-M8 | done (process; external CI pending) | Added `docs/AUDIT-M8-VERIFICATION.md`: required local+CI gate, explicit local verification limits (no Docker), owner action to make CI `check` required on main, stronger-reviewer focus list (auth/lease/billing/endpointkeys/approval/gateway); no false green claim. |
+| AUDIT-M1 | done | Non-empty `ip_allow` rejected in handler + service with clear error/remediation (OpenAPI descriptions updated; field retained additively); tests updated. |
 Statuses: todo · in-progress · blocked (say why) · done (commit hash)
 
 ## Current status (2026-12-19)

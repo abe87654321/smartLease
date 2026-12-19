@@ -48,6 +48,10 @@ var (
 	ErrLeaseNotActive = errors.New("endpointkeys: lease does not accept endpoint keys")
 	// ErrKeyNotFound is returned when a key does not exist for the lease.
 	ErrKeyNotFound = errors.New("endpointkeys: key not found")
+	// ErrIPAllowUnsupported is returned for non-empty IP allow-lists until the
+	// node gateway can enforce them with authoritative client IP forwarding
+	// (audit M1: never store an allow-list that is not enforced).
+	ErrIPAllowUnsupported = errors.New("endpointkeys: ip_allow is not enforced yet")
 )
 
 // Key is endpoint key metadata. It never contains the plaintext key or its
