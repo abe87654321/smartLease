@@ -176,7 +176,7 @@ func TestGatewayStreamingMissingUsageChunkFailsClosed(t *testing.T) {
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")
 		flusher.Flush()
 	}
-	_, sink, client, base := startStreamingGateway(t, upstream)
+	gw, sink, client, base := startStreamingGateway(t, upstream)
 	const token = "qlk_cn-gd_stream_key_1234567890"
 	doReq := func() (*http.Response, []byte) {
 		t.Helper()
@@ -203,6 +203,13 @@ func TestGatewayStreamingMissingUsageChunkFailsClosed(t *testing.T) {
 	resp, raw = doReq()
 	if resp.StatusCode != http.StatusTooManyRequests || decodeErrorCode(t, raw) != apierr.CodeCapReached {
 		t.Fatalf("post-missing-usage status=%d body=%s, want 429 CAP_REACHED", resp.StatusCode, raw)
+	}
+	// A later control-plane throttle=false update must not clear the sticky
+	// metering-failure flag.
+	gw.SetThrottled("ls_stream", false)
+	resp, raw = doReq()
+	if resp.StatusCode != http.StatusTooManyRequests || decodeErrorCode(t, raw) != apierr.CodeCapReached {
+		t.Fatalf("post-throttle-clear status=%d body=%s, want 429 CAP_REACHED", resp.StatusCode, raw)
 	}
 	if atomic.LoadInt64(&calls) != 1 {
 		t.Fatalf("upstream calls = %d, want 1 (second request throttled before upstream)", calls)

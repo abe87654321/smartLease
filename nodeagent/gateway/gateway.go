@@ -95,6 +95,10 @@ type leaseState struct {
 	upstream    *url.URL
 	usesDefault bool
 	throttled   bool
+	// meteringFailed is a sticky fail-closed flag set when a streaming
+	// response ended without a usage chunk. Control-plane throttle updates
+	// cannot clear it; only RemoveLease/rebinding resets the lease.
+	meteringFailed bool
 	// domain, when non-empty, binds this lease's requests to the TLS SNI
 	// (per-lease endpoint domain) selected at the gateway listener.
 	domain string
@@ -417,7 +421,7 @@ func (g *Gateway) authorize(token string) (leaseID string, upstream *url.URL, ok
 	if matched == 0 || matchedState == nil || matchedState.upstream == nil {
 		return "", nil, false, false
 	}
-	return matchedLease, matchedState.upstream, true, matchedState.throttled
+	return matchedLease, matchedState.upstream, true, matchedState.throttled || matchedState.meteringFailed
 }
 
 // Listen binds the configured loopback address and wraps it in TLS with the
@@ -643,7 +647,7 @@ func (g *Gateway) flagMeteringFailure(leaseID string) {
 	if !ok {
 		return
 	}
-	state.throttled = true
+	state.meteringFailed = true
 }
 
 func (g *Gateway) emitUsage(r *http.Request, leaseID string, tokensIn, tokensOut, tokensCache int64, start, end time.Time) error {
