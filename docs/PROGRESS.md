@@ -61,6 +61,7 @@
 | AUDIT-L4 | done (recorded) | First-period auto-renew falls back to ask/pending_confirmation (fail-closed); recorded in DESIGN §8.3 + DECISIONS. |
 | AUDIT-L5 | done (recorded) | Per-region ledger advisory lock accepted for launch as throughput ceiling; capacity/measurement note in DECISIONS. |
 | AUDIT-H2/L3 follow-up | done | Non-streaming metered 2xx without/zero usage fails closed (502 + sticky flag); streaming zero usage fails closed; method allow-list added; per-lease in-flight cap (`MaxInflightPerLease`, 429 RATE_LIMITED); tests added for all. |
+| AUDIT test follow-up | done | Added CI-gated worker/ledger tests for M6 verify job and L1 GC tick; gateway tests for non-streaming missing/zero usage, streaming zero usage, method allow-list, per-lease in-flight cap. |
 Statuses: todo · in-progress · blocked (say why) · done (commit hash)
 
 ## Current status (2026-12-19)

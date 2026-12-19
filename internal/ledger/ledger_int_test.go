@@ -348,3 +348,44 @@ func openLedgerTestPool(t *testing.T) *pgxpool.Pool {
 	t.Cleanup(pool.Close)
 	return pool
 }
+
+func TestInt_LedgerVerifyRegionTail(t *testing.T) {
+	ctx := context.Background()
+	pool := openLedgerTestPool(t)
+	region := fmt.Sprintf("cn-tail-%d", time.Now().UnixNano())
+	seedLedgerRegion(t, ctx, pool, region)
+
+	tail, err := VerifyRegionTail(ctx, pool, region)
+	if err != nil || tail != 0 {
+		t.Fatalf("empty tail = %d err=%v, want 0 nil", tail, err)
+	}
+	base := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	for i := 1; i <= 2; i++ {
+		appendInTx(t, ctx, pool, AppendInput{
+			RegionID: region, Kind: "lease.signed", RefID: fmt.Sprintf("ls_%d", i),
+			Body: json.RawMessage(fmt.Sprintf(`{"n":%d}`, i)), CreatedAt: base.Add(time.Duration(i) * time.Minute),
+		})
+	}
+	tail, err = VerifyRegionTail(ctx, pool, region)
+	if err != nil || tail != 2 {
+		t.Fatalf("healthy tail = %d err=%v, want 2 nil", tail, err)
+	}
+
+	forgedRegion := fmt.Sprintf("cn-tail-forged-%d", time.Now().UnixNano())
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ($1, 'CNY', 'Asia/Shanghai', 'CN', true)`, forgedRegion); err != nil {
+		t.Fatalf("seed forged region: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at)
+		VALUES ($1, 1, 'lease.signed', 'ls_forged', '{}'::jsonb, $2, $3, now())`,
+		forgedRegion, make([]byte, 32), make([]byte, 32)); err != nil {
+		t.Fatalf("insert forged ledger row: %v", err)
+	}
+	tail, err = VerifyRegionTail(ctx, pool, forgedRegion)
+	if !errors.Is(err, ErrChainBroken) || tail != 1 {
+		t.Fatalf("forged tail = %d err=%v, want tail 1 and ErrChainBroken", tail, err)
+	}
+	if _, err := VerifyRegionTail(ctx, pool, ""); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("empty region err = %v, want ErrInvalidInput", err)
+	}
+}

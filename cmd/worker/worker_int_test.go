@@ -21,6 +21,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/lease"
+	"github.com/ql/compute-lease/internal/ledger"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/sla"
 )
@@ -364,4 +365,139 @@ func openWorkerTestPool(t *testing.T) *pgxpool.Pool {
 	}
 	t.Cleanup(pool.Close)
 	return pool
+}
+
+func TestInt_RunAuthGCTickPrunesExpiredRowsAndSkipsWhenLocked(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	store := db.NewStore(pool)
+	now := time.Date(2026, 12, 19, 10, 0, 0, 0, time.UTC)
+	if _, err := pool.Exec(ctx, `INSERT INTO request_nonces (agent_id, nonce, seen_at) VALUES
+		('ag_gc', 'old-nonce', $1), ('ag_gc', 'fresh-nonce', $2)`, now.Add(-11*time.Minute), now.Add(-5*time.Minute)); err != nil {
+		t.Fatalf("seed nonces: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO idempotency (agent_id, key, request_hash, created_at) VALUES
+		('ag_gc', 'old-key', '\x01', $1), ('ag_gc', 'fresh-key', '\x02', $2)`,
+		now.Add(-25*time.Hour), now.Add(-1*time.Hour)); err != nil {
+		t.Fatalf("seed idempotency: %v", err)
+	}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, gcJobLockKey).Scan(&locked); err != nil || !locked {
+		t.Fatalf("acquire test advisory lock: %v locked=%v", err, locked)
+	}
+	if err := runGCTick(ctx, pool, store, now, logger); err != nil {
+		t.Fatalf("runGCTick while locked: %v", err)
+	}
+	if !strings.Contains(buf.String(), "auth.gc skipped") {
+		t.Fatalf("locked gc tick did not log skip: %s", buf.String())
+	}
+	var oldKept int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM request_nonces WHERE nonce = 'old-nonce'`).Scan(&oldKept); err != nil || oldKept != 1 {
+		t.Fatalf("locked gc deleted old nonce: %d err=%v", oldKept, err)
+	}
+	var unlocked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, gcJobLockKey).Scan(&unlocked); err != nil || !unlocked {
+		t.Fatalf("release test advisory lock: %v unlocked=%v", err, unlocked)
+	}
+	buf.Reset()
+	if err := runGCTick(ctx, pool, store, now, logger); err != nil {
+		t.Fatalf("runGCTick unlocked: %v", err)
+	}
+	var oldNonces, freshNonces, oldIdem, freshIdem int
+	if err := pool.QueryRow(ctx, `SELECT
+		(SELECT count(*) FROM request_nonces WHERE nonce = 'old-nonce'),
+		(SELECT count(*) FROM request_nonces WHERE nonce = 'fresh-nonce'),
+		(SELECT count(*) FROM idempotency WHERE key = 'old-key'),
+		(SELECT count(*) FROM idempotency WHERE key = 'fresh-key')`).Scan(&oldNonces, &freshNonces, &oldIdem, &freshIdem); err != nil {
+		t.Fatalf("query gc rows: %v", err)
+	}
+	if oldNonces != 0 || freshNonces != 1 || oldIdem != 0 || freshIdem != 1 {
+		t.Fatalf("gc rows oldNonces=%d freshNonces=%d oldIdem=%d freshIdem=%d, want 0/1/0/1", oldNonces, freshNonces, oldIdem, freshIdem)
+	}
+	if !strings.Contains(buf.String(), "auth.gc pruned rows") {
+		t.Fatalf("gc tick did not log pruned rows: %s", buf.String())
+	}
+}
+
+func TestInt_RunLedgerVerifyTickHealthyBrokenAndAdvisoryLock(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	region := "cn-verify-" + strings.ReplaceAll(time.Now().UTC().Format("150405.000000000"), ".", "")
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ($1, 'CNY', 'Asia/Shanghai', 'CN', true)`, region); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	for i := 1; i <= 2; i++ {
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ledger.Append(ctx, tx, ledger.AppendInput{
+			RegionID: region, Kind: "lease.signed", RefID: "ls_verify",
+			Body: []byte(`{"i":1}`), CreatedAt: time.Now().UTC(),
+		}); err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("append ledger: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runLedgerVerifyTick(ctx, pool, logger); err != nil {
+		t.Fatalf("healthy ledger verify tick: %v", err)
+	}
+
+	// Advisory-lock skip behaves like the other worker jobs.
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, ledgerVerifyJobLockKey).Scan(&locked); err != nil || !locked {
+		t.Fatalf("acquire test advisory lock: %v locked=%v", err, locked)
+	}
+	buf.Reset()
+	if err := runLedgerVerifyTick(ctx, pool, logger); err != nil {
+		t.Fatalf("runLedgerVerifyTick while locked: %v", err)
+	}
+	if !strings.Contains(buf.String(), "ledger.verify skipped") {
+		t.Fatalf("locked ledger verify tick did not log skip: %s", buf.String())
+	}
+	var unlocked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, ledgerVerifyJobLockKey).Scan(&unlocked); err != nil || !unlocked {
+		t.Fatalf("release test advisory lock: %v", err)
+	}
+
+	// A forged row in any region produces an ALERT and an error.
+	forgedRegion := region + "_forged"
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ($1, 'CNY', 'Asia/Shanghai', 'CN', true)`, forgedRegion); err != nil {
+		t.Fatalf("seed forged region: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at)
+		VALUES ($1, 1, 'lease.signed', 'ls_forged', '{}'::jsonb, $2, $3, now())`,
+		forgedRegion, make([]byte, 32), make([]byte, 32)); err != nil {
+		t.Fatalf("insert forged ledger row: %v", err)
+	}
+	buf.Reset()
+	if err := runLedgerVerifyTick(ctx, pool, logger); err == nil {
+		t.Fatal("runLedgerVerifyTick accepted a broken chain")
+	}
+	if !strings.Contains(buf.String(), "ALERT ledger chain verification FAILED") || !strings.Contains(buf.String(), forgedRegion) {
+		t.Fatalf("broken chain alert log = %s", buf.String())
+	}
 }
