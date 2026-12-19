@@ -8,7 +8,7 @@
 ![Go](https://img.shields.io/badge/Go-1.26.12-00ADD8?style=for-the-badge&logo=go&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
 ![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-21D4A2?style=for-the-badge&logo=openapiinitiative&logoColor=0B0E0D)
-![Status](https://img.shields.io/badge/Progress-A0--A2%20done%20%C2%B7%20A3%202%2F3-FFB000?style=for-the-badge)
+![Status](https://img.shields.io/badge/Progress-A0--A3%20done-FFB000?style=for-the-badge)
 
 **Your agent rents the GPU. The ledger keeps the receipt.**
 
@@ -96,7 +96,7 @@ flowchart LR
 | Nodes + tunnel | mTLS node control, supervisor (dev-cpu/Docker), gateway, frpc SNI tunnel, show-once endpoint keys | ✅ |
 | Reports + events + SLA | six wallet reports JSON/MD + ETag/source_refs, SSE/poll/webhooks, SLA probes/credits/maintenance, audit | ✅ |
 | MCP + ask | MCP stdio/HTTP 20 tools + resources, `reports/ask` read-only report tools (generated/untrusted, SI-19) | ✅ |
-| Next | opencode / Claude Code integration examples | 🚧 A3-03 |
+| Integrations | opencode V2 + Claude Code MCP config examples (`docs/integrations/`) | ✅ |
 
 ---
 
@@ -318,11 +318,11 @@ docs/
 A0  access + read-only      ██████████  15 / 15  done
 A1  contracts + leases      ██████████  18 / 18  done
 A2  events + reports + SLA  ██████████   7 / 7   done
-A3  MCP + NL reports        ███████░░░   2 / 3   in progress
+A3  MCP + NL reports        ██████████   3 / 3   done
 ```
 
-- **Completed in A3:** `A3-01` MCP server (stdio + streamable HTTP, DESIGN §10.2 tools/resources, no approval tool), `A3-02` `reports/ask` (read-only wallet report tools, generated/untrusted answers with `source_ref`, row isolation, SI-19; deterministic local model behind `AskModel` seam pending §12.5 provider choice).
-- **Next:** `A3-03` opencode / Claude Code config examples in `docs/integrations/`.
+- **Completed in A3:** `A3-01` MCP server (stdio + streamable HTTP, DESIGN §10.2 tools/resources, no approval tool), `A3-02` `reports/ask` (read-only wallet report tools, generated/untrusted answers with `source_ref`, row isolation, SI-19; deterministic local model behind `AskModel` seam pending §12.5 provider choice), `A3-03` opencode / Claude Code config examples in [`docs/integrations/`](docs/integrations/README.md).
+- **Next:** launch gate and open owner decisions (`docs/IMPLEMENTATION.md` §12); no build task remains in §9.
 - **Open owner decisions** (`docs/IMPLEMENTATION.md` §12): launch regions + price schedules, production domains/certs, production KMS/HSM, payment providers, `reports/ask` LLM provider/hosting, retention periods. Current seeds/prices are illustrative placeholders.
 - **Verification note:** local `gofmt`/`go vet`/`staticcheck`/`govulncheck`, unit and security suites pass; Docker/Postgres integration/e2e suites (`make test-int`) run in CI `make check`.
 
@@ -335,6 +335,7 @@ A3  MCP + NL reports        ███████░░░   2 / 3   in progress
 | [`docs/DESIGN.md`](docs/DESIGN.md) | Product + API spec v1.1 (behaviour, contract schema, state machine, security model) |
 | [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Stack, repo layout, data model, algorithms, task list, acceptance criteria |
 | [`docs/PROGRESS.md`](docs/PROGRESS.md) | What is done, current caveats, next task |
+| [`docs/integrations/`](docs/integrations/README.md) | opencode / Claude Code MCP config examples and manual check |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Deviations, dependencies, open-question answers, review follow-ups |
 | [`docs/testing/`](docs/testing) | Per-task RED → GREEN evidence and guarantees |
 | [`api/openapi.yaml`](api/openapi.yaml) | Machine-readable REST contract |

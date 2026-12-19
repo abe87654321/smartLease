@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "compute-lease": {
+      "command": "/absolute/path/to/smartLease/bin/mcp",
+      "args": [
+        "--api",
+        "http://localhost:8080"
+      ]
+    }
+  }
+}
