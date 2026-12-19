@@ -132,6 +132,36 @@ func TestConfigFromEnvNodeControlRequiresMTLSFiles(t *testing.T) {
 	}
 }
 
+func TestConfigFromEnvPublicAPIHostValidationAndOverride(t *testing.T) {
+	t.Setenv("APP_BASE_URL", "https://app.ql.example")
+	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("PLATFORM_SIGNING_KEY_FILE", "")
+	t.Setenv("DEV_EPHEMERAL_PLATFORM_SIGNER", "")
+	t.Setenv("PUBLIC_API_HOST", "https://api.ql.example")
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted PUBLIC_API_HOST with scheme")
+	}
+	t.Setenv("PUBLIC_API_HOST", "api.ql.example/path")
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted PUBLIC_API_HOST with path")
+	}
+	t.Setenv("PUBLIC_API_HOST", "api.ql.example:8443")
+	cfg, err := configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv custom PUBLIC_API_HOST: %v", err)
+	}
+	if cfg.APIHost != "api.ql.example:8443" {
+		t.Fatalf("APIHost = %q", cfg.APIHost)
+	}
+	norm, err := normalizeConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if norm.APIHost != "api.ql.example:8443" {
+		t.Fatalf("normalized APIHost = %q, want PUBLIC_API_HOST override (not APP_BASE_URL host)", norm.APIHost)
+	}
+}
+
 func TestConfigFromEnvDevFakePayments(t *testing.T) {
 	t.Setenv("APP_BASE_URL", "https://app.ql.example")
 	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")

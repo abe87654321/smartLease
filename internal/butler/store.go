@@ -3,6 +3,7 @@ package butler
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -104,6 +105,9 @@ func (s *FileStore) save(values map[string]string) error {
 		return err
 	}
 	_ = os.Chmod(dir, 0o700)
+	if err := securePath(dir, true); err != nil {
+		return err
+	}
 	data, err := json.Marshal(values)
 	if err != nil {
 		return err
@@ -135,6 +139,9 @@ func (s *FileStore) save(values map[string]string) error {
 	}
 	cleanup = false
 	_ = os.Chmod(s.path, 0o600)
+	if err := securePath(s.path, false); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -177,43 +184,70 @@ func (s *FileStore) Delete(account string) error {
 	return s.save(values)
 }
 
-func defaultConfigDir(getenv func(string) string) string {
+func defaultConfigDir(getenv func(string) string) (string, error) {
 	if xdg := strings.TrimSpace(getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return filepath.Join(xdg, "butler")
+		if !filepath.IsAbs(xdg) {
+			return "", errors.New("butler: XDG_CONFIG_HOME must be an absolute path (refusing relative config directory)")
+		}
+		return filepath.Join(xdg, "butler"), nil
 	}
 	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
-		return filepath.Join(dir, "butler")
+		if !filepath.IsAbs(dir) {
+			return "", errors.New("butler: user config directory must be absolute")
+		}
+		return filepath.Join(dir, "butler"), nil
 	}
-	return filepath.Join(".", ".butler")
+	// Never fall back to the current working directory: a .butler folder in a
+	// repository could be committed or shared (audit L2).
+	return "", errors.New("butler: cannot determine user config directory; set XDG_CONFIG_HOME to an absolute path")
+}
+
+func warnPlaintextStore(path, reason string) {
+	_, _ = fmt.Fprintf(os.Stderr,
+		"butler: WARNING: credentials are stored unencrypted in %s (%s). Run `butler auth login` again with a working OS keychain to upgrade.\n",
+		path, reason)
 }
 
 // OpenSecretStore selects the OS keychain unless unavailable or
 // BUTLER_KEYCHAIN=file is set, in which case the 0600 fallback file is used.
 // The chosen backend is persisted in store-mode so a flaky/unavailable
 // keychain cannot make two concurrent processes use different stores (and
-// therefore different refresh locks).
+// therefore different refresh locks). Plaintext file fallback always warns on
+// stderr, refuses relative/working-directory config paths and applies
+// user-only ACLs on Windows (audit L2).
 func OpenSecretStore(getenv func(string) string) (SecretStore, error) {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
-	dir := defaultConfigDir(getenv)
+	dir, err := defaultConfigDir(getenv)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("butler: create config directory: %w", err)
+	}
+	if err := securePath(dir, true); err != nil {
+		return nil, err
+	}
 	path := filepath.Join(dir, "credentials.json")
 	markerPath := filepath.Join(dir, "store-mode")
 	if strings.EqualFold(strings.TrimSpace(getenv("BUTLER_KEYCHAIN")), "file") {
+		warnPlaintextStore(path, "BUTLER_KEYCHAIN=file")
 		return NewFileStore(path), nil
 	}
 	if marker, err := os.ReadFile(markerPath); err == nil && strings.TrimSpace(string(marker)) == "file" {
+		warnPlaintextStore(path, "previous keychain probe failed; sticky file store-mode")
 		return NewFileStore(path), nil
 	}
 	kr := KeyringStore{Service: keyringService, LockPathValue: filepath.Join(dir, "refresh.lock")}
 	if _, err := kr.Get("current"); err == nil || errors.Is(err, ErrSecretNotFound) {
-		if os.MkdirAll(dir, 0o700) == nil {
-			_ = os.WriteFile(markerPath, []byte("keyring"), 0o600)
-		}
+		_ = os.WriteFile(markerPath, []byte("keyring"), 0o600)
 		return kr, nil
+	} else {
+		warnPlaintextStore(path, "OS keychain unavailable: "+err.Error())
 	}
-	if os.MkdirAll(dir, 0o700) == nil {
-		_ = os.WriteFile(markerPath, []byte("file"), 0o600)
+	if err := os.WriteFile(markerPath, []byte("file"), 0o600); err == nil {
+		_ = securePath(markerPath, false)
 	}
 	return NewFileStore(path), nil
 }

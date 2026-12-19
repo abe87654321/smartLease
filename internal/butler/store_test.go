@@ -99,6 +99,35 @@ func TestOpenSecretStoreFileEnv(t *testing.T) {
 	}
 }
 
+func TestDefaultConfigDirNeverFallsBackToWorkingDirectory(t *testing.T) {
+	if _, err := defaultConfigDir(func(string) string { return "" }); err == nil {
+		// On hosts with a real user config dir this is valid only if it is
+		// absolute; it must never be "." or relative.
+		dir, _ := defaultConfigDir(func(string) string { return "" })
+		if !filepath.IsAbs(dir) {
+			t.Fatalf("defaultConfigDir returned non-absolute path %q", dir)
+		}
+	}
+	if _, err := defaultConfigDir(func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return "relative/config"
+		}
+		return ""
+	}); err == nil {
+		t.Fatal("defaultConfigDir accepted relative XDG_CONFIG_HOME")
+	}
+	// OpenSecretStore must reject a relative config dir instead of writing
+	// credentials into the working directory.
+	if _, err := OpenSecretStore(func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return ".butler-parent"
+		}
+		return ""
+	}); err == nil || !strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("OpenSecretStore relative XDG error = %v", err)
+	}
+}
+
 func TestCredentialsStoreRejectsMissingAndCorrupt(t *testing.T) {
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	if _, err := loadCurrentCredentials(store); err == nil || !strings.Contains(err.Error(), "not logged in") {

@@ -170,6 +170,9 @@ func NewService(store Store, cfg Config) (*Service, error) {
 	if cfg.APIHost == "" {
 		cfg.APIHost = NormalizeHost(u.Host)
 	}
+	if !ValidHost(cfg.APIHost) {
+		return nil, fmt.Errorf("auth: APIHost must be a bare host or host:port without scheme or path")
+	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}

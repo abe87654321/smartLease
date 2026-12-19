@@ -127,7 +127,11 @@ func (a *App) newClient(opts globalOptions) (*Client, error) {
 		lockPath = loc.LockPath()
 	}
 	if lockPath == "" {
-		lockPath = filepath.Join(defaultConfigDir(a.Getenv), "refresh.lock")
+		dir, err := defaultConfigDir(a.Getenv)
+		if err != nil {
+			return nil, err
+		}
+		lockPath = filepath.Join(dir, "refresh.lock")
 	}
 	return NewClient(opts.apiURL, store, a.HTTPClient, a.Now, a.Sleep, a.PollInterval, lockPath)
 }

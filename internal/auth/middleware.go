@@ -75,8 +75,8 @@ func NewMiddleware(store TokenStore, now func() time.Time, publicHost string) (*
 		now = time.Now
 	}
 	publicHost = NormalizeHost(publicHost)
-	if publicHost == "" {
-		return nil, errors.New("auth: public API host is required")
+	if !ValidHost(publicHost) {
+		return nil, errors.New("auth: public API host must be a bare host or host:port without scheme or path")
 	}
 	return &Middleware{store: store, now: now, publicHost: publicHost}, nil
 }

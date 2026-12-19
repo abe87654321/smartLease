@@ -252,6 +252,13 @@ func TestPollTokenPendingAndValidation(t *testing.T) {
 		_, _ = rand.Read(b)
 		return base64.RawURLEncoding.EncodeToString(b)
 	}
+	// A signature captured for a different host is rejected.
+	wrongHost := SignRequest(priv, "ag_pending", "evil.example", http.MethodPost, "/v1/oauth/token", body, "", now.Unix(), nonce())
+	if _, err := svc.PollToken(context.Background(), "devcode", body, wrongHost); err == nil {
+		t.Fatal("wrong-host poll signature accepted")
+	} else {
+		wantCode(t, err, apierr.CodeInvalidSignature, http.StatusUnauthorized)
+	}
 	header := SignRequest(priv, "ag_pending", "app.ql.example", http.MethodPost, "/v1/oauth/token", body, "", now.Unix(), nonce())
 
 	res, err := svc.PollToken(context.Background(), "devcode", body, header)

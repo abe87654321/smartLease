@@ -231,6 +231,18 @@ func (f *refreshFixture) signWithNonce(priv ed25519.PrivateKey, body []byte, ts 
 func TestRefreshTokenRotatesPair(t *testing.T) {
 	f := newRefreshFixture(t)
 	body := f.body(f.initialToken)
+	// A signature captured for another host is rejected before rotation.
+	wrongNonce := make([]byte, 16)
+	_, _ = rand.Read(wrongNonce)
+	wrongHost := SignRequest(f.priv, f.agentID, "evil.example", http.MethodPost, "/v1/oauth/refresh", body, "", f.now.Unix(), base64.RawURLEncoding.EncodeToString(wrongNonce))
+	if _, err := f.svc.RefreshToken(context.Background(), f.initialToken, body, wrongHost); err == nil {
+		t.Fatal("wrong-host refresh signature accepted")
+	} else {
+		wantCode(t, err, apierr.CodeInvalidSignature, http.StatusUnauthorized)
+	}
+	if f.store.rotateCalls != 0 {
+		t.Fatal("wrong-host refresh signature rotated a token")
+	}
 	header := f.signWithNonce(f.priv, body, f.now.Unix())
 
 	grant, err := f.svc.RefreshToken(context.Background(), f.initialToken, body, header)

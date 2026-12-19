@@ -106,6 +106,10 @@ func TestSec_HostBoundSignatureRejectsCapturedHost(t *testing.T) {
 	if legacyRec.Code != http.StatusUnauthorized {
 		t.Fatalf("v1 header status = %d, want 401", legacyRec.Code)
 	}
+	// Port is part of the signed authority.
+	if portBad := signAndServe("api.ql.example:8443"); portBad.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong-port signature status = %d, want 401", portBad.Code)
+	}
 	good := signAndServe("API.QL.EXAMPLE")
 	if good.Code != http.StatusOK {
 		t.Fatalf("host B signature on host B = %d %s, want 200", good.Code, good.Body.String())
@@ -181,6 +185,26 @@ func TestSec_CLIRefusesCredentialOriginMismatchAndPlainHTTP(t *testing.T) {
 	code = app.Run(context.Background(), []string{"--api", "https://api.ql.example", "wallet", "get"})
 	if code != butler.ExitUsage || !strings.Contains(errOut.String(), "not bound to an API origin") {
 		t.Fatalf("legacy credentials exit=%d stderr=%q", code, errOut.String())
+	}
+
+	// Port-sensitive origin binding: credentials bound to :8080 cannot be
+	// used against :8081.
+	creds.APIOrigin = "http://127.0.0.1:8080"
+	raw, _ = json.Marshal(creds)
+	store.values["agent:ag_host"] = string(raw)
+	out.Reset()
+	errOut.Reset()
+	code = app.Run(context.Background(), []string{"--api", "http://127.0.0.1:8081", "wallet", "get"})
+	if code != butler.ExitUsage || !strings.Contains(errOut.String(), "bound to http://127.0.0.1:8080") {
+		t.Fatalf("wrong-port creds exit=%d stderr=%q", code, errOut.String())
+	}
+
+	// App-level plain-http rejection for a non-loopback host.
+	out.Reset()
+	errOut.Reset()
+	code = app.Run(context.Background(), []string{"--api", "http://example.com", "wallet", "get"})
+	if code != butler.ExitUsage || !strings.Contains(errOut.String(), "plain http") {
+		t.Fatalf("app plain-http exit=%d stderr=%q", code, errOut.String())
 	}
 
 	if _, err := butler.NewClient("http://example.com", store, nil, nil, nil, 0, ""); err == nil || !strings.Contains(err.Error(), "plain http") {

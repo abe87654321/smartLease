@@ -171,6 +171,9 @@ func normalizeConfig(cfg Config) (Config, error) {
 		return Config{}, errors.New("config: AppBaseURL must be an absolute http(s) URL")
 	}
 	cfg.AppBaseURL = strings.TrimRight(cfg.AppBaseURL, "/")
+	if strings.TrimSpace(cfg.APIHost) != "" && !auth.ValidHost(cfg.APIHost) {
+		return Config{}, errors.New("config: APIHost must be a bare host or host:port without scheme or path")
+	}
 	cfg.APIHost = auth.NormalizeHost(cfg.APIHost)
 	if cfg.APIHost == "" {
 		cfg.APIHost = auth.NormalizeHost(u.Host)

@@ -19,6 +19,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/redact"
@@ -152,9 +153,13 @@ func configFromEnv() (Config, error) {
 	if len(secret) < 32 {
 		return Config{}, errors.New("SESSION_SECRET must be set to at least 32 bytes")
 	}
+	publicHost := strings.TrimSpace(os.Getenv("PUBLIC_API_HOST"))
+	if publicHost != "" && !auth.ValidHost(publicHost) {
+		return Config{}, errors.New("PUBLIC_API_HOST must be a host or host:port without scheme or path")
+	}
 	cfg := Config{
 		AppBaseURL:    appBase,
-		APIHost:       strings.TrimSpace(os.Getenv("PUBLIC_API_HOST")),
+		APIHost:       publicHost,
 		SessionSecret: secret,
 		SecureCookies: strings.ToLower(strings.TrimSpace(os.Getenv("SECURE_COOKIES"))) != "false",
 	}

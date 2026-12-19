@@ -31,6 +31,16 @@ func NormalizeHost(host string) string {
 	return strings.ToLower(strings.TrimSpace(host))
 }
 
+// ValidHost reports whether host is a bare authority (host or host:port)
+// suitable for signature binding, rejecting schemes, paths and whitespace.
+func ValidHost(host string) bool {
+	h := NormalizeHost(host)
+	if h == "" || strings.Contains(h, "://") {
+		return false
+	}
+	return !strings.ContainsAny(h, "/\\ \t\r\n")
+}
+
 // SignRequest builds the X-QL-Agent-Sig header for a request using the
 // host-bound signature v2 signed string (IMPLEMENTATION.md §6.1 + audit H1).
 // host is the request authority (host or host:port) the request is addressed
