@@ -336,6 +336,7 @@ A3  MCP + NL reports        ██████████   3 / 3   done
 | [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) | Stack, repo layout, data model, algorithms, task list, acceptance criteria |
 | [`docs/PROGRESS.md`](docs/PROGRESS.md) | What is done, current caveats, next task |
 | [`docs/integrations/`](docs/integrations/README.md) | opencode / Claude Code MCP config examples and manual check |
+| [`DEPLOYMENT.md`](DEPLOYMENT.md) | Ubuntu deployment guide (中文 / English) |
 | [`docs/DECISIONS.md`](docs/DECISIONS.md) | Deviations, dependencies, open-question answers, review follow-ups |
 | [`docs/testing/`](docs/testing) | Per-task RED → GREEN evidence and guarantees |
 | [`api/openapi.yaml`](api/openapi.yaml) | Machine-readable REST contract |
