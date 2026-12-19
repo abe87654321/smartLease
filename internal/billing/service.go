@@ -464,6 +464,17 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		}); err != nil {
 			return err
 		}
+		if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
+			AgentID:      billingNullableText(leaseRow.AgentID),
+			UserID:       billingNullableText(walletRow.UserID),
+			Action:       "billing.rental_hour",
+			ParamsDigest: entry.Hash[:],
+			Result:       billingNullableText(chargeID),
+			LedgerSeq:    pgtype.Int8{Int64: entry.Seq, Valid: true},
+			CreatedAt:    ts(now),
+		}); err != nil {
+			return err
+		}
 		rows, err := q.AddHoldCaptured(ctx, db.AddHoldCapturedParams{
 			ID:     holdRow.ID,
 			Amount: charge.ValueString(),

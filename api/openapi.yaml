@@ -37,6 +37,8 @@ tags:
     description: Wallet-scoped outbox event polling and Server-Sent Events streaming
   - name: sla
     description: Client SLA probes and lease SLA status
+  - name: audit
+    description: Wallet-scoped audit log reads
 security:
   - bearerAuth: []
     agentSignature: []
@@ -1284,6 +1286,44 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/audit:
+    get:
+      tags: [audit]
+      operationId: listAudit
+      summary: List wallet-scoped audit entries
+      description: |
+        Returns audit entries for actions performed by agents of the
+        authenticated agent's wallet, oldest first. Every entry carries the
+        acting agent, action, parameter digest, result, optional ledger
+        sequence for ledger-backed writes and timestamp. Results are
+        wallet- and region-isolated: rows are matched through the acting
+        agent's wallet, so other wallets, other regions of the same owner and
+        agent-less global admin rows are never returned. `since` accepts an
+        RFC 3339 timestamp or a relative duration (m/h/d/w) and defaults to
+        the trailing 7 days; `agent` optionally narrows the page to one agent
+        in the wallet.
+      parameters:
+        - $ref: '#/components/parameters/AuditSinceQuery'
+        - $ref: '#/components/parameters/AuditAgentQuery'
+        - $ref: '#/components/parameters/AuditAfterQuery'
+        - $ref: '#/components/parameters/LimitQuery'
+      responses:
+        '200':
+          description: Audit entry page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/wallet:
     get:
       tags: [wallet]
@@ -1622,6 +1662,34 @@ components:
       in: query
       required: false
       description: Last seen event id cursor; returns events with id greater than after.
+      schema:
+        type: integer
+        format: int64
+        minimum: 0
+        default: 0
+    AuditSinceQuery:
+      name: since
+      in: query
+      required: false
+      description: Lower bound on audit timestamp (RFC 3339 or relative duration such as 7d, 24h, 30m, 2w); defaults to trailing 7 days.
+      schema:
+        type: string
+        maxLength: 64
+    AuditAgentQuery:
+      name: agent
+      in: query
+      required: false
+      description: Filter to one agent identifier in the authenticated wallet.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+        pattern: '^[A-Za-z0-9_-]+$'
+    AuditAfterQuery:
+      name: after
+      in: query
+      required: false
+      description: Last seen audit entry id cursor; returns entries with id greater than after.
       schema:
         type: integer
         format: int64
@@ -2156,6 +2224,59 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/AgentSummary'
+    AuditEntry:
+      type: object
+      additionalProperties: false
+      required: [spec_version, id, action, created_at]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        id:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Monotonic audit log entry id.
+        agent_id:
+          type: string
+          description: Acting agent when the action is agent-scoped.
+        action:
+          type: string
+          minLength: 1
+          description: Server-recorded action name (e.g. lease.signed).
+        params_digest:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Lowercase hex SHA-256 digest of action parameters when recorded.
+        result:
+          type: string
+          description: Server-recorded outcome label or identifier.
+        ledger_seq:
+          type: integer
+          format: int64
+          minimum: 1
+          description: Ledger sequence for ledger-backed writes; omitted otherwise.
+        created_at:
+          type: string
+          format: date-time
+    AuditResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, entries, next_cursor, has_more]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/AuditEntry'
+        next_cursor:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Cursor to pass as after on the next poll.
+        has_more:
+          type: boolean
+          description: True when another page is immediately available.
     Event:
       type: object
       additionalProperties: false

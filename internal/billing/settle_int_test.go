@@ -304,6 +304,11 @@ func TestInt_HourlyBillingChargesAndPeriodClose(t *testing.T) {
 	if chargeCount != 3 || chargeSum != "5.190000" {
 		t.Fatalf("charges count=%d sum=%s, want 3 / 5.190000", chargeCount, chargeSum)
 	}
+	var rentalAudits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log
+		WHERE agent_id = $1 AND action = 'billing.rental_hour' AND ledger_seq IS NOT NULL`, f.agentID).Scan(&rentalAudits); err != nil || rentalAudits != 3 {
+		t.Fatalf("billing.rental_hour audit rows = %d err=%v, want 3 with ledger_seq", rentalAudits, err)
+	}
 	rows, err := pool.Query(ctx, `SELECT amount::text, window_start, window_end, ledger_seq
 		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour' ORDER BY window_start`, f.leaseID)
 	if err != nil {
@@ -367,6 +372,13 @@ func TestInt_HourlyBillingChargesAndPeriodClose(t *testing.T) {
 	}
 	if chargeCount != 24 || chargeSum != "58.720000" {
 		t.Fatalf("final charges count=%d sum=%s, want 24 / 58.720000", chargeCount, chargeSum)
+	}
+	var rentalAuditMatches int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log a
+		JOIN charges c ON c.ledger_seq = a.ledger_seq
+		WHERE a.agent_id = $1 AND a.action = 'billing.rental_hour'
+		  AND c.lease_id = $2 AND c.kind = 'rental_hour'`, f.agentID, f.leaseID).Scan(&rentalAuditMatches); err != nil || rentalAuditMatches != 24 {
+		t.Fatalf("audit/charge ledger_seq matches = %d err=%v, want 24", rentalAuditMatches, err)
 	}
 	assertSettleHold(t, ctx, pool, f.holdID, "released", "58.720000")
 	assertSettleWallet(t, ctx, pool, f.walletID, "941.280000", "0.000000")

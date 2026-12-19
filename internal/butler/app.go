@@ -159,6 +159,7 @@ func (a *App) newRootCommand() *cobra.Command {
 	root.AddCommand(a.newWatchCommand(opts))
 	root.AddCommand(a.newReportsCommand(opts))
 	root.AddCommand(a.newSLACommand(opts))
+	root.AddCommand(a.newAuditCommand(opts))
 	return root
 }
 

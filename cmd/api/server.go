@@ -23,6 +23,7 @@ import (
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/approval"
+	"github.com/ql/compute-lease/internal/audit"
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
@@ -74,6 +75,7 @@ type Config struct {
 	webhooks        webhookService
 	reports         reportService
 	sla             slaService
+	audit           auditService
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -145,6 +147,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.sla = slaSvc
+	auditSvc, err := audit.NewService(store, audit.Config{Now: norm.Now})
+	if err != nil {
+		return nil, err
+	}
+	norm.audit = auditSvc
 	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
 
@@ -280,6 +287,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		webhooks:        cfg.webhooks,
 		reports:         cfg.reports,
 		sla:             cfg.sla,
+		audit:           cfg.audit,
 		authMW:          authMW,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
@@ -321,6 +329,7 @@ type apiServer struct {
 	webhooks        webhookService
 	reports         reportService
 	sla             slaService
+	audit           auditService
 	authMW          *auth.Middleware
 	appBaseURL      string
 	devFakePayments bool
