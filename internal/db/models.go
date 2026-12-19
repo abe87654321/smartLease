@@ -279,3 +279,25 @@ type Wallet struct {
 	Balance  pgtype.Numeric
 	Held     pgtype.Numeric
 }
+
+type WebhookDelivery struct {
+	EventID        int64
+	SubscriptionID string
+	Attempts       int32
+	NextAt         pgtype.Timestamptz
+	Status         string
+	CreatedAt      pgtype.Timestamptz
+}
+
+type WebhookSubscription struct {
+	ID           string
+	WalletID     string
+	AgentID      string
+	Url          string
+	SecretHash   []byte
+	SecretKey    []byte
+	EventGlobs   []string
+	Status       string
+	AfterEventID int64
+	CreatedAt    pgtype.Timestamptz
+}

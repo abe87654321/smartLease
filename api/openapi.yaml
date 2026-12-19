@@ -1134,6 +1134,108 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/events/subscriptions:
+    post:
+      tags: [events]
+      operationId: createEventSubscription
+      summary: Register a webhook subscription for wallet events
+      description: |
+        Registers an HTTPS webhook target for matching wallet events. URLs are
+        validated at registration and before every delivery: HTTPS only, no
+        redirects, and hostnames must resolve exclusively to public addresses
+        (private, loopback, link-local and metadata ranges are rejected).
+        Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+        HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+        X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+        10 times with exponential backoff within 24 hours. The plaintext secret
+        is returned only in this response; persisted idempotency responses
+        redact it.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EventSubscriptionRequest'
+      responses:
+        '201':
+          description: Webhook subscription created; secret is shown once
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventSubscriptionCreatedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags: [events]
+      operationId: listEventSubscriptions
+      summary: List wallet webhook subscriptions
+      description: Lists webhook subscriptions for the authenticated agent's wallet without secrets.
+      responses:
+        '200':
+          description: Webhook subscriptions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventSubscriptionListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/events/subscriptions/{id}:
+    delete:
+      tags: [events]
+      operationId: revokeEventSubscription
+      summary: Revoke a webhook subscription
+      description: |
+        Revokes one webhook subscription in the authenticated agent's wallet so
+        it stops receiving deliveries; pending deliveries for it are marked
+        failed. Revoking an already-revoked subscription is idempotent.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Webhook subscription identifier (whs_...)
+          schema:
+            type: string
+            pattern: '^whs_[A-Za-z0-9]+$'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Webhook subscription revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventSubscriptionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/wallet:
     get:
       tags: [wallet]
@@ -2009,6 +2111,81 @@ components:
         has_more:
           type: boolean
           description: True when another page is immediately available.
+    EventSubscriptionRequest:
+      type: object
+      additionalProperties: false
+      required: [url, event_globs]
+      properties:
+        url:
+          type: string
+          format: uri
+          minLength: 1
+          maxLength: 2048
+          description: HTTPS webhook URL resolving only to public addresses.
+        event_globs:
+          type: array
+          minItems: 1
+          maxItems: 32
+          items:
+            type: string
+            minLength: 1
+            maxLength: 128
+            pattern: '^[A-Za-z0-9_.*-]+$'
+          description: Event type glob patterns (supports '*' wildcard).
+    EventSubscription:
+      type: object
+      additionalProperties: false
+      required: [id, url, event_globs, status, created_at]
+      properties:
+        id:
+          type: string
+          pattern: '^whs_[A-Za-z0-9]+$'
+        url:
+          type: string
+          format: uri
+        event_globs:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          description: Subscription status (active, revoked); plain string to keep existing generated enum constants stable.
+        created_at:
+          type: string
+          format: date-time
+    EventSubscriptionCreatedResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, subscription, secret]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        subscription:
+          $ref: '#/components/schemas/EventSubscription'
+        secret:
+          type: string
+          pattern: '^whsec_[A-Za-z0-9_-]+$'
+          description: Webhook HMAC signing secret shown once; redacted from persisted idempotency responses.
+    EventSubscriptionListResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, subscriptions]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        subscriptions:
+          type: array
+          items:
+            $ref: '#/components/schemas/EventSubscription'
+    EventSubscriptionResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, subscription]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        subscription:
+          $ref: '#/components/schemas/EventSubscription'
     Model:
       type: object
       additionalProperties: false

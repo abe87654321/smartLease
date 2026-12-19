@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/auth"
 )
@@ -61,6 +63,15 @@ type fakeEventsAPI struct {
 	stream         []string
 	streams        int
 	rateLimitFirst bool
+	subCreates     []fakeSubCreate
+	subLists       int
+	subRevokes     []fakeSubCreate
+	createError    bool
+}
+
+type fakeSubCreate struct {
+	body string
+	idem string
 }
 
 func newFakeEventsAPI(t *testing.T, clock *fakeClock, pub ed25519.PublicKey) *fakeEventsAPI {
@@ -69,8 +80,74 @@ func newFakeEventsAPI(t *testing.T, clock *fakeClock, pub ed25519.PublicKey) *fa
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/events", f.handlePoll)
 	mux.HandleFunc("GET /v1/events/stream", f.handleStream)
+	mux.HandleFunc("POST /v1/events/subscriptions", f.handleCreateSubscription)
+	mux.HandleFunc("GET /v1/events/subscriptions", f.handleListSubscriptions)
+	mux.HandleFunc("DELETE /v1/events/subscriptions/{id}", f.handleRevokeSubscription)
 	f.server = httptest.NewServer(mux)
 	return f
+}
+
+func (f *fakeEventsAPI) verifyWithBody(w http.ResponseWriter, r *http.Request, body []byte) bool {
+	f.mu.Lock()
+	pub := f.pub
+	f.mu.Unlock()
+	if _, err := auth.VerifyRequestSignature(pub, r.Method, r.URL.RequestURI(), body, eventsTestToken, r.Header.Get("X-QL-Agent-Sig"), f.clock.Now()); err != nil {
+		apierr.WriteError(w, err)
+		return false
+	}
+	return true
+}
+
+func (f *fakeEventsAPI) handleCreateSubscription(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if !f.verifyWithBody(w, r, body) {
+		return
+	}
+	f.mu.Lock()
+	f.subCreates = append(f.subCreates, fakeSubCreate{body: string(body), idem: r.Header.Get("Idempotency-Key")})
+	createErr := f.createError
+	f.mu.Unlock()
+	if createErr {
+		apierr.Write(w, apierr.New(apierr.CodeWebhookURLRejected, "webhook URL rejected"))
+		return
+	}
+	var req struct {
+		URL   string   `json:"url"`
+		Globs []string `json:"event_globs"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		apierr.Write(w, apierr.New(apierr.CodeInternal, "bad body"))
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"spec_version": "1.1",
+		"subscription": map[string]any{
+			"id": "whs_cli_1", "url": req.URL, "event_globs": req.Globs,
+			"status": "active", "created_at": "2026-12-18T09:00:00Z",
+		},
+		"secret": "whsec_CLI_SECRET_123456",
+	})
+}
+
+func (f *fakeEventsAPI) handleListSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if !f.verify(w, r) {
+		return
+	}
+	f.mu.Lock()
+	f.subLists++
+	f.mu.Unlock()
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"spec_version": "1.1",
+		"subscriptions": []map[string]any{
+			{
+				"id": "whs_cli_1", "url": "https://hooks.example.com/events",
+				"event_globs": []string{"lease.*", "invoice.issued"},
+				"status":      "active", "created_at": "2026-12-18T09:00:00Z",
+			},
+		},
+	})
 }
 
 func (f *fakeEventsAPI) verify(w http.ResponseWriter, r *http.Request) bool {
@@ -235,6 +312,166 @@ func TestCLIEventsPollJSONAndMD(t *testing.T) {
 	}
 	if queries := fake.takePoll(); len(queries) != 1 || queries[0] != "after=5" {
 		t.Fatalf("md poll queries = %v, want after=5", queries)
+	}
+}
+
+func (f *fakeEventsAPI) handleRevokeSubscription(w http.ResponseWriter, r *http.Request) {
+	if !f.verifyWithBody(w, r, nil) {
+		return
+	}
+	f.mu.Lock()
+	f.subRevokes = append(f.subRevokes, fakeSubCreate{idem: r.Header.Get("Idempotency-Key")})
+	f.mu.Unlock()
+	id := r.PathValue("id")
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"spec_version": "1.1",
+		"subscription": map[string]any{
+			"id": id, "url": "https://hooks.example.com/events",
+			"event_globs": []string{"lease.*"}, "status": "revoked",
+			"created_at": "2026-12-18T09:00:00Z",
+		},
+	})
+}
+
+func TestCLIEventsRevoke(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)}
+	app, fake, out, errOut := newEventsCLI(t, clock)
+	if code := app.Run(context.Background(), []string{"--api", fake.URL(), "events", "revoke", "whs_cli_1"}); code != ExitOK {
+		t.Fatalf("events revoke exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var resp api.EventSubscriptionResponse
+	if err := json.Unmarshal(out.Bytes(), &resp); err != nil || resp.Subscription.Id != "whs_cli_1" ||
+		resp.Subscription.Status != "revoked" || resp.SpecVersion != api.N11 {
+		t.Fatalf("revoke output = %s err=%v", out.String(), err)
+	}
+	fake.mu.Lock()
+	revokes := append([]fakeSubCreate(nil), fake.subRevokes...)
+	fake.mu.Unlock()
+	if len(revokes) != 1 || !strings.HasPrefix(revokes[0].idem, "ag_events_cli:") {
+		t.Fatalf("revoke requests = %+v, want one with per-agent idempotency key", revokes)
+	}
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"--api", fake.URL(), "--format", "md", "events", "revoke", "whs_cli_1"}); code != ExitOK {
+		t.Fatalf("events revoke md exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "Revoked webhook subscription whs_cli_1") {
+		t.Fatalf("revoke md = %s", out.String())
+	}
+}
+
+func TestCLIEventsSubscribeAndList(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)}
+	app, fake, out, errOut := newEventsCLI(t, clock)
+
+	if code := app.Run(context.Background(), []string{
+		"--api", fake.URL(), "events", "subscribe",
+		"--url", "https://hooks.example.com/events",
+		"--event", "lease.*", "--event", "invoice.issued",
+	}); code != ExitOK {
+		t.Fatalf("events subscribe exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var created api.EventSubscriptionCreatedResponse
+	if err := json.Unmarshal(out.Bytes(), &created); err != nil {
+		t.Fatalf("decode subscribe output: %v (%s)", err, out.String())
+	}
+	if created.SpecVersion != api.N11 || created.Subscription.Id != "whs_cli_1" ||
+		created.Subscription.Url != "https://hooks.example.com/events" ||
+		strings.Join(created.Subscription.EventGlobs, ",") != "lease.*,invoice.issued" ||
+		created.Secret != "whsec_CLI_SECRET_123456" {
+		t.Fatalf("subscribe response = %+v", created)
+	}
+	fake.mu.Lock()
+	if len(fake.subCreates) != 1 {
+		fake.mu.Unlock()
+		t.Fatalf("subscribe requests = %d", len(fake.subCreates))
+	}
+	req := fake.subCreates[0]
+	fake.mu.Unlock()
+	if !strings.HasPrefix(req.idem, "ag_events_cli:") {
+		t.Fatalf("idempotency key = %q, want per-agent key", req.idem)
+	}
+	var sent struct {
+		URL   string   `json:"url"`
+		Globs []string `json:"event_globs"`
+	}
+	if err := json.Unmarshal([]byte(req.body), &sent); err != nil || sent.URL != "https://hooks.example.com/events" ||
+		strings.Join(sent.Globs, ",") != "lease.*,invoice.issued" {
+		t.Fatalf("subscribe body = %s err=%v", req.body, err)
+	}
+
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"--api", fake.URL(), "events", "list"}); code != ExitOK {
+		t.Fatalf("events list exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var listed api.EventSubscriptionListResponse
+	if err := json.Unmarshal(out.Bytes(), &listed); err != nil || len(listed.Subscriptions) != 1 ||
+		listed.Subscriptions[0].Id != "whs_cli_1" || listed.SpecVersion != api.N11 {
+		t.Fatalf("list output = %s err=%v", out.String(), err)
+	}
+	if strings.Contains(out.String(), "secret") || strings.Contains(out.String(), "whsec_") {
+		t.Fatalf("events list leaked secret: %s", out.String())
+	}
+	fake.mu.Lock()
+	lists := fake.subLists
+	fake.mu.Unlock()
+	if lists != 1 {
+		t.Fatalf("list calls = %d, want 1", lists)
+	}
+
+	// Markdown outputs.
+	out.Reset()
+	if code := app.Run(context.Background(), []string{
+		"--api", fake.URL(), "--format", "md", "events", "subscribe",
+		"--url", "https://hooks.example.com/events", "--event", "lease.*",
+	}); code != ExitOK {
+		t.Fatalf("subscribe md exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "whs_cli_1") || !strings.Contains(out.String(), "whsec_CLI_SECRET_123456") {
+		t.Fatalf("subscribe md = %s", out.String())
+	}
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"--api", fake.URL(), "--format", "md", "events", "list"}); code != ExitOK {
+		t.Fatalf("list md exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "| whs_cli_1 |") || strings.Contains(out.String(), "whsec_") {
+		t.Fatalf("list md = %s", out.String())
+	}
+
+	// Local validation avoids API calls.
+	for _, args := range [][]string{
+		{"events", "subscribe", "--event", "lease.*"},
+		{"events", "subscribe", "--url", "https://hooks.example.com/x"},
+		{"events", "subscribe", "--url", "  ", "--event", "lease.*"},
+	} {
+		out.Reset()
+		errOut.Reset()
+		if code := app.Run(context.Background(), append([]string{"--api", fake.URL()}, args...)); code != ExitUsage {
+			t.Errorf("%v exit=%d want %d stdout=%s stderr=%s", args, code, ExitUsage, out.String(), errOut.String())
+		}
+	}
+	fake.mu.Lock()
+	creates := len(fake.subCreates)
+	fake.mu.Unlock()
+	if creates != 2 {
+		t.Fatalf("invalid subscribe called API: creates=%d, want 2", creates)
+	}
+
+	// API error maps to exit 4 with structured JSON on stdout.
+	fake.mu.Lock()
+	fake.createError = true
+	fake.mu.Unlock()
+	out.Reset()
+	errOut.Reset()
+	if code := app.Run(context.Background(), []string{
+		"--api", fake.URL(), "events", "subscribe",
+		"--url", "https://hooks.example.com/events", "--event", "*",
+	}); code != ExitAPIError {
+		t.Fatalf("subscribe API error exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), `"code":"WEBHOOK_URL_REJECTED"`) {
+		t.Fatalf("subscribe API error stdout=%s", out.String())
 	}
 }
 

@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	si10TokenPattern     = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qht_)[A-Za-z0-9_-]{4,}`)
+	si10TokenPattern     = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qht_|whsec_)[A-Za-z0-9_-]{4,}`)
 	si10HumanTokenPat    = regexp.MustCompile(`(?i)human_token["'\s:=]+[A-Za-z0-9._~+/=-]{8,}`)
 	si10KeySecretPat     = regexp.MustCompile(`(?i)(?:[a-z0-9]+[_-])*(?:token|password|passwd|secret|cookie|sig|apikey)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{8,}`)
 	si10PEMPattern       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
@@ -51,11 +51,12 @@ func TestSec_SI10_NoSecretsInLogs(t *testing.T) {
 		passkeyAuthData    = "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M"
 		humanTokenSecret   = "RAWHUMANTOKEN123456"
 		humanTokenBare     = "qht_BAREHUMANTOKEN456789"
+		webhookSecret      = "whsec_WEBHOOK_SECRET_123456"
 		dbPasswordSecret   = "DBPASSWORD_SECRET_123456"
 	)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logger.InfoContext(r.Context(), "handler s "+msgTokenSecret+" bare "+humanTokenBare,
+		logger.InfoContext(r.Context(), "handler s "+msgTokenSecret+" bare "+humanTokenBare+" hook "+webhookSecret,
 			"authorization", "Bearer "+headerTokenSecret,
 			"access_token", accessSecret,
 			"refresh_token", refreshSecret,
@@ -104,7 +105,7 @@ func TestSec_SI10_NoSecretsInLogs(t *testing.T) {
 	for _, raw := range []string{
 		accessSecret, refreshSecret, endpointSecret, msgTokenSecret, headerTokenSecret,
 		queryTokenSecret, pemBodySecret, passkeyClientData, passkeyAttestation, passkeyAuthData,
-		"passkey-cookie-secret", humanTokenSecret, humanTokenBare, dbPasswordSecret,
+		"passkey-cookie-secret", humanTokenSecret, humanTokenBare, webhookSecret, dbPasswordSecret,
 	} {
 		if strings.Contains(logs, raw) {
 			t.Errorf("SI-10 raw secret %q present in logs", raw)

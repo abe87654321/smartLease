@@ -75,6 +75,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"usage_batches",
 		"contract_proposals",
 		"sla_samples",
+		"webhook_subscriptions",
+		"webhook_deliveries",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -163,6 +165,14 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	mustExec(t, ctx, db, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at) VALUES ('ek_1', 'ls_1', '\x01', 'abcd', now())`)
 	mustExec(t, ctx, db, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at) VALUES ('cn-gd', 1, 'lease.signed', 'ls_1', '{}', '\x00', '\x01', now())`)
 	mustExec(t, ctx, db, `INSERT INTO usage_batches (node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_1', 'b_1', 'ls_1', 10, 20, 0, now(), now() + interval '1 minute')`)
+	mustExec(t, ctx, db, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_key, event_globs, status, after_event_id, created_at) VALUES ('whs_1', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', '\x01', ARRAY['lease.*'], 'active', 0, now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_key, event_globs, status, after_event_id, created_at) VALUES ('whs_bad', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', '\x01', ARRAY['*'], 'bogus', 0, now())`); err == nil {
+		t.Fatal("invalid webhook subscription status was accepted, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO webhook_deliveries (event_id, subscription_id, attempts, next_at, status, created_at) VALUES (1, 'whs_1', 0, now(), 'pending', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO webhook_deliveries (event_id, subscription_id, attempts, next_at, status, created_at) VALUES (1, 'whs_1', 0, now(), 'bogus', now())`); err == nil {
+		t.Fatal("invalid webhook delivery status was accepted, want CHECK violation")
+	}
 
 	if err := goose.DownContext(ctx, db, dir); err != nil {
 		t.Fatalf("goose down: %v", err)

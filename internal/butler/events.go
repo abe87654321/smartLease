@@ -2,6 +2,7 @@ package butler
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -65,6 +66,88 @@ func (c *Client) ListEvents(ctx context.Context, after *int64, limit *int) (*Eve
 		return nil, &apiError{Status: status, Body: body}
 	}
 	var out EventPage
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	return &out, nil
+}
+
+// CreateEventSubscription calls POST /v1/events/subscriptions with a fresh
+// per-agent idempotency key. The response carries the webhook secret once.
+func (c *Client) CreateEventSubscription(ctx context.Context, req api.EventSubscriptionRequest) (*api.EventSubscriptionCreatedResponse, error) {
+	creds, err := loadCurrentCredentials(c.store)
+	if err != nil {
+		return nil, err
+	}
+	idem, err := newIdempotencyKey(creds)
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
+		payload, err := json.Marshal(req)
+		if err != nil {
+			return nil, err
+		}
+		return c.http.CreateEventSubscriptionWithBody(ctx,
+			&api.CreateEventSubscriptionParams{IdempotencyKey: api.IdempotencyKey(idem)},
+			"application/json", bytes.NewReader(payload), ed)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusCreated {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	var out api.EventSubscriptionCreatedResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	return &out, nil
+}
+
+// ListEventSubscriptions calls GET /v1/events/subscriptions.
+func (c *Client) ListEventSubscriptions(ctx context.Context) (*api.EventSubscriptionListResponse, error) {
+	creds, err := loadCurrentCredentials(c.store)
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
+		return c.http.ListEventSubscriptions(ctx, ed)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	var out api.EventSubscriptionListResponse
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	return &out, nil
+}
+
+// RevokeEventSubscription calls DELETE /v1/events/subscriptions/{id}.
+func (c *Client) RevokeEventSubscription(ctx context.Context, subscriptionID string) (*api.EventSubscriptionResponse, error) {
+	creds, err := loadCurrentCredentials(c.store)
+	if err != nil {
+		return nil, err
+	}
+	idem, err := newIdempotencyKey(creds)
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
+		return c.http.RevokeEventSubscription(ctx, subscriptionID,
+			&api.RevokeEventSubscriptionParams{IdempotencyKey: api.IdempotencyKey(idem)}, ed)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	var out api.EventSubscriptionResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, &apiError{Status: status, Body: body}
 	}
@@ -273,8 +356,130 @@ func (a *App) newEventsCommand(opts *globalOptions) *cobra.Command {
 	}
 	pollCmd.Flags().Int64Var(&after, "after", 0, "event id cursor (default: 0)")
 	pollCmd.Flags().IntVar(&limit, "limit", 0, "maximum events to return (1-100)")
-	eventsCmd.AddCommand(pollCmd)
+
+	var subURL string
+	var subEvents []string
+	subscribeCmd := &cobra.Command{
+		Use:   "subscribe",
+		Short: "Register a webhook subscription for matching wallet events",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			format, err := opts.resolvedFormat()
+			if err != nil {
+				return err
+			}
+			rawURL := strings.TrimSpace(subURL)
+			if rawURL == "" {
+				return errors.New("--url is required")
+			}
+			var globs []string
+			for _, raw := range subEvents {
+				pattern := strings.TrimSpace(raw)
+				if pattern == "" {
+					return errors.New("--event globs must be non-empty")
+				}
+				globs = append(globs, pattern)
+			}
+			if len(globs) == 0 {
+				return errors.New("at least one --event glob is required")
+			}
+			client, err := a.newClient(*opts)
+			if err != nil {
+				return err
+			}
+			res, err := client.CreateEventSubscription(cmd.Context(), api.EventSubscriptionRequest{
+				Url: rawURL, EventGlobs: globs,
+			})
+			if err != nil {
+				return a.fail(err)
+			}
+			return a.writeSubscriptionCreated(format, res)
+		},
+	}
+	subscribeCmd.Flags().StringVar(&subURL, "url", "", "HTTPS webhook URL resolving to a public address")
+	subscribeCmd.Flags().StringArrayVar(&subEvents, "event", nil, "event glob to subscribe to (repeatable, e.g. lease.*)")
+
+	listCmd := &cobra.Command{
+		Use:   "list",
+		Short: "List wallet webhook subscriptions (secret-free)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			format, err := opts.resolvedFormat()
+			if err != nil {
+				return err
+			}
+			client, err := a.newClient(*opts)
+			if err != nil {
+				return err
+			}
+			res, err := client.ListEventSubscriptions(cmd.Context())
+			if err != nil {
+				return a.fail(err)
+			}
+			return a.writeSubscriptionList(format, res)
+		},
+	}
+	revokeCmd := &cobra.Command{
+		Use:   "revoke <id>",
+		Short: "Revoke a webhook subscription",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			format, err := opts.resolvedFormat()
+			if err != nil {
+				return err
+			}
+			subID := strings.TrimSpace(args[0])
+			if subID == "" {
+				return errors.New("subscription id is required")
+			}
+			client, err := a.newClient(*opts)
+			if err != nil {
+				return err
+			}
+			res, err := client.RevokeEventSubscription(cmd.Context(), subID)
+			if err != nil {
+				return a.fail(err)
+			}
+			if format == "md" {
+				_, err := fmt.Fprintf(a.Stdout, "Revoked webhook subscription %s (status %s)\n",
+					mdCell(res.Subscription.Id), mdCell(res.Subscription.Status))
+				return err
+			}
+			return writeJSONLine(a.Stdout, res)
+		},
+	}
+	eventsCmd.AddCommand(pollCmd, subscribeCmd, listCmd, revokeCmd)
 	return eventsCmd
+}
+
+func (a *App) writeSubscriptionCreated(format string, res *api.EventSubscriptionCreatedResponse) error {
+	if format == "md" {
+		sub := res.Subscription
+		_, err := fmt.Fprintf(a.Stdout,
+			"# Webhook subscription\n\nID: %s\nURL: %s\nStatus: %s\nEvents: %s\nSecret (shown once): `%s`\n",
+			mdCell(sub.Id), mdCell(sub.Url), mdCell(sub.Status),
+			mdCell(strings.Join(sub.EventGlobs, ", ")), mdCell(res.Secret))
+		return err
+	}
+	return writeJSONLine(a.Stdout, res)
+}
+
+func (a *App) writeSubscriptionList(format string, res *api.EventSubscriptionListResponse) error {
+	if format == "md" {
+		var b strings.Builder
+		b.WriteString("# Webhook subscriptions\n\n")
+		if len(res.Subscriptions) > 0 {
+			b.WriteString("| ID | URL | Events | Status | Created |\n|---|---|---|---|---|\n")
+			for _, sub := range res.Subscriptions {
+				fmt.Fprintf(&b, "| %s | %s | %s | %s | %s |\n",
+					mdCell(sub.Id), mdCell(sub.Url), mdCell(strings.Join(sub.EventGlobs, ", ")),
+					mdCell(sub.Status), sub.CreatedAt.UTC().Format(time.RFC3339))
+			}
+		}
+		_, err := io.WriteString(a.Stdout, b.String())
+		return err
+	}
+	return writeJSONLine(a.Stdout, res)
 }
 
 func (a *App) writeEventsPage(format string, page *EventPage) error {

@@ -69,6 +69,7 @@ type Config struct {
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
 	events          eventService
+	webhooks        webhookService
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -125,6 +126,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.events = eventSvc
+	webhookSvc, err := eventbus.NewWebhookService(store, eventbus.WebhookConfig{Now: norm.Now, Logger: norm.Logger})
+	if err != nil {
+		return nil, err
+	}
+	norm.webhooks = webhookSvc
 	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
 
@@ -234,8 +240,13 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		return nil, err
 	}
 	idemMW, err := idempotency.New(idemStore, idempotency.Config{
-		Now:            cfg.Now,
-		RedactResponse: endpointkeys.RedactResponse,
+		Now: cfg.Now,
+		// RedactResponse: endpointkeys.RedactResponse for endpoint keys,
+		// composed with eventbus.RedactWebhookResponse for webhook secrets.
+		RedactResponse: func(req *http.Request, status int, body []byte) []byte {
+			body = endpointkeys.RedactResponse(req, status, body)
+			return eventbus.RedactWebhookResponse(req, status, body)
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -252,6 +263,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		nodes:           cfg.nodeRegistry,
 		endpoints:       cfg.endpointService,
 		events:          cfg.events,
+		webhooks:        cfg.webhooks,
 		authMW:          authMW,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
@@ -290,6 +302,7 @@ type apiServer struct {
 	nodes           freeCountProvider
 	endpoints       endpointService
 	events          eventService
+	webhooks        webhookService
 	authMW          *auth.Middleware
 	appBaseURL      string
 	devFakePayments bool

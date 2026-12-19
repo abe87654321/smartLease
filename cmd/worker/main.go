@@ -31,11 +31,13 @@ const (
 	defaultRenewalInterval         = 5 * time.Minute
 	defaultLeaseTimerInterval      = time.Minute
 	defaultEventsRetentionInterval = time.Hour
+	defaultWebhookInterval         = 5 * time.Second
 	billingJobLockKey              = "worker:billing.hourly"
 	usageJobLockKey                = "worker:usage.ingest"
 	renewalJobLockKey              = "worker:renewal.evaluate"
 	leaseTimerJobLockKey           = "worker:lease.timers"
 	eventsRetentionJobLockKey      = "worker:events.retention"
+	webhookJobLockKey              = "worker:events.webhooks"
 )
 
 // Config configures the worker process.
@@ -47,6 +49,7 @@ type Config struct {
 	RenewalInterval         time.Duration
 	LeaseTimerInterval      time.Duration
 	EventsRetentionInterval time.Duration
+	WebhookInterval         time.Duration
 	Now                     func() time.Time
 	Logger                  *slog.Logger
 }
@@ -111,6 +114,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	webhookInterval, err := parsePositiveDuration("WEBHOOK_INTERVAL", os.Getenv("WEBHOOK_INTERVAL"), defaultWebhookInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
@@ -119,6 +126,7 @@ func configFromEnv() (Config, error) {
 		RenewalInterval:         renewalInterval,
 		LeaseTimerInterval:      leaseTimerInterval,
 		EventsRetentionInterval: eventsRetentionInterval,
+		WebhookInterval:         webhookInterval,
 		Now:                     time.Now,
 		Logger:                  slog.Default(),
 	}, nil
@@ -148,6 +156,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.EventsRetentionInterval <= 0 {
 		cfg.EventsRetentionInterval = defaultEventsRetentionInterval
+	}
+	if cfg.WebhookInterval <= 0 {
+		cfg.WebhookInterval = defaultWebhookInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -183,13 +194,18 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
+	webhookSvc, err := eventbus.NewWebhookService(db.NewStore(pool), eventbus.WebhookConfig{Now: cfg.Now, Logger: cfg.Logger})
+	if err != nil {
+		return err
+	}
 
 	cfg.Logger.Info("worker started",
 		"billing_interval", cfg.Interval.String(),
 		"usage_interval", cfg.UsageInterval.String(),
 		"renewal_interval", cfg.RenewalInterval.String(),
 		"lease_timer_interval", cfg.LeaseTimerInterval.String(),
-		"events_retention_interval", cfg.EventsRetentionInterval.String())
+		"events_retention_interval", cfg.EventsRetentionInterval.String(),
+		"webhook_interval", cfg.WebhookInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -206,6 +222,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runEventsRetentionTick(ctx, pool, eventsSvc, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("events.retention failed", "error", err)
 		}
+		if err := runWebhookTick(ctx, pool, webhookSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("events.webhooks failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -218,6 +237,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer leaseTimerTicker.Stop()
 	eventsRetentionTicker := time.NewTicker(cfg.EventsRetentionInterval)
 	defer eventsRetentionTicker.Stop()
+	webhookTicker := time.NewTicker(cfg.WebhookInterval)
+	defer webhookTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -241,6 +262,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-eventsRetentionTicker.C:
 			if err := runEventsRetentionTick(ctx, pool, eventsSvc, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("events.retention failed", "error", err)
+			}
+		case <-webhookTicker.C:
+			if err := runWebhookTick(ctx, pool, webhookSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("events.webhooks failed", "error", err)
 			}
 		}
 	}
@@ -334,6 +359,22 @@ func runRenewalTick(ctx context.Context, pool *pgxpool.Pool, svc *lease.Service,
 	})
 }
 
+func runWebhookTick(ctx context.Context, pool *pgxpool.Pool, svc *eventbus.WebhookService, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, webhookJobLockKey, logger, func(ctx context.Context) error {
+		res, err := svc.RunDeliveries(ctx)
+		if res.Enqueued > 0 || res.Delivered > 0 || res.Retried > 0 || res.Failed > 0 || err != nil {
+			logger.Info("events.webhooks tick",
+				"subscriptions_scanned", res.Subscriptions,
+				"enqueued", res.Enqueued,
+				"delivered", res.Delivered,
+				"retried", res.Retried,
+				"failed", res.Failed,
+				"error", err)
+		}
+		return err
+	})
+}
+
 func runEventsRetentionTick(ctx context.Context, pool *pgxpool.Pool, svc *eventbus.Service, now time.Time, logger *slog.Logger) error {
 	return runJobWithLock(ctx, pool, eventsRetentionJobLockKey, logger, func(ctx context.Context) error {
 		before := now.UTC().Add(-eventbus.Retention)
@@ -341,9 +382,14 @@ func runEventsRetentionTick(ctx context.Context, pool *pgxpool.Pool, svc *eventb
 		if err != nil {
 			return err
 		}
-		if deleted > 0 {
-			logger.Info("events.retention pruned events",
-				"deleted", deleted,
+		deletedDeliveries, derr := svc.PruneWebhookDeliveries(ctx, before)
+		if derr != nil {
+			return derr
+		}
+		if deleted > 0 || deletedDeliveries > 0 {
+			logger.Info("events.retention pruned rows",
+				"events_deleted", deleted,
+				"webhook_deliveries_deleted", deletedDeliveries,
 				"before", before.Format(time.RFC3339))
 		}
 		return nil

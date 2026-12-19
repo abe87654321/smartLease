@@ -854,6 +854,50 @@ type Event struct {
 	Type string `json:"type"`
 }
 
+// EventSubscription defines model for EventSubscription.
+type EventSubscription struct {
+	CreatedAt  time.Time `json:"created_at"`
+	EventGlobs []string  `json:"event_globs"`
+	Id         string    `json:"id"`
+
+	// Status Subscription status (active, revoked); plain string to keep existing generated enum constants stable.
+	Status string `json:"status"`
+	Url    string `json:"url"`
+}
+
+// EventSubscriptionCreatedResponse defines model for EventSubscriptionCreatedResponse.
+type EventSubscriptionCreatedResponse struct {
+	// Secret Webhook HMAC signing secret shown once; redacted from persisted idempotency responses.
+	Secret string `json:"secret"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion  SpecVersion       `json:"spec_version"`
+	Subscription EventSubscription `json:"subscription"`
+}
+
+// EventSubscriptionListResponse defines model for EventSubscriptionListResponse.
+type EventSubscriptionListResponse struct {
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion   SpecVersion         `json:"spec_version"`
+	Subscriptions []EventSubscription `json:"subscriptions"`
+}
+
+// EventSubscriptionRequest defines model for EventSubscriptionRequest.
+type EventSubscriptionRequest struct {
+	// EventGlobs Event type glob patterns (supports '*' wildcard).
+	EventGlobs []string `json:"event_globs"`
+
+	// Url HTTPS webhook URL resolving only to public addresses.
+	Url string `json:"url"`
+}
+
+// EventSubscriptionResponse defines model for EventSubscriptionResponse.
+type EventSubscriptionResponse struct {
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion  SpecVersion       `json:"spec_version"`
+	Subscription EventSubscription `json:"subscription"`
+}
+
 // EventsResponse defines model for EventsResponse.
 type EventsResponse struct {
 	Events []Event `json:"events"`
@@ -1509,6 +1553,18 @@ type StreamEventsParams struct {
 	LastEventID *LastEventID `json:"Last-Event-ID,omitempty"`
 }
 
+// CreateEventSubscriptionParams defines parameters for CreateEventSubscription.
+type CreateEventSubscriptionParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// RevokeEventSubscriptionParams defines parameters for RevokeEventSubscription.
+type RevokeEventSubscriptionParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // CreateLeaseParams defines parameters for CreateLease.
 type CreateLeaseParams struct {
 	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -1679,6 +1735,9 @@ type ListWalletTransactionsParams struct {
 
 // ApproveConfirmationJSONRequestBody defines body for ApproveConfirmation for application/json ContentType.
 type ApproveConfirmationJSONRequestBody = ConfirmationApproveRequest
+
+// CreateEventSubscriptionJSONRequestBody defines body for CreateEventSubscription for application/json ContentType.
+type CreateEventSubscriptionJSONRequestBody = EventSubscriptionRequest
 
 // CreateLeaseJSONRequestBody defines body for CreateLease for application/json ContentType.
 type CreateLeaseJSONRequestBody = CreateLeaseRequest
@@ -1876,6 +1935,58 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /v1/events/stream (the `StreamEvents` operationId).
 	StreamEvents(ctx context.Context, params *StreamEventsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ListEventSubscriptions List wallet webhook subscriptions
+	//
+	// Lists webhook subscriptions for the authenticated agent's wallet without secrets.
+	//
+	// Corresponds with GET /v1/events/subscriptions (the `ListEventSubscriptions` operationId).
+	ListEventSubscriptions(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CreateEventSubscriptionWithBody Register a webhook subscription for wallet events
+	//
+	// Registers an HTTPS webhook target for matching wallet events. URLs are
+	// validated at registration and before every delivery: HTTPS only, no
+	// redirects, and hostnames must resolve exclusively to public addresses
+	// (private, loopback, link-local and metadata ranges are rejected).
+	// Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+	// HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+	// X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+	// 10 times with exponential backoff within 24 hours. The plaintext secret
+	// is returned only in this response; persisted idempotency responses
+	// redact it.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/events/subscriptions (the `CreateEventSubscription` operationId).
+	CreateEventSubscriptionWithBody(ctx context.Context, params *CreateEventSubscriptionParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CreateEventSubscription Register a webhook subscription for wallet events
+	//
+	// Registers an HTTPS webhook target for matching wallet events. URLs are
+	// validated at registration and before every delivery: HTTPS only, no
+	// redirects, and hostnames must resolve exclusively to public addresses
+	// (private, loopback, link-local and metadata ranges are rejected).
+	// Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+	// HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+	// X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+	// 10 times with exponential backoff within 24 hours. The plaintext secret
+	// is returned only in this response; persisted idempotency responses
+	// redact it.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/events/subscriptions (the `CreateEventSubscription` operationId).
+	CreateEventSubscription(ctx context.Context, params *CreateEventSubscriptionParams, body CreateEventSubscriptionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// RevokeEventSubscription Revoke a webhook subscription
+	//
+	// Revokes one webhook subscription in the authenticated agent's wallet so
+	// it stops receiving deliveries; pending deliveries for it are marked
+	// failed. Revoking an already-revoked subscription is idempotent.
+	//
+	// Corresponds with DELETE /v1/events/subscriptions/{id} (the `RevokeEventSubscription` operationId).
+	RevokeEventSubscription(ctx context.Context, id string, params *RevokeEventSubscriptionParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// ListLeases List the authenticated agent's leases
 	//
@@ -2465,6 +2576,98 @@ func (c *Client) ListEvents(ctx context.Context, params *ListEventsParams, reqEd
 // Corresponds with GET /v1/events/stream (the `StreamEvents` operationId).
 func (c *Client) StreamEvents(ctx context.Context, params *StreamEventsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewStreamEventsRequest(c.Server, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ListEventSubscriptions List wallet webhook subscriptions
+//
+// Lists webhook subscriptions for the authenticated agent's wallet without secrets.
+//
+// Corresponds with GET /v1/events/subscriptions (the `ListEventSubscriptions` operationId).
+func (c *Client) ListEventSubscriptions(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewListEventSubscriptionsRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CreateEventSubscriptionWithBody Register a webhook subscription for wallet events
+//
+// Registers an HTTPS webhook target for matching wallet events. URLs are
+// validated at registration and before every delivery: HTTPS only, no
+// redirects, and hostnames must resolve exclusively to public addresses
+// (private, loopback, link-local and metadata ranges are rejected).
+// Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+// HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+// X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+// 10 times with exponential backoff within 24 hours. The plaintext secret
+// is returned only in this response; persisted idempotency responses
+// redact it.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/events/subscriptions (the `CreateEventSubscription` operationId).
+func (c *Client) CreateEventSubscriptionWithBody(ctx context.Context, params *CreateEventSubscriptionParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCreateEventSubscriptionRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CreateEventSubscription Register a webhook subscription for wallet events
+//
+// Registers an HTTPS webhook target for matching wallet events. URLs are
+// validated at registration and before every delivery: HTTPS only, no
+// redirects, and hostnames must resolve exclusively to public addresses
+// (private, loopback, link-local and metadata ranges are rejected).
+// Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+// HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+// X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+// 10 times with exponential backoff within 24 hours. The plaintext secret
+// is returned only in this response; persisted idempotency responses
+// redact it.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/events/subscriptions (the `CreateEventSubscription` operationId).
+func (c *Client) CreateEventSubscription(ctx context.Context, params *CreateEventSubscriptionParams, body CreateEventSubscriptionJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCreateEventSubscriptionRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// RevokeEventSubscription Revoke a webhook subscription
+//
+// Revokes one webhook subscription in the authenticated agent's wallet so
+// it stops receiving deliveries; pending deliveries for it are marked
+// failed. Revoking an already-revoked subscription is idempotent.
+//
+// Corresponds with DELETE /v1/events/subscriptions/{id} (the `RevokeEventSubscription` operationId).
+func (c *Client) RevokeEventSubscription(ctx context.Context, id string, params *RevokeEventSubscriptionParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRevokeEventSubscriptionRequest(c.Server, id, params)
 	if err != nil {
 		return nil, err
 	}
@@ -3764,6 +3967,133 @@ func NewStreamEventsRequest(server string, params *StreamEventsParams) (*http.Re
 
 			req.Header.Set("Last-Event-ID", headerParam0)
 		}
+
+	}
+
+	return req, nil
+}
+
+// NewListEventSubscriptionsRequest constructs an http.Request for the ListEventSubscriptions method
+func NewListEventSubscriptionsRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/events/subscriptions"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewCreateEventSubscriptionRequest calls the generic CreateEventSubscription builder with application/json body
+func NewCreateEventSubscriptionRequest(server string, params *CreateEventSubscriptionParams, body CreateEventSubscriptionJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewCreateEventSubscriptionRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewCreateEventSubscriptionRequestWithBody constructs an http.Request for the CreateEventSubscription method, with any body, and a specified content type
+func NewCreateEventSubscriptionRequestWithBody(server string, params *CreateEventSubscriptionParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/events/subscriptions"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewRevokeEventSubscriptionRequest constructs an http.Request for the RevokeEventSubscription method
+func NewRevokeEventSubscriptionRequest(server string, id string, params *RevokeEventSubscriptionParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/events/subscriptions/" + pathParam0
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodDelete, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
 
 	}
 
@@ -5506,6 +5836,62 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with GET /v1/events/stream (the `StreamEvents` operationId).
 	StreamEventsWithResponse(ctx context.Context, params *StreamEventsParams, reqEditors ...RequestEditorFn) (*StreamEventsResponse, error)
 
+	// ListEventSubscriptionsWithResponse List wallet webhook subscriptions
+	//
+	// Lists webhook subscriptions for the authenticated agent's wallet without secrets.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/events/subscriptions (the `ListEventSubscriptions` operationId).
+	ListEventSubscriptionsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListEventSubscriptionsResponse, error)
+
+	// CreateEventSubscriptionWithBodyWithResponse Register a webhook subscription for wallet events
+	//
+	// Registers an HTTPS webhook target for matching wallet events. URLs are
+	// validated at registration and before every delivery: HTTPS only, no
+	// redirects, and hostnames must resolve exclusively to public addresses
+	// (private, loopback, link-local and metadata ranges are rejected).
+	// Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+	// HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+	// X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+	// 10 times with exponential backoff within 24 hours. The plaintext secret
+	// is returned only in this response; persisted idempotency responses
+	// redact it.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/events/subscriptions (the `CreateEventSubscription` operationId).
+	CreateEventSubscriptionWithBodyWithResponse(ctx context.Context, params *CreateEventSubscriptionParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CreateEventSubscriptionResponse, error)
+
+	// CreateEventSubscriptionWithResponse Register a webhook subscription for wallet events
+	//
+	// Registers an HTTPS webhook target for matching wallet events. URLs are
+	// validated at registration and before every delivery: HTTPS only, no
+	// redirects, and hostnames must resolve exclusively to public addresses
+	// (private, loopback, link-local and metadata ranges are rejected).
+	// Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+	// HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+	// X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+	// 10 times with exponential backoff within 24 hours. The plaintext secret
+	// is returned only in this response; persisted idempotency responses
+	// redact it.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/events/subscriptions (the `CreateEventSubscription` operationId).
+	CreateEventSubscriptionWithResponse(ctx context.Context, params *CreateEventSubscriptionParams, body CreateEventSubscriptionJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateEventSubscriptionResponse, error)
+
+	// RevokeEventSubscriptionWithResponse Revoke a webhook subscription
+	//
+	// Revokes one webhook subscription in the authenticated agent's wallet so
+	// it stops receiving deliveries; pending deliveries for it are marked
+	// failed. Revoking an already-revoked subscription is idempotent.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with DELETE /v1/events/subscriptions/{id} (the `RevokeEventSubscription` operationId).
+	RevokeEventSubscriptionWithResponse(ctx context.Context, id string, params *RevokeEventSubscriptionParams, reqEditors ...RequestEditorFn) (*RevokeEventSubscriptionResponse, error)
+
 	// ListLeasesWithResponse List the authenticated agent's leases
 	//
 	// Returns a wrapper object for the known response body format(s).
@@ -6669,6 +7055,275 @@ func (r StreamEventsResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r StreamEventsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ListEventSubscriptionsResponse429Headers the declared response headers of an HTTP 429 response for ListEventSubscriptions
+type ListEventSubscriptionsResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ListEventSubscriptionsResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *EventSubscriptionListResponse
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ListEventSubscriptionsResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ListEventSubscriptionsResponse) GetJSON200() *EventSubscriptionListResponse {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ListEventSubscriptionsResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ListEventSubscriptionsResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ListEventSubscriptionsResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ListEventSubscriptionsResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ListEventSubscriptionsResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ListEventSubscriptionsResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ListEventSubscriptionsResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ListEventSubscriptionsResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// CreateEventSubscriptionResponse429Headers the declared response headers of an HTTP 429 response for CreateEventSubscription
+type CreateEventSubscriptionResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type CreateEventSubscriptionResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *EventSubscriptionCreatedResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *CreateEventSubscriptionResponse429Headers
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r CreateEventSubscriptionResponse) GetJSON201() *EventSubscriptionCreatedResponse {
+	return r.JSON201
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r CreateEventSubscriptionResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r CreateEventSubscriptionResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r CreateEventSubscriptionResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r CreateEventSubscriptionResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r CreateEventSubscriptionResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r CreateEventSubscriptionResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r CreateEventSubscriptionResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r CreateEventSubscriptionResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r CreateEventSubscriptionResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r CreateEventSubscriptionResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// RevokeEventSubscriptionResponse429Headers the declared response headers of an HTTP 429 response for RevokeEventSubscription
+type RevokeEventSubscriptionResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type RevokeEventSubscriptionResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *EventSubscriptionResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *RevokeEventSubscriptionResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r RevokeEventSubscriptionResponse) GetJSON200() *EventSubscriptionResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r RevokeEventSubscriptionResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r RevokeEventSubscriptionResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r RevokeEventSubscriptionResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r RevokeEventSubscriptionResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r RevokeEventSubscriptionResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r RevokeEventSubscriptionResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r RevokeEventSubscriptionResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r RevokeEventSubscriptionResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r RevokeEventSubscriptionResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r RevokeEventSubscriptionResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r RevokeEventSubscriptionResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -9731,6 +10386,86 @@ func (c *ClientWithResponses) StreamEventsWithResponse(ctx context.Context, para
 	return ParseStreamEventsResponse(rsp)
 }
 
+// ListEventSubscriptionsWithResponse List wallet webhook subscriptions
+//
+// Lists webhook subscriptions for the authenticated agent's wallet without secrets.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/events/subscriptions (the `ListEventSubscriptions` operationId).
+func (c *ClientWithResponses) ListEventSubscriptionsWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListEventSubscriptionsResponse, error) {
+	rsp, err := c.ListEventSubscriptions(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseListEventSubscriptionsResponse(rsp)
+}
+
+// CreateEventSubscriptionWithBodyWithResponse Register a webhook subscription for wallet events
+//
+// Registers an HTTPS webhook target for matching wallet events. URLs are
+// validated at registration and before every delivery: HTTPS only, no
+// redirects, and hostnames must resolve exclusively to public addresses
+// (private, loopback, link-local and metadata ranges are rejected).
+// Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+// HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+// X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+// 10 times with exponential backoff within 24 hours. The plaintext secret
+// is returned only in this response; persisted idempotency responses
+// redact it.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/events/subscriptions (the `CreateEventSubscription` operationId).
+func (c *ClientWithResponses) CreateEventSubscriptionWithBodyWithResponse(ctx context.Context, params *CreateEventSubscriptionParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CreateEventSubscriptionResponse, error) {
+	rsp, err := c.CreateEventSubscriptionWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCreateEventSubscriptionResponse(rsp)
+}
+
+// CreateEventSubscriptionWithResponse Register a webhook subscription for wallet events
+//
+// Registers an HTTPS webhook target for matching wallet events. URLs are
+// validated at registration and before every delivery: HTTPS only, no
+// redirects, and hostnames must resolve exclusively to public addresses
+// (private, loopback, link-local and metadata ranges are rejected).
+// Deliveries include X-QL-Signature: t=<unix>,v1=<hex> where v1 is
+// HMAC-SHA256 over "<unix>.<body>" using the show-once secret, plus
+// X-QL-Event-ID for receiver deduplication. Failed deliveries are retried
+// 10 times with exponential backoff within 24 hours. The plaintext secret
+// is returned only in this response; persisted idempotency responses
+// redact it.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/events/subscriptions (the `CreateEventSubscription` operationId).
+func (c *ClientWithResponses) CreateEventSubscriptionWithResponse(ctx context.Context, params *CreateEventSubscriptionParams, body CreateEventSubscriptionJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateEventSubscriptionResponse, error) {
+	rsp, err := c.CreateEventSubscription(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCreateEventSubscriptionResponse(rsp)
+}
+
+// RevokeEventSubscriptionWithResponse Revoke a webhook subscription
+//
+// Revokes one webhook subscription in the authenticated agent's wallet so
+// it stops receiving deliveries; pending deliveries for it are marked
+// failed. Revoking an already-revoked subscription is idempotent.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with DELETE /v1/events/subscriptions/{id} (the `RevokeEventSubscription` operationId).
+func (c *ClientWithResponses) RevokeEventSubscriptionWithResponse(ctx context.Context, id string, params *RevokeEventSubscriptionParams, reqEditors ...RequestEditorFn) (*RevokeEventSubscriptionResponse, error) {
+	rsp, err := c.RevokeEventSubscription(ctx, id, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRevokeEventSubscriptionResponse(rsp)
+}
+
 // ListLeasesWithResponse List the authenticated agent's leases
 //
 // Returns a wrapper object for the known response body format(s).
@@ -11091,6 +11826,284 @@ func ParseStreamEventsResponse(rsp *http.Response) (*StreamEventsResponse, error
 	switch {
 	case rsp.StatusCode == 429:
 		var headers StreamEventsResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseListEventSubscriptionsResponse parses an HTTP response from a ListEventSubscriptionsWithResponse call
+func ParseListEventSubscriptionsResponse(rsp *http.Response) (*ListEventSubscriptionsResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ListEventSubscriptionsResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest EventSubscriptionListResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ListEventSubscriptionsResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseCreateEventSubscriptionResponse parses an HTTP response from a CreateEventSubscriptionWithResponse call
+func ParseCreateEventSubscriptionResponse(rsp *http.Response) (*CreateEventSubscriptionResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &CreateEventSubscriptionResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest EventSubscriptionCreatedResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers CreateEventSubscriptionResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseRevokeEventSubscriptionResponse parses an HTTP response from a RevokeEventSubscriptionWithResponse call
+func ParseRevokeEventSubscriptionResponse(rsp *http.Response) (*RevokeEventSubscriptionResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &RevokeEventSubscriptionResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest EventSubscriptionResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers RevokeEventSubscriptionResponse429Headers
 		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
 			var value int
 			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
@@ -14149,6 +15162,15 @@ type ServerInterface interface {
 	// StreamEvents Stream wallet events over Server-Sent Events
 	// (GET /v1/events/stream)
 	StreamEvents(w http.ResponseWriter, r *http.Request, params StreamEventsParams)
+	// ListEventSubscriptions List wallet webhook subscriptions
+	// (GET /v1/events/subscriptions)
+	ListEventSubscriptions(w http.ResponseWriter, r *http.Request)
+	// CreateEventSubscription Register a webhook subscription for wallet events
+	// (POST /v1/events/subscriptions)
+	CreateEventSubscription(w http.ResponseWriter, r *http.Request, params CreateEventSubscriptionParams)
+	// RevokeEventSubscription Revoke a webhook subscription
+	// (DELETE /v1/events/subscriptions/{id})
+	RevokeEventSubscription(w http.ResponseWriter, r *http.Request, id string, params RevokeEventSubscriptionParams)
 	// ListLeases List the authenticated agent's leases
 	// (GET /v1/leases)
 	ListLeases(w http.ResponseWriter, r *http.Request)
@@ -14586,6 +15608,119 @@ func (siw *ServerInterfaceWrapper) StreamEvents(w http.ResponseWriter, r *http.R
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.StreamEvents(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListEventSubscriptions operation middleware
+func (siw *ServerInterfaceWrapper) ListEventSubscriptions(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListEventSubscriptions(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CreateEventSubscription operation middleware
+func (siw *ServerInterfaceWrapper) CreateEventSubscription(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CreateEventSubscriptionParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateEventSubscription(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// RevokeEventSubscription operation middleware
+func (siw *ServerInterfaceWrapper) RevokeEventSubscription(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params RevokeEventSubscriptionParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.RevokeEventSubscription(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -15959,6 +17094,9 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/leases/{id}/endpoint/keys/{key_id}", wrapper.RevokeLeaseEndpointKey)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/events", wrapper.ListEvents)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/events/stream", wrapper.StreamEvents)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/events/subscriptions", wrapper.ListEventSubscriptions)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/events/subscriptions", wrapper.CreateEventSubscription)
+	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/events/subscriptions/{id}", wrapper.RevokeEventSubscription)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/wallet", wrapper.GetWallet)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/wallet/topup", wrapper.TopupWallet)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/wallet/transactions", wrapper.ListWalletTransactions)
@@ -15977,196 +17115,211 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"+yu7Psq2Gazvj2wGbuz1WcGo7/b57tP/CwAA//8=",
+	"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",
+	"rjPlp/ef/n8AAAD//w==",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

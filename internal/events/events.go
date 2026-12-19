@@ -245,3 +245,20 @@ func (s *Service) Prune(ctx context.Context, before time.Time) (int64, error) {
 	}
 	return s.store.DeleteEventsBefore(ctx, before.UTC())
 }
+
+type webhookDeliveryPruner interface {
+	DeleteResolvedWebhookDeliveriesBefore(ctx context.Context, before time.Time) (int64, error)
+}
+
+// PruneWebhookDeliveries deletes resolved (delivered/failed) webhook delivery
+// rows older than before when the store supports webhook retention.
+func (s *Service) PruneWebhookDeliveries(ctx context.Context, before time.Time) (int64, error) {
+	if before.IsZero() {
+		return 0, ErrInvalidInput
+	}
+	pruner, ok := s.store.(webhookDeliveryPruner)
+	if !ok {
+		return 0, nil
+	}
+	return pruner.DeleteResolvedWebhookDeliveriesBefore(ctx, before.UTC())
+}
