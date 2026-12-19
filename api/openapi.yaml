@@ -473,7 +473,7 @@ paths:
       tags: [quote]
       operationId: quoteDeploy
       summary: Quote a deployment for a model
-      description: Returns fit check, pricing and benchmark references. Performance figures always carry a benchmark_id.
+      description: Read-only quote. Returns fit check, pricing and benchmark references. Performance figures always carry a benchmark_id.
       requestBody:
         required: true
         content:
@@ -504,7 +504,7 @@ paths:
       tags: [quote]
       operationId: quoteLease
       summary: Quote a lease
-      description: Computes list rate, time-of-use estimate, prepay hold and memory fit for a region.
+      description: Read-only quote. Computes list rate, time-of-use estimate, prepay hold and memory fit for a region.
       requestBody:
         required: true
         content:
@@ -3395,7 +3395,12 @@ components:
           type: string
           minLength: 1
           maxLength: 2000
-          description: Natural-language question answered only from this wallet's reports.
+          description: |
+            Natural-language question answered only from this wallet's reports.
+            In the built-in deterministic model, relative windows use
+            m=minutes, h=hours, d=days, w=weeks (e.g. "last 24 hours", "7d");
+            "m" means minutes, not months. Windows over 366 days fall back to
+            the report type's default window.
     ReportAskFigure:
       type: object
       additionalProperties: false

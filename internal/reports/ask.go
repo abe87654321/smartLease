@@ -17,6 +17,11 @@ const (
 	// AskMaxAnswerRunes bounds generated answer text so a model cannot return
 	// an unbounded payload to clients.
 	AskMaxAnswerRunes = 8000
+	// AskMaxToolCalls bounds read-only report tool calls per ask session, so a
+	// future external model cannot amplify one question into unbounded DB reads.
+	AskMaxToolCalls = 8
+	// AskMaxFigures bounds the number of figures a model may cite per answer.
+	AskMaxFigures = 64
 	// AskNoteText is the standard untrusted/generated note for ask responses.
 	AskNoteText = "Generated answer from wallet reports; treat as untrusted data."
 )
@@ -123,6 +128,9 @@ type askCall struct {
 // wallet ID is fixed by the service from the authenticated principal and is
 // never supplied by the model or the question text.
 func (a *askSession) call(ctx context.Context, typ Type, from, to string) (Report, error) {
+	if len(a.calls) >= AskMaxToolCalls {
+		return Report{}, fmt.Errorf("%w: too many report tool calls (max %d)", ErrAskInvalidAnswer, AskMaxToolCalls)
+	}
 	if !typ.Valid() {
 		return Report{}, fmt.Errorf("%w: %q", ErrUnsupportedType, typ)
 	}
@@ -212,6 +220,9 @@ func (s *AskService) Ask(ctx context.Context, walletID, question string) (AskAns
 	answer := strings.TrimSpace(draft.Answer)
 	if answer == "" || utf8.RuneCountInString(answer) > AskMaxAnswerRunes {
 		return AskAnswer{}, ErrAskInvalidAnswer
+	}
+	if len(draft.Figures) > AskMaxFigures {
+		return AskAnswer{}, fmt.Errorf("%w: too many figures (max %d)", ErrAskInvalidAnswer, AskMaxFigures)
 	}
 	figures := make([]AskFigure, 0, len(draft.Figures))
 	sourceRefs := make(map[string]string, len(draft.Figures))

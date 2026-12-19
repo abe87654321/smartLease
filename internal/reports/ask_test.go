@@ -220,6 +220,9 @@ func TestAskServiceDetectsReportTypesAndWindows(t *testing.T) {
 		{"any anomalies or duplicate charges?", TypeAnomalies, ""},
 		{"summary of active leases", TypeSummary, ""},
 		{"summary last 30d should ignore window", TypeSummary, ""},
+		{"cost last 1m means one minute", TypeCost, "1m"},
+		{"cost last 9999w falls back to default window", TypeCost, ""},
+		{"cost last 400d falls back to default window", TypeCost, ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.question, func(t *testing.T) {
@@ -330,6 +333,54 @@ func TestAskServiceRejectsUnbackedFiguresAndInvalidTools(t *testing.T) {
 	svc4 := newAskTestService(t, gen, askPathModel{name: "fake", answer: "   "})
 	if _, err := svc4.Ask(context.Background(), "w_1", "x"); !errors.Is(err, ErrAskInvalidAnswer) {
 		t.Fatalf("empty answer err = %v, want ErrAskInvalidAnswer", err)
+	}
+}
+
+type askCallCountModel struct{}
+
+func (askCallCountModel) Name() string { return "loop" }
+func (askCallCountModel) Answer(ctx context.Context, _ string, call AskReportFunc) (AskDraft, error) {
+	for i := 0; i <= AskMaxToolCalls; i++ {
+		if _, err := call(ctx, TypeCost, "", ""); err != nil {
+			return AskDraft{}, err
+		}
+	}
+	return AskDraft{Answer: "too many calls"}, nil
+}
+
+type askManyFiguresModel struct{}
+
+func (askManyFiguresModel) Name() string { return "figures" }
+func (askManyFiguresModel) Answer(context.Context, string, AskReportFunc) (AskDraft, error) {
+	figs := make([]AskFigurePath, 0, AskMaxFigures+1)
+	for i := 0; i <= AskMaxFigures; i++ {
+		figs = append(figs, AskFigurePath{ReportType: TypeSummary, Path: "active_leases"})
+	}
+	return AskDraft{Answer: "too many figures", Figures: figs}, nil
+}
+
+func TestAskServiceCapsToolCallsAndFigures(t *testing.T) {
+	gen := &askFakeGenerator{reports: map[string]map[Type]Report{
+		"w_1": askTestReports("cn-gd", "10.00", 1),
+	}}
+	svc := newAskTestService(t, gen, askCallCountModel{})
+	if _, err := svc.Ask(context.Background(), "w_1", "loop"); !errors.Is(err, ErrAskInvalidAnswer) {
+		t.Fatalf("tool-call cap err = %v, want ErrAskInvalidAnswer", err)
+	}
+	calls := gen.snapshotCalls()
+	if len(calls) != AskMaxToolCalls {
+		t.Fatalf("generator calls = %d, want capped at %d", len(calls), AskMaxToolCalls)
+	}
+
+	gen2 := &askFakeGenerator{reports: map[string]map[Type]Report{
+		"w_1": askTestReports("cn-gd", "10.00", 1),
+	}}
+	svc2 := newAskTestService(t, gen2, askManyFiguresModel{})
+	if _, err := svc2.Ask(context.Background(), "w_1", "figures"); !errors.Is(err, ErrAskInvalidAnswer) {
+		t.Fatalf("figure cap err = %v, want ErrAskInvalidAnswer", err)
+	}
+	if calls := gen2.snapshotCalls(); len(calls) != 0 {
+		t.Fatalf("figure cap should reject before tool calls: %+v", calls)
 	}
 }
 

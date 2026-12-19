@@ -10,6 +10,28 @@ import (
 	"github.com/ql/compute-lease/internal/money"
 )
 
+// Relative window units in questions follow the API convention:
+// m = minutes, h = hours, d = days, w = weeks. "m" never means months; use an
+// explicit phrase such as "last 30 days" for longer windows. Windows longer
+// than askMaxWindowDays fall back to the report type's default window so the
+// answer always displays the window actually queried.
+const askMaxWindowDays = 366
+
+func askWindowWithinLimit(n int, unit string) bool {
+	switch unit {
+	case "m":
+		return n <= askMaxWindowDays*24*60
+	case "h":
+		return n <= askMaxWindowDays*24
+	case "d":
+		return n <= askMaxWindowDays
+	case "w":
+		return n <= askMaxWindowDays/7
+	default:
+		return false
+	}
+}
+
 var (
 	askWindowWordsPattern   = regexp.MustCompile(`(?i)(?:last|past|trailing)\s+([0-9]{1,4})\s*(minutes?|mins?|m|hours?|hrs?|h|days?|d|weeks?|w)\b`)
 	askWindowCompactPattern = regexp.MustCompile(`(?i)\b([0-9]{1,4})([mhdw])\b`)
@@ -94,7 +116,7 @@ func detectAskWindow(question string) string {
 			continue
 		}
 		unit := askUnitSuffix(m[p.unitFrom])
-		if unit != "" {
+		if unit != "" && askWindowWithinLimit(n, unit) {
 			return fmt.Sprintf("%d%s", n, unit)
 		}
 	}

@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ql/compute-lease/api"
 )
 
 type testAgentKey struct{}
@@ -261,6 +263,7 @@ func TestMiddlewareSkipsSafeAndExemptRoutes(t *testing.T) {
 		writeReq(http.MethodPost, "/v1/oauth/refresh", "", `{}`, ""),
 		writeReq(http.MethodPost, "/v1/quotes/lease", "ag_1", `{}`, ""),
 		writeReq(http.MethodPost, "/v1/quotes/deploy", "ag_1", `{}`, ""),
+		writeReq(http.MethodPost, "/v1/reports/ask", "ag_1", `{"q":"x"}`, ""),
 		writeReq(http.MethodPost, "/link/approve", "", "", ""),
 		writeReq(http.MethodGet, "/v1/auth/agents", "ag_1", "", ""),
 	}
@@ -276,6 +279,47 @@ func TestMiddlewareSkipsSafeAndExemptRoutes(t *testing.T) {
 	}
 	if store.inserts != 0 || len(store.records) != 0 {
 		t.Errorf("exempt/safe routes touched idempotency store: inserts=%d records=%d", store.inserts, len(store.records))
+	}
+}
+
+// Every POST exempt from idempotency must be an explicit, reviewed entry:
+// either single-use self-verifying OAuth or a read-only quote/query route
+// documented as read-only in the OpenAPI spec.
+func TestIdempotencyExemptWritesAreExplicitAndReadOnly(t *testing.T) {
+	expected := map[string]string{
+		"POST /v1/oauth/device":  "self-verifying",
+		"POST /v1/oauth/token":   "self-verifying",
+		"POST /v1/oauth/refresh": "self-verifying",
+		"POST /v1/quotes/deploy": "read-only",
+		"POST /v1/quotes/lease":  "read-only",
+		"POST /v1/reports/ask":   "read-only",
+	}
+	if len(idempotencyExemptWrites) != len(expected) {
+		t.Errorf("exempt writes = %d, want %d", len(idempotencyExemptWrites), len(expected))
+	}
+	swagger, err := api.GetSpec()
+	if err != nil {
+		t.Fatalf("api.GetSpec: %v", err)
+	}
+	for route := range idempotencyExemptWrites {
+		kind, ok := expected[route]
+		if !ok {
+			t.Errorf("unexplained idempotency exemption %q; update the reviewed allowlist", route)
+			continue
+		}
+		parts := strings.SplitN(route, " ", 2)
+		if len(parts) != 2 || parts[0] != http.MethodPost {
+			t.Errorf("unexpected exempt route format %q", route)
+			continue
+		}
+		item := swagger.Paths.Find(parts[1])
+		if item == nil || item.Post == nil {
+			t.Errorf("exempt route %q missing from OpenAPI", route)
+			continue
+		}
+		if kind == "read-only" && !strings.Contains(strings.ToLower(item.Post.Description), "read-only") {
+			t.Errorf("read-only exempt route %q must be documented as read-only in OpenAPI", route)
+		}
 	}
 }
 

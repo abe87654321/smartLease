@@ -92,7 +92,11 @@ func (a *App) newAskCommand(opts *globalOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   `ask "<question>"`,
 		Short: "Ask a question over wallet reports (generated, untrusted answer)",
-		Args:  cobra.MinimumNArgs(1),
+		Long: "Ask a question over the wallet's reports (summary, usage, cost, performance, sla, anomalies).\n" +
+			"The answer is generated and untrusted, with source_refs for every figure.\n" +
+			"Relative windows in the built-in model use m=minutes, h=hours, d=days, w=weeks\n" +
+			`(e.g. "last 24 hours" or "7d"); "m" means minutes, not months.`,
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			format, err := opts.resolvedFormat()
 			if err != nil {
