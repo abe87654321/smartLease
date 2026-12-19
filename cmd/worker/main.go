@@ -35,6 +35,7 @@ const (
 	defaultWebhookInterval         = 5 * time.Second
 	defaultSLAProbeInterval        = time.Minute
 	defaultSLASettleInterval       = time.Minute
+	defaultMigrationOfferInterval  = time.Minute
 	billingJobLockKey              = "worker:billing.hourly"
 	usageJobLockKey                = "worker:usage.ingest"
 	renewalJobLockKey              = "worker:renewal.evaluate"
@@ -43,6 +44,7 @@ const (
 	webhookJobLockKey              = "worker:events.webhooks"
 	slaProbeJobLockKey             = "worker:sla.probe"
 	slaSettleJobLockKey            = "worker:sla.settle"
+	migrationOfferJobLockKey       = "worker:migration.offer"
 )
 
 // Config configures the worker process.
@@ -58,6 +60,7 @@ type Config struct {
 	WebhookInterval         time.Duration
 	SLAProbeInterval        time.Duration
 	SLASettleInterval       time.Duration
+	MigrationOfferInterval  time.Duration
 	Now                     func() time.Time
 	Logger                  *slog.Logger
 }
@@ -134,6 +137,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	migrationOfferInterval, err := parsePositiveDuration("MIGRATION_OFFER_INTERVAL", os.Getenv("MIGRATION_OFFER_INTERVAL"), defaultMigrationOfferInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
@@ -146,6 +153,7 @@ func configFromEnv() (Config, error) {
 		WebhookInterval:         webhookInterval,
 		SLAProbeInterval:        slaProbeInterval,
 		SLASettleInterval:       slaSettleInterval,
+		MigrationOfferInterval:  migrationOfferInterval,
 		Now:                     time.Now,
 		Logger:                  slog.Default(),
 	}, nil
@@ -184,6 +192,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.SLASettleInterval <= 0 {
 		cfg.SLASettleInterval = defaultSLASettleInterval
+	}
+	if cfg.MigrationOfferInterval <= 0 {
+		cfg.MigrationOfferInterval = defaultMigrationOfferInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -236,7 +247,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"events_retention_interval", cfg.EventsRetentionInterval.String(),
 		"webhook_interval", cfg.WebhookInterval.String(),
 		"sla_probe_interval", cfg.SLAProbeInterval.String(),
-		"sla_settle_interval", cfg.SLASettleInterval.String())
+		"sla_settle_interval", cfg.SLASettleInterval.String(),
+		"migration_offer_interval", cfg.MigrationOfferInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -262,6 +274,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runSLASettleTick(ctx, pool, slaSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("sla.settle failed", "error", err)
 		}
+		if err := runMigrationOfferTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("migration.offer failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -280,6 +295,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer slaProbeTicker.Stop()
 	slaSettleTicker := time.NewTicker(cfg.SLASettleInterval)
 	defer slaSettleTicker.Stop()
+	migrationTicker := time.NewTicker(cfg.MigrationOfferInterval)
+	defer migrationTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -315,6 +332,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-slaSettleTicker.C:
 			if err := runSLASettleTick(ctx, pool, slaSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("sla.settle failed", "error", err)
+			}
+		case <-migrationTicker.C:
+			if err := runMigrationOfferTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("migration.offer failed", "error", err)
 			}
 		}
 	}
@@ -476,6 +497,24 @@ func runSLASettleTick(ctx context.Context, pool *pgxpool.Pool, svc *sla.Service,
 					"charge_id", res.ChargeID,
 					"ledger_seq", res.LedgerSeq)
 			}
+		}
+		return err
+	})
+}
+
+func runMigrationOfferTick(ctx context.Context, pool *pgxpool.Pool, svc *lease.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, migrationOfferJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunOutageMigrationOffers(ctx)
+		for _, res := range results {
+			logger.Info("migration.offer emitted",
+				"lease_id", res.LeaseID,
+				"offer_id", res.OfferID,
+				"source_node_id", res.SourceNodeID,
+				"target_node_id", res.TargetNodeID,
+				"version", res.Version,
+				"ledger_seq", res.LedgerSeq,
+				"outage_minutes", res.OutageMinutes,
+				"migrate_offer_after_min", res.MigrateOfferAfterMin)
 		}
 		return err
 	})

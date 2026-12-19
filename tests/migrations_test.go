@@ -81,6 +81,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"region_maintenance_blackouts",
 		"sla_period_settlements",
 		"sla_evaluation_state",
+		"migration_offers",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -188,6 +189,12 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, currency, settled_at) VALUES ('ls_1', now(), now() + interval '1 day', 'CNY', now())`); err == nil {
 		t.Fatal("duplicate SLA period settlement was accepted, want PRIMARY KEY violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO migration_offers (id, lease_id, node_id, outage_started_at, target_node_id, reason, offered_at)
+		VALUES ('mo_1', 'ls_1', 'nd_1', now(), 'nd_1', 'SITE_OUTAGE', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO migration_offers (id, lease_id, node_id, outage_started_at, reason, offered_at)
+		VALUES ('mo_dup', 'ls_1', 'nd_1', (SELECT outage_started_at FROM migration_offers WHERE id = 'mo_1'), 'SITE_OUTAGE', now())`); err == nil {
+		t.Fatal("duplicate migration offer for same lease/node/outage was accepted, want UNIQUE violation")
 	}
 
 	if err := goose.DownContext(ctx, db, dir); err != nil {

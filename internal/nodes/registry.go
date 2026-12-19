@@ -366,9 +366,23 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 	}); err != nil {
 		return NodeState{}, err
 	}
+	assignment, err := loadAssignment(ctx, q, node.ID, now)
+	if err != nil && !errors.Is(err, ErrAssignmentNotFound) {
+		return NodeState{}, err
+	}
 	if node.Status == NodeStatusOffline {
+		// A node that recovers while still holding an assignment must restore
+		// the assignment status (active/assigned), never become schedulable as
+		// "available" while a lease is still attached.
+		target := NodeStatusAvailable
+		if assignment != nil {
+			target = NodeStatusActive
+			if assignment.State == "provisioning" {
+				target = NodeStatusAssigned
+			}
+		}
 		rows, err := q.SetNodeStatus(ctx, db.SetNodeStatusParams{
-			ID: node.ID, Status: NodeStatusOffline, Status_2: NodeStatusAvailable,
+			ID: node.ID, Status: NodeStatusOffline, Status_2: target,
 		})
 		if err != nil {
 			return NodeState{}, err
@@ -376,12 +390,7 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 		if rows != 1 {
 			return NodeState{}, ErrNodeConflict
 		}
-		node.Status = NodeStatusAvailable
-	}
-
-	assignment, err := loadAssignment(ctx, q, node.ID, now)
-	if err != nil && !errors.Is(err, ErrAssignmentNotFound) {
-		return NodeState{}, err
+		node.Status = target
 	}
 	if assignment != nil {
 		if err := tx.Commit(ctx); err != nil {

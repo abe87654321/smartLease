@@ -2144,8 +2144,12 @@ type ClientInterface interface {
 	// MigrateLease Request a same-region migration offer for an active lease
 	//
 	// Records a lessee-requested migration offer (lease.migration_offered
-	// ledger entry and event) for an active lease. Placement onto another
-	// same-region node is performed by the platform migration flow (A2-05).
+	// ledger entry and event) for an active lease. The platform also emits a
+	// lease.migration_offered event automatically when the lease's node is
+	// down past the contract's sla.site_outage.migrate_offer_after_min
+	// (default 60 minutes); the offer includes a same-region replacement node
+	// candidate when available, at no extra cost and with data residency
+	// preserved.
 	//
 	// Corresponds with POST /v1/leases/{id}/migrate (the `MigrateLease` operationId).
 	MigrateLease(ctx context.Context, id string, params *MigrateLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -2984,8 +2988,12 @@ func (c *Client) RevokeLeaseEndpointKey(ctx context.Context, id string, keyId st
 // MigrateLease Request a same-region migration offer for an active lease
 //
 // Records a lessee-requested migration offer (lease.migration_offered
-// ledger entry and event) for an active lease. Placement onto another
-// same-region node is performed by the platform migration flow (A2-05).
+// ledger entry and event) for an active lease. The platform also emits a
+// lease.migration_offered event automatically when the lease's node is
+// down past the contract's sla.site_outage.migrate_offer_after_min
+// (default 60 minutes); the offer includes a same-region replacement node
+// candidate when available, at no extra cost and with data residency
+// preserved.
 //
 // Corresponds with POST /v1/leases/{id}/migrate (the `MigrateLease` operationId).
 func (c *Client) MigrateLease(ctx context.Context, id string, params *MigrateLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -6197,8 +6205,12 @@ type ClientWithResponsesInterface interface {
 	// MigrateLeaseWithResponse Request a same-region migration offer for an active lease
 	//
 	// Records a lessee-requested migration offer (lease.migration_offered
-	// ledger entry and event) for an active lease. Placement onto another
-	// same-region node is performed by the platform migration flow (A2-05).
+	// ledger entry and event) for an active lease. The platform also emits a
+	// lease.migration_offered event automatically when the lease's node is
+	// down past the contract's sla.site_outage.migrate_offer_after_min
+	// (default 60 minutes); the offer includes a same-region replacement node
+	// candidate when available, at no extra cost and with data residency
+	// preserved.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
@@ -11014,8 +11026,12 @@ func (c *ClientWithResponses) RevokeLeaseEndpointKeyWithResponse(ctx context.Con
 // MigrateLeaseWithResponse Request a same-region migration offer for an active lease
 //
 // Records a lessee-requested migration offer (lease.migration_offered
-// ledger entry and event) for an active lease. Placement onto another
-// same-region node is performed by the platform migration flow (A2-05).
+// ledger entry and event) for an active lease. The platform also emits a
+// lease.migration_offered event automatically when the lease's node is
+// down past the contract's sla.site_outage.migrate_offer_after_min
+// (default 60 minutes); the offer includes a same-region replacement node
+// candidate when available, at no extra cost and with data residency
+// preserved.
 //
 // Returns a wrapper object for the known response body format(s).
 //
@@ -17901,52 +17917,53 @@ var swaggerSpec = []string{
 	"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",
-	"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",
+	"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",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

@@ -20,6 +20,7 @@ import (
 	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/events"
+	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/sla"
 )
@@ -275,6 +276,51 @@ func TestInt_RunSLAProbeAndSettleTicksSkipWhenAdvisoryLockHeld(t *testing.T) {
 				t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
 			}
 		})
+	}
+}
+
+func TestInt_RunMigrationOfferTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	svc, err := lease.NewRenewalService(pool, pricing.DefaultCatalog(), lease.Config{AppBaseURL: "https://app.ql.example"})
+	if err != nil {
+		t.Fatalf("lease.NewRenewalService: %v", err)
+	}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, migrationOfferJobLockKey).Scan(&locked); err != nil {
+		t.Fatalf("acquire test advisory lock: %v", err)
+	}
+	if !locked {
+		t.Fatal("test advisory lock was not acquired")
+	}
+	if err := runMigrationOfferTick(ctx, pool, svc, logger); err != nil {
+		t.Fatalf("runMigrationOfferTick while locked: %v", err)
+	}
+	if !strings.Contains(buf.String(), "migration.offer skipped") {
+		t.Fatalf("locked tick did not log skip: %s", buf.String())
+	}
+	var unlocked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, migrationOfferJobLockKey).Scan(&unlocked); err != nil {
+		t.Fatalf("release test advisory lock: %v", err)
+	}
+	if !unlocked {
+		t.Fatal("test advisory lock was not released")
+	}
+	buf.Reset()
+	if err := runMigrationOfferTick(ctx, pool, svc, logger); err != nil {
+		t.Fatalf("runMigrationOfferTick unlocked: %v", err)
+	}
+	if strings.Contains(buf.String(), "migration.offer skipped") {
+		t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
 	}
 }
 

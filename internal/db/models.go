@@ -183,6 +183,16 @@ type MaintenanceWindow struct {
 	CreatedAt   pgtype.Timestamptz
 }
 
+type MigrationOffer struct {
+	ID              string
+	LeaseID         string
+	NodeID          string
+	OutageStartedAt pgtype.Timestamptz
+	TargetNodeID    pgtype.Text
+	Reason          string
+	OfferedAt       pgtype.Timestamptz
+}
+
 type Node struct {
 	ID            string
 	RegionID      string

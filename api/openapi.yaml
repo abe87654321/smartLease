@@ -778,8 +778,12 @@ paths:
       summary: Request a same-region migration offer for an active lease
       description: |
         Records a lessee-requested migration offer (lease.migration_offered
-        ledger entry and event) for an active lease. Placement onto another
-        same-region node is performed by the platform migration flow (A2-05).
+        ledger entry and event) for an active lease. The platform also emits a
+        lease.migration_offered event automatically when the lease's node is
+        down past the contract's sla.site_outage.migrate_offer_after_min
+        (default 60 minutes); the offer includes a same-region replacement node
+        candidate when available, at no extra cost and with data residency
+        preserved.
       parameters:
         - name: id
           in: path
