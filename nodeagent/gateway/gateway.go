@@ -6,6 +6,8 @@
 package gateway
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -38,6 +40,14 @@ const (
 	endpointKeyPrefix = "qlk_"
 	// usageEmitTimeout bounds detached usage-batch emission.
 	usageEmitTimeout = 5 * time.Second
+	// maxRequestBodyBytes caps proxied inference request bodies.
+	maxRequestBodyBytes = 4 << 20
+	// maxResponseBodyBytes caps non-streaming response bodies and the total
+	// bytes read from a streaming upstream response.
+	maxResponseBodyBytes = 64 << 20
+	// upstreamRequestTimeout bounds a detached upstream inference request so a
+	// client disconnect cannot leave generation running forever.
+	upstreamRequestTimeout = 10 * time.Minute
 )
 
 // UsageBatch is one metered usage batch in the shape of the usage_batches
@@ -455,15 +465,37 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := *upstream
-	target.Path = strings.TrimRight(upstream.Path, "/") + r.URL.Path
-	target.RawQuery = r.URL.RawQuery
-	outReq, err := http.NewRequestWithContext(r.Context(), r.Method, target.String(), r.Body)
+	reqBody, err := readLimitedBody(r.Body, maxRequestBodyBytes)
+	if err != nil {
+		e := apierr.New(apierr.CodeInternal, "request body too large or unreadable")
+		e.HTTP = http.StatusRequestEntityTooLarge
+		writeGatewayError(w, e)
+		return
+	}
+	upstreamBody, streamingRequested, err := prepareUpstreamBody(reqBody)
 	if err != nil {
 		writeBadGateway(w, "upstream inference request failed")
 		return
 	}
+
+	target := *upstream
+	target.Path = strings.TrimRight(upstream.Path, "/") + r.URL.Path
+	target.RawQuery = r.URL.RawQuery
+	// Detach from the client request context so a client disconnect mid-stream
+	// does not drop the final usage chunk (audit H2); a bounded timeout still
+	// stops abandoned upstream work.
+	upCtx, cancelUp := context.WithTimeout(context.WithoutCancel(r.Context()), upstreamRequestTimeout)
+	defer cancelUp()
+	outReq, err := http.NewRequestWithContext(upCtx, r.Method, target.String(), bytes.NewReader(upstreamBody))
+	if err != nil {
+		writeBadGateway(w, "upstream inference request failed")
+		return
+	}
+	outReq.ContentLength = int64(len(upstreamBody))
 	copyRequestHeaders(outReq.Header, r.Header)
+	if streamingRequested {
+		outReq.Header.Set("Content-Type", "application/json")
+	}
 	outReq.Header.Set("Accept-Encoding", "identity")
 
 	start := g.now().UTC()
@@ -473,7 +505,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+
+	if isEventStream(resp) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		g.proxyStream(w, r, resp, leaseID, start)
+		return
+	}
+
+	body, err := readLimitedBody(resp.Body, maxResponseBodyBytes)
 	if err != nil {
 		writeBadGateway(w, "upstream inference response failed")
 		return
@@ -486,22 +524,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		tokensIn, tokensOut, tokensCache, hasUsage := parseUsage(body)
 		if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
-			batch := UsageBatch{
-				NodeID:      g.nodeID,
-				BatchID:     g.newBatchID(start),
-				LeaseID:     leaseID,
-				TokensIn:    tokensIn,
-				TokensOut:   tokensOut,
-				TokensCache: tokensCache,
-				WindowStart: start,
-				WindowEnd:   end,
-			}
-			// Metering must not be lost because the client disconnected after
-			// the upstream consumed tokens.
-			emitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), usageEmitTimeout)
-			err := g.sink.EmitUsageBatch(emitCtx, batch)
-			cancel()
-			if err != nil {
+			if err := g.emitUsage(r, leaseID, tokensIn, tokensOut, tokensCache, start, end); err != nil {
 				writeBadGateway(w, "usage metering failed")
 				return
 			}
@@ -511,6 +534,165 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyResponseHeaders(w.Header(), resp.Header, len(body))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(body)
+}
+
+// proxyStream passes an SSE inference response through incrementally,
+// flushing every chunk, and meters tokens from the final usage chunk. When a
+// stream ends without a usage chunk (or the size cap is exceeded) the lease is
+// throttled fail-closed so unmetered tokens cannot continue.
+func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http.Response, leaseID string, start time.Time) {
+	copyResponseHeaders(w.Header(), resp.Header, -1)
+	w.WriteHeader(resp.StatusCode)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+
+	reader := bufio.NewReaderSize(resp.Body, 32*1024)
+	var total int64
+	var tokensIn, tokensOut, tokensCache int64
+	hasUsage := false
+	clientGone := false
+
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		if len(line) > 0 {
+			total += int64(len(line))
+			if total > maxResponseBodyBytes {
+				break
+			}
+			if !clientGone {
+				if r.Context().Err() != nil {
+					clientGone = true
+				} else if _, werr := w.Write(line); werr != nil {
+					clientGone = true
+				} else if flusher != nil {
+					flusher.Flush()
+				}
+			}
+			if in, out, cache, ok := parseSSEUsage(line); ok {
+				tokensIn, tokensOut, tokensCache, hasUsage = in, out, cache, true
+			}
+		}
+		if readErr != nil {
+			break
+		}
+	}
+
+	end := g.now().UTC()
+	if end.Before(start) {
+		end = start
+	}
+	if hasUsage {
+		if tokensIn+tokensOut+tokensCache > 0 {
+			if err := g.emitUsage(r, leaseID, tokensIn, tokensOut, tokensCache, start, end); err != nil {
+				g.flagMeteringFailure(leaseID)
+			}
+		}
+		return
+	}
+	// A 2xx streamed response with no usage chunk means the upstream did not
+	// honour stream_options.include_usage. Fail closed: stop metering exposure
+	// by throttling the lease until an operator/control-plane clears it.
+	g.flagMeteringFailure(leaseID)
+}
+
+func (g *Gateway) flagMeteringFailure(leaseID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state, ok := g.leases[leaseID]
+	if !ok {
+		return
+	}
+	state.throttled = true
+}
+
+func (g *Gateway) emitUsage(r *http.Request, leaseID string, tokensIn, tokensOut, tokensCache int64, start, end time.Time) error {
+	batch := UsageBatch{
+		NodeID:      g.nodeID,
+		BatchID:     g.newBatchID(start),
+		LeaseID:     leaseID,
+		TokensIn:    tokensIn,
+		TokensOut:   tokensOut,
+		TokensCache: tokensCache,
+		WindowStart: start,
+		WindowEnd:   end,
+	}
+	// Metering must not be lost because the client disconnected after the
+	// upstream consumed tokens.
+	emitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), usageEmitTimeout)
+	defer cancel()
+	return g.sink.EmitUsageBatch(emitCtx, batch)
+}
+
+func readLimitedBody(rc io.Reader, limit int64) ([]byte, error) {
+	if rc == nil {
+		return nil, nil
+	}
+	data, err := io.ReadAll(io.LimitReader(rc, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, errors.New("body too large")
+	}
+	return data, nil
+}
+
+// prepareUpstreamBody forces stream_options.include_usage=true for streaming
+// inference requests so vLLM emits the final usage chunk (audit H2).
+func prepareUpstreamBody(body []byte) (out []byte, streaming bool, err error) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return body, false, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(body, &fields); err != nil {
+		// Non-JSON bodies are passed through unchanged; they cannot request a
+		// streaming chat completion.
+		return body, false, nil
+	}
+	rawStream, ok := fields["stream"]
+	if !ok {
+		return body, false, nil
+	}
+	if err := json.Unmarshal(rawStream, &streaming); err != nil || !streaming {
+		return body, false, nil
+	}
+	options := map[string]json.RawMessage{}
+	if rawOpts, ok := fields["stream_options"]; ok && len(rawOpts) > 0 && string(rawOpts) != "null" {
+		if err := json.Unmarshal(rawOpts, &options); err != nil {
+			options = map[string]json.RawMessage{}
+		}
+	}
+	options["include_usage"] = json.RawMessage("true")
+	encodedOpts, err := json.Marshal(options)
+	if err != nil {
+		return nil, false, err
+	}
+	fields["stream_options"] = encodedOpts
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return nil, false, err
+	}
+	return encoded, true, nil
+}
+
+func isEventStream(resp *http.Response) bool {
+	return resp != nil && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
+}
+
+// parseSSEUsage extracts an OpenAI-compatible final usage chunk from one SSE
+// line (`data: {...}`).
+func parseSSEUsage(line []byte) (tokensIn, tokensOut, tokensCache int64, ok bool) {
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		return 0, 0, 0, false
+	}
+	payload := bytes.TrimSpace(trimmed[len("data:"):])
+	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+		return 0, 0, 0, false
+	}
+	return parseUsage(payload)
 }
 
 func parseBearer(header string) (string, bool) {
@@ -537,6 +719,8 @@ func copyRequestHeaders(dst, src http.Header) {
 	}
 }
 
+// copyResponseHeaders copies non-hop-by-hop response headers. A negative
+// bodyLen means streaming: Content-Length is omitted so the proxy can chunk.
 func copyResponseHeaders(dst, src http.Header, bodyLen int) {
 	for k, values := range src {
 		if isHopByHop(k) || strings.EqualFold(k, "Content-Length") {
@@ -546,7 +730,9 @@ func copyResponseHeaders(dst, src http.Header, bodyLen int) {
 			dst.Add(k, v)
 		}
 	}
-	dst.Set("Content-Length", strconv.Itoa(bodyLen))
+	if bodyLen >= 0 {
+		dst.Set("Content-Length", strconv.Itoa(bodyLen))
+	}
 }
 
 func isHopByHop(header string) bool {
