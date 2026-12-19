@@ -525,6 +525,25 @@ paths:
         '500':
           $ref: '#/components/responses/InternalError'
   /v1/leases:
+    get:
+      tags: [lease]
+      operationId: listLeases
+      summary: List the authenticated agent's leases
+      responses:
+        '200':
+          description: Leases owned by the agent
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
     post:
       tags: [lease]
       operationId: createLease
@@ -574,6 +593,295 @@ paths:
           $ref: '#/components/responses/Gone'
         '422':
           $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}:
+    get:
+      tags: [lease]
+      operationId: getLease
+      summary: Get one lease with its contract
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Lease detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseDetailResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/contract:
+    get:
+      tags: [lease]
+      operationId: getLeaseContract
+      summary: Get the signed lease contract
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Lease contract
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseContractResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/renew:
+    post:
+      tags: [lease]
+      operationId: renewLease
+      summary: Evaluate or complete a lease renewal
+      description: |
+        Without confirmation_id the server evaluates renewal conditions for the
+        lease immediately; auto-renewals complete when allowed and ask/fallback
+        outcomes return 202 pending_confirmation. After the user approves the
+        renew confirmation, retry with confirmation_id (and optional
+        human_token) to complete exactly once.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RenewLeaseRequest'
+      responses:
+        '200':
+          description: Renewal evaluated or completed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseRenewalResponse'
+        '202':
+          description: Human confirmation required to renew
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PendingConfirmationResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: Insufficient available balance for the renewal hold
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/cancel:
+    post:
+      tags: [lease]
+      operationId: cancelLease
+      summary: Cancel an active lease
+      description: |
+        Cancels the lease (active -> terminating -> terminated), charges used
+        hours with the minimum one billable hour and releases the unused hold
+        back to the wallet atomically. Cancel is always allowed for the agent.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Lease cancelled and hold settled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseCancelResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/migrate:
+    post:
+      tags: [lease]
+      operationId: migrateLease
+      summary: Request a same-region migration offer for an active lease
+      description: |
+        Records a lessee-requested migration offer (lease.migration_offered
+        ledger entry and event) for an active lease. Placement onto another
+        same-region node is performed by the platform migration flow (A2-05).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Migration offer recorded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseMigrateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/deploy:
+    post:
+      tags: [deploy]
+      operationId: triggerLeaseDeploy
+      summary: Trigger or confirm deployment of a signed lease
+      description: |
+        Verifies the lease is eligible for deployment (signed, provisioning,
+        active or expiring) and returns the current deploy status. Node
+        assignment and deploy.stage events are produced by the node control
+        channel (A1-11/A1-12).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Deploy status (lease already ready)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeployStatusResponse'
+        '202':
+          description: Deploy accepted; scheduling/provisioning in progress
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeployStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags: [deploy]
+      operationId: getLeaseDeployStatus
+      summary: Get lease deployment status and recorded stages
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Deploy status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DeployStatusResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -2104,6 +2412,245 @@ components:
           format: date-time
         retry_with:
           type: string
+    LeaseSummary:
+      type: object
+      additionalProperties: false
+      required: [lease_id, state, region, contract_hash, period_days, version, created_at]
+      properties:
+        lease_id:
+          type: string
+        state:
+          type: string
+        region:
+          type: string
+        node_id:
+          type: string
+        contract_id:
+          type: string
+        contract_hash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        node_class:
+          type: string
+        model:
+          type: string
+        recipe_id:
+          type: string
+        period_start:
+          type: string
+          format: date-time
+        period_end:
+          type: string
+          format: date-time
+        period_days:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          minimum: 0
+        sla_status:
+          type: string
+        usage_throttled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+    LeaseListResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, leases]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        leases:
+          type: array
+          items:
+            $ref: '#/components/schemas/LeaseSummary'
+    LeaseDetailResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, state, contract, contract_hash, period_days, version, created_at]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        state:
+          type: string
+        region:
+          type: string
+        agent_id:
+          type: string
+        wallet_id:
+          type: string
+        node_id:
+          type: string
+        contract_id:
+          type: string
+        contract:
+          $ref: '#/components/schemas/LeaseContract'
+        contract_hash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        node_class:
+          type: string
+        model:
+          type: string
+        recipe_id:
+          type: string
+        period_start:
+          type: string
+          format: date-time
+        period_end:
+          type: string
+          format: date-time
+        period_days:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          minimum: 0
+        sla_status:
+          type: string
+        usage_throttled:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+    LeaseContractResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, contract_id, contract_hash, contract]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        contract_id:
+          type: string
+        contract_hash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
+        contract:
+          $ref: '#/components/schemas/LeaseContract'
+    RenewLeaseRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        confirmation_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        human_token:
+          type: string
+          minLength: 1
+          maxLength: 256
+    LeaseRenewalResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, action, mode, renew_period_days, hold, period_start, period_end]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        action:
+          type: string
+          description: renewed, pending_confirmation, expiring or not_due.
+        mode:
+          type: string
+        reason_code:
+          type: string
+        renew_period_days:
+          type: integer
+          minimum: 0
+        hold:
+          $ref: '#/components/schemas/Money'
+        hold_id:
+          type: string
+        period_start:
+          type: string
+          format: date-time
+        period_end:
+          type: string
+          format: date-time
+        confirmation_id:
+          type: string
+        note:
+          $ref: '#/components/schemas/Note'
+        ledger_seq:
+          type: integer
+          minimum: 1
+    LeaseCancelResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, state, captured, released, version]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        state:
+          type: string
+        captured:
+          $ref: '#/components/schemas/Money'
+        released:
+          $ref: '#/components/schemas/Money'
+        ledger_seq:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          minimum: 0
+    LeaseMigrateResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, state, migration_offered, version]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        state:
+          type: string
+        migration_offered:
+          type: boolean
+        ledger_seq:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          minimum: 0
+    DeployStage:
+      type: object
+      additionalProperties: false
+      required: [stage, at]
+      properties:
+        stage:
+          type: string
+        at:
+          type: string
+          format: date-time
+    DeployStatusResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, lease_state, status, stages]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        lease_state:
+          type: string
+        status:
+          type: string
+          description: pending, scheduling, pulling, healthcheck, ready, failed, terminated, draft or terminating.
+        node_id:
+          type: string
+        stages:
+          type: array
+          items:
+            $ref: '#/components/schemas/DeployStage'
     EndpointKeyInfo:
       type: object
       additionalProperties: false

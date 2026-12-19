@@ -47,12 +47,12 @@ type a117LeaseService struct {
 	migrateErr    error
 	migrateInputs []string
 
-	deployResult   lease.DeployStatus
-	deployErr      error
-	deployInputs   []lease.DeployInput
-	triggerInputs  []lease.DeployInput
-	triggerResult  lease.DeployStatus
-	triggerErr     error
+	deployResult  lease.DeployStatus
+	deployErr     error
+	deployInputs  []lease.DeployInput
+	triggerInputs []lease.DeployInput
+	triggerResult lease.DeployStatus
+	triggerErr    error
 }
 
 func (f *a117LeaseService) List(_ context.Context, _ lease.ListInput) ([]lease.Summary, error) {
@@ -393,10 +393,81 @@ func TestA117DeployEndpoints(t *testing.T) {
 		t.Fatalf("GET deploy status=%d body=%s", status, body)
 	}
 
-	env.svc.deployErr = lease.ErrInvalidStateTransition
-	status, body = env.do(t, http.MethodGet, "/v1/leases/ls_1/deploy", nil, nil)
+	env.svc.deployErr = lease.ErrLeaseNotFound
+	status, body = env.do(t, http.MethodGet, "/v1/leases/ls_missing/deploy", nil, nil)
+	if status != http.StatusNotFound {
+		t.Fatalf("GET missing deploy status=%d body=%s", status, body)
+	}
+
+	env.svc.triggerErr = lease.ErrInvalidStateTransition
+	status, body = env.do(t, http.MethodPost, "/v1/leases/ls_1/deploy", nil, map[string]string{"Idempotency-Key": "ag_a117:deploy-2"})
 	if status != http.StatusConflict || !strings.Contains(string(body), "INVALID_STATE_TRANSITION") {
-		t.Fatalf("GET deploy invalid state status=%d body=%s", status, body)
+		t.Fatalf("POST deploy invalid state status=%d body=%s", status, body)
+	}
+}
+
+func TestA117RenewPendingConfirmationCannotBeApprovedByAgent(t *testing.T) {
+	env := newA117APIEnv(t)
+	env.svc.renewErr = lease.ErrConfirmationNotApproved
+	status, body := env.do(t, http.MethodPost, "/v1/leases/ls_1/renew",
+		[]byte(`{"confirmation_id":"cf_ren"}`),
+		map[string]string{"Idempotency-Key": "ag_a117:renew-unapproved"})
+	if status != http.StatusForbidden || !strings.Contains(string(body), "HUMAN_APPROVAL_REQUIRED") {
+		t.Fatalf("renew with unapproved confirmation status=%d body=%s", status, body)
+	}
+	if len(env.svc.renewInputs) != 1 || env.svc.renewInputs[0].ConfirmationID != "cf_ren" {
+		t.Fatalf("renew inputs = %+v", env.svc.renewInputs)
+	}
+}
+
+func TestA117RenewNotDueResponse(t *testing.T) {
+	env := newA117APIEnv(t)
+	env.svc.renewResult = lease.RenewalResult{
+		LeaseID: "ls_1", Action: "not_due", Hold: mustAmount(t, "0", "CNY"),
+		PeriodStart: env.now, PeriodEnd: env.now.Add(24 * time.Hour),
+	}
+	status, body := env.do(t, http.MethodPost, "/v1/leases/ls_1/renew", []byte(`{}`),
+		map[string]string{"Idempotency-Key": "ag_a117:renew-not-due"})
+	if status != http.StatusOK {
+		t.Fatalf("renew not_due status=%d body=%s", status, body)
+	}
+	var resp struct {
+		Action string `json:"action"`
+		Hold   struct {
+			Amount   string `json:"amount"`
+			Currency string `json:"currency"`
+		} `json:"hold"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode not_due: %v body=%s", err, body)
+	}
+	if resp.Action != "not_due" || resp.Hold.Amount != "0.00" || resp.Hold.Currency != "CNY" {
+		t.Fatalf("not_due response = %+v", resp)
+	}
+}
+
+func TestA117WriteIdempotencyReplayAndMismatch(t *testing.T) {
+	env := newA117APIEnv(t)
+	env.svc.cancelResult = lease.CancelResult{
+		LeaseID: "ls_1", State: lease.StateTerminated,
+		Captured: mustAmount(t, "3.45", "CNY"), Released: mustAmount(t, "65.55", "CNY"),
+		Version: 4,
+	}
+	key := map[string]string{"Idempotency-Key": "ag_a117:replay-1"}
+	status, first := env.do(t, http.MethodPost, "/v1/leases/ls_1/cancel", nil, key)
+	if status != http.StatusOK {
+		t.Fatalf("first cancel status=%d body=%s", status, first)
+	}
+	status, replay := env.do(t, http.MethodPost, "/v1/leases/ls_1/cancel", nil, key)
+	if status != http.StatusOK || string(replay) != string(first) {
+		t.Fatalf("replayed cancel status=%d body=%s first=%s", status, replay, first)
+	}
+	if len(env.svc.cancelInputs) != 1 {
+		t.Fatalf("cancel executed %d times, want 1", len(env.svc.cancelInputs))
+	}
+	status, body := env.do(t, http.MethodPost, "/v1/leases/ls_1/renew", []byte(`{}`), key)
+	if status != http.StatusConflict || !strings.Contains(string(body), "IDEMPOTENCY_KEY_REUSED") {
+		t.Fatalf("same key different request status=%d body=%s", status, body)
 	}
 }
 

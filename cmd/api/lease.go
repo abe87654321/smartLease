@@ -21,6 +21,15 @@ import (
 type leaseService interface {
 	Create(ctx context.Context, in lease.CreateInput) (lease.CreateResult, error)
 	Sign(ctx context.Context, in lease.SignInput) (lease.SignResult, error)
+	List(ctx context.Context, in lease.ListInput) ([]lease.Summary, error)
+	Get(ctx context.Context, in lease.LeaseInput) (lease.Detail, error)
+	GetContract(ctx context.Context, in lease.LeaseInput) (lease.ContractResult, error)
+	RequestRenewal(ctx context.Context, leaseID, agentID string) (lease.RenewalResult, error)
+	Renew(ctx context.Context, in lease.RenewInput) (lease.RenewalResult, error)
+	Cancel(ctx context.Context, in lease.CancelInput) (lease.CancelResult, error)
+	RequestMigration(ctx context.Context, leaseID, agentID string) (lease.TransitionResult, error)
+	DeployStatus(ctx context.Context, in lease.DeployInput) (lease.DeployStatus, error)
+	TriggerDeploy(ctx context.Context, in lease.DeployInput) (lease.DeployStatus, error)
 }
 
 type leaseAPIResponse struct {
@@ -281,6 +290,8 @@ func writeLeaseError(w http.ResponseWriter, err error) {
 	case errors.Is(err, lease.ErrVersionConflict):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "lease version is stale",
 			"re-fetch the lease and retry with its current version"))
+	case errors.Is(err, lease.ErrRenewalDenied), errors.Is(err, billing.ErrLeaseNotActive):
+		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "lease is not in the required state"))
 	case errors.Is(err, lease.ErrInvalidStateTransition):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "lease is not in the required state"))
 	case errors.Is(err, lease.ErrDraftExpired):

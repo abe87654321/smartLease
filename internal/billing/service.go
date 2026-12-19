@@ -190,6 +190,23 @@ func SettleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, false)
 }
 
+// SettleCancelInTx charges completed hours (enforcing the contract minimum
+// billable hours) and releases the unused hold inside the caller's transaction.
+// lease.Cancel uses it together with the active->terminating->terminated state
+// transitions so cancellation and money settlement commit atomically.
+func SettleCancelInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time) (Settlement, error) {
+	if tx == nil {
+		return Settlement{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
+	}
+	if catalog == nil {
+		return Settlement{}, fmt.Errorf("%w: pricing catalog is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
+		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
+	}
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, true)
+}
+
 func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, cancel bool) (Settlement, error) {
 	q := db.New(tx)
 

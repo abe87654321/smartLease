@@ -50,6 +50,34 @@ func (f *fakeLeaseService) Sign(_ context.Context, in lease.SignInput) (lease.Si
 	return f.signResult, f.signErr
 }
 
+func (f *fakeLeaseService) List(context.Context, lease.ListInput) ([]lease.Summary, error) {
+	return nil, nil
+}
+func (f *fakeLeaseService) Get(context.Context, lease.LeaseInput) (lease.Detail, error) {
+	return lease.Detail{}, lease.ErrLeaseNotFound
+}
+func (f *fakeLeaseService) GetContract(context.Context, lease.LeaseInput) (lease.ContractResult, error) {
+	return lease.ContractResult{}, lease.ErrLeaseNotFound
+}
+func (f *fakeLeaseService) RequestRenewal(context.Context, string, string) (lease.RenewalResult, error) {
+	return lease.RenewalResult{}, lease.ErrInvalidStateTransition
+}
+func (f *fakeLeaseService) Renew(context.Context, lease.RenewInput) (lease.RenewalResult, error) {
+	return lease.RenewalResult{}, lease.ErrInvalidStateTransition
+}
+func (f *fakeLeaseService) Cancel(context.Context, lease.CancelInput) (lease.CancelResult, error) {
+	return lease.CancelResult{}, lease.ErrInvalidStateTransition
+}
+func (f *fakeLeaseService) RequestMigration(context.Context, string, string) (lease.TransitionResult, error) {
+	return lease.TransitionResult{}, lease.ErrInvalidStateTransition
+}
+func (f *fakeLeaseService) DeployStatus(context.Context, lease.DeployInput) (lease.DeployStatus, error) {
+	return lease.DeployStatus{}, lease.ErrInvalidStateTransition
+}
+func (f *fakeLeaseService) TriggerDeploy(context.Context, lease.DeployInput) (lease.DeployStatus, error) {
+	return lease.DeployStatus{}, lease.ErrInvalidStateTransition
+}
+
 type leaseTestEnv struct {
 	handler http.Handler
 	svc     *fakeLeaseService

@@ -55,6 +55,27 @@ func (q *Queries) ConsumeRenewalConfirmation(ctx context.Context, arg ConsumeRen
 	return result.RowsAffected(), nil
 }
 
+const getContractByLeaseID = `-- name: GetContractByLeaseID :one
+SELECT id, lease_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq
+FROM contracts
+WHERE lease_id = $1
+`
+
+func (q *Queries) GetContractByLeaseID(ctx context.Context, leaseID string) (Contract, error) {
+	row := q.db.QueryRow(ctx, getContractByLeaseID, leaseID)
+	var i Contract
+	err := row.Scan(
+		&i.ID,
+		&i.LeaseID,
+		&i.Body,
+		&i.BodyHash,
+		&i.LesseeSig,
+		&i.LessorSig,
+		&i.LedgerSeq,
+	)
+	return i, err
+}
+
 const getContractByLeaseIDForUpdate = `-- name: GetContractByLeaseIDForUpdate :one
 SELECT id, lease_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq
 FROM contracts
@@ -554,6 +575,38 @@ func (q *Queries) ListActiveLeasesForRenewal(ctx context.Context, now pgtype.Tim
 	return items, nil
 }
 
+const listDeployStagesForLease = `-- name: ListDeployStagesForLease :many
+SELECT (payload->>'stage')::text AS stage, created_at
+FROM events
+WHERE type = 'deploy.stage' AND payload->>'lease_id' = $1::text
+ORDER BY created_at ASC, id ASC
+`
+
+type ListDeployStagesForLeaseRow struct {
+	Stage     string
+	CreatedAt pgtype.Timestamptz
+}
+
+func (q *Queries) ListDeployStagesForLease(ctx context.Context, leaseID string) ([]ListDeployStagesForLeaseRow, error) {
+	rows, err := q.db.Query(ctx, listDeployStagesForLease, leaseID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDeployStagesForLeaseRow{}
+	for rows.Next() {
+		var i ListDeployStagesForLeaseRow
+		if err := rows.Scan(&i.Stage, &i.CreatedAt); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listExpiringLeasesForTimers = `-- name: ListExpiringLeasesForTimers :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days
@@ -604,6 +657,77 @@ func (q *Queries) ListExpiringLeasesForTimers(ctx context.Context) ([]ListExpiri
 			&i.ConfirmationID,
 			&i.CreatedAt,
 			&i.PeriodDays,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLeasesByAgent = `-- name: ListLeasesByAgent :many
+SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
+       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.usage_throttled,
+       c.body AS contract_body
+FROM leases l
+LEFT JOIN contracts c ON c.lease_id = l.id
+WHERE l.agent_id = $1 AND l.wallet_id = $2
+ORDER BY l.created_at DESC, l.id DESC
+`
+
+type ListLeasesByAgentParams struct {
+	AgentID  string
+	WalletID string
+}
+
+type ListLeasesByAgentRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+	UsageThrottled bool
+	ContractBody   []byte
+}
+
+func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentParams) ([]ListLeasesByAgentRow, error) {
+	rows, err := q.db.Query(ctx, listLeasesByAgent, arg.AgentID, arg.WalletID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLeasesByAgentRow{}
+	for rows.Next() {
+		var i ListLeasesByAgentRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.NodeID,
+			&i.ContractID,
+			&i.State,
+			&i.SlaStatus,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Version,
+			&i.ConfirmationID,
+			&i.CreatedAt,
+			&i.PeriodDays,
+			&i.UsageThrottled,
+			&i.ContractBody,
 		); err != nil {
 			return nil, err
 		}

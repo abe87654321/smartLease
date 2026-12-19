@@ -47,6 +47,9 @@ func newFakeA117API(t *testing.T, clock *fakeClock) *fakeA117API {
 	f := &fakeA117API{t: t, clock: clock}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/wallet", f.handleWallet)
+	mux.HandleFunc("GET /v1/catalog/machines", f.handleCatalogMachines)
+	mux.HandleFunc("GET /v1/catalog/recipes", f.handleCatalogRecipes)
+	mux.HandleFunc("POST /v1/quotes/lease", f.handleQuoteLease)
 	mux.HandleFunc("POST /v1/leases", f.handleCreateLease)
 	mux.HandleFunc("POST /v1/leases/{id}/sign", f.handleSignLease)
 	mux.HandleFunc("GET /v1/leases", f.handleListLeases)
@@ -95,30 +98,89 @@ func (f *fakeA117API) verify(w http.ResponseWriter, r *http.Request, body []byte
 	return true
 }
 
+func (f *fakeA117API) handleCatalogMachines(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.reqs = append(f.reqs, a117Request{method: r.Method, path: r.URL.Path, rawQuery: r.URL.RawQuery})
+	f.mu.Unlock()
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"spec_version": "1.1",
+		"machines": []map[string]any{
+			{"node_class": "dgx-spark-128g", "region": "cn-gd", "location_class": "same_city", "node_trust": "platform", "memory_gb": 128, "free_count": 28},
+			{"node_class": "l40s-48g", "region": "cn-gd", "location_class": "same_city", "node_trust": "platform", "memory_gb": 48, "free_count": 4},
+		},
+	})
+}
+
+func (f *fakeA117API) handleCatalogRecipes(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.reqs = append(f.reqs, a117Request{method: r.Method, path: r.URL.Path, rawQuery: r.URL.RawQuery})
+	f.mu.Unlock()
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"spec_version": "1.1",
+		"recipes": []map[string]any{{
+			"recipe_id": "rc-12", "model": "DeepSeek-V4.1-Flash", "quant": "fp8", "engine": "vllm",
+			"ctx_in": 300000, "ctx_out": 32768, "mem_required_gb": 110,
+		}},
+	})
+}
+
+func (f *fakeA117API) handleQuoteLease(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	if !f.verify(w, r, body) {
+		return
+	}
+	var req struct {
+		Region     string `json:"region"`
+		NodeClass  string `json:"node_class"`
+		RecipeId   string `json:"recipe_id"`
+		PeriodDays int    `json:"period_days"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeFakeQuoteError(w, http.StatusBadRequest, apierr.CodeInternal, "bad body", nil)
+		return
+	}
+	if req.NodeClass == "l40s-48g" {
+		writeFakeQuoteError(w, http.StatusUnprocessableEntity, apierr.CodeWorkloadDoesNotFit,
+			"recipe rc-12 does not fit l40s-48g", []string{"use node class dgx-spark-128g (128 GB)"})
+		return
+	}
+	required, available := float32(110), float32(128)
+	writeTestJSON(w, http.StatusOK, map[string]any{
+		"spec_version": "1.1", "region": req.Region, "currency": "CNY",
+		"node_class": req.NodeClass, "recipe_id": req.RecipeId, "period_days": req.PeriodDays,
+		"list_rate_per_day": map[string]any{"amount": "69.00", "currency": "CNY"},
+		"prepay_hold":       map[string]any{"amount": "69.00", "currency": "CNY"},
+		"tou_schedule_ref":  "tou-cn-gd-2026", "usage_price_ref": "usage-cn-gd-dsv41f-2026-12",
+		"fit":        map[string]any{"fits": true, "required_memory_gb": required, "available_memory_gb": available},
+		"benchmark":  map[string]any{"benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8", "decode_tok_s": 52, "ttft_ms": 1500},
+		"free_count": 28,
+	})
+}
+
 func (f *fakeA117API) handleWallet(w http.ResponseWriter, r *http.Request) {
 	if !f.verify(w, r, nil) {
 		return
 	}
 	writeTestJSON(w, http.StatusOK, api.Wallet{
 		SpecVersion: api.N11, Id: "w_1", Region: "cn-gd", Currency: "CNY",
-		Balance: api.Money{Amount: "500.00", Currency: "CNY"},
-		Held:    api.Money{Amount: "0.00", Currency: "CNY"},
+		Balance:   api.Money{Amount: "500.00", Currency: "CNY"},
+		Held:      api.Money{Amount: "0.00", Currency: "CNY"},
 		Available: api.Money{Amount: "500.00", Currency: "CNY"},
 	})
 }
 
 func a117LeaseJSON(id, state string) map[string]any {
 	return map[string]any{
-		"spec_version": "1.1",
-		"lease_id":     id,
-		"state":        state,
+		"spec_version":  "1.1",
+		"lease_id":      id,
+		"state":         state,
 		"contract_hash": "sha256:" + strings.Repeat("ab", 32),
 		"contract": map[string]any{
-			"contract_id":  "ct_" + id,
-			"spec_version": "lease-contract/1.1",
-			"region":       "cn-gd",
-			"currency":     "CNY",
-			"parties":      map[string]any{"lessee": map[string]any{"wallet": "w_1"}, "lessor": map[string]any{"node_class": "dgx-spark-128g"}},
+			"contract_id":   "ct_" + id,
+			"spec_version":  "lease-contract/1.1",
+			"region":        "cn-gd",
+			"currency":      "CNY",
+			"parties":       map[string]any{"lessee": map[string]any{"wallet": "w_1"}, "lessor": map[string]any{"node_class": "dgx-spark-128g"}},
 			"authorization": map[string]any{"policy_id": "pol_1", "policy_version": 1},
 			"node":          map[string]any{"location_class": "same_city", "node_trust": "platform"},
 			"workload":      map[string]any{"model": "DeepSeek-V4.1-Flash", "recipe_id": "rc-12", "quant": "fp8", "engine": "vllm", "ctx_in": 300000, "ctx_out": 32768},
@@ -144,7 +206,7 @@ func (f *fakeA117API) handleCreateLease(w http.ResponseWriter, r *http.Request) 
 	if req["node_class"] == "over-cap" {
 		writeTestJSON(w, http.StatusAccepted, map[string]any{
 			"spec_version": "1.1", "status": "pending_confirmation", "reason_code": "OVER_PER_LEASE_CAP",
-			"note": map[string]any{"untrusted": false, "text": "over cap"},
+			"note":            map[string]any{"untrusted": false, "text": "over cap"},
 			"confirmation_id": "cf_1", "qr": "data:image/png;base64,AAAA",
 			"verification_uri": "https://app.ql.example/confirm/cf_1",
 			"deadline":         f.clock.Now().Add(15 * time.Minute).Format(time.RFC3339),
@@ -198,7 +260,7 @@ func (f *fakeA117API) handleListLeases(w http.ResponseWriter, r *http.Request) {
 		"leases": []map[string]any{{
 			"lease_id": "ls_1", "state": "active", "region": "cn-gd",
 			"contract_hash": "sha256:" + strings.Repeat("ab", 32),
-			"node_class": "dgx-spark-128g", "model": "DeepSeek-V4.1-Flash", "recipe_id": "rc-12",
+			"node_class":    "dgx-spark-128g", "model": "DeepSeek-V4.1-Flash", "recipe_id": "rc-12",
 			"period_days": 1, "version": 2, "sla_status": "ok",
 			"created_at": f.clock.Now().Format(time.RFC3339),
 		}},
@@ -226,7 +288,7 @@ func (f *fakeA117API) handleGetContract(w http.ResponseWriter, r *http.Request) 
 	lease := a117LeaseJSON(r.PathValue("id"), "active")
 	writeTestJSON(w, http.StatusOK, map[string]any{
 		"spec_version": "1.1", "lease_id": r.PathValue("id"),
-		"contract_id": "ct_" + r.PathValue("id"),
+		"contract_id":   "ct_" + r.PathValue("id"),
 		"contract_hash": lease["contract_hash"],
 		"contract":      lease["contract"],
 	})
@@ -244,7 +306,7 @@ func (f *fakeA117API) handleRenewLease(w http.ResponseWriter, r *http.Request) {
 	if req.ConfirmationID == "" {
 		writeTestJSON(w, http.StatusAccepted, map[string]any{
 			"spec_version": "1.1", "status": "pending_confirmation", "reason_code": "RENEWAL_ASK",
-			"note": map[string]any{"untrusted": false, "text": "renewal requires human confirmation"},
+			"note":            map[string]any{"untrusted": false, "text": "renewal requires human confirmation"},
 			"confirmation_id": "cf_ren", "qr": "data:image/png;base64,AAAA",
 			"verification_uri": "https://app.ql.example/confirm/cf_ren",
 			"deadline":         f.clock.Now().Add(24 * time.Hour).Format(time.RFC3339),
@@ -269,8 +331,8 @@ func (f *fakeA117API) handleCancelLease(w http.ResponseWriter, r *http.Request) 
 	}
 	writeTestJSON(w, http.StatusOK, map[string]any{
 		"spec_version": "1.1", "lease_id": r.PathValue("id"), "state": "terminated",
-		"captured": map[string]any{"amount": "3.45", "currency": "CNY"},
-		"released": map[string]any{"amount": "65.55", "currency": "CNY"},
+		"captured":   map[string]any{"amount": "3.45", "currency": "CNY"},
+		"released":   map[string]any{"amount": "65.55", "currency": "CNY"},
 		"ledger_seq": 12,
 	})
 }
@@ -383,10 +445,10 @@ func (f *fakeA117API) handleGetPolicy(w http.ResponseWriter, r *http.Request) {
 		"policy": map[string]any{
 			"agent": "ag_a117", "version": 1, "currency": "CNY",
 			"caps": map[string]any{
-				"spend_per_lease_max":        map[string]any{"amount": "200.00", "currency": "CNY"},
-				"spend_per_month_max":        map[string]any{"amount": "3000.00", "currency": "CNY"},
+				"spend_per_lease_max":         map[string]any{"amount": "200.00", "currency": "CNY"},
+				"spend_per_month_max":         map[string]any{"amount": "3000.00", "currency": "CNY"},
 				"usage_per_lease_per_day_max": map[string]any{"amount": "50.00", "currency": "CNY"},
-				"max_concurrent_leases":      2,
+				"max_concurrent_leases":       2,
 			},
 			"renewal": map[string]any{
 				"mode": "ask", "renew_period_days": 1,
@@ -407,10 +469,10 @@ func (f *fakeA117API) handleProposePolicy(w http.ResponseWriter, r *http.Request
 		"proposed_policy": map[string]any{
 			"agent": "ag_a117", "version": 2, "currency": "CNY",
 			"caps": map[string]any{
-				"spend_per_lease_max":        map[string]any{"amount": "250.00", "currency": "CNY"},
-				"spend_per_month_max":        map[string]any{"amount": "3500.00", "currency": "CNY"},
+				"spend_per_lease_max":         map[string]any{"amount": "250.00", "currency": "CNY"},
+				"spend_per_month_max":         map[string]any{"amount": "3500.00", "currency": "CNY"},
 				"usage_per_lease_per_day_max": map[string]any{"amount": "60.00", "currency": "CNY"},
-				"max_concurrent_leases":      3,
+				"max_concurrent_leases":       3,
 			},
 			"renewal": map[string]any{
 				"mode": "auto", "renew_period_days": 1,
@@ -590,6 +652,37 @@ func TestA117DeployRunPollsUntilReady(t *testing.T) {
 	}
 }
 
+func TestA117QuoteLeaseByModelAndBudget(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)}
+	fake := newFakeA117API(t, clock)
+	defer fake.Close()
+	app, out, errOut := newSignedInA117App(t, fake, clock)
+
+	code := app.Run(context.Background(), []string{
+		"--api", fake.URL(), "quote", "lease",
+		"--model", "DeepSeek-V4.1-Flash", "--budget-day", "69", "--region", "cn-gd",
+	})
+	if code != ExitOK {
+		t.Fatalf("quote lease --model exit=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
+	}
+	var quote map[string]any
+	if err := json.Unmarshal(out.Bytes(), &quote); err != nil {
+		t.Fatalf("decode quote: %v (%s)", err, out.String())
+	}
+	if quote["node_class"] != "dgx-spark-128g" || quote["recipe_id"] != "rc-12" || quote["list_rate_per_day"].(map[string]any)["amount"] != "69.00" {
+		t.Fatalf("quote = %v", quote)
+	}
+
+	out.Reset()
+	code = app.Run(context.Background(), []string{
+		"--api", fake.URL(), "quote", "lease",
+		"--model", "DeepSeek-V4.1-Flash", "--budget-day", "50", "--region", "cn-gd",
+	})
+	if code != ExitUsage {
+		t.Fatalf("over-budget quote exit=%d want %d stdout=%s stderr=%s", code, ExitUsage, out.String(), errOut.String())
+	}
+}
+
 func TestA117EndpointAndPolicyCommands(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)}
 	fake := newFakeA117API(t, clock)
@@ -607,6 +700,10 @@ func TestA117EndpointAndPolicyCommands(t *testing.T) {
 	}
 	if code, s := run("endpoint", "key", "create", "ls_1"); code != ExitOK || !strings.Contains(s, `"api_key":"qlk_cn-gd_secret_value_abcdef"`) {
 		t.Fatalf("endpoint key create exit=%d out=%s err=%s", code, s, errOut.String())
+	}
+	// Lease id is optional when the agent has exactly one active lease.
+	if code, s := run("endpoint", "show"); code != ExitOK || !strings.Contains(s, `"lease_id":"ls_1"`) {
+		t.Fatalf("endpoint show without lease id exit=%d out=%s err=%s", code, s, errOut.String())
 	}
 	if code, s := run("endpoint", "key", "rotate", "ls_1", "--overlap", "0"); code != ExitOK || !strings.Contains(s, `"rotated_key_ids"`) {
 		t.Fatalf("endpoint key rotate exit=%d out=%s err=%s", code, s, errOut.String())

@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/ql/compute-lease/api"
+	"github.com/ql/compute-lease/internal/money"
 )
 
 // QuoteLease calls POST /v1/quotes/lease with a signed agent request.
@@ -74,12 +75,12 @@ func (a *App) newQuoteCommand(opts *globalOptions) *cobra.Command {
 	}
 
 	var (
-		leaseRegion, leaseNodeClass, leaseRecipe string
-		leasePeriod, leaseCtxIn, leaseCtxOut     int
+		leaseRegion, leaseNodeClass, leaseRecipe, leaseModel, leaseBudgetDay string
+		leasePeriod, leaseCtxIn, leaseCtxOut                                 int
 	)
 	leaseCmd := &cobra.Command{
 		Use:   "lease",
-		Short: "Quote a lease for a node class and recipe",
+		Short: "Quote a lease for a node class and recipe (or resolve by --model)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			format, err := opts.resolvedFormat()
@@ -89,52 +90,120 @@ func (a *App) newQuoteCommand(opts *globalOptions) *cobra.Command {
 			region := strings.TrimSpace(leaseRegion)
 			nodeClass := strings.TrimSpace(leaseNodeClass)
 			recipe := strings.TrimSpace(leaseRecipe)
+			model := strings.TrimSpace(leaseModel)
+			budgetRaw := strings.TrimSpace(leaseBudgetDay)
 			if region == "" {
 				return errors.New("--region is required")
-			}
-			if nodeClass == "" {
-				return errors.New("--node-class is required")
-			}
-			if recipe == "" {
-				return errors.New("--recipe is required")
 			}
 			if leasePeriod < 1 {
 				return errors.New("--period-days must be at least 1")
 			}
-			req := api.QuoteLeaseRequest{
-				Region:     region,
-				NodeClass:  nodeClass,
-				RecipeId:   recipe,
-				PeriodDays: leasePeriod,
+			if nodeClass == "" && model == "" {
+				return errors.New("--node-class or --model is required")
 			}
+			if recipe == "" && model == "" {
+				return errors.New("--recipe or --model is required")
+			}
+			baseReq := api.QuoteLeaseRequest{Region: region, NodeClass: nodeClass, RecipeId: recipe, PeriodDays: leasePeriod}
 			if cmd.Flags().Changed("ctx-in") {
 				if leaseCtxIn < 1 {
 					return errors.New("--ctx-in must be at least 1")
 				}
 				v := leaseCtxIn
-				req.CtxIn = &v
+				baseReq.CtxIn = &v
 			}
 			if cmd.Flags().Changed("ctx-out") {
 				if leaseCtxOut < 1 {
 					return errors.New("--ctx-out must be at least 1")
 				}
 				v := leaseCtxOut
-				req.CtxOut = &v
+				baseReq.CtxOut = &v
 			}
 			client, err := a.newClient(*opts)
 			if err != nil {
 				return err
 			}
-			quote, err := client.QuoteLease(cmd.Context(), req)
-			if err != nil {
-				return a.fail(err)
+			if model != "" && recipe == "" {
+				pub, perr := a.newPublicClient(*opts)
+				if perr != nil {
+					return perr
+				}
+				recipes, rerr := pub.CatalogRecipes(cmd.Context(), region)
+				if rerr != nil {
+					return a.fail(rerr)
+				}
+				for _, r := range recipes.Recipes {
+					if r.Model == model {
+						recipe = r.RecipeId
+						break
+					}
+				}
+				if recipe == "" {
+					return fmt.Errorf("no recipe for model %q in region %s", model, region)
+				}
+				baseReq.RecipeId = recipe
 			}
-			return a.writeLeaseQuote(format, quote)
+			candidates := []string{nodeClass}
+			if nodeClass == "" {
+				pub, perr := a.newPublicClient(*opts)
+				if perr != nil {
+					return perr
+				}
+				machines, merr := pub.CatalogMachines(cmd.Context(), region)
+				if merr != nil {
+					return a.fail(merr)
+				}
+				candidates = candidates[:0]
+				for _, m := range machines.Machines {
+					candidates = append(candidates, m.NodeClass)
+				}
+				if len(candidates) == 0 {
+					return fmt.Errorf("no node classes offered in region %s", region)
+				}
+			}
+			var chosen *api.LeaseQuote
+			var lastErr error
+			fitOverBudget := false
+			for _, candidate := range candidates {
+				req := baseReq
+				req.NodeClass = candidate
+				quote, qerr := client.QuoteLease(cmd.Context(), req)
+				if qerr != nil {
+					var apiErr *apiError
+					if errors.As(qerr, &apiErr) && apiErr.Status == http.StatusUnprocessableEntity {
+						lastErr = qerr
+						continue
+					}
+					return a.fail(qerr)
+				}
+				ok, berr := quoteWithinBudget(quote, budgetRaw)
+				if berr != nil {
+					return berr
+				}
+				if !ok {
+					fitOverBudget = true
+					continue
+				}
+				chosen = quote
+				break
+			}
+			if chosen == nil {
+				if fitOverBudget {
+					return fmt.Errorf("no fitting node class in region %s is within --budget-day %s", region, budgetRaw)
+				}
+				if lastErr != nil {
+					return a.fail(lastErr)
+				}
+				return fmt.Errorf("no fitting node class in region %s", region)
+			}
+			return a.writeLeaseQuote(format, chosen)
 		},
 	}
 	leaseCmd.Flags().StringVar(&leaseRegion, "region", "", "region, e.g. cn-gd")
-	leaseCmd.Flags().StringVar(&leaseNodeClass, "node-class", "", "node class, e.g. dgx-spark-128g")
-	leaseCmd.Flags().StringVar(&leaseRecipe, "recipe", "", "recipe id, e.g. rc-12")
+	leaseCmd.Flags().StringVar(&leaseNodeClass, "node-class", "", "node class, e.g. dgx-spark-128g (optional with --model)")
+	leaseCmd.Flags().StringVar(&leaseRecipe, "recipe", "", "recipe id, e.g. rc-12 (optional with --model)")
+	leaseCmd.Flags().StringVar(&leaseModel, "model", "", "model name; resolves a recipe and fitting node class")
+	leaseCmd.Flags().StringVar(&leaseBudgetDay, "budget-day", "", "maximum list rate per day, e.g. 69")
 	leaseCmd.Flags().IntVar(&leasePeriod, "period-days", 1, "lease period in days")
 	leaseCmd.Flags().IntVar(&leaseCtxIn, "ctx-in", 0, "input context tokens (default: recipe maximum)")
 	leaseCmd.Flags().IntVar(&leaseCtxOut, "ctx-out", 0, "output context tokens (default: recipe maximum)")
@@ -213,6 +282,25 @@ func (a *App) newQuoteCommand(opts *globalOptions) *cobra.Command {
 
 func quoteMoney(m api.Money) string {
 	return m.Amount + " " + m.Currency
+}
+
+func quoteWithinBudget(q *api.LeaseQuote, budgetRaw string) (bool, error) {
+	if q == nil || strings.TrimSpace(budgetRaw) == "" {
+		return true, nil
+	}
+	budget, err := money.Parse(strings.TrimSpace(budgetRaw), q.Currency)
+	if err != nil || budget.IsNegative() {
+		return false, fmt.Errorf("--budget-day must be a valid %s amount", q.Currency)
+	}
+	rate, err := money.Parse(q.ListRatePerDay.Amount, q.Currency)
+	if err != nil {
+		return false, fmt.Errorf("invalid quoted list rate")
+	}
+	cmp, err := rate.Cmp(budget)
+	if err != nil {
+		return false, fmt.Errorf("compare budget: %w", err)
+	}
+	return cmp <= 0, nil
 }
 
 func quoteFitLine(f api.QuoteFit) string {

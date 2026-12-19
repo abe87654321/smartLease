@@ -734,6 +734,26 @@ type DeployQuote struct {
 	TouScheduleRef *string `json:"tou_schedule_ref,omitempty"`
 }
 
+// DeployStage defines model for DeployStage.
+type DeployStage struct {
+	At    time.Time `json:"at"`
+	Stage string    `json:"stage"`
+}
+
+// DeployStatusResponse defines model for DeployStatusResponse.
+type DeployStatusResponse struct {
+	LeaseId    string  `json:"lease_id"`
+	LeaseState string  `json:"lease_state"`
+	NodeId     *string `json:"node_id,omitempty"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion   `json:"spec_version"`
+	Stages      []DeployStage `json:"stages"`
+
+	// Status pending, scheduling, pulling, healthcheck, ready, failed, terminated, draft or terminating.
+	Status string `json:"status"`
+}
+
 // DeviceAuthorizationRequest defines model for DeviceAuthorizationRequest.
 type DeviceAuthorizationRequest struct {
 	// AgentName Agent-chosen display name, shown escaped and labelled on the approval page.
@@ -815,6 +835,19 @@ type ErrorResponse struct {
 	SpecVersion SpecVersion `json:"spec_version"`
 }
 
+// LeaseCancelResponse defines model for LeaseCancelResponse.
+type LeaseCancelResponse struct {
+	Captured  Money  `json:"captured"`
+	LeaseId   string `json:"lease_id"`
+	LedgerSeq *int   `json:"ledger_seq,omitempty"`
+	Released  Money  `json:"released"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+	State       string      `json:"state"`
+	Version     int         `json:"version"`
+}
+
 // LeaseContract LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.1).
 type LeaseContract struct {
 	Authorization map[string]any  `json:"authorization"`
@@ -831,6 +864,66 @@ type LeaseContract struct {
 	Term          map[string]any  `json:"term"`
 	Termination   map[string]any  `json:"termination"`
 	Workload      map[string]any  `json:"workload"`
+}
+
+// LeaseContractResponse defines model for LeaseContractResponse.
+type LeaseContractResponse struct {
+	// Contract LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.1).
+	Contract     LeaseContract `json:"contract"`
+	ContractHash string        `json:"contract_hash"`
+	ContractId   string        `json:"contract_id"`
+	LeaseId      string        `json:"lease_id"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+}
+
+// LeaseDetailResponse defines model for LeaseDetailResponse.
+type LeaseDetailResponse struct {
+	AgentId *string `json:"agent_id,omitempty"`
+
+	// Contract LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.1).
+	Contract     LeaseContract `json:"contract"`
+	ContractHash string        `json:"contract_hash"`
+	ContractId   *string       `json:"contract_id,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
+	LeaseId      string        `json:"lease_id"`
+	Model        *string       `json:"model,omitempty"`
+	NodeClass    *string       `json:"node_class,omitempty"`
+	NodeId       *string       `json:"node_id,omitempty"`
+	PeriodDays   int           `json:"period_days"`
+	PeriodEnd    *time.Time    `json:"period_end,omitempty"`
+	PeriodStart  *time.Time    `json:"period_start,omitempty"`
+	RecipeId     *string       `json:"recipe_id,omitempty"`
+	Region       *string       `json:"region,omitempty"`
+	SlaStatus    *string       `json:"sla_status,omitempty"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion    SpecVersion `json:"spec_version"`
+	State          string      `json:"state"`
+	UsageThrottled *bool       `json:"usage_throttled,omitempty"`
+	Version        int         `json:"version"`
+	WalletId       *string     `json:"wallet_id,omitempty"`
+}
+
+// LeaseListResponse defines model for LeaseListResponse.
+type LeaseListResponse struct {
+	Leases []LeaseSummary `json:"leases"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+}
+
+// LeaseMigrateResponse defines model for LeaseMigrateResponse.
+type LeaseMigrateResponse struct {
+	LeaseId          string `json:"lease_id"`
+	LedgerSeq        *int   `json:"ledger_seq,omitempty"`
+	MigrationOffered bool   `json:"migration_offered"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+	State       string      `json:"state"`
+	Version     int         `json:"version"`
 }
 
 // LeaseQuote defines model for LeaseQuote.
@@ -869,6 +962,26 @@ type LeaseRenewalRequest struct {
 	StopAfter               *openapi_types.Date `json:"stop_after,omitempty"`
 }
 
+// LeaseRenewalResponse defines model for LeaseRenewalResponse.
+type LeaseRenewalResponse struct {
+	// Action renewed, pending_confirmation, expiring or not_due.
+	Action          string    `json:"action"`
+	ConfirmationId  *string   `json:"confirmation_id,omitempty"`
+	Hold            Money     `json:"hold"`
+	HoldId          *string   `json:"hold_id,omitempty"`
+	LeaseId         string    `json:"lease_id"`
+	LedgerSeq       *int      `json:"ledger_seq,omitempty"`
+	Mode            string    `json:"mode"`
+	Note            *Note     `json:"note,omitempty"`
+	PeriodEnd       time.Time `json:"period_end"`
+	PeriodStart     time.Time `json:"period_start"`
+	ReasonCode      *string   `json:"reason_code,omitempty"`
+	RenewPeriodDays int       `json:"renew_period_days"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+}
+
 // LeaseResponse defines model for LeaseResponse.
 type LeaseResponse struct {
 	// Contract LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.1).
@@ -883,6 +996,26 @@ type LeaseResponse struct {
 
 	// State Lease state; draft, signed, provisioning, active, expiring, terminating, terminated or failed.
 	State string `json:"state"`
+}
+
+// LeaseSummary defines model for LeaseSummary.
+type LeaseSummary struct {
+	ContractHash   string     `json:"contract_hash"`
+	ContractId     *string    `json:"contract_id,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	LeaseId        string     `json:"lease_id"`
+	Model          *string    `json:"model,omitempty"`
+	NodeClass      *string    `json:"node_class,omitempty"`
+	NodeId         *string    `json:"node_id,omitempty"`
+	PeriodDays     int        `json:"period_days"`
+	PeriodEnd      *time.Time `json:"period_end,omitempty"`
+	PeriodStart    *time.Time `json:"period_start,omitempty"`
+	RecipeId       *string    `json:"recipe_id,omitempty"`
+	Region         string     `json:"region"`
+	SlaStatus      *string    `json:"sla_status,omitempty"`
+	State          string     `json:"state"`
+	UsageThrottled *bool      `json:"usage_throttled,omitempty"`
+	Version        int        `json:"version"`
 }
 
 // Machine defines model for Machine.
@@ -1121,6 +1254,12 @@ type Remediation struct {
 	Untrusted bool     `json:"untrusted"`
 }
 
+// RenewLeaseRequest defines model for RenewLeaseRequest.
+type RenewLeaseRequest struct {
+	ConfirmationId *string `json:"confirmation_id,omitempty"`
+	HumanToken     *string `json:"human_token,omitempty"`
+}
+
 // ReportResponse defines model for ReportResponse.
 type ReportResponse struct {
 	Currency string `json:"currency"`
@@ -1319,6 +1458,18 @@ type CreateLeaseParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// CancelLeaseParams defines parameters for CancelLease.
+type CancelLeaseParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// TriggerLeaseDeployParams defines parameters for TriggerLeaseDeploy.
+type TriggerLeaseDeployParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // CreateLeaseEndpointKeyParams defines parameters for CreateLeaseEndpointKey.
 type CreateLeaseEndpointKeyParams struct {
 	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -1327,6 +1478,18 @@ type CreateLeaseEndpointKeyParams struct {
 
 // RevokeLeaseEndpointKeyParams defines parameters for RevokeLeaseEndpointKey.
 type RevokeLeaseEndpointKeyParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// MigrateLeaseParams defines parameters for MigrateLease.
+type MigrateLeaseParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// RenewLeaseParams defines parameters for RenewLease.
+type RenewLeaseParams struct {
 	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
@@ -1465,6 +1628,9 @@ type CreateLeaseJSONRequestBody = CreateLeaseRequest
 
 // CreateLeaseEndpointKeyJSONRequestBody defines body for CreateLeaseEndpointKey for application/json ContentType.
 type CreateLeaseEndpointKeyJSONRequestBody = CreateEndpointKeyRequest
+
+// RenewLeaseJSONRequestBody defines body for RenewLease for application/json ContentType.
+type RenewLeaseJSONRequestBody = RenewLeaseRequest
 
 // SignLeaseJSONRequestBody defines body for SignLease for application/json ContentType.
 type SignLeaseJSONRequestBody = SignLeaseRequest
@@ -1634,6 +1800,11 @@ type ClientInterface interface {
 	// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
 	ApproveConfirmation(ctx context.Context, id string, params *ApproveConfirmationParams, body ApproveConfirmationJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
+	// ListLeases List the authenticated agent's leases
+	//
+	// Corresponds with GET /v1/leases (the `ListLeases` operationId).
+	ListLeases(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
 	// CreateLeaseWithBody Create a lease draft or request human confirmation
 	//
 	// Builds a LeaseContract draft within the agent's policy caps. When the
@@ -1659,6 +1830,40 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /v1/leases (the `CreateLease` operationId).
 	CreateLease(ctx context.Context, params *CreateLeaseParams, body CreateLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetLease Get one lease with its contract
+	//
+	// Corresponds with GET /v1/leases/{id} (the `GetLease` operationId).
+	GetLease(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CancelLease Cancel an active lease
+	//
+	// Cancels the lease (active -> terminating -> terminated), charges used
+	// hours with the minimum one billable hour and releases the unused hold
+	// back to the wallet atomically. Cancel is always allowed for the agent.
+	//
+	// Corresponds with POST /v1/leases/{id}/cancel (the `CancelLease` operationId).
+	CancelLease(ctx context.Context, id string, params *CancelLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetLeaseContract Get the signed lease contract
+	//
+	// Corresponds with GET /v1/leases/{id}/contract (the `GetLeaseContract` operationId).
+	GetLeaseContract(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetLeaseDeployStatus Get lease deployment status and recorded stages
+	//
+	// Corresponds with GET /v1/leases/{id}/deploy (the `GetLeaseDeployStatus` operationId).
+	GetLeaseDeployStatus(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// TriggerLeaseDeploy Trigger or confirm deployment of a signed lease
+	//
+	// Verifies the lease is eligible for deployment (signed, provisioning,
+	// active or expiring) and returns the current deploy status. Node
+	// assignment and deploy.stage events are produced by the node control
+	// channel (A1-11/A1-12).
+	//
+	// Corresponds with POST /v1/leases/{id}/deploy (the `TriggerLeaseDeploy` operationId).
+	TriggerLeaseDeploy(ctx context.Context, id string, params *TriggerLeaseDeployParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetLeaseEndpoint Get endpoint URL, model and key metadata (no secrets)
 	//
@@ -1705,6 +1910,41 @@ type ClientInterface interface {
 	//
 	// Corresponds with DELETE /v1/leases/{id}/endpoint/keys/{key_id} (the `RevokeLeaseEndpointKey` operationId).
 	RevokeLeaseEndpointKey(ctx context.Context, id string, keyId string, params *RevokeLeaseEndpointKeyParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// MigrateLease Request a same-region migration offer for an active lease
+	//
+	// Records a lessee-requested migration offer (lease.migration_offered
+	// ledger entry and event) for an active lease. Placement onto another
+	// same-region node is performed by the platform migration flow (A2-05).
+	//
+	// Corresponds with POST /v1/leases/{id}/migrate (the `MigrateLease` operationId).
+	MigrateLease(ctx context.Context, id string, params *MigrateLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// RenewLeaseWithBody Evaluate or complete a lease renewal
+	//
+	// Without confirmation_id the server evaluates renewal conditions for the
+	// lease immediately; auto-renewals complete when allowed and ask/fallback
+	// outcomes return 202 pending_confirmation. After the user approves the
+	// renew confirmation, retry with confirmation_id (and optional
+	// human_token) to complete exactly once.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/leases/{id}/renew (the `RenewLease` operationId).
+	RenewLeaseWithBody(ctx context.Context, id string, params *RenewLeaseParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// RenewLease Evaluate or complete a lease renewal
+	//
+	// Without confirmation_id the server evaluates renewal conditions for the
+	// lease immediately; auto-renewals complete when allowed and ask/fallback
+	// outcomes return 202 pending_confirmation. After the user approves the
+	// renew confirmation, retry with confirmation_id (and optional
+	// human_token) to complete exactly once.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/leases/{id}/renew (the `RenewLease` operationId).
+	RenewLease(ctx context.Context, id string, params *RenewLeaseParams, body RenewLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// SignLeaseWithBody Sign a draft lease contract
 	//
@@ -2118,6 +2358,21 @@ func (c *Client) ApproveConfirmation(ctx context.Context, id string, params *App
 	return c.Client.Do(req)
 }
 
+// ListLeases List the authenticated agent's leases
+//
+// Corresponds with GET /v1/leases (the `ListLeases` operationId).
+func (c *Client) ListLeases(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewListLeasesRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
 // CreateLeaseWithBody Create a lease draft or request human confirmation
 //
 // Builds a LeaseContract draft within the agent's policy caps. When the
@@ -2154,6 +2409,90 @@ func (c *Client) CreateLeaseWithBody(ctx context.Context, params *CreateLeasePar
 // Corresponds with POST /v1/leases (the `CreateLease` operationId).
 func (c *Client) CreateLease(ctx context.Context, params *CreateLeaseParams, body CreateLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewCreateLeaseRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetLease Get one lease with its contract
+//
+// Corresponds with GET /v1/leases/{id} (the `GetLease` operationId).
+func (c *Client) GetLease(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetLeaseRequest(c.Server, id)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CancelLease Cancel an active lease
+//
+// Cancels the lease (active -> terminating -> terminated), charges used
+// hours with the minimum one billable hour and releases the unused hold
+// back to the wallet atomically. Cancel is always allowed for the agent.
+//
+// Corresponds with POST /v1/leases/{id}/cancel (the `CancelLease` operationId).
+func (c *Client) CancelLease(ctx context.Context, id string, params *CancelLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCancelLeaseRequest(c.Server, id, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetLeaseContract Get the signed lease contract
+//
+// Corresponds with GET /v1/leases/{id}/contract (the `GetLeaseContract` operationId).
+func (c *Client) GetLeaseContract(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetLeaseContractRequest(c.Server, id)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetLeaseDeployStatus Get lease deployment status and recorded stages
+//
+// Corresponds with GET /v1/leases/{id}/deploy (the `GetLeaseDeployStatus` operationId).
+func (c *Client) GetLeaseDeployStatus(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetLeaseDeployStatusRequest(c.Server, id)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// TriggerLeaseDeploy Trigger or confirm deployment of a signed lease
+//
+// Verifies the lease is eligible for deployment (signed, provisioning,
+// active or expiring) and returns the current deploy status. Node
+// assignment and deploy.stage events are produced by the node control
+// channel (A1-11/A1-12).
+//
+// Corresponds with POST /v1/leases/{id}/deploy (the `TriggerLeaseDeploy` operationId).
+func (c *Client) TriggerLeaseDeploy(ctx context.Context, id string, params *TriggerLeaseDeployParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewTriggerLeaseDeployRequest(c.Server, id, params)
 	if err != nil {
 		return nil, err
 	}
@@ -2240,6 +2579,71 @@ func (c *Client) CreateLeaseEndpointKey(ctx context.Context, id string, params *
 // Corresponds with DELETE /v1/leases/{id}/endpoint/keys/{key_id} (the `RevokeLeaseEndpointKey` operationId).
 func (c *Client) RevokeLeaseEndpointKey(ctx context.Context, id string, keyId string, params *RevokeLeaseEndpointKeyParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewRevokeLeaseEndpointKeyRequest(c.Server, id, keyId, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// MigrateLease Request a same-region migration offer for an active lease
+//
+// Records a lessee-requested migration offer (lease.migration_offered
+// ledger entry and event) for an active lease. Placement onto another
+// same-region node is performed by the platform migration flow (A2-05).
+//
+// Corresponds with POST /v1/leases/{id}/migrate (the `MigrateLease` operationId).
+func (c *Client) MigrateLease(ctx context.Context, id string, params *MigrateLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewMigrateLeaseRequest(c.Server, id, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// RenewLeaseWithBody Evaluate or complete a lease renewal
+//
+// Without confirmation_id the server evaluates renewal conditions for the
+// lease immediately; auto-renewals complete when allowed and ask/fallback
+// outcomes return 202 pending_confirmation. After the user approves the
+// renew confirmation, retry with confirmation_id (and optional
+// human_token) to complete exactly once.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/leases/{id}/renew (the `RenewLease` operationId).
+func (c *Client) RenewLeaseWithBody(ctx context.Context, id string, params *RenewLeaseParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRenewLeaseRequestWithBody(c.Server, id, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// RenewLease Evaluate or complete a lease renewal
+//
+// Without confirmation_id the server evaluates renewal conditions for the
+// lease immediately; auto-renewals complete when allowed and ask/fallback
+// outcomes return 202 pending_confirmation. After the user approves the
+// renew confirmation, retry with confirmation_id (and optional
+// human_token) to complete exactly once.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/leases/{id}/renew (the `RenewLease` operationId).
+func (c *Client) RenewLease(ctx context.Context, id string, params *RenewLeaseParams, body RenewLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewRenewLeaseRequest(c.Server, id, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -3114,6 +3518,33 @@ func NewApproveConfirmationRequestWithBody(server string, id string, params *App
 	return req, nil
 }
 
+// NewListLeasesRequest constructs an http.Request for the ListLeases method
+func NewListLeasesRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/leases"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewCreateLeaseRequest calls the generic CreateLease builder with application/json body
 func NewCreateLeaseRequest(server string, params *CreateLeaseParams, body CreateLeaseJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -3150,6 +3581,202 @@ func NewCreateLeaseRequestWithBody(server string, params *CreateLeaseParams, con
 	}
 
 	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewGetLeaseRequest constructs an http.Request for the GetLease method
+func NewGetLeaseRequest(server string, id string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/leases/" + pathParam0
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewCancelLeaseRequest constructs an http.Request for the CancelLease method
+func NewCancelLeaseRequest(server string, id string, params *CancelLeaseParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/leases/" + pathParam0 + "/cancel"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewGetLeaseContractRequest constructs an http.Request for the GetLeaseContract method
+func NewGetLeaseContractRequest(server string, id string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/leases/" + pathParam0 + "/contract"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewGetLeaseDeployStatusRequest constructs an http.Request for the GetLeaseDeployStatus method
+func NewGetLeaseDeployStatusRequest(server string, id string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/leases/" + pathParam0 + "/deploy"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewTriggerLeaseDeployRequest constructs an http.Request for the TriggerLeaseDeploy method
+func NewTriggerLeaseDeployRequest(server string, id string, params *TriggerLeaseDeployParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/leases/" + pathParam0 + "/deploy"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
 
 	if params != nil {
 
@@ -3298,6 +3925,113 @@ func NewRevokeLeaseEndpointKeyRequest(server string, id string, keyId string, pa
 	if err != nil {
 		return nil, err
 	}
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewMigrateLeaseRequest constructs an http.Request for the MigrateLease method
+func NewMigrateLeaseRequest(server string, id string, params *MigrateLeaseParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/leases/" + pathParam0 + "/migrate"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewRenewLeaseRequest calls the generic RenewLease builder with application/json body
+func NewRenewLeaseRequest(server string, id string, params *RenewLeaseParams, body RenewLeaseJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewRenewLeaseRequestWithBody(server, id, params, "application/json", bodyReader)
+}
+
+// NewRenewLeaseRequestWithBody constructs an http.Request for the RenewLease method, with any body, and a specified content type
+func NewRenewLeaseRequestWithBody(server string, id string, params *RenewLeaseParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/leases/" + pathParam0 + "/renew"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
 
 	if params != nil {
 
@@ -4496,6 +5230,13 @@ type ClientWithResponsesInterface interface {
 	// Corresponds with POST /v1/confirmations/{id}/approve (the `ApproveConfirmation` operationId).
 	ApproveConfirmationWithResponse(ctx context.Context, id string, params *ApproveConfirmationParams, body ApproveConfirmationJSONRequestBody, reqEditors ...RequestEditorFn) (*ApproveConfirmationResponse, error)
 
+	// ListLeasesWithResponse List the authenticated agent's leases
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/leases (the `ListLeases` operationId).
+	ListLeasesWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListLeasesResponse, error)
+
 	// CreateLeaseWithBodyWithResponse Create a lease draft or request human confirmation
 	//
 	// Builds a LeaseContract draft within the agent's policy caps. When the
@@ -4521,6 +5262,50 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /v1/leases (the `CreateLease` operationId).
 	CreateLeaseWithResponse(ctx context.Context, params *CreateLeaseParams, body CreateLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateLeaseResponse, error)
+
+	// GetLeaseWithResponse Get one lease with its contract
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/leases/{id} (the `GetLease` operationId).
+	GetLeaseWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetLeaseResponse, error)
+
+	// CancelLeaseWithResponse Cancel an active lease
+	//
+	// Cancels the lease (active -> terminating -> terminated), charges used
+	// hours with the minimum one billable hour and releases the unused hold
+	// back to the wallet atomically. Cancel is always allowed for the agent.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/leases/{id}/cancel (the `CancelLease` operationId).
+	CancelLeaseWithResponse(ctx context.Context, id string, params *CancelLeaseParams, reqEditors ...RequestEditorFn) (*CancelLeaseResponse, error)
+
+	// GetLeaseContractWithResponse Get the signed lease contract
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/leases/{id}/contract (the `GetLeaseContract` operationId).
+	GetLeaseContractWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetLeaseContractResponse, error)
+
+	// GetLeaseDeployStatusWithResponse Get lease deployment status and recorded stages
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/leases/{id}/deploy (the `GetLeaseDeployStatus` operationId).
+	GetLeaseDeployStatusWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetLeaseDeployStatusResponse, error)
+
+	// TriggerLeaseDeployWithResponse Trigger or confirm deployment of a signed lease
+	//
+	// Verifies the lease is eligible for deployment (signed, provisioning,
+	// active or expiring) and returns the current deploy status. Node
+	// assignment and deploy.stage events are produced by the node control
+	// channel (A1-11/A1-12).
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/leases/{id}/deploy (the `TriggerLeaseDeploy` operationId).
+	TriggerLeaseDeployWithResponse(ctx context.Context, id string, params *TriggerLeaseDeployParams, reqEditors ...RequestEditorFn) (*TriggerLeaseDeployResponse, error)
 
 	// GetLeaseEndpointWithResponse Get endpoint URL, model and key metadata (no secrets)
 	//
@@ -4571,6 +5356,43 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with DELETE /v1/leases/{id}/endpoint/keys/{key_id} (the `RevokeLeaseEndpointKey` operationId).
 	RevokeLeaseEndpointKeyWithResponse(ctx context.Context, id string, keyId string, params *RevokeLeaseEndpointKeyParams, reqEditors ...RequestEditorFn) (*RevokeLeaseEndpointKeyResponse, error)
+
+	// MigrateLeaseWithResponse Request a same-region migration offer for an active lease
+	//
+	// Records a lessee-requested migration offer (lease.migration_offered
+	// ledger entry and event) for an active lease. Placement onto another
+	// same-region node is performed by the platform migration flow (A2-05).
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/leases/{id}/migrate (the `MigrateLease` operationId).
+	MigrateLeaseWithResponse(ctx context.Context, id string, params *MigrateLeaseParams, reqEditors ...RequestEditorFn) (*MigrateLeaseResponse, error)
+
+	// RenewLeaseWithBodyWithResponse Evaluate or complete a lease renewal
+	//
+	// Without confirmation_id the server evaluates renewal conditions for the
+	// lease immediately; auto-renewals complete when allowed and ask/fallback
+	// outcomes return 202 pending_confirmation. After the user approves the
+	// renew confirmation, retry with confirmation_id (and optional
+	// human_token) to complete exactly once.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/leases/{id}/renew (the `RenewLease` operationId).
+	RenewLeaseWithBodyWithResponse(ctx context.Context, id string, params *RenewLeaseParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RenewLeaseResponse, error)
+
+	// RenewLeaseWithResponse Evaluate or complete a lease renewal
+	//
+	// Without confirmation_id the server evaluates renewal conditions for the
+	// lease immediately; auto-renewals complete when allowed and ask/fallback
+	// outcomes return 202 pending_confirmation. After the user approves the
+	// renew confirmation, retry with confirmation_id (and optional
+	// human_token) to complete exactly once.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/leases/{id}/renew (the `RenewLease` operationId).
+	RenewLeaseWithResponse(ctx context.Context, id string, params *RenewLeaseParams, body RenewLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*RenewLeaseResponse, error)
 
 	// SignLeaseWithBodyWithResponse Sign a draft lease contract
 	//
@@ -5414,6 +6236,84 @@ func (r ApproveConfirmationResponse) ContentType() string {
 	return ""
 }
 
+// ListLeasesResponse429Headers the declared response headers of an HTTP 429 response for ListLeases
+type ListLeasesResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ListLeasesResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LeaseListResponse
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ListLeasesResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ListLeasesResponse) GetJSON200() *LeaseListResponse {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ListLeasesResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ListLeasesResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ListLeasesResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ListLeasesResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ListLeasesResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ListLeasesResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ListLeasesResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ListLeasesResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // CreateLeaseResponse429Headers the declared response headers of an HTTP 429 response for CreateLease
 type CreateLeaseResponse429Headers struct {
 	RetryAfter          *int
@@ -5528,6 +6428,487 @@ func (r CreateLeaseResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r CreateLeaseResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetLeaseResponse429Headers the declared response headers of an HTTP 429 response for GetLease
+type GetLeaseResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetLeaseResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LeaseDetailResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetLeaseResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetLeaseResponse) GetJSON200() *LeaseDetailResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r GetLeaseResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetLeaseResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetLeaseResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetLeaseResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetLeaseResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetLeaseResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetLeaseResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetLeaseResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetLeaseResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetLeaseResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// CancelLeaseResponse429Headers the declared response headers of an HTTP 429 response for CancelLease
+type CancelLeaseResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type CancelLeaseResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LeaseCancelResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *CancelLeaseResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r CancelLeaseResponse) GetJSON200() *LeaseCancelResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r CancelLeaseResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r CancelLeaseResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r CancelLeaseResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r CancelLeaseResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r CancelLeaseResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r CancelLeaseResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r CancelLeaseResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r CancelLeaseResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r CancelLeaseResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r CancelLeaseResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r CancelLeaseResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetLeaseContractResponse429Headers the declared response headers of an HTTP 429 response for GetLeaseContract
+type GetLeaseContractResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetLeaseContractResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LeaseContractResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetLeaseContractResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetLeaseContractResponse) GetJSON200() *LeaseContractResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r GetLeaseContractResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetLeaseContractResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetLeaseContractResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetLeaseContractResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetLeaseContractResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetLeaseContractResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetLeaseContractResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetLeaseContractResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetLeaseContractResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetLeaseContractResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetLeaseDeployStatusResponse429Headers the declared response headers of an HTTP 429 response for GetLeaseDeployStatus
+type GetLeaseDeployStatusResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetLeaseDeployStatusResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *DeployStatusResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetLeaseDeployStatusResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetLeaseDeployStatusResponse) GetJSON200() *DeployStatusResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r GetLeaseDeployStatusResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetLeaseDeployStatusResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetLeaseDeployStatusResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetLeaseDeployStatusResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetLeaseDeployStatusResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetLeaseDeployStatusResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetLeaseDeployStatusResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetLeaseDeployStatusResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetLeaseDeployStatusResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetLeaseDeployStatusResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// TriggerLeaseDeployResponse429Headers the declared response headers of an HTTP 429 response for TriggerLeaseDeploy
+type TriggerLeaseDeployResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type TriggerLeaseDeployResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *DeployStatusResponse
+	// JSON202 the response for an HTTP 202 `application/json` response
+	JSON202 *DeployStatusResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *TriggerLeaseDeployResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON200() *DeployStatusResponse {
+	return r.JSON200
+}
+
+// GetJSON202 returns the response for an HTTP 202 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON202() *DeployStatusResponse {
+	return r.JSON202
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r TriggerLeaseDeployResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r TriggerLeaseDeployResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r TriggerLeaseDeployResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r TriggerLeaseDeployResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r TriggerLeaseDeployResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -5811,6 +7192,232 @@ func (r RevokeLeaseEndpointKeyResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r RevokeLeaseEndpointKeyResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// MigrateLeaseResponse429Headers the declared response headers of an HTTP 429 response for MigrateLease
+type MigrateLeaseResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type MigrateLeaseResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LeaseMigrateResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *MigrateLeaseResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r MigrateLeaseResponse) GetJSON200() *LeaseMigrateResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r MigrateLeaseResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r MigrateLeaseResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r MigrateLeaseResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r MigrateLeaseResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r MigrateLeaseResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r MigrateLeaseResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r MigrateLeaseResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r MigrateLeaseResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r MigrateLeaseResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r MigrateLeaseResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r MigrateLeaseResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// RenewLeaseResponse429Headers the declared response headers of an HTTP 429 response for RenewLease
+type RenewLeaseResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type RenewLeaseResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LeaseRenewalResponse
+	// JSON202 the response for an HTTP 202 `application/json` response
+	JSON202 *PendingConfirmationResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON402 the response for an HTTP 402 `application/json` response
+	JSON402 *ErrorResponse
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON410 the response for an HTTP 410 `application/json` response
+	JSON410 *Gone
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *UnprocessableEntity
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *RenewLeaseResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r RenewLeaseResponse) GetJSON200() *LeaseRenewalResponse {
+	return r.JSON200
+}
+
+// GetJSON202 returns the response for an HTTP 202 `application/json` response
+func (r RenewLeaseResponse) GetJSON202() *PendingConfirmationResponse {
+	return r.JSON202
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r RenewLeaseResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r RenewLeaseResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON402 returns the response for an HTTP 402 `application/json` response
+func (r RenewLeaseResponse) GetJSON402() *ErrorResponse {
+	return r.JSON402
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r RenewLeaseResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r RenewLeaseResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r RenewLeaseResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON410 returns the response for an HTTP 410 `application/json` response
+func (r RenewLeaseResponse) GetJSON410() *Gone {
+	return r.JSON410
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r RenewLeaseResponse) GetJSON422() *UnprocessableEntity {
+	return r.JSON422
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r RenewLeaseResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r RenewLeaseResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r RenewLeaseResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r RenewLeaseResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r RenewLeaseResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r RenewLeaseResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -7649,6 +9256,19 @@ func (c *ClientWithResponses) ApproveConfirmationWithResponse(ctx context.Contex
 	return ParseApproveConfirmationResponse(rsp)
 }
 
+// ListLeasesWithResponse List the authenticated agent's leases
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/leases (the `ListLeases` operationId).
+func (c *ClientWithResponses) ListLeasesWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListLeasesResponse, error) {
+	rsp, err := c.ListLeases(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseListLeasesResponse(rsp)
+}
+
 // CreateLeaseWithBodyWithResponse Create a lease draft or request human confirmation
 //
 // Builds a LeaseContract draft within the agent's policy caps. When the
@@ -7685,6 +9305,80 @@ func (c *ClientWithResponses) CreateLeaseWithResponse(ctx context.Context, param
 		return nil, err
 	}
 	return ParseCreateLeaseResponse(rsp)
+}
+
+// GetLeaseWithResponse Get one lease with its contract
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/leases/{id} (the `GetLease` operationId).
+func (c *ClientWithResponses) GetLeaseWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetLeaseResponse, error) {
+	rsp, err := c.GetLease(ctx, id, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetLeaseResponse(rsp)
+}
+
+// CancelLeaseWithResponse Cancel an active lease
+//
+// Cancels the lease (active -> terminating -> terminated), charges used
+// hours with the minimum one billable hour and releases the unused hold
+// back to the wallet atomically. Cancel is always allowed for the agent.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/leases/{id}/cancel (the `CancelLease` operationId).
+func (c *ClientWithResponses) CancelLeaseWithResponse(ctx context.Context, id string, params *CancelLeaseParams, reqEditors ...RequestEditorFn) (*CancelLeaseResponse, error) {
+	rsp, err := c.CancelLease(ctx, id, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCancelLeaseResponse(rsp)
+}
+
+// GetLeaseContractWithResponse Get the signed lease contract
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/leases/{id}/contract (the `GetLeaseContract` operationId).
+func (c *ClientWithResponses) GetLeaseContractWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetLeaseContractResponse, error) {
+	rsp, err := c.GetLeaseContract(ctx, id, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetLeaseContractResponse(rsp)
+}
+
+// GetLeaseDeployStatusWithResponse Get lease deployment status and recorded stages
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/leases/{id}/deploy (the `GetLeaseDeployStatus` operationId).
+func (c *ClientWithResponses) GetLeaseDeployStatusWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetLeaseDeployStatusResponse, error) {
+	rsp, err := c.GetLeaseDeployStatus(ctx, id, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetLeaseDeployStatusResponse(rsp)
+}
+
+// TriggerLeaseDeployWithResponse Trigger or confirm deployment of a signed lease
+//
+// Verifies the lease is eligible for deployment (signed, provisioning,
+// active or expiring) and returns the current deploy status. Node
+// assignment and deploy.stage events are produced by the node control
+// channel (A1-11/A1-12).
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/leases/{id}/deploy (the `TriggerLeaseDeploy` operationId).
+func (c *ClientWithResponses) TriggerLeaseDeployWithResponse(ctx context.Context, id string, params *TriggerLeaseDeployParams, reqEditors ...RequestEditorFn) (*TriggerLeaseDeployResponse, error) {
+	rsp, err := c.TriggerLeaseDeploy(ctx, id, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseTriggerLeaseDeployResponse(rsp)
 }
 
 // GetLeaseEndpointWithResponse Get endpoint URL, model and key metadata (no secrets)
@@ -7759,6 +9453,61 @@ func (c *ClientWithResponses) RevokeLeaseEndpointKeyWithResponse(ctx context.Con
 		return nil, err
 	}
 	return ParseRevokeLeaseEndpointKeyResponse(rsp)
+}
+
+// MigrateLeaseWithResponse Request a same-region migration offer for an active lease
+//
+// Records a lessee-requested migration offer (lease.migration_offered
+// ledger entry and event) for an active lease. Placement onto another
+// same-region node is performed by the platform migration flow (A2-05).
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/leases/{id}/migrate (the `MigrateLease` operationId).
+func (c *ClientWithResponses) MigrateLeaseWithResponse(ctx context.Context, id string, params *MigrateLeaseParams, reqEditors ...RequestEditorFn) (*MigrateLeaseResponse, error) {
+	rsp, err := c.MigrateLease(ctx, id, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseMigrateLeaseResponse(rsp)
+}
+
+// RenewLeaseWithBodyWithResponse Evaluate or complete a lease renewal
+//
+// Without confirmation_id the server evaluates renewal conditions for the
+// lease immediately; auto-renewals complete when allowed and ask/fallback
+// outcomes return 202 pending_confirmation. After the user approves the
+// renew confirmation, retry with confirmation_id (and optional
+// human_token) to complete exactly once.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/leases/{id}/renew (the `RenewLease` operationId).
+func (c *ClientWithResponses) RenewLeaseWithBodyWithResponse(ctx context.Context, id string, params *RenewLeaseParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*RenewLeaseResponse, error) {
+	rsp, err := c.RenewLeaseWithBody(ctx, id, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRenewLeaseResponse(rsp)
+}
+
+// RenewLeaseWithResponse Evaluate or complete a lease renewal
+//
+// Without confirmation_id the server evaluates renewal conditions for the
+// lease immediately; auto-renewals complete when allowed and ask/fallback
+// outcomes return 202 pending_confirmation. After the user approves the
+// renew confirmation, retry with confirmation_id (and optional
+// human_token) to complete exactly once.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/leases/{id}/renew (the `RenewLease` operationId).
+func (c *ClientWithResponses) RenewLeaseWithResponse(ctx context.Context, id string, params *RenewLeaseParams, body RenewLeaseJSONRequestBody, reqEditors ...RequestEditorFn) (*RenewLeaseResponse, error) {
+	rsp, err := c.RenewLease(ctx, id, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseRenewLeaseResponse(rsp)
 }
 
 // SignLeaseWithBodyWithResponse Sign a draft lease contract
@@ -8725,6 +10474,87 @@ func ParseApproveConfirmationResponse(rsp *http.Response) (*ApproveConfirmationR
 	return response, nil
 }
 
+// ParseListLeasesResponse parses an HTTP response from a ListLeasesWithResponse call
+func ParseListLeasesResponse(rsp *http.Response) (*ListLeasesResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ListLeasesResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LeaseListResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ListLeasesResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
 // ParseCreateLeaseResponse parses an HTTP response from a CreateLeaseWithResponse call
 func ParseCreateLeaseResponse(rsp *http.Response) (*CreateLeaseResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -8821,6 +10651,502 @@ func ParseCreateLeaseResponse(rsp *http.Response) (*CreateLeaseResponse, error) 
 	switch {
 	case rsp.StatusCode == 429:
 		var headers CreateLeaseResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetLeaseResponse parses an HTTP response from a GetLeaseWithResponse call
+func ParseGetLeaseResponse(rsp *http.Response) (*GetLeaseResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetLeaseResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LeaseDetailResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetLeaseResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseCancelLeaseResponse parses an HTTP response from a CancelLeaseWithResponse call
+func ParseCancelLeaseResponse(rsp *http.Response) (*CancelLeaseResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &CancelLeaseResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LeaseCancelResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers CancelLeaseResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetLeaseContractResponse parses an HTTP response from a GetLeaseContractWithResponse call
+func ParseGetLeaseContractResponse(rsp *http.Response) (*GetLeaseContractResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetLeaseContractResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LeaseContractResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetLeaseContractResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetLeaseDeployStatusResponse parses an HTTP response from a GetLeaseDeployStatusWithResponse call
+func ParseGetLeaseDeployStatusResponse(rsp *http.Response) (*GetLeaseDeployStatusResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetLeaseDeployStatusResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest DeployStatusResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetLeaseDeployStatusResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseTriggerLeaseDeployResponse parses an HTTP response from a TriggerLeaseDeployWithResponse call
+func ParseTriggerLeaseDeployResponse(rsp *http.Response) (*TriggerLeaseDeployResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &TriggerLeaseDeployResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest DeployStatusResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 202:
+		var dest DeployStatusResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON202 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers TriggerLeaseDeployResponse429Headers
 		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
 			var value int
 			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
@@ -9116,6 +11442,238 @@ func ParseRevokeLeaseEndpointKeyResponse(rsp *http.Response) (*RevokeLeaseEndpoi
 	switch {
 	case rsp.StatusCode == 429:
 		var headers RevokeLeaseEndpointKeyResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseMigrateLeaseResponse parses an HTTP response from a MigrateLeaseWithResponse call
+func ParseMigrateLeaseResponse(rsp *http.Response) (*MigrateLeaseResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &MigrateLeaseResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LeaseMigrateResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers MigrateLeaseResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseRenewLeaseResponse parses an HTTP response from a RenewLeaseWithResponse call
+func ParseRenewLeaseResponse(rsp *http.Response) (*RenewLeaseResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &RenewLeaseResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LeaseRenewalResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 202:
+		var dest PendingConfirmationResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON202 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 402:
+		var dest ErrorResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON402 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 410:
+		var dest Gone
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON410 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest UnprocessableEntity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers RenewLeaseResponse429Headers
 		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
 			var value int
 			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
@@ -10941,9 +13499,27 @@ type ServerInterface interface {
 	// ApproveConfirmation Redeem a human_token bound to this confirmation
 	// (POST /v1/confirmations/{id}/approve)
 	ApproveConfirmation(w http.ResponseWriter, r *http.Request, id string, params ApproveConfirmationParams)
+	// ListLeases List the authenticated agent's leases
+	// (GET /v1/leases)
+	ListLeases(w http.ResponseWriter, r *http.Request)
 	// CreateLease Create a lease draft or request human confirmation
 	// (POST /v1/leases)
 	CreateLease(w http.ResponseWriter, r *http.Request, params CreateLeaseParams)
+	// GetLease Get one lease with its contract
+	// (GET /v1/leases/{id})
+	GetLease(w http.ResponseWriter, r *http.Request, id string)
+	// CancelLease Cancel an active lease
+	// (POST /v1/leases/{id}/cancel)
+	CancelLease(w http.ResponseWriter, r *http.Request, id string, params CancelLeaseParams)
+	// GetLeaseContract Get the signed lease contract
+	// (GET /v1/leases/{id}/contract)
+	GetLeaseContract(w http.ResponseWriter, r *http.Request, id string)
+	// GetLeaseDeployStatus Get lease deployment status and recorded stages
+	// (GET /v1/leases/{id}/deploy)
+	GetLeaseDeployStatus(w http.ResponseWriter, r *http.Request, id string)
+	// TriggerLeaseDeploy Trigger or confirm deployment of a signed lease
+	// (POST /v1/leases/{id}/deploy)
+	TriggerLeaseDeploy(w http.ResponseWriter, r *http.Request, id string, params TriggerLeaseDeployParams)
 	// GetLeaseEndpoint Get endpoint URL, model and key metadata (no secrets)
 	// (GET /v1/leases/{id}/endpoint)
 	GetLeaseEndpoint(w http.ResponseWriter, r *http.Request, id string)
@@ -10953,6 +13529,12 @@ type ServerInterface interface {
 	// RevokeLeaseEndpointKey Revoke an endpoint API key immediately
 	// (DELETE /v1/leases/{id}/endpoint/keys/{key_id})
 	RevokeLeaseEndpointKey(w http.ResponseWriter, r *http.Request, id string, keyId string, params RevokeLeaseEndpointKeyParams)
+	// MigrateLease Request a same-region migration offer for an active lease
+	// (POST /v1/leases/{id}/migrate)
+	MigrateLease(w http.ResponseWriter, r *http.Request, id string, params MigrateLeaseParams)
+	// RenewLease Evaluate or complete a lease renewal
+	// (POST /v1/leases/{id}/renew)
+	RenewLease(w http.ResponseWriter, r *http.Request, id string, params RenewLeaseParams)
 	// SignLease Sign a draft lease contract
 	// (POST /v1/leases/{id}/sign)
 	SignLease(w http.ResponseWriter, r *http.Request, id string, params SignLeaseParams)
@@ -11263,6 +13845,20 @@ func (siw *ServerInterfaceWrapper) ApproveConfirmation(w http.ResponseWriter, r 
 	handler.ServeHTTP(w, r)
 }
 
+// ListLeases operation middleware
+func (siw *ServerInterfaceWrapper) ListLeases(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListLeases(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // CreateLease operation middleware
 func (siw *ServerInterfaceWrapper) CreateLease(w http.ResponseWriter, r *http.Request) {
 
@@ -11299,6 +13895,192 @@ func (siw *ServerInterfaceWrapper) CreateLease(w http.ResponseWriter, r *http.Re
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.CreateLease(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetLease operation middleware
+func (siw *ServerInterfaceWrapper) GetLease(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetLease(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// CancelLease operation middleware
+func (siw *ServerInterfaceWrapper) CancelLease(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CancelLeaseParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CancelLease(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetLeaseContract operation middleware
+func (siw *ServerInterfaceWrapper) GetLeaseContract(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetLeaseContract(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetLeaseDeployStatus operation middleware
+func (siw *ServerInterfaceWrapper) GetLeaseDeployStatus(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetLeaseDeployStatus(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// TriggerLeaseDeploy operation middleware
+func (siw *ServerInterfaceWrapper) TriggerLeaseDeploy(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params TriggerLeaseDeployParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.TriggerLeaseDeploy(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -11442,6 +14224,114 @@ func (siw *ServerInterfaceWrapper) RevokeLeaseEndpointKey(w http.ResponseWriter,
 
 	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		siw.Handler.RevokeLeaseEndpointKey(w, r, id, keyId, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// MigrateLease operation middleware
+func (siw *ServerInterfaceWrapper) MigrateLease(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params MigrateLeaseParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.MigrateLease(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// RenewLease operation middleware
+func (siw *ServerInterfaceWrapper) RenewLease(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params RenewLeaseParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.RenewLease(w, r, id, params)
 	}))
 
 	for _, middleware := range siw.HandlerMiddlewares {
@@ -12304,7 +15194,15 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/token-market/catalog", wrapper.GetTokenMarketCatalog)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/quotes/deploy", wrapper.QuoteDeploy)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/quotes/lease", wrapper.QuoteLease)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/leases", wrapper.ListLeases)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/leases", wrapper.CreateLease)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/leases/{id}", wrapper.GetLease)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/leases/{id}/contract", wrapper.GetLeaseContract)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/leases/{id}/renew", wrapper.RenewLease)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/leases/{id}/cancel", wrapper.CancelLease)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/leases/{id}/migrate", wrapper.MigrateLease)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/leases/{id}/deploy", wrapper.GetLeaseDeployStatus)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/leases/{id}/deploy", wrapper.TriggerLeaseDeploy)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/leases/{id}/sign", wrapper.SignLease)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/leases/{id}/endpoint", wrapper.GetLeaseEndpoint)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/leases/{id}/endpoint/keys", wrapper.CreateLeaseEndpointKey)
@@ -12327,159 +15225,183 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
+	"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",
+	"XwAAAP//",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

@@ -50,6 +50,26 @@ WHERE id = $1 AND state = $3 AND version = $4;
 INSERT INTO contracts (id, lease_id, body, body_hash)
 VALUES ($1, $2, sqlc.arg(body)::text::jsonb, $3);
 
+-- name: ListLeasesByAgent :many
+SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
+       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.usage_throttled,
+       c.body AS contract_body
+FROM leases l
+LEFT JOIN contracts c ON c.lease_id = l.id
+WHERE l.agent_id = $1 AND l.wallet_id = $2
+ORDER BY l.created_at DESC, l.id DESC;
+
+-- name: ListDeployStagesForLease :many
+SELECT (payload->>'stage')::text AS stage, created_at
+FROM events
+WHERE type = 'deploy.stage' AND payload->>'lease_id' = sqlc.arg(lease_id)::text
+ORDER BY created_at ASC, id ASC;
+
+-- name: GetContractByLeaseID :one
+SELECT id, lease_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq
+FROM contracts
+WHERE lease_id = $1;
+
 -- name: GetContractByLeaseIDForUpdate :one
 SELECT id, lease_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq
 FROM contracts
