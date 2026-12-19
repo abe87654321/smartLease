@@ -10,10 +10,11 @@ ORDER BY id
 FOR UPDATE SKIP LOCKED;
 
 -- name: ListActiveLeasesOnOutageNodesForOffer :many
+-- The contract threshold is evaluated in Go after verifying the contract body,
+-- so a malformed stored contract cannot abort the whole sweep via a cast.
 SELECT l.id,
        l.node_id,
-       n.last_heartbeat,
-       COALESCE((c.body->'sla'->'site_outage'->>'migrate_offer_after_min')::int, 60)::int AS offer_after_min
+       n.last_heartbeat
 FROM leases l
 JOIN nodes n ON n.id = l.node_id
 JOIN contracts c ON c.lease_id = l.id
@@ -21,7 +22,6 @@ WHERE l.state = 'active'
   AND l.node_id IS NOT NULL
   AND n.status = 'offline'
   AND n.last_heartbeat IS NOT NULL
-  AND n.last_heartbeat + (COALESCE((c.body->'sla'->'site_outage'->>'migrate_offer_after_min')::int, 60) * interval '1 minute') <= sqlc.arg(now)::timestamptz
   AND NOT EXISTS (
       SELECT 1
       FROM migration_offers mo
@@ -57,5 +57,7 @@ WHERE region_id = sqlc.arg(region_id)::text
   AND location_class = sqlc.arg(location_class)::text
   AND id <> sqlc.arg(source_node_id)::text
   AND status = 'available'
+  AND last_heartbeat IS NOT NULL
+  AND last_heartbeat > sqlc.arg(now)::timestamptz - interval '2 minutes'
 ORDER BY id ASC
 LIMIT 1;

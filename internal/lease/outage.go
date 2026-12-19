@@ -58,7 +58,7 @@ func (s *Service) RunOutageMigrationOffers(ctx context.Context) ([]OutageOfferRe
 	if err != nil {
 		return nil, err
 	}
-	candidates, err := db.New(readTx).ListActiveLeasesOnOutageNodesForOffer(ctx, ts(now))
+	candidates, err := db.New(readTx).ListActiveLeasesOnOutageNodesForOffer(ctx)
 	_ = readTx.Rollback(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("lease: list outage leases: %w", err)
@@ -218,6 +218,7 @@ func (s *Service) offerOutageMigration(ctx context.Context, leaseID string, now 
 		Trust:         c.Parties.Lessor.NodeTrust,
 		LocationClass: c.Node.LocationClass,
 		SourceNodeID:  nodeRow.ID,
+		Now:           ts(now),
 	})
 	if err == nil {
 		targetID = target.ID

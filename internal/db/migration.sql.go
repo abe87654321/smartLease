@@ -20,6 +20,8 @@ WHERE region_id = $1::text
   AND location_class = $4::text
   AND id <> $5::text
   AND status = 'available'
+  AND last_heartbeat IS NOT NULL
+  AND last_heartbeat > $6::timestamptz - interval '2 minutes'
 ORDER BY id ASC
 LIMIT 1
 `
@@ -30,6 +32,7 @@ type FindReplacementNodeForOutageParams struct {
 	Trust         string
 	LocationClass string
 	SourceNodeID  string
+	Now           pgtype.Timestamptz
 }
 
 func (q *Queries) FindReplacementNodeForOutage(ctx context.Context, arg FindReplacementNodeForOutageParams) (Node, error) {
@@ -39,6 +42,7 @@ func (q *Queries) FindReplacementNodeForOutage(ctx context.Context, arg FindRepl
 		arg.Trust,
 		arg.LocationClass,
 		arg.SourceNodeID,
+		arg.Now,
 	)
 	var i Node
 	err := row.Scan(
@@ -115,8 +119,7 @@ func (q *Queries) InsertMigrationOffer(ctx context.Context, arg InsertMigrationO
 const listActiveLeasesOnOutageNodesForOffer = `-- name: ListActiveLeasesOnOutageNodesForOffer :many
 SELECT l.id,
        l.node_id,
-       n.last_heartbeat,
-       COALESCE((c.body->'sla'->'site_outage'->>'migrate_offer_after_min')::int, 60)::int AS offer_after_min
+       n.last_heartbeat
 FROM leases l
 JOIN nodes n ON n.id = l.node_id
 JOIN contracts c ON c.lease_id = l.id
@@ -124,7 +127,6 @@ WHERE l.state = 'active'
   AND l.node_id IS NOT NULL
   AND n.status = 'offline'
   AND n.last_heartbeat IS NOT NULL
-  AND n.last_heartbeat + (COALESCE((c.body->'sla'->'site_outage'->>'migrate_offer_after_min')::int, 60) * interval '1 minute') <= $1::timestamptz
   AND NOT EXISTS (
       SELECT 1
       FROM migration_offers mo
@@ -139,11 +141,12 @@ type ListActiveLeasesOnOutageNodesForOfferRow struct {
 	ID            string
 	NodeID        pgtype.Text
 	LastHeartbeat pgtype.Timestamptz
-	OfferAfterMin int32
 }
 
-func (q *Queries) ListActiveLeasesOnOutageNodesForOffer(ctx context.Context, now pgtype.Timestamptz) ([]ListActiveLeasesOnOutageNodesForOfferRow, error) {
-	rows, err := q.db.Query(ctx, listActiveLeasesOnOutageNodesForOffer, now)
+// The contract threshold is evaluated in Go after verifying the contract body,
+// so a malformed stored contract cannot abort the whole sweep via a cast.
+func (q *Queries) ListActiveLeasesOnOutageNodesForOffer(ctx context.Context) ([]ListActiveLeasesOnOutageNodesForOfferRow, error) {
+	rows, err := q.db.Query(ctx, listActiveLeasesOnOutageNodesForOffer)
 	if err != nil {
 		return nil, err
 	}
@@ -151,12 +154,7 @@ func (q *Queries) ListActiveLeasesOnOutageNodesForOffer(ctx context.Context, now
 	items := []ListActiveLeasesOnOutageNodesForOfferRow{}
 	for rows.Next() {
 		var i ListActiveLeasesOnOutageNodesForOfferRow
-		if err := rows.Scan(
-			&i.ID,
-			&i.NodeID,
-			&i.LastHeartbeat,
-			&i.OfferAfterMin,
-		); err != nil {
+		if err := rows.Scan(&i.ID, &i.NodeID, &i.LastHeartbeat); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

@@ -3,6 +3,7 @@ package lease_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -122,10 +123,13 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 		VALUES ($1, $2, 'outage test', '\x01', 'ed25519:0123456789abcdef', 'active', $3)`, agentID, walletID, t0)
 
 	fp := func(n int) string { return fmt.Sprintf("sha256:%064x", n) }
-	seedNode := func(id, regionID, nodeClass, status, certFp string, hb *time.Time) {
+	seedNodeFull := func(id, regionID, nodeClass, locationClass, trust, status, certFp string, hb *time.Time) {
 		outageExec(t, ctx, pool, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat)
-			VALUES ($1, $2, $3, 'same_city', 'platform', $4, $5, $6)`,
-			id, regionID, nodeClass, certFp, status, hb)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+			id, regionID, nodeClass, locationClass, trust, certFp, status, hb)
+	}
+	seedNode := func(id, regionID, nodeClass, status, certFp string, hb *time.Time) {
+		seedNodeFull(id, regionID, nodeClass, "same_city", "platform", status, certFp, hb)
 	}
 	hbDown := t0
 	hbFresh := t0.Add(58 * time.Minute)
@@ -135,6 +139,18 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 	seedNode(ndDownL40, "cn-gd", "l40s-48g", "active", fp(2), &hbDown)
 	seedNode(ndUp, "cn-gd", "dgx-spark-128g", "available", fp(3), &hbFresh)
 	seedNode(ndOtherRegion, "us-east", "dgx-spark-128g", "available", fp(4), &hbFresh)
+	// Negative candidate dimensions: wrong trust and wrong location class in the
+	// same region, with ids sorting before ndUp; plus stale available/assigned
+	// nodes that must be marked offline, and offline nodes for recovery tests.
+	ndStaleAvail, ndStaleAssigned := "nd_stale_avail_"+suffix, "nd_stale_assigned_"+suffix
+	ndWrongTrust, ndWrongLoc := "aa_wrong_trust_"+suffix, "aa_wrong_loc_"+suffix
+	ndOffEmpty, ndOffProv := "nd_off_empty_"+suffix, "nd_off_prov_"+suffix
+	seedNode(ndStaleAvail, "cn-gd", "dgx-spark-128g", "available", fp(5), &hbDown)
+	seedNode(ndStaleAssigned, "cn-gd", "dgx-spark-128g", "assigned", fp(6), &hbDown)
+	seedNodeFull(ndWrongTrust, "cn-gd", "dgx-spark-128g", "same_city", "community", "available", fp(7), &hbFresh)
+	seedNodeFull(ndWrongLoc, "cn-gd", "dgx-spark-128g", "same_region", "platform", "available", fp(8), &hbFresh)
+	seedNodeFull(ndOffEmpty, "cn-gd", "l40s-48g", "same_city", "platform", "offline", fp(9), &hbDown)
+	seedNodeFull(ndOffProv, "cn-gd", "l40s-48g", "same_city", "platform", "offline", fp(10), &hbDown)
 
 	seedLease := func(leaseID, contractID, nodeID, state string, migrateAfterMin int) {
 		body, hash := outageContract(t, walletID, agentID, contractID, map[bool]string{true: "l40s-48g", false: "dgx-spark-128g"}[nodeID == ndDownL40], t0, migrateAfterMin)
@@ -149,10 +165,12 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 	lsB := "ls_b_" + suffix // active on down l40 node, no replacement capacity (60m)
 	lsC := "ls_c_" + suffix // expiring on down dgx node (never offered)
 	lsD := "ls_d_" + suffix // active on down dgx node with 90m contract threshold
+	lsP := "ls_p_" + suffix // provisioning on offline node for recovery-to-assigned test
 	seedLease(lsA, "ct_a"+suffix, ndDown, "active", 0)
 	seedLease(lsB, "ct_b"+suffix, ndDownL40, "active", 0)
 	seedLease(lsC, "ct_c"+suffix, ndDown, "expiring", 0)
 	seedLease(lsD, "ct_d"+suffix, ndDown, "active", 90)
+	seedLease(lsP, "ct_p"+suffix, ndOffProv, "provisioning", 0)
 
 	svc, err := lease.NewRenewalService(pool, pricing.DefaultCatalog(), lease.Config{
 		AppBaseURL: "https://app.ql.example",
@@ -174,6 +192,17 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 	}
 	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, ndUp).Scan(&nodeStatus); err != nil || nodeStatus != "available" {
 		t.Fatalf("replacement node status = %q err=%v, want available", nodeStatus, err)
+	}
+	// Stale available/assigned nodes are also marked offline (free capacity
+	// shrinks); offline nodes with no assignment remain offline until heartbeat.
+	for _, id := range []string{ndStaleAvail, ndStaleAssigned} {
+		if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, id).Scan(&nodeStatus); err != nil || nodeStatus != "offline" {
+			t.Fatalf("stale node %s status = %q err=%v, want offline", id, nodeStatus, err)
+		}
+	}
+	var offlineAudits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'node.offline' AND result IN ($1, $2)`, ndStaleAvail, ndStaleAssigned).Scan(&offlineAudits); err != nil || offlineAudits != 2 {
+		t.Fatalf("node.offline audits for stale avail/assigned = %d err=%v, want 2", offlineAudits, err)
 	}
 
 	// Exactly 60 minutes: leases with the default 60m threshold are offered a
@@ -286,6 +315,16 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, ndDown).Scan(&nodeStatus); err != nil || nodeStatus != "active" {
 		t.Fatalf("node status after recovery = %q err=%v, want active", nodeStatus, err)
 	}
+	// Offline node with no assignment returns to available; offline node with a
+	// provisioning assignment restores assigned (not active/available).
+	emptyState, err := nodesSvc.Heartbeat(ctx, ndOffEmpty, 0)
+	if err != nil || emptyState.Status != nodes.NodeStatusAvailable || emptyState.Assignment != nil {
+		t.Fatalf("empty offline node recovery = %+v err=%v, want available without assignment", emptyState, err)
+	}
+	provState, err := nodesSvc.Heartbeat(ctx, ndOffProv, 0)
+	if err != nil || provState.Status != nodes.NodeStatusAssigned || provState.Assignment == nil {
+		t.Fatalf("provisioning offline node recovery = %+v err=%v, want assigned with assignment", provState, err)
+	}
 
 	clock = t0.Add(91*time.Minute + 60*time.Minute)
 	results, err = svc.RunOutageMigrationOffers(ctx)
@@ -309,5 +348,130 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 	}
 	if err := pool.QueryRow(ctx, `SELECT state, version FROM leases WHERE id = $1`, lsA).Scan(&state, &version); err != nil || state != "active" || version != 2 {
 		t.Fatalf("lease lsA after second offer state=%q version=%d err=%v, want active/2", state, version, err)
+	}
+}
+
+func TestInt_SiteOutageOfferIsolatesInvalidContractsAndConcurrentSweeps(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	t0 := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	clock := t0.Add(60 * time.Minute)
+
+	outageExec(t, ctx, pool, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled) VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`)
+	userID, walletID, agentID := "u_bad_"+suffix, "w_bad_"+suffix, "ag_bad_"+suffix
+	outageExec(t, ctx, pool, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, userID, t0)
+	outageExec(t, ctx, pool, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES ($1, $2, 'cn-gd', 'CNY', 0, 0)`, walletID, userID)
+	outageExec(t, ctx, pool, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'bad contract test', '\x01', 'ed25519:0123456789abcdef', 'active', $3)`, agentID, walletID, t0)
+	nodeID := "nd_bad_" + suffix
+	outageExec(t, ctx, pool, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'active', $3)`,
+		nodeID, fmt.Sprintf("sha256:%064x", 11), t0)
+
+	seedLeaseContract := func(leaseID, contractID string, body, hash []byte) {
+		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, body, body_hash) VALUES ($1, $2, $3::jsonb, $4)`,
+			contractID, leaseID, string(body), hash)
+		outageExec(t, ctx, pool, `INSERT INTO leases
+			(id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status, period_start, period_end, version, created_at)
+			VALUES ($1, $2, $3, 'cn-gd', $4, $5, 'active', 'ok', $6, $7, 0, $6)`,
+			leaseID, walletID, agentID, nodeID, contractID, t0, t0.Add(24*time.Hour))
+	}
+	lsGood, lsBadHash, lsBadSameRegion := "ls_good_"+suffix, "ls_badhash_"+suffix, "ls_badregion_"+suffix
+	goodBody, goodHash := outageContract(t, walletID, agentID, "ct_good"+suffix, "dgx-spark-128g", t0, 0)
+	seedLeaseContract(lsGood, "ct_good"+suffix, goodBody, goodHash)
+	badHash := make([]byte, 32)
+	badBody, _ := outageContract(t, walletID, agentID, "ct_badhash"+suffix, "dgx-spark-128g", t0, 0)
+	seedLeaseContract(lsBadHash, "ct_badhash"+suffix, badBody, badHash)
+	// Valid body whose JSON says same_region_only=false: hash is consistent but
+	// contract validation rejects it (fail-closed per-lease error).
+	var tampered map[string]any
+	if err := json.Unmarshal(goodBody, &tampered); err != nil {
+		t.Fatal(err)
+	}
+	slaMap := tampered["sla"].(map[string]any)
+	outageMap := slaMap["site_outage"].(map[string]any)
+	outageMap["same_region_only"] = false
+	tamperedBody, err := json.Marshal(tampered)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var tamperedContract contract.Contract
+	if err := json.Unmarshal(tamperedBody, &tamperedContract); err != nil {
+		t.Fatal(err)
+	}
+	tamperedContract.Signatures = nil
+	tamperedHash, err := contract.Hash(tamperedContract)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seedLeaseContract(lsBadSameRegion, "ct_badregion"+suffix, tamperedBody, tamperedHash[:])
+
+	svc, err := lease.NewRenewalService(pool, pricing.DefaultCatalog(), lease.Config{
+		AppBaseURL: "https://app.ql.example",
+		Now:        func() time.Time { return clock },
+	})
+	if err != nil {
+		t.Fatalf("NewRenewalService: %v", err)
+	}
+	// Two concurrent sweeps for the same outage.
+	type sweepOut struct {
+		results []lease.OutageOfferResult
+		err     error
+	}
+	ch := make(chan sweepOut, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			res, err := svc.RunOutageMigrationOffers(ctx)
+			ch <- sweepOut{results: res, err: err}
+		}()
+	}
+	var offers []lease.OutageOfferResult
+	var errs []error
+	for i := 0; i < 2; i++ {
+		out := <-ch
+		offers = append(offers, out.results...)
+		if out.err != nil {
+			errs = append(errs, out.err)
+		}
+	}
+	if len(offers) != 1 || offers[0].LeaseID != lsGood || offers[0].Version != 1 {
+		t.Fatalf("concurrent sweep offers = %+v, want exactly one for lsGood", offers)
+	}
+	if len(errs) == 0 {
+		t.Fatal("concurrent sweeps returned no error for invalid contracts, want ErrContractInvalid")
+	}
+	for _, err := range errs {
+		if !errors.Is(err, lease.ErrContractInvalid) {
+			t.Fatalf("unexpected sweep error = %v, want ErrContractInvalid", err)
+		}
+	}
+
+	var version int
+	var state string
+	if err := pool.QueryRow(ctx, `SELECT state, version FROM leases WHERE id = $1`, lsGood).Scan(&state, &version); err != nil || state != "active" || version != 1 {
+		t.Fatalf("lsGood state=%q version=%d err=%v, want active/1", state, version, err)
+	}
+	var goodEvents, goodOffers, goodLedger int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'lease.migration_offered' AND payload->>'lease_id' = $1`, lsGood).Scan(&goodEvents); err != nil || goodEvents != 1 {
+		t.Fatalf("lsGood events = %d err=%v, want 1", goodEvents, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM migration_offers WHERE lease_id = $1`, lsGood).Scan(&goodOffers); err != nil || goodOffers != 1 {
+		t.Fatalf("lsGood offers = %d err=%v, want 1", goodOffers, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE kind = 'lease.migration_offered' AND ref_id = $1`, lsGood).Scan(&goodLedger); err != nil || goodLedger != 1 {
+		t.Fatalf("lsGood ledger entries = %d err=%v, want 1", goodLedger, err)
+	}
+	for _, bad := range []string{lsBadHash, lsBadSameRegion} {
+		if err := pool.QueryRow(ctx, `SELECT state, version FROM leases WHERE id = $1`, bad).Scan(&state, &version); err != nil || state != "active" || version != 0 {
+			t.Fatalf("bad lease %s state=%q version=%d err=%v, want active/0", bad, state, version, err)
+		}
+		var badEvents, badOffers int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'lease.migration_offered' AND payload->>'lease_id' = $1`, bad).Scan(&badEvents); err != nil || badEvents != 0 {
+			t.Fatalf("bad lease %s events = %d err=%v, want 0", bad, badEvents, err)
+		}
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM migration_offers WHERE lease_id = $1`, bad).Scan(&badOffers); err != nil || badOffers != 0 {
+			t.Fatalf("bad lease %s offers = %d err=%v, want 0", bad, badOffers, err)
+		}
 	}
 }
