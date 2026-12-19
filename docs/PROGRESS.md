@@ -56,6 +56,7 @@
 | AUDIT-L1 | done | Signature verified before nonce insert; worker `auth.gc` job prunes request_nonces (>10m) and idempotency (>24h) under advisory lock with `GC_INTERVAL` config; unit + integration assertions. |
 | AUDIT-L2 | done | No working-directory config fallback (relative XDG rejected); loud stderr warning on plaintext/file-store downgrade with path+reason; Windows user-only DACL (`store_secure_windows.go`) for config dir/files; tests for relative-config rejection (ACL exercised by FileStore tests on Windows). |
 | AUDIT-M6 | done | Migration 0018 `lease_app` role (SELECT/INSERT-only ledger, no ownership; business tables DML; default privileges) + `docs/DB_ROLES.md` app login guidance; worker `ledger.verify` periodic full-chain verification with ALERT logs and advisory lock; migration test privilege assertions. |
+| AUDIT-M7 | done | MCP HTTP bearer auth token (`mcp-http-token` generated once next to credentials, 0600/ACL, constant-time check, fail-closed if unset); tests for missing/wrong token 401, host 403, token reuse/permissions; e2e A3 HTTP flow updated to present token. |
 Statuses: todo · in-progress · blocked (say why) · done (commit hash)
 
 ## Current status (2026-12-19)

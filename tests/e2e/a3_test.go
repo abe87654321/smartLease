@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +27,20 @@ import (
 
 	"github.com/ql/compute-lease/internal/auth"
 )
+
+type e2eBearerTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t e2eBearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	clone.Header.Set("Authorization", "Bearer "+t.token)
+	if t.base == nil {
+		return http.DefaultTransport.RoundTrip(clone)
+	}
+	return t.base.RoundTrip(clone)
+}
 
 func a301CallTool(t *testing.T, cs *mcp.ClientSession, name string, args map[string]any) (string, map[string]any) {
 	t.Helper()
@@ -511,9 +526,33 @@ func TestInt_A301MCPStdioAndHTTPFlow(t *testing.T) {
 		_ = conn.Close()
 		return true, nil
 	})
+	// Audit M7: the loopback HTTP MCP server requires the generated bearer
+	// token stored next to the CLI credentials.
+	tokenFile := filepath.Join(configHome, "butler", "mcp-http-token")
+	var httpToken string
+	a118WaitFor(t, 10*time.Second, "mcp http auth token file", func() string { return httpLogs.String() }, func() (bool, error) {
+		raw, rerr := os.ReadFile(tokenFile)
+		if rerr != nil {
+			return false, rerr
+		}
+		httpToken = strings.TrimSpace(string(raw))
+		return len(httpToken) >= 32, nil
+	})
+	noAuthResp, err := http.Post("http://"+httpAddr, "application/json", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`))
+	if err == nil {
+		_, _ = io.Copy(io.Discard, noAuthResp.Body)
+		_ = noAuthResp.Body.Close()
+		if noAuthResp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated MCP HTTP status = %d, want 401", noAuthResp.StatusCode)
+		}
+	} else {
+		t.Fatalf("unauthenticated MCP HTTP request: %v", err)
+	}
+	authedHTTP := &http.Client{Transport: e2eBearerTransport{base: http.DefaultTransport, token: httpToken}}
 	httpClient := mcp.NewClient(&mcp.Implementation{Name: "a3-http-e2e", Version: "1.0"}, nil)
 	hcs, err := httpClient.Connect(ctx, &mcp.StreamableClientTransport{
 		Endpoint:             "http://" + httpAddr,
+		HTTPClient:           authedHTTP,
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {

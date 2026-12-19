@@ -26,10 +26,12 @@ func testLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
 
+const testMCPHTTPToken = "test-mcp-http-bearer-token-0123456789"
+
 func newTestServer(t *testing.T, fake *fakeMCPAPI, withCreds bool) *Server {
 	t.Helper()
 	client := newTestMCPClient(t, fake, withCreds)
-	srv, err := New(client, Options{Logger: testLogger(), Version: "test"})
+	srv, err := New(client, Options{Logger: testLogger(), Version: "test", AuthToken: testMCPHTTPToken})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}

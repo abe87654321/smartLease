@@ -11,6 +11,20 @@ import (
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
+type bearerTransport struct {
+	base  http.RoundTripper
+	token string
+}
+
+func (t bearerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	clone := r.Clone(r.Context())
+	clone.Header.Set("Authorization", "Bearer "+t.token)
+	if t.base == nil {
+		return http.DefaultTransport.RoundTrip(clone)
+	}
+	return t.base.RoundTrip(clone)
+}
+
 func TestValidateLoopbackAddr(t *testing.T) {
 	tests := []struct {
 		addr string
@@ -59,9 +73,10 @@ func TestMCPHTTPStreamableTransportAndLocalhostProtection(t *testing.T) {
 
 	ctx := context.Background()
 	client := sdk.NewClient(&sdk.Implementation{Name: "mcp-http-test", Version: "1.0"}, nil)
+	authed := &http.Client{Transport: bearerTransport{base: ts.Client().Transport, token: testMCPHTTPToken}}
 	cs, err := client.Connect(ctx, &sdk.StreamableClientTransport{
 		Endpoint:             ts.URL,
-		HTTPClient:           ts.Client(),
+		HTTPClient:           authed,
 		DisableStandaloneSSE: true,
 	}, nil)
 	if err != nil {
@@ -93,8 +108,30 @@ func TestMCPHTTPStreamableTransportAndLocalhostProtection(t *testing.T) {
 		}
 	}
 
-	// DNS-rebinding protection: a loopback request with a non-localhost Host is rejected.
 	initBody := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`
+	// Audit M7: missing or wrong bearer token is rejected before tool dispatch.
+	for _, token := range []string{"", "wrong-token"} {
+		req, err := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(initBody))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("unauth HTTP: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("token %q status = %d, want 401", token, resp.StatusCode)
+		}
+	}
+
+	// DNS-rebinding protection: a loopback request with a non-localhost Host is rejected.
 	req, err := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(initBody))
 	if err != nil {
 		t.Fatal(err)
@@ -135,6 +172,7 @@ func TestMCPHTTPStreamableTransportAndLocalhostProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	req.Header.Set("Authorization", "Bearer "+testMCPHTTPToken)
 	req.Header.Set("Accept", "text/event-stream")
 	req.Header.Set("Origin", "https://evil.example")
 	resp, err = ts.Client().Do(req)
@@ -151,6 +189,7 @@ func TestMCPHTTPStreamableTransportAndLocalhostProtection(t *testing.T) {
 		t.Fatal(err)
 	}
 	req.Host = "evil.example"
+	req.Header.Set("Authorization", "Bearer "+testMCPHTTPToken)
 	req.Header.Set("Accept", "text/event-stream")
 	resp, err = ts.Client().Do(req)
 	if err != nil {

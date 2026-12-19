@@ -28,7 +28,8 @@ func TestSec_MCPNoApprovalToolAndLoopbackOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := mcpsrv.New(client, mcpsrv.Options{})
+	const httpToken = "si24-mcp-http-bearer-token-0123456789"
+	srv, err := mcpsrv.New(client, mcpsrv.Options{AuthToken: httpToken})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,6 +106,27 @@ func TestSec_MCPNoApprovalToolAndLoopbackOnly(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 	body := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}`
+	// Audit M7: any local process without the bearer token is rejected.
+	for _, token := range []string{"", "wrong"} {
+		req, err := http.NewRequest(http.MethodPost, ts.URL, strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("MCP HTTP token %q status = %d, want 401", token, resp.StatusCode)
+		}
+	}
 	for _, tc := range []struct {
 		name   string
 		host   string

@@ -125,7 +125,17 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 	if err != nil {
 		return err
 	}
-	srv, err := mcp.New(client, mcp.Options{Version: version, Logger: logger})
+	opts := mcp.Options{Version: version, Logger: logger}
+	if cfg.Transport == "http" {
+		// Audit M7: loopback HTTP requires a random bearer token generated on
+		// first run next to the credentials; never log the token itself.
+		token, err := butler.LoadOrCreateConfigToken(getenv, "mcp-http-token")
+		if err != nil {
+			return fmt.Errorf("load MCP HTTP auth token: %w", err)
+		}
+		opts.AuthToken = token
+	}
+	srv, err := mcp.New(client, opts)
 	if err != nil {
 		return err
 	}
@@ -134,6 +144,7 @@ func run(ctx context.Context, args []string, getenv func(string) string, stderr 
 		logger.Info("mcp stdio server starting", "version", version)
 		return srv.ServeStdio(ctx)
 	case "http":
+		logger.Info("mcp http server starting (bearer token required; token stored in config dir file mcp-http-token)", "version", version, "addr", cfg.Addr)
 		return srv.ServeHTTP(ctx, cfg.Addr)
 	default:
 		return fmt.Errorf("unsupported MCP transport %q", cfg.Transport)

@@ -6,6 +6,7 @@ package mcp
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,15 +28,20 @@ import (
 type Options struct {
 	Version string
 	Logger  *slog.Logger
+	// AuthToken is the bearer token required on the loopback HTTP transport
+	// (audit M7). When empty, Handler rejects every request fail-closed;
+	// stdio transport does not use it.
+	AuthToken string
 }
 
 // Server is the Compute Lease MCP server. It reuses the CLI's signed client
 // and credential store; it never approves anything.
 type Server struct {
-	client  *butler.Client
-	sdk     *sdk.Server
-	logger  *slog.Logger
-	version string
+	client    *butler.Client
+	sdk       *sdk.Server
+	logger    *slog.Logger
+	version   string
+	authToken string
 }
 
 // New builds the MCP server over client.
@@ -51,7 +57,7 @@ func New(client *butler.Client, opts Options) (*Server, error) {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	s := &Server{client: client, logger: logger, version: version}
+	s := &Server{client: client, logger: logger, version: version, authToken: strings.TrimSpace(opts.AuthToken)}
 	sdkServer := sdk.NewServer(&sdk.Implementation{
 		Name:        "compute-lease",
 		Title:       "Compute Lease",
@@ -72,7 +78,9 @@ func New(client *butler.Client, opts Options) (*Server, error) {
 
 // Handler returns the streamable HTTP transport handler. It is stateless,
 // returns JSON responses, keeps the SDK's localhost DNS-rebinding protection,
-// and rejects cross-origin browser requests.
+// rejects cross-origin browser requests, and requires the configured bearer
+// token on every request (audit M7: any local process previously could act as
+// the agent).
 func (s *Server) Handler() http.Handler {
 	h := sdk.NewStreamableHTTPHandler(func(*http.Request) *sdk.Server {
 		return s.sdk
@@ -82,7 +90,39 @@ func (s *Server) Handler() http.Handler {
 		Logger:                       s.logger,
 		PropagateRequestCancellation: true,
 	})
-	return http.NewCrossOriginProtection().Handler(h)
+	auth := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !isLoopbackHostHeader(r.Host) {
+			http.Error(w, "forbidden host", http.StatusForbidden)
+			return
+		}
+		if s.authToken == "" {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="compute-lease-mcp"`)
+			http.Error(w, "MCP HTTP authentication is not configured", http.StatusUnauthorized)
+			return
+		}
+		parts := strings.Fields(r.Header.Get("Authorization"))
+		if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") ||
+			subtle.ConstantTimeCompare([]byte(parts[1]), []byte(s.authToken)) != 1 {
+			w.Header().Set("WWW-Authenticate", `Bearer realm="compute-lease-mcp"`)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		h.ServeHTTP(w, r)
+	})
+	return http.NewCrossOriginProtection().Handler(auth)
+}
+
+func isLoopbackHostHeader(hostport string) bool {
+	host := strings.TrimSpace(hostport)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 // ServeStdio runs the server over newline-delimited JSON on stdin/stdout.

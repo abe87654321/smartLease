@@ -128,6 +128,34 @@ func TestDefaultConfigDirNeverFallsBackToWorkingDirectory(t *testing.T) {
 	}
 }
 
+func TestLoadOrCreateConfigTokenGeneratesPersistsAndReuses(t *testing.T) {
+	xdg := t.TempDir()
+	getenv := func(k string) string {
+		if k == "XDG_CONFIG_HOME" {
+			return xdg
+		}
+		return ""
+	}
+	token, err := LoadOrCreateConfigToken(getenv, "mcp-http-token")
+	if err != nil || len(token) < 32 {
+		t.Fatalf("first token = %q err=%v", token, err)
+	}
+	again, err := LoadOrCreateConfigToken(getenv, "mcp-http-token")
+	if err != nil || again != token {
+		t.Fatalf("reused token = %q err=%v, want same", again, err)
+	}
+	path := filepath.Join(xdg, "butler", "mcp-http-token")
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("token file stat = %v err=%v, want 0600", info, err)
+		}
+	}
+	if _, err := LoadOrCreateConfigToken(func(string) string { return "relative" }, "mcp-http-token"); err == nil {
+		t.Fatal("LoadOrCreateConfigToken accepted relative config dir")
+	}
+}
+
 func TestCredentialsStoreRejectsMissingAndCorrupt(t *testing.T) {
 	store := NewFileStore(filepath.Join(t.TempDir(), "credentials.json"))
 	if _, err := loadCurrentCredentials(store); err == nil || !strings.Contains(err.Error(), "not logged in") {
