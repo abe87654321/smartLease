@@ -801,6 +801,12 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 			"tokens_cache": f.num("baseline/by_model/"+model+"/tokens_cache", toks.cache, metricRef("usage.model."+model, w.From, w.To)),
 		}
 		if bp, ok := cat.BaselinePrice(meta.Region, model); ok {
+			// Never mix currencies: the baseline amounts must match the wallet
+			// currency (SI-14) before any decimal sum/difference is computed.
+			bpCur := bp.Per1MIn.Currency()
+			if bp.Per1MOut.Currency() != bpCur || bp.Per1MCache.Currency() != bpCur || string(bpCur) != meta.Currency {
+				return Report{}, fmt.Errorf("reports: baseline price currency %s does not match wallet currency %s", bpCur, meta.Currency)
+			}
 			cost, cerr := baselineCost(bp, toks.in, toks.out, toks.cache)
 			if cerr != nil {
 				return Report{}, cerr

@@ -417,6 +417,18 @@ func TestBaselineUnavailableAndCachedClamp(t *testing.T) {
 	})
 }
 
+func TestBuildCostRejectsBaselineCurrencyMismatch(t *testing.T) {
+	cat := pricing.DefaultCatalog()
+	meta := fixtureMeta(t)
+	// Simulate wallet/region currency drift: baseline prices are in CNY while
+	// the wallet claims USD. BuildCost must never re-wrap a baseline amount in
+	// the wallet currency without matching currencies.
+	meta.Currency = "USD"
+	if _, err := BuildCost(meta, fixtureData(), cat); err == nil {
+		t.Fatal("BuildCost succeeded with mismatched baseline currency, want error")
+	}
+}
+
 func TestBuildersEmptyWallet(t *testing.T) {
 	cat := pricing.DefaultCatalog()
 	meta := fixtureMeta(t)
