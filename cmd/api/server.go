@@ -68,12 +68,17 @@ type Config struct {
 	// non-empty. NodeControlTLSConfig requires verified client certificates.
 	NodeControlAddr      string
 	NodeControlTLSConfig *tls.Config
+	// AskModel optionally overrides the reports/ask model. Nil uses the
+	// built-in deterministic local model (no external calls/data egress);
+	// a production provider remains an open owner decision (§12.5).
+	AskModel reports.AskModel
 
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
 	events          eventService
 	webhooks        webhookService
 	reports         reportService
+	ask             reportAskService
 	sla             slaService
 	audit           auditService
 }
@@ -252,6 +257,17 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	if err != nil {
 		return nil, fmt.Errorf("catalog seed: %w", err)
 	}
+	if cfg.ask == nil && cfg.reports != nil {
+		model := cfg.AskModel
+		if model == nil {
+			model = reports.LocalAskModel{}
+		}
+		askSvc, err := reports.NewAskService(cfg.reports, model, reports.Config{Now: cfg.Now})
+		if err != nil {
+			return nil, err
+		}
+		cfg.ask = askSvc
+	}
 	walletSvc, err := wallet.NewService(walletStore, payments.NewFake(cfg.Now), cfg.Now)
 	if err != nil {
 		return nil, err
@@ -286,6 +302,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		events:          cfg.events,
 		webhooks:        cfg.webhooks,
 		reports:         cfg.reports,
+		ask:             cfg.ask,
 		sla:             cfg.sla,
 		audit:           cfg.audit,
 		authMW:          authMW,
@@ -328,6 +345,7 @@ type apiServer struct {
 	events          eventService
 	webhooks        webhookService
 	reports         reportService
+	ask             reportAskService
 	sla             slaService
 	audit           auditService
 	authMW          *auth.Middleware

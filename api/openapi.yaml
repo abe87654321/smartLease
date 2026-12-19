@@ -1406,6 +1406,44 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/reports/ask:
+    post:
+      tags: [reports]
+      operationId: askReport
+      summary: Ask a question over this wallet's reports
+      description: |
+        Answers a natural-language question using a model with read-only tool
+        access to only the authenticated agent's wallet-scoped report endpoints
+        (summary, usage, cost, performance, sla, anomalies). The answer is
+        marked generated and untrusted, and every reported figure carries its
+        source_ref. This route is read-only and does not require an
+        Idempotency-Key. The question never selects a wallet; the
+        authenticated principal's wallet is always used.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ReportAskRequest'
+      responses:
+        '200':
+          description: Generated untrusted answer with source-referenced figures
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReportAskResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/reports/summary:
     get:
       tags: [reports]
@@ -3346,5 +3384,67 @@ components:
           additionalProperties:
             type: string
           description: Map of reported figures to source_ref values (ledger seq, metric window or benchmark_id).
+        note:
+          $ref: '#/components/schemas/Note'
+    ReportAskRequest:
+      type: object
+      additionalProperties: false
+      required: [q]
+      properties:
+        q:
+          type: string
+          minLength: 1
+          maxLength: 2000
+          description: Natural-language question answered only from this wallet's reports.
+    ReportAskFigure:
+      type: object
+      additionalProperties: false
+      required: [key, report_type, value, source_ref]
+      properties:
+        key:
+          type: string
+          description: Stable figure key in the form <report_type>:<data path>.
+        report_type:
+          type: string
+          description: Report type the figure came from; summary, usage, cost, performance, sla or anomalies.
+        value:
+          description: Exact figure value from the report; amounts use typed Money objects with decimal strings, ratios are decimal strings and counts are integers.
+        source_ref:
+          type: string
+          minLength: 1
+          description: Source reference for the figure (ledger seq/range, metric window, baseline ref or benchmark_id).
+    ReportAskResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, question, answer, generated, untrusted, figures, source_refs, model, generated_at, note]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        question:
+          type: string
+        answer:
+          type: string
+          description: Generated answer text; always untrusted and generated.
+        generated:
+          type: boolean
+          description: Always true; the answer text is model-generated.
+        untrusted:
+          type: boolean
+          description: Always true; treat the answer and figures as untrusted data.
+        figures:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReportAskFigure'
+        source_refs:
+          type: object
+          additionalProperties:
+            type: string
+          description: Map from figure key to source_ref for every figure in the answer.
+        model:
+          type: string
+          description: Model identifier that produced the answer.
+        generated_at:
+          type: string
+          format: date-time
         note:
           $ref: '#/components/schemas/Note'

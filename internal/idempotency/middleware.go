@@ -137,6 +137,8 @@ var idempotencyExemptWrites = map[string]struct{}{
 	"POST /v1/oauth/refresh": {},
 	"POST /v1/quotes/deploy": {},
 	"POST /v1/quotes/lease":  {},
+	// reports/ask is a read-only query over the wallet's reports.
+	"POST /v1/reports/ask": {},
 }
 
 func requiresIdempotency(r *http.Request) bool {

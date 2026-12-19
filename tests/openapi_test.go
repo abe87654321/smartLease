@@ -31,6 +31,7 @@ func TestA005OpenAPISkeleton(t *testing.T) {
 		"/v1/quotes/lease:",
 		"/v1/wallet:",
 		"/v1/wallet/transactions:",
+		"/v1/reports/ask:",
 		"/v1/reports/summary:",
 		"/v1/reports/usage:",
 		"/v1/reports/cost:",
