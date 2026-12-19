@@ -217,18 +217,6 @@ type realControl struct {
 	leasesHandler *nodes.Assignment
 }
 
-func (c *realControl) assignment(state string) *nodes.Assignment {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return &nodes.Assignment{
-		LeaseID: "ls_real", NodeID: "nd_real", ContractID: "ct_real", ContractHash: "sha256:" + strings.Repeat("ab", 32),
-		Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
-		RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
-		CtxIn: 4096, CtxOut: 512, State: state,
-		EndpointKeyHashes: append([]string(nil), c.hashes...), UsageThrottled: c.throttled,
-	}
-}
-
 func (c *realControl) handler() http.Handler {
 	mux := http.NewServeMux()
 	write := func(w http.ResponseWriter, v any) {
