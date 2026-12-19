@@ -553,14 +553,14 @@ func TestGatewayUpstreamErrorsNegativeUsageNonJSONAndOverride(t *testing.T) {
 		if r.Host != upstreamHost {
 			t.Errorf("upstream Host = %q, want %q (Host override leaked)", r.Host, upstreamHost)
 		}
-		switch r.URL.Path {
-		case "/v1/error":
+		switch r.URL.Query().Get("case") {
+		case "error":
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, `{"error":"upstream boom"}`)
-		case "/v1/negative":
+		case "negative":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(w, `{"usage":{"prompt_tokens":-5,"completion_tokens":3,"prompt_tokens_details":{"cached_tokens":-2}}}`)
-		case "/v1/nonjson":
+		case "nonjson":
 			w.Header().Set("Content-Type", "text/plain")
 			_, _ = io.WriteString(w, `hello`)
 		default:
@@ -611,12 +611,12 @@ func TestGatewayUpstreamErrorsNegativeUsageNonJSONAndOverride(t *testing.T) {
 	}
 
 	// Upstream error status/body pass through, no batch.
-	code, body := do("/v1/error", "")
+	code, body := do("/v1/chat/completions?case=error", "")
 	if code != http.StatusInternalServerError || !strings.Contains(body, "upstream boom") || len(sink.snapshot()) != 0 {
 		t.Fatalf("upstream error code=%d body=%s batches=%d", code, body, len(sink.snapshot()))
 	}
 	// Negative usage clamps to zero, still emits a batch with non-negative values.
-	code, body = do("/v1/negative", "")
+	code, body = do("/v1/chat/completions?case=negative", "")
 	if code != http.StatusOK {
 		t.Fatalf("negative usage status=%d body=%s", code, body)
 	}
@@ -625,12 +625,12 @@ func TestGatewayUpstreamErrorsNegativeUsageNonJSONAndOverride(t *testing.T) {
 		t.Fatalf("negative usage batch = %+v", batches)
 	}
 	// Non-JSON 2xx passes through without a batch.
-	code, body = do("/v1/nonjson", "")
+	code, body = do("/v1/chat/completions?case=nonjson", "")
 	if code != http.StatusOK || body != "hello" || len(sink.snapshot()) != 1 {
 		t.Fatalf("non-json code=%d body=%q batches=%d", code, body, len(sink.snapshot()))
 	}
 	// Forged Host header does not change upstream target.
-	code, body = do("/v1/ok?x=1", "evil.example")
+	code, body = do("/v1/chat/completions?case=ok&x=1", "evil.example")
 	if code != http.StatusOK || len(sink.snapshot()) != 2 {
 		t.Fatalf("forged host code=%d body=%s batches=%d", code, body, len(sink.snapshot()))
 	}

@@ -84,6 +84,10 @@ type Config struct {
 	// Client is used to proxy to upstream vLLM; redirects are never followed.
 	Client *http.Client
 	Now    func() time.Time
+	// MaxRequestBodyBytes / MaxResponseBodyBytes optionally override the
+	// default body caps (audit L3); non-positive values use the defaults.
+	MaxRequestBodyBytes  int64
+	MaxResponseBodyBytes int64
 }
 
 type leaseState struct {
@@ -105,6 +109,8 @@ type Gateway struct {
 	sink            UsageBatchSink
 	client          *http.Client
 	now             func() time.Time
+	maxRequestBody  int64
+	maxResponseBody int64
 
 	mu     sync.RWMutex
 	leases map[string]*leaseState
@@ -160,6 +166,14 @@ func New(cfg Config) (*Gateway, error) {
 	if now == nil {
 		now = time.Now
 	}
+	maxReq := cfg.MaxRequestBodyBytes
+	if maxReq <= 0 {
+		maxReq = maxRequestBodyBytes
+	}
+	maxResp := cfg.MaxResponseBodyBytes
+	if maxResp <= 0 {
+		maxResp = maxResponseBodyBytes
+	}
 	return &Gateway{
 		nodeID:          cfg.NodeID,
 		listenAddr:      listenAddr,
@@ -168,8 +182,21 @@ func New(cfg Config) (*Gateway, error) {
 		sink:            cfg.Sink,
 		client:          client,
 		now:             now,
+		maxRequestBody:  maxReq,
+		maxResponseBody: maxResp,
 		leases:          make(map[string]*leaseState),
 	}, nil
+}
+
+// allowedInferencePath is the gateway's upstream path allow-list (audit L3);
+// admin/debug endpoints on vLLM must never be reachable through endpoints.
+func allowedInferencePath(path string) bool {
+	switch path {
+	case "/v1/chat/completions", "/v1/completions", "/v1/embeddings", "/v1/models":
+		return true
+	default:
+		return false
+	}
 }
 
 func parseLoopbackURL(raw string) (*url.URL, error) {
@@ -464,8 +491,20 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage cap reached for this lease"))
 		return
 	}
+	if !allowedInferencePath(r.URL.Path) {
+		e := apierr.New(apierr.CodeInternal, "path is not allowed on the inference endpoint")
+		e.HTTP = http.StatusNotFound
+		writeGatewayError(w, e)
+		return
+	}
+	if enc := strings.TrimSpace(r.Header.Get("Content-Encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
+		e := apierr.New(apierr.CodeInternal, "content-encoding is not supported")
+		e.HTTP = http.StatusUnsupportedMediaType
+		writeGatewayError(w, e)
+		return
+	}
 
-	reqBody, err := readLimitedBody(r.Body, maxRequestBodyBytes)
+	reqBody, err := readLimitedBody(r.Body, g.maxRequestBody)
 	if err != nil {
 		e := apierr.New(apierr.CodeInternal, "request body too large or unreadable")
 		e.HTTP = http.StatusRequestEntityTooLarge
@@ -511,7 +550,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := readLimitedBody(resp.Body, maxResponseBodyBytes)
+	body, err := readLimitedBody(resp.Body, g.maxResponseBody)
 	if err != nil {
 		writeBadGateway(w, "upstream inference response failed")
 		return
@@ -558,7 +597,7 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 		line, readErr := reader.ReadBytes('\n')
 		if len(line) > 0 {
 			total += int64(len(line))
-			if total > maxResponseBodyBytes {
+			if total > g.maxResponseBody {
 				break
 			}
 			if !clientGone {
