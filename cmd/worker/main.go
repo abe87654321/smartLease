@@ -492,6 +492,7 @@ func runBillingTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Servic
 				"lease_id", res.LeaseID,
 				"hold_id", res.HoldID,
 				"charged_hours", res.ChargedHours,
+				"skipped_down_hours", res.SkippedDownHours,
 				"charged", res.Charged.String(),
 				"captured", res.Captured.String(),
 				"released", res.Released.String(),

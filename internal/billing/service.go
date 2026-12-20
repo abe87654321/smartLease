@@ -80,11 +80,13 @@ type Settlement struct {
 	HoldID       string
 	ChargedHours int
 	// SkippedDownHours counts completed hours in the lease's unsettled span
-	// that are not billed because a platform probe sample marked them down
-	// (DESIGN.md §4.3, C-5). Skipped hours leave no charge row, so on an
-	// hourly tick a previously skipped hour is reported again until the
-	// period closes; do not sum across ticks. On cancel or period close the
-	// count is exact for the whole span.
+	// that are not billed because the signed 1.2 downtime term and a
+	// platform probe sample marked them down (DESIGN.md §4.3, C-5). 1.1
+	// contracts never skip (charge-then-SLA-credit). Skipped hours leave no
+	// charge row, so a skipped hour is re-reported on every settlement
+	// until the period closes — including skip-only hourly ticks that
+	// charge nothing; do not sum across ticks. On cancel or period close
+	// the count is exact for the whole span.
 	SkippedDownHours int
 	Charged          money.Amount
 	Captured         money.Amount
@@ -161,7 +163,10 @@ func (s *Service) RunHourly(ctx context.Context) ([]Settlement, error) {
 			}
 			return results, err
 		}
-		if res.ChargedHours > 0 || res.PeriodClosed {
+		// Skip-only ticks (a platform-down hour completed, nothing charged,
+		// period still open) are returned too: SkippedDownHours re-reports
+		// the unsettled down span for operator visibility (worker logging).
+		if res.ChargedHours > 0 || res.PeriodClosed || res.SkippedDownHours > 0 {
 			results = append(results, res)
 		}
 	}
@@ -387,23 +392,32 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		}
 	}
 
-	// C-5 (DESIGN.md §4.3): completed hours marked down by the platform probe
-	// are not billed. Holds are ordered by period_start, so the first hold's
-	// start bounds the candidate windows, and no charged window ends after
-	// now. The filter (hasPlatformDownSample) is reused by suspended-retention
-	// billing (v1.2 C-1) so down hours stay unbilled in both modes.
-	downRows, err := q.ListPlatformDownSlaWindowsForLease(ctx, db.ListPlatformDownSlaWindowsForLeaseParams{
-		LeaseID:     leaseRow.ID,
-		WindowStart: ts(billingTimeFrom(holdRows[0].PeriodStart)),
-		WindowEnd:   ts(now),
-	})
-	if err != nil {
-		return Settlement{}, fmt.Errorf("billing: list platform down samples: %w", err)
-	}
-	downAt := make([]time.Time, 0, len(downRows))
-	for _, row := range downRows {
-		if row.Valid {
-			downAt = append(downAt, row.Time.UTC())
+	// C-5 (DESIGN.md §4.3): the downtime billing rule is a signed contract
+	// term, not a platform default. Only lease-contract/1.2 bodies carrying
+	// pricing.billing.downtime == "not_billed" skip platform-down hours; a
+	// stored lease-contract/1.1 contract keeps its signed meaning (charge,
+	// then compensate via SLA credit on the charged rental), so its down
+	// hours bill normally. Holds are ordered by period_start, so the first
+	// hold's start bounds the candidate windows, and no charged window ends
+	// after now. The filter (hasPlatformDownSample) is reused by
+	// suspended-retention billing (v1.2 C-1) so down hours stay unbilled in
+	// both modes.
+	downtimeNotBilled := c.Pricing.Billing.Downtime == contract.DowntimeNotBilled
+	var downAt []time.Time
+	if downtimeNotBilled {
+		downRows, err := q.ListPlatformDownSlaWindowsForLease(ctx, db.ListPlatformDownSlaWindowsForLeaseParams{
+			LeaseID:     leaseRow.ID,
+			WindowStart: ts(billingTimeFrom(holdRows[0].PeriodStart)),
+			WindowEnd:   ts(now),
+		})
+		if err != nil {
+			return Settlement{}, fmt.Errorf("billing: list platform down samples: %w", err)
+		}
+		downAt = make([]time.Time, 0, len(downRows))
+		for _, row := range downRows {
+			if row.Valid {
+				downAt = append(downAt, row.Time.UTC())
+			}
 		}
 	}
 	skippedDown := map[int64]bool{}
@@ -430,11 +444,12 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	newlyChargedHours := 0
 
 	// skipDownWindow records a charge window as skipped (C-5) and reports
-	// whether the caller must not bill it. A window is counted at most once,
-	// so the normal pass and the cancel minimum-billable-hour pass never
-	// double-count the same down hour.
+	// whether the caller must not bill it. It only fires for the signed 1.2
+	// downtime term (see the downtimeNotBilled gate above); a window is
+	// counted at most once, so the normal pass and the cancel
+	// minimum-billable-hour pass never double-count the same down hour.
 	skipDownWindow := func(line ChargeLine) bool {
-		if !hasPlatformDownSample(downAt, line.WindowStart, line.WindowEnd) {
+		if !downtimeNotBilled || !hasPlatformDownSample(downAt, line.WindowStart, line.WindowEnd) {
 			return false
 		}
 		key := line.WindowStart.UTC().UnixMicro()

@@ -332,6 +332,41 @@ func TestInt_SLACreditBaseIsChargedRentalOnlyForDownHours(t *testing.T) {
 	}
 }
 
+// TestInt_RecordClientProbeNeverCreatesPlatformSamples pins the service-level
+// side of the C-5 boundary: RecordClientProbe (the only path the agent route
+// POST /v1/sla/probes can reach) stores samples with source='client' only.
+// source='platform' rows — the billing-skip input — exist only when the
+// worker's platform probe writes them.
+func TestInt_RecordClientProbeNeverCreatesPlatformSamples(t *testing.T) {
+	ctx := context.Background()
+	pool := openSLATestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	start := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	seed := seedSLALease(t, ctx, pool, suffix, "100", start, start.Add(24*time.Hour), "open", "")
+	svc, err := NewService(pool, Config{})
+	if err != nil {
+		t.Fatalf("sla NewService: %v", err)
+	}
+	rec, err := svc.RecordClientProbe(ctx, ClientProbeInput{
+		AgentID: seed.agentID, WalletID: seed.walletID, LeaseID: seed.leaseID, Up: false,
+	})
+	if err != nil {
+		t.Fatalf("RecordClientProbe: %v", err)
+	}
+	if rec.Source != "client" || !rec.Inserted {
+		t.Fatalf("probe record = %+v, want inserted client sample", rec)
+	}
+	var clientCount, platformCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sla_samples
+		WHERE lease_id = $1 AND source = 'client'`, seed.leaseID).Scan(&clientCount); err != nil || clientCount != 1 {
+		t.Fatalf("client samples = %d err=%v, want 1", clientCount, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM sla_samples
+		WHERE lease_id = $1 AND source = 'platform'`, seed.leaseID).Scan(&platformCount); err != nil || platformCount != 0 {
+		t.Fatalf("platform samples = %d err=%v, want 0 (agent route cannot create platform samples)", platformCount, err)
+	}
+}
+
 func TestInt_SLAProbesStatusEventsAndClientProbes(t *testing.T) {
 	ctx := context.Background()
 	pool := openSLATestPool(t)

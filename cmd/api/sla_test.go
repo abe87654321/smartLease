@@ -293,3 +293,45 @@ func TestCreateSlaProbeValidationAndErrors(t *testing.T) {
 	_ = errors.Is
 	_ = apierr.CodeInternal
 }
+
+// TestCreateSlaProbeCannotForgePlatformSource pins the C-5 billing-skip input
+// boundary (DESIGN.md §4.3): billing skips hours based on
+// sla_samples with source='platform', and those rows are written only by the
+// worker's in-region platform probe. The agent route POST /v1/sla/probes must
+// never be able to create or influence a platform sample: the request schema
+// has no source field (additionalProperties: false, enforced by
+// decodeJSON's DisallowUnknownFields), and the service layer records agent
+// probes exclusively as source='client'.
+func TestCreateSlaProbeCannotForgePlatformSource(t *testing.T) {
+	svc := &fakeSLAService{}
+	env := newSLAAPIEnv(t, svc, nil)
+
+	// Forging "source" in the body is an unknown field -> 400, and the
+	// request never reaches the SLA service (no sample of any source).
+	code, _, body := env.do(t, http.MethodPost, "/v1/sla/probes",
+		[]byte(`{"lease_id":"ls_1","up":false,"source":"platform"}`),
+		map[string]string{"Idempotency-Key": "ag_sla:forge-1"})
+	if code != http.StatusBadRequest {
+		t.Fatalf("forged source status = %d body=%s, want 400 (unknown field)", code, body)
+	}
+	if n := len(svc.snapshotCalls()); n != 0 {
+		t.Fatalf("forged request reached the SLA service %d times, want 0", n)
+	}
+
+	// A legitimate probe is recorded through RecordClientProbe, which can
+	// only ever produce a client sample.
+	code, _, respBody := env.do(t, http.MethodPost, "/v1/sla/probes",
+		[]byte(`{"lease_id":"ls_1","up":false}`),
+		map[string]string{"Idempotency-Key": "ag_sla:probe-3"})
+	if code != http.StatusCreated {
+		t.Fatalf("client probe status = %d body=%s, want 201", code, respBody)
+	}
+	var resp apiProbeResp
+	if err := json.Unmarshal(respBody, &resp); err != nil || resp.Source != "client" {
+		t.Fatalf("probe response = %s err=%v, want source %q", respBody, err, "client")
+	}
+	calls := svc.snapshotCalls()
+	if len(calls) != 1 || calls[0].LeaseID != "ls_1" || calls[0].Up {
+		t.Fatalf("service input = %+v, want single client probe for ls_1", calls)
+	}
+}
