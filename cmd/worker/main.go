@@ -40,6 +40,7 @@ const (
 	defaultMigrationOfferInterval  = time.Minute
 	defaultGCInterval              = time.Hour
 	defaultLedgerVerifyInterval    = time.Hour
+	defaultPlanExpireInterval      = 5 * time.Minute
 	nonceRetention                 = 10 * time.Minute
 	idempotencyRetention           = 24 * time.Hour
 	gcJobLockKey                   = "worker:auth.gc"
@@ -53,6 +54,7 @@ const (
 	slaProbeJobLockKey             = "worker:sla.probe"
 	slaSettleJobLockKey            = "worker:sla.settle"
 	migrationOfferJobLockKey       = "worker:migration.offer"
+	planExpireJobLockKey           = "worker:plan.expire"
 )
 
 // Config configures the worker process.
@@ -71,6 +73,8 @@ type Config struct {
 	MigrationOfferInterval  time.Duration
 	GCInterval              time.Duration
 	LedgerVerifyInterval    time.Duration
+	// PlanExpireInterval is the plan.expire (B2-06) settlement job cadence.
+	PlanExpireInterval time.Duration
 	// PlatformSigner is the platform signing key; the flow usage ingest
 	// branch verifies stored token contract lessor signatures with it
 	// (B1-08). Nil keeps the lease paths working; contract batches fail
@@ -172,6 +176,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	planExpireInterval, err := parsePositiveDuration("PLAN_EXPIRE_INTERVAL", os.Getenv("PLAN_EXPIRE_INTERVAL"), defaultPlanExpireInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
@@ -188,6 +196,7 @@ func configFromEnv() (Config, error) {
 		MigrationOfferInterval:  migrationOfferInterval,
 		GCInterval:              gcInterval,
 		LedgerVerifyInterval:    ledgerVerifyInterval,
+		PlanExpireInterval:      planExpireInterval,
 		Now:                     time.Now,
 		Logger:                  slog.Default(),
 	}, nil
@@ -235,6 +244,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.LedgerVerifyInterval <= 0 {
 		cfg.LedgerVerifyInterval = defaultLedgerVerifyInterval
+	}
+	if cfg.PlanExpireInterval <= 0 {
+		cfg.PlanExpireInterval = defaultPlanExpireInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -291,7 +303,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"sla_settle_interval", cfg.SLASettleInterval.String(),
 		"migration_offer_interval", cfg.MigrationOfferInterval.String(),
 		"gc_interval", cfg.GCInterval.String(),
-		"ledger_verify_interval", cfg.LedgerVerifyInterval.String())
+		"ledger_verify_interval", cfg.LedgerVerifyInterval.String(),
+		"plan_expire_interval", cfg.PlanExpireInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -326,6 +339,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runLedgerVerifyTick(ctx, pool, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("ledger.verify failed", "error", err)
 		}
+		if err := runPlanExpireTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("plan.expire failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -350,6 +366,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer gcTicker.Stop()
 	ledgerVerifyTicker := time.NewTicker(cfg.LedgerVerifyInterval)
 	defer ledgerVerifyTicker.Stop()
+	planExpireTicker := time.NewTicker(cfg.PlanExpireInterval)
+	defer planExpireTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -397,6 +415,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-ledgerVerifyTicker.C:
 			if err := runLedgerVerifyTick(ctx, pool, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("ledger.verify failed", "error", err)
+			}
+		case <-planExpireTicker.C:
+			if err := runPlanExpireTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("plan.expire failed", "error", err)
 			}
 		}
 	}
@@ -514,6 +536,30 @@ func runBillingTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Servic
 				"period_closed", res.PeriodClosed)
 		}
 		return nil
+	})
+}
+
+// runPlanExpireTick settles expired plans (B2-06): the plan.expire job runs
+// PLAN_EXPIRE_INTERVAL (default 5 minutes) under the worker:plan.expire
+// advisory lock. Settlement is idempotent and concurrent-safe in the
+// billing service (the guarded settle write is one-shot); the tick logs
+// one line per settled plan. A tampered plan reports an error without
+// blocking the healthy plans (see billing.RunPlanExpiry).
+func runPlanExpireTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, planExpireJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunPlanExpiry(ctx)
+		for _, res := range results {
+			logger.Info("plan.expire settled plan",
+				"contract_id", res.ContractID,
+				"refund", res.Refund.String(),
+				"currency", res.Currency,
+				"charge_id", res.ChargeID,
+				"ledger_seq", res.LedgerSeq,
+				"revoked_keys", res.RevokedKeys,
+				"revoked_sessions", res.RevokedSessions,
+				"events", res.Events)
+		}
+		return err
 	})
 }
 

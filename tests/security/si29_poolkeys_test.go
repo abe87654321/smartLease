@@ -379,8 +379,11 @@ func TestSec_SI29_PoolKeyScopePinning(t *testing.T) {
 		"scope_kind IN ('flow','plan')",
 	} {
 		count := strings.Count(pool, fragment)
-		if count != 5 { // ListPoolKeysForContract, GetPoolKeyForContractForUpdate, ExpireOtherPoolKeys, RevokePoolKey, GetActivePoolKeyByHash
-			t.Errorf("pool scope filter %q appears %d times, want 5", fragment, count)
+		// ListPoolKeysForContract, GetPoolKeyForContractForUpdate,
+		// ExpireOtherPoolKeys, RevokePoolKey, GetActivePoolKeyByHash,
+		// RevokePlanPoolKeys (B2-06 plan expiry, pinned by SI-33).
+		if count != 6 {
+			t.Errorf("pool scope filter %q appears %d times, want 6", fragment, count)
 		}
 	}
 	for _, fragment := range []string{

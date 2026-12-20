@@ -181,3 +181,33 @@ FROM token_sessions
 WHERE contract_id = $1
   AND revoked_at IS NULL
   AND expires_at > $2::timestamptz;
+
+-- name: ListExpiredUnsettledPlans :many
+-- B2-06 expiry scan (IMPLEMENTATION.md §6.14): every plan past its
+-- valid_until that has not been settled yet. A plain SELECT with NO row
+-- locks: the scan must never hold a lock into a settlement transaction
+-- (B2-04 lock-order note) — each settlement re-checks the predicate under
+-- its own row locks and claims the plan with the guarded SettlePlanQuotas
+-- write. Ordered by valid_until for deterministic processing.
+SELECT contract_id
+FROM plan_quotas
+WHERE valid_until <= $1
+  AND refunded_at IS NULL
+ORDER BY valid_until, contract_id;
+
+-- name: SettlePlanQuotas :execrows
+-- B2-06 one-shot settlement claim (IMPLEMENTATION.md §6.14): the guarded
+-- update (refunded_at IS NULL) is the idempotency and concurrency detector
+-- — under the caller's plan_quotas row lock, rows == 1 only for the worker
+-- that settles first; a rerun or a racing worker gets 0 rows and fails
+-- closed (ErrPlanAlreadySettled) with no money movement. The caller holds
+-- the contract-first lock prefix (DECISIONS B2-05). refund_amount is an
+-- exact decimal string cast to numeric (SI-1: money is never a float), and
+-- the hard-stop throttle flag resets as part of settling (B2-05 leaves it
+-- set; the plan's lifetime is over).
+UPDATE plan_quotas
+SET refunded_at = sqlc.arg(settled_at),
+    refund_amount = sqlc.arg(refund_amount)::text::numeric,
+    throttled = false
+WHERE contract_id = sqlc.arg(contract_id)
+  AND refunded_at IS NULL;

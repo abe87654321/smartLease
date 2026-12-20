@@ -461,6 +461,40 @@ func (q *Queries) InsertTokenSession(ctx context.Context, arg InsertTokenSession
 	return err
 }
 
+const listExpiredUnsettledPlans = `-- name: ListExpiredUnsettledPlans :many
+SELECT contract_id
+FROM plan_quotas
+WHERE valid_until <= $1
+  AND refunded_at IS NULL
+ORDER BY valid_until, contract_id
+`
+
+// B2-06 expiry scan (IMPLEMENTATION.md §6.14): every plan past its
+// valid_until that has not been settled yet. A plain SELECT with NO row
+// locks: the scan must never hold a lock into a settlement transaction
+// (B2-04 lock-order note) — each settlement re-checks the predicate under
+// its own row locks and claims the plan with the guarded SettlePlanQuotas
+// write. Ordered by valid_until for deterministic processing.
+func (q *Queries) ListExpiredUnsettledPlans(ctx context.Context, validUntil pgtype.Timestamptz) ([]string, error) {
+	rows, err := q.db.Query(ctx, listExpiredUnsettledPlans, validUntil)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var contract_id string
+		if err := rows.Scan(&contract_id); err != nil {
+			return nil, err
+		}
+		items = append(items, contract_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockPoolKeyForSession = `-- name: LockPoolKeyForSession :one
 SELECT id, contract_id, scope_kind, revoked_at, expires_at
 FROM endpoint_keys
@@ -556,6 +590,38 @@ WHERE contract_id = $1
 // the expiry settlement, B2-06, resets the flag as part of settling).
 func (q *Queries) SetPlanQuotasThrottled(ctx context.Context, contractID string) (int64, error) {
 	result, err := q.db.Exec(ctx, setPlanQuotasThrottled, contractID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const settlePlanQuotas = `-- name: SettlePlanQuotas :execrows
+UPDATE plan_quotas
+SET refunded_at = $1,
+    refund_amount = $2::text::numeric,
+    throttled = false
+WHERE contract_id = $3
+  AND refunded_at IS NULL
+`
+
+type SettlePlanQuotasParams struct {
+	SettledAt    pgtype.Timestamptz
+	RefundAmount string
+	ContractID   string
+}
+
+// B2-06 one-shot settlement claim (IMPLEMENTATION.md §6.14): the guarded
+// update (refunded_at IS NULL) is the idempotency and concurrency detector
+// — under the caller's plan_quotas row lock, rows == 1 only for the worker
+// that settles first; a rerun or a racing worker gets 0 rows and fails
+// closed (ErrPlanAlreadySettled) with no money movement. The caller holds
+// the contract-first lock prefix (DECISIONS B2-05). refund_amount is an
+// exact decimal string cast to numeric (SI-1: money is never a float), and
+// the hard-stop throttle flag resets as part of settling (B2-05 leaves it
+// set; the plan's lifetime is over).
+func (q *Queries) SettlePlanQuotas(ctx context.Context, arg SettlePlanQuotasParams) (int64, error) {
+	result, err := q.db.Exec(ctx, settlePlanQuotas, arg.SettledAt, arg.RefundAmount, arg.ContractID)
 	if err != nil {
 		return 0, err
 	}

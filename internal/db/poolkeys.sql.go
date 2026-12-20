@@ -262,6 +262,50 @@ func (q *Queries) ListPoolKeysForContract(ctx context.Context, contractID pgtype
 	return items, nil
 }
 
+const revokePlanPoolKeys = `-- name: RevokePlanPoolKeys :many
+UPDATE endpoint_keys
+SET revoked_at = $2::timestamptz
+WHERE contract_id = $1
+  AND scope_kind IN ('flow','plan')
+  AND revoked_at IS NULL
+RETURNING id, last4
+`
+
+type RevokePlanPoolKeysParams struct {
+	ContractID pgtype.Text
+	Column2    pgtype.Timestamptz
+}
+
+type RevokePlanPoolKeysRow struct {
+	ID    string
+	Last4 string
+}
+
+// B2-06 plan expiry: revoke every non-revoked pool key of the plan inside
+// the settle transaction (run after the wallet lock — the settle lock
+// order endpoint_keys -> token_sessions is taken last, so no cycle with
+// the ingest/session/pool-key paths). RETURNING supplies the id + last4
+// pairs for the per-key endpoint.key_revoked events (reason plan_expired).
+func (q *Queries) RevokePlanPoolKeys(ctx context.Context, arg RevokePlanPoolKeysParams) ([]RevokePlanPoolKeysRow, error) {
+	rows, err := q.db.Query(ctx, revokePlanPoolKeys, arg.ContractID, arg.Column2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RevokePlanPoolKeysRow{}
+	for rows.Next() {
+		var i RevokePlanPoolKeysRow
+		if err := rows.Scan(&i.ID, &i.Last4); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const revokePoolKey = `-- name: RevokePoolKey :execrows
 UPDATE endpoint_keys
 SET revoked_at = $3::timestamptz
@@ -315,6 +359,50 @@ func (q *Queries) RevokeTokenSessionsByPoolKey(ctx context.Context, arg RevokeTo
 			return nil, err
 		}
 		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const revokeTokenSessionsForContract = `-- name: RevokeTokenSessionsForContract :many
+UPDATE token_sessions
+SET revoked_at = $2::timestamptz
+WHERE contract_id = $1
+  AND revoked_at IS NULL
+  AND expires_at > $2::timestamptz
+RETURNING id, pool_key_id
+`
+
+type RevokeTokenSessionsForContractParams struct {
+	ContractID string
+	Column2    pgtype.Timestamptz
+}
+
+type RevokeTokenSessionsForContractRow struct {
+	ID        string
+	PoolKeyID string
+}
+
+// B2-06 plan expiry: revoke the contract's non-revoked, unexpired sessions
+// inside the settle transaction. Already-expired sessions are left
+// untouched and emit no event (the B1-01 cascade rule). RETURNING supplies
+// the (session, pool_key) pairs for the token_session.revoked events
+// (reason plan_expired).
+func (q *Queries) RevokeTokenSessionsForContract(ctx context.Context, arg RevokeTokenSessionsForContractParams) ([]RevokeTokenSessionsForContractRow, error) {
+	rows, err := q.db.Query(ctx, revokeTokenSessionsForContract, arg.ContractID, arg.Column2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RevokeTokenSessionsForContractRow{}
+	for rows.Next() {
+		var i RevokeTokenSessionsForContractRow
+		if err := rows.Scan(&i.ID, &i.PoolKeyID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

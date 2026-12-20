@@ -89,3 +89,29 @@ WHERE pool_key_id = $1
   AND revoked_at IS NULL
   AND expires_at > $2::timestamptz
 RETURNING id;
+
+-- name: RevokePlanPoolKeys :many
+-- B2-06 plan expiry: revoke every non-revoked pool key of the plan inside
+-- the settle transaction (run after the wallet lock — the settle lock
+-- order endpoint_keys -> token_sessions is taken last, so no cycle with
+-- the ingest/session/pool-key paths). RETURNING supplies the id + last4
+-- pairs for the per-key endpoint.key_revoked events (reason plan_expired).
+UPDATE endpoint_keys
+SET revoked_at = $2::timestamptz
+WHERE contract_id = $1
+  AND scope_kind IN ('flow','plan')
+  AND revoked_at IS NULL
+RETURNING id, last4;
+
+-- name: RevokeTokenSessionsForContract :many
+-- B2-06 plan expiry: revoke the contract's non-revoked, unexpired sessions
+-- inside the settle transaction. Already-expired sessions are left
+-- untouched and emit no event (the B1-01 cascade rule). RETURNING supplies
+-- the (session, pool_key) pairs for the token_session.revoked events
+-- (reason plan_expired).
+UPDATE token_sessions
+SET revoked_at = $2::timestamptz
+WHERE contract_id = $1
+  AND revoked_at IS NULL
+  AND expires_at > $2::timestamptz
+RETURNING id, pool_key_id;
