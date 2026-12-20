@@ -205,10 +205,6 @@ func TestInt_NodeReportUsageBatchAndThrottleFlagPush(t *testing.T) {
 	}
 }
 
-// TestInt_PendingBatchReadStaysLeaseOnly (v1.2 B1-06 fix): the pending-batch
-// read is lease-only. Pool (contract) batches — which the B1-08 contract
-// billing branch has not landed yet — stay pending (ingested_at NULL) and
-// must not error the lease ingest tick; lease batches are ingested as before.
 // TestInt_PendingBatchFailClosedWithoutPlatformSigner pins the B1-08
 // replacement of the B1-06 "pending read stays lease-only" contract
 // (DECISIONS B1-06(8), superseded): the pending read now covers contract

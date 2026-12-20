@@ -144,11 +144,14 @@ func (c *Client) SignTokenContract(ctx context.Context, contractID string) (*api
 	}
 	localHash, err := tokencontract.Hash(apiTokenContractToTokenContract(detail.Contract))
 	if err != nil {
-		return nil, fmt.Errorf("butler: cannot verify the contract body before signing: %v", err)
+		// Fixed message: the fetched body is server-supplied and its
+		// contents must never surface in CLI output (hard rule 7).
+		return nil, errors.New("butler: the fetched contract body does not validate; refusing to sign")
 	}
 	serverHash, err := decodeContractHash(detail.ContractHash)
 	if err != nil {
-		return nil, err
+		// Fixed message: the hash string is server-supplied; do not echo it.
+		return nil, errors.New("butler: the server-reported contract hash is malformed; refusing to sign")
 	}
 	if localHash != serverHash {
 		return nil, errors.New("butler: contract hash mismatch between the fetched contract body and the server-reported hash; refusing to sign")

@@ -52,6 +52,12 @@ type fakeTokenAPI struct {
 	hashStr  string
 	signed   bool
 
+	// Fail-closed sign knobs (B1-09): applied at create time so the stored
+	// contract/hash are what the GET at sign time returns.
+	tamperHash    bool
+	malformedHash bool
+	corruptBody   func(*tokencontract.TokenContract)
+
 	poolKeys   map[string]bool
 	poolKeySeq int
 	sessionSeq int
@@ -181,6 +187,15 @@ func (f *fakeTokenAPI) handleCreateTokenContract(w http.ResponseWriter, r *http.
 	if err != nil {
 		writeFakeQuoteError(w, http.StatusInternalServerError, apierr.CodeInternal, "hash: "+err.Error(), nil)
 		return
+	}
+	if f.tamperHash {
+		hash = flipLastHexChar(hash)
+	}
+	if f.malformedHash {
+		hash = "sha256:" + strings.Repeat("a", 63)
+	}
+	if f.corruptBody != nil {
+		f.corruptBody(&c)
 	}
 	f.mu.Lock()
 	f.contract = c
@@ -907,6 +922,98 @@ func TestCLITokenLocalValidationExitCodes(t *testing.T) {
 			if strings.Contains(out.String()+errOut.String(), "notapoolkey_1234567890") ||
 				strings.Contains(out.String()+errOut.String(), "VALIDLOOKING_0123456789") {
 				t.Fatalf("pool key echoed in output: stdout=%s stderr=%s", out.String(), errOut.String())
+			}
+		})
+	}
+}
+
+// flipLastHexChar returns the same well-formed "sha256:<64 hex>" string with
+// its last hex digit changed, so the result still decodes to 32 bytes but is
+// a different hash.
+func flipLastHexChar(s string) string {
+	if s[len(s)-1] == 'a' {
+		return s[:len(s)-1] + "b"
+	}
+	return s[:len(s)-1] + "a"
+}
+
+// TestCLITokenSignFailClosed (v1.2 B1-09 follow-up): SignTokenContract must
+// fail closed — never POST /v1/token-contracts/{id}/sign — when the
+// server-reported hash is tampered with or malformed, or the fetched
+// contract body does not validate. Error output is fixed and never echoes
+// server-supplied material (hard rule 7: responses carry no instructions;
+// untrusted text is not echoed).
+func TestCLITokenSignFailClosed(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(f *fakeTokenAPI)
+		wantErr string
+	}{
+		{
+			name:    "tampered server hash",
+			mutate:  func(f *fakeTokenAPI) { f.tamperHash = true },
+			wantErr: "butler: contract hash mismatch between the fetched contract body and the server-reported hash; refusing to sign",
+		},
+		{
+			name:    "malformed server hash",
+			mutate:  func(f *fakeTokenAPI) { f.malformedHash = true },
+			wantErr: "butler: the server-reported contract hash is malformed; refusing to sign",
+		},
+		{
+			name: "invalid contract body",
+			mutate: func(f *fakeTokenAPI) {
+				f.corruptBody = func(c *tokencontract.TokenContract) { c.SpecVersion = "9.9" }
+			},
+			wantErr: "butler: the fetched contract body does not validate; refusing to sign",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := &fakeClock{t: time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)}
+			fake := newFakeTokenAPI(t, clock)
+			defer fake.Close()
+			tc.mutate(fake)
+			var out, errOut bytes.Buffer
+			app := newSignedInTokenApp(t, fake, clock, &out, &errOut)
+			ctx := context.Background()
+
+			code := app.Run(ctx, []string{
+				"--api", fake.URL(), "token", "contract", "create",
+				"--region", "cn-gd", "--recipe", "rc-12",
+			})
+			if code != ExitOK {
+				t.Fatalf("create exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+			}
+			fake.take() // Discard the create request; only sign requests count below.
+
+			out.Reset()
+			errOut.Reset()
+			code = app.Run(ctx, []string{"--api", fake.URL(), "token", "contract", "sign", "ct_test01"})
+			if code != ExitUsage {
+				t.Fatalf("sign exit=%d, want %d (fail closed); stdout=%s stderr=%s", code, ExitUsage, out.String(), errOut.String())
+			}
+			if strings.TrimSpace(out.String()) != "" {
+				t.Fatalf("failing sign wrote to stdout: %s", out.String())
+			}
+			if !strings.Contains(errOut.String(), tc.wantErr) {
+				t.Fatalf("stderr = %q, want it to contain %q", errOut.String(), tc.wantErr)
+			}
+			// Server-supplied material is never echoed: the reported hash
+			// string, and any body field value the server stuffed in.
+			fake.mu.Lock()
+			hashStr, specVersion := fake.hashStr, fake.contract.SpecVersion
+			fake.mu.Unlock()
+			if strings.Contains(errOut.String(), hashStr) {
+				t.Fatalf("server-reported hash echoed in stderr: %s", errOut.String())
+			}
+			if specVersion == "9.9" && strings.Contains(errOut.String(), specVersion) {
+				t.Fatalf("contract body material echoed in stderr: %s", errOut.String())
+			}
+			// Exactly one request may reach the server: the GET. No POST
+			// /sign is ever issued.
+			reqs := fake.take()
+			if len(reqs) != 1 || reqs[0].method != http.MethodGet || reqs[0].path != "/v1/token-contracts/ct_test01" {
+				t.Fatalf("sign issued requests %+v, want exactly [GET /v1/token-contracts/ct_test01]", reqs)
 			}
 		})
 	}

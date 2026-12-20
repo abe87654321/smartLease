@@ -96,11 +96,11 @@ func newPoolKeyTestEnv(t *testing.T, scopes ...string) *poolKeyTestEnv {
 	}
 	svc := &fakePoolKeyService{}
 	h, err := newHandler(store, stubApprovalStore{}, stubPolicyStore{}, store, store, Config{
-		AppBaseURL:      "https://app.ql.example",
-		SessionSecret:   []byte("0123456789abcdef0123456789abcdef"),
-		Now:             func() time.Time { return now },
-		Logger:          redact.NewLogger(io.Discard, nil),
-		poolKeyService:  svc,
+		AppBaseURL:     "https://app.ql.example",
+		SessionSecret:  []byte("0123456789abcdef0123456789abcdef"),
+		Now:            func() time.Time { return now },
+		Logger:         redact.NewLogger(io.Discard, nil),
+		poolKeyService: svc,
 	})
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
@@ -143,7 +143,7 @@ func poolKeyCreateResult(secret string) endpointkeys.PoolKeyCreateResult {
 	return endpointkeys.PoolKeyCreateResult{
 		KeyID: "ek_new", APIKey: secret, Last4: secret[len(secret)-4:],
 		ScopeKind: "flow", ContractID: "ct_flow1", Region: "cn-gd",
-		CreatedAt: time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC),
+		CreatedAt:      time.Date(2026, 12, 20, 11, 0, 0, 0, time.UTC),
 		OverlapSeconds: 3600, RotatedKeyIDs: rotated,
 	}
 }
@@ -170,17 +170,17 @@ func TestCreatePoolKeyEndpoint(t *testing.T) {
 		t.Fatalf("Cache-Control = %q, want no-store", headers.Get("Cache-Control"))
 	}
 	var resp struct {
-		SpecVersion     string     `json:"spec_version"`
-		KeyId           string     `json:"key_id"`
-		ContractId      string     `json:"contract_id"`
-		ScopeKind       string     `json:"scope_kind"`
-		ApiKey          string     `json:"api_key"`
-		Last4           string     `json:"last4"`
-		Region          string     `json:"region"`
-		CreatedAt       time.Time  `json:"created_at"`
-		ExpiresAt       *time.Time `json:"expires_at"`
-		OverlapSeconds  *int       `json:"overlap_seconds"`
-		RotatedKeyIds   *[]string  `json:"rotated_key_ids"`
+		SpecVersion    string     `json:"spec_version"`
+		KeyId          string     `json:"key_id"`
+		ContractId     string     `json:"contract_id"`
+		ScopeKind      string     `json:"scope_kind"`
+		ApiKey         string     `json:"api_key"`
+		Last4          string     `json:"last4"`
+		Region         string     `json:"region"`
+		CreatedAt      time.Time  `json:"created_at"`
+		ExpiresAt      *time.Time `json:"expires_at"`
+		OverlapSeconds *int       `json:"overlap_seconds"`
+		RotatedKeyIds  *[]string  `json:"rotated_key_ids"`
 	}
 	if err := json.Unmarshal(body, &resp); err != nil {
 		t.Fatalf("decode: %v body=%s", err, body)

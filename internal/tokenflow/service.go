@@ -733,6 +733,13 @@ func (s *Service) Get(ctx context.Context, in GetInput) (Detail, error) {
 			}
 			return Detail{}, err
 		}
+		// The anchor must resolve to this contract's own signed event
+		// (B1-10 closes the B1-04 deferred low): a ledger_seq pointing at a
+		// different ref_id or kind is data corruption; fail closed. The
+		// happy path is pinned by TestInt_TokenFlowCreateSignGetLifecycle.
+		if entry.RefID != row.ID || entry.Kind != EventSigned {
+			return Detail{}, fmt.Errorf("%w: ledger anchor ref_id/kind mismatch", ErrContractInvalid)
+		}
 		tsStr := entry.CreatedAt.Time.UTC().Format(time.RFC3339)
 		c.Signatures = &tokencontract.Signatures{
 			LesseeAgent: contract.Signature{
