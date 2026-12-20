@@ -15,8 +15,8 @@ func TestRedactPatterns(t *testing.T) {
 	}{
 		{
 			name: "token prefixes",
-			in:   "token qla_ACCESS_SECRET_123 and qlr_REFRESH_SECRET_456 and qlk_cn-gd_ENDPOINT_SECRET_789 and qht_HUMAN_SECRET_012 and whsec_WEBHOOK_SECRET_345",
-			want: "token qla_[REDACTED] and qlr_[REDACTED] and qlk_[REDACTED] and qht_[REDACTED] and whsec_[REDACTED]",
+			in:   "token qla_ACCESS_SECRET_123 and qlr_REFRESH_SECRET_456 and qlk_cn-gd_ENDPOINT_SECRET_789 and qht_HUMAN_SECRET_012 and whsec_WEBHOOK_SECRET_345 and qls_SESSION_SECRET_678",
+			want: "token qla_[REDACTED] and qlr_[REDACTED] and qlk_[REDACTED] and qht_[REDACTED] and whsec_[REDACTED] and qls_[REDACTED]",
 		},
 		{
 			name: "private key pem block",
@@ -168,6 +168,16 @@ func TestRedactSecretBearingDumps(t *testing.T) {
 			name: "suffixed secret key",
 			in:   "client_secret_value=secretvalue123",
 			leak: "secretvalue123",
+		},
+		{
+			name: "bare pool session key",
+			in:   "authorized session qls_cn-gd_REAL_POOL_SESSION_KEY_0123456789",
+			leak: "qls_cn-gd_REAL_POOL_SESSION_KEY_0123456789",
+		},
+		{
+			name: "struct dump session key",
+			in:   "&{SessionKey:qls_abcdef0123456789abcdef}",
+			leak: "qls_abcdef0123456789abcdef",
 		},
 	}
 	for _, tt := range tests {

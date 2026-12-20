@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	si10TokenPattern     = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qht_|whsec_)[A-Za-z0-9_-]{4,}`)
+	si10TokenPattern     = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qls_|qht_|whsec_)[A-Za-z0-9_-]{4,}`)
 	si10HumanTokenPat    = regexp.MustCompile(`(?i)human_token["'\s:=]+[A-Za-z0-9._~+/=-]{8,}`)
 	si10KeySecretPat     = regexp.MustCompile(`(?i)(?:[a-z0-9]+[_-])*(?:token|password|passwd|secret|cookie|sig|apikey)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{8,}`)
 	si10PEMPattern       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
@@ -53,15 +53,17 @@ func TestSec_SI10_NoSecretsInLogs(t *testing.T) {
 		humanTokenBare     = "qht_BAREHUMANTOKEN456789"
 		webhookSecret      = "whsec_WEBHOOK_SECRET_123456"
 		dbPasswordSecret   = "DBPASSWORD_SECRET_123456"
+		sessionKeySecret   = "qls_cn-gd_SESSION_SECRET_123456"
 	)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logger.InfoContext(r.Context(), "handler s "+msgTokenSecret+" bare "+humanTokenBare+" hook "+webhookSecret,
+		logger.InfoContext(r.Context(), "handler s "+msgTokenSecret+" bare "+humanTokenBare+" hook "+webhookSecret+" session "+sessionKeySecret,
 			"authorization", "Bearer "+headerTokenSecret,
 			"access_token", accessSecret,
 			"refresh_token", refreshSecret,
 			"human_token", humanTokenSecret,
 			"endpoint_key", endpointSecret,
+			"session_key", sessionKeySecret,
 			"cfg", struct{ DBPassword string }{DBPassword: dbPasswordSecret},
 			"private_key", "-----BEGIN PRIVATE KEY-----\n"+pemBodySecret+"\n-----END PRIVATE KEY-----",
 			"client_data_json", passkeyClientData,
@@ -106,6 +108,7 @@ func TestSec_SI10_NoSecretsInLogs(t *testing.T) {
 		accessSecret, refreshSecret, endpointSecret, msgTokenSecret, headerTokenSecret,
 		queryTokenSecret, pemBodySecret, passkeyClientData, passkeyAttestation, passkeyAuthData,
 		"passkey-cookie-secret", humanTokenSecret, humanTokenBare, webhookSecret, dbPasswordSecret,
+		sessionKeySecret,
 	} {
 		if strings.Contains(logs, raw) {
 			t.Errorf("SI-10 raw secret %q present in logs", raw)
@@ -120,6 +123,7 @@ func TestSec_SI10_ScannerDetectsSecrets(t *testing.T) {
 		"Bearer qla_ABCDEFGH12345678",
 		"refresh qlr_ABCDEFGH12345678",
 		"endpoint qlk_cn-gd_ABCDEFGH12345678",
+		"session qls_cn-gd_ABCDEFGH12345678",
 		"human qht_ABCDEFGH1234567890",
 		"human_token=RAWHUMANTOKEN123456",
 		"db_password=hunter2secret",
@@ -131,8 +135,8 @@ func TestSec_SI10_ScannerDetectsSecrets(t *testing.T) {
 		`{"authenticator_data":"` + "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M" + `"}`,
 	}, "\n")
 	findings := scanLogsForSecrets(bad)
-	if len(findings) < 12 {
-		t.Fatalf("scanner findings = %v, want at least 12 (one per secret class incl. qht_)", findings)
+	if len(findings) < 13 {
+		t.Fatalf("scanner findings = %v, want at least 13 (one per secret class incl. qht_ and qls_)", findings)
 	}
 
 	clean := `{"msg":"http_request","method":"POST","path":"/v1/oauth/token","status":200,"request_id":"abc"}` +

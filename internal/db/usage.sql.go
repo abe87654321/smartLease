@@ -257,6 +257,7 @@ const listPendingUsageBatches = `-- name: ListPendingUsageBatches :many
 SELECT node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 FROM usage_batches
 WHERE ingested_at IS NULL
+  AND lease_id IS NOT NULL
 ORDER BY window_start ASC, node_id ASC, batch_id ASC
 LIMIT $1::int
 `
@@ -272,6 +273,9 @@ type ListPendingUsageBatchesRow struct {
 	WindowEnd   pgtype.Timestamptz
 }
 
+// Lease batches only: pool (contract) batches stay pending (ingested_at
+// NULL) until the B1-08 contract billing branch lands, and must not error
+// the lease ingest tick.
 func (q *Queries) ListPendingUsageBatches(ctx context.Context, limitCount int32) ([]ListPendingUsageBatchesRow, error) {
 	rows, err := q.db.Query(ctx, listPendingUsageBatches, limitCount)
 	if err != nil {

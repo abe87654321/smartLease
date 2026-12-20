@@ -334,17 +334,25 @@ func TestInt_PoolDeploymentCreateValidationAndConflicts(t *testing.T) {
 		t.Fatalf("re-create err = %v, want ErrPoolConflict", err)
 	}
 
-	// Caller-supplied ids must follow the pd_ shape.
+	// Caller-supplied ids must follow the pd_ shape and length cap (the id
+	// is reused in the supervisor container name; Docker caps names at 128).
 	otherID := registerPoolNode(t, ctx, pool, svc, "b"+suffix)
 	if _, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
 		ID: "ls_badshape", NodeID: otherID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
 	}); err == nil {
 		t.Fatal("caller-supplied non-pd_ id accepted")
 	}
+	longID := "pd_" + strings.Repeat("a", 62) // 65 total
 	if _, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
-		ID: "pd_CUSTOM1", NodeID: otherID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
+		ID: longID, NodeID: otherID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
+	}); err == nil {
+		t.Fatalf("caller-supplied 65-char id %q accepted", longID)
+	}
+	maxID := "pd_" + strings.Repeat("a", 61) // 64 total: the cap
+	if _, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
+		ID: maxID, NodeID: otherID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
 	}); err != nil {
-		t.Fatalf("caller-supplied pd_ id rejected: %v", err)
+		t.Fatalf("caller-supplied 64-char id rejected: %v", err)
 	}
 
 	// GetPoolDeploymentForNode returns the live deployment; a node without
@@ -499,14 +507,14 @@ func TestInt_PoolHealthcheckTransitions(t *testing.T) {
 		t.Fatalf("failed deployment pool events = %d, want 1 (failed only)", created)
 	}
 
-	// FreeCounts excludes pool nodes: the active pool node is not free, and
-	// the released (disabled) node is free again.
+	// FreeCounts excludes pool nodes: the active pool node is not free; the
+	// released (disabled) node and the never-deployed 'other' node are.
 	counts, err := svc.FreeCounts(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n := counts[nodes.FreeCountKey("cn-gd", "dgx-spark-128g")]; n != 1 {
-		t.Fatalf("free count = %d, want 1 (only the released node)", n)
+	if n := counts[nodes.FreeCountKey("cn-gd", "dgx-spark-128g")]; n != 2 {
+		t.Fatalf("free count = %d, want 2 (released node + undeployed other node)", n)
 	}
 }
 
@@ -711,6 +719,62 @@ func TestInt_PoolContractUsageBatch(t *testing.T) {
 		t.Fatalf("replay result = %+v err=%v, want duplicate", res, err)
 	}
 
+	// A session whose deployment row does not exist is rejected with
+	// ErrPoolNotFound (defensive branch: the FK normally guarantees the
+	// deployment exists, so the test drops the constraint, points the
+	// session at a missing deployment, and restores everything after).
+	seedTokenSession(t, ctx, pool, "ts_nodp_"+suffix, contractID, poolKeyID, dep.ID, now, now.Add(time.Hour), false)
+	var conName string
+	if err := pool.QueryRow(ctx, `SELECT conname FROM pg_constraint
+		WHERE conrelid = 'token_sessions'::regclass AND contype = 'f' AND confrelid = 'pool_deployments'::regclass`).Scan(&conName); err != nil {
+		t.Fatalf("find deployment FK: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `ALTER TABLE token_sessions DROP CONSTRAINT `+conName); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if _, err := pool.Exec(ctx, `UPDATE token_sessions SET deployment_id = $1 WHERE id = $2`, dep.ID, "ts_nodp_"+suffix); err != nil {
+			t.Log("restore session deployment: ", err)
+		}
+		if _, err := pool.Exec(ctx, `ALTER TABLE token_sessions ADD CONSTRAINT `+conName+` FOREIGN KEY (deployment_id) REFERENCES pool_deployments`); err != nil {
+			t.Log("restore deployment FK: ", err)
+		}
+	})
+	if _, err := pool.Exec(ctx, `UPDATE token_sessions SET deployment_id = $1 WHERE id = $2`, "pd_missing_"+suffix, "ts_nodp_"+suffix); err != nil {
+		t.Fatal(err)
+	}
+	ndp := batch
+	ndp.BatchID = "ub_test_nodp"
+	ndp.SessionID = "ts_nodp_" + suffix
+	if _, err := svc.ReportUsageBatch(ctx, nodeID, ndp); !strings.Contains(err.Error(), nodes.ErrPoolNotFound.Error()) {
+		t.Fatalf("missing deployment err = %v, want ErrPoolNotFound", err)
+	}
+
+	// DECISIONS B1-06(5): a batch metered while the session key was valid is
+	// legitimate usage even if the session expired or was revoked by report
+	// time — both are accepted and stored (billing semantics are B1-08's).
+	seedTokenSession(t, ctx, pool, "ts_exp_"+suffix, contractID, poolKeyID, dep.ID, now, now.Add(-time.Hour), false)
+	expBatch := batch
+	expBatch.BatchID = "ub_test_exp"
+	expBatch.SessionID = "ts_exp_" + suffix
+	if res, err := svc.ReportUsageBatch(ctx, nodeID, expBatch); err != nil || !res.Accepted || res.ContractID != contractID || res.SessionID != "ts_exp_"+suffix {
+		t.Fatalf("expired-session batch = %+v err=%v, want accepted", res, err)
+	}
+	seedTokenSession(t, ctx, pool, "ts_rev_"+suffix, contractID, poolKeyID, dep.ID, now, now.Add(time.Hour), true)
+	revBatch := batch
+	revBatch.BatchID = "ub_test_rev"
+	revBatch.SessionID = "ts_rev_" + suffix
+	if res, err := svc.ReportUsageBatch(ctx, nodeID, revBatch); err != nil || !res.Accepted || res.ContractID != contractID || res.SessionID != "ts_rev_"+suffix {
+		t.Fatalf("revoked-session batch = %+v err=%v, want accepted", res, err)
+	}
+	var expLease, expContract, expSession string
+	if err := pool.QueryRow(ctx, `SELECT coalesce(lease_id,''), coalesce(contract_id,''), coalesce(session_id,'') FROM usage_batches WHERE node_id = $1 AND batch_id = $2`, nodeID, expBatch.BatchID).Scan(&expLease, &expContract, &expSession); err != nil {
+		t.Fatal(err)
+	}
+	if expLease != "" || expContract != contractID || expSession != "ts_exp_"+suffix {
+		t.Fatalf("expired-session batch stored owners = (%q, %q, %q)", expLease, expContract, expSession)
+	}
+
 	// A disabled deployment rejects new batches.
 	if _, err := pool.Exec(ctx, `UPDATE pool_deployments SET status = $1 WHERE id = $2`, nodes.PoolStatusDisabled, dep.ID); err != nil {
 		t.Fatal(err)
@@ -728,23 +792,23 @@ func TestInt_PoolContractUsageBatch(t *testing.T) {
 	if _, err := pool.Exec(ctx, `UPDATE leases SET node_id = $1, state = 'active' WHERE id = $2`, leaseNode, leaseID2); err != nil {
 		t.Fatalf("attach lease: %v", err)
 	}
+	// The window must start at/after the lease period start (created at
+	// `now`); a window starting before it is rejected (usage_int_test pins
+	// the boundary).
 	leaseBatch := nodes.UsageBatchInput{
 		BatchID: "ub_lease_" + suffix, LeaseID: leaseID2,
 		TokensIn: 10, TokensOut: 5,
-		WindowStart: winStart, WindowEnd: winEnd,
+		WindowStart: now, WindowEnd: now.Add(time.Second),
 	}
 	if res, err := svc.ReportUsageBatch(ctx, leaseNode, leaseBatch); err != nil || !res.Accepted || res.ContractID != "" || res.SessionID != "" {
 		t.Fatalf("lease batch = %+v err=%v", res, err)
 	}
-	if storedContract != "" {
-		t.Fatalf("lease batch stored a contract: %q", storedContract)
-	}
-	var leaseOwner string
-	if err := pool.QueryRow(ctx, `SELECT coalesce(lease_id,'') FROM usage_batches WHERE node_id = $1 AND batch_id = $2`, leaseNode, leaseBatch.BatchID).Scan(&leaseOwner); err != nil {
+	var leaseOwner, leaseContract, leaseSession string
+	if err := pool.QueryRow(ctx, `SELECT coalesce(lease_id,''), coalesce(contract_id,''), coalesce(session_id,'') FROM usage_batches WHERE node_id = $1 AND batch_id = $2`, leaseNode, leaseBatch.BatchID).Scan(&leaseOwner, &leaseContract, &leaseSession); err != nil {
 		t.Fatal(err)
 	}
-	if leaseOwner != leaseID2 {
-		t.Fatalf("lease batch owner = %q, want %q", leaseOwner, leaseID2)
+	if leaseOwner != leaseID2 || leaseContract != "" || leaseSession != "" {
+		t.Fatalf("lease batch stored owners = (%q, %q, %q), want (%q, '', '')", leaseOwner, leaseContract, leaseSession, leaseID2)
 	}
 }
 

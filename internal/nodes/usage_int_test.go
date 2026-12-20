@@ -201,3 +201,115 @@ func TestInt_NodeReportUsageBatchAndThrottleFlagPush(t *testing.T) {
 		t.Fatalf("desired state after local day rollover = %+v err=%v", desired, err)
 	}
 }
+
+// TestInt_PendingBatchReadStaysLeaseOnly (v1.2 B1-06 fix): the pending-batch
+// read is lease-only. Pool (contract) batches — which the B1-08 contract
+// billing branch has not landed yet — stay pending (ingested_at NULL) and
+// must not error the lease ingest tick; lease batches are ingested as before.
+func TestInt_PendingBatchReadStaysLeaseOnly(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	nowFunc := func() time.Time { return now }
+	suffix := fmt.Sprintf("leaseonly_%d", time.Now().UnixNano())
+
+	// Lease side: fixture + signed lease attached to one node, one batch.
+	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+	leaseID, _ := createSignedLease(t, ctx, pool, f)
+	nodesSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: nowFunc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaseNode := "nd_lo_lease_" + suffix
+	if _, err := nodesSvc.Register(ctx, nodes.RegisterInput{
+		ID: leaseNode, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform,
+		CertFp: "sha256:" + strings.Repeat("be", 32),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE leases SET node_id = $1, state = 'active' WHERE id = $2`, leaseNode, leaseID); err != nil {
+		t.Fatal(err)
+	}
+	leaseBatchID := "ub_lo_lease_" + suffix
+	if res, err := nodesSvc.ReportUsageBatch(ctx, leaseNode, nodes.UsageBatchInput{
+		BatchID: leaseBatchID, LeaseID: leaseID,
+		TokensIn: 100_000, TokensOut: 0, TokensCache: 0,
+		WindowStart: now, WindowEnd: now.Add(time.Second),
+	}); err != nil || !res.Accepted {
+		t.Fatalf("lease batch = %+v err=%v", res, err)
+	}
+
+	// Pool side: deployment + signed flow contract + session + contract batch.
+	poolNode := "nd_lo_pool_" + suffix
+	ca := newTestCA(t)
+	poolCert := ca.issue(t, poolNode, true)
+	if _, err := nodesSvc.Register(ctx, nodes.RegisterInput{
+		ID: poolNode, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform,
+		CertFp: nodes.CertFingerprint(poolCert),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	dep, err := nodesSvc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
+		NodeID: poolNode, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
+	})
+	if err != nil {
+		t.Fatalf("create pool deployment: %v", err)
+	}
+	if _, err := nodesSvc.ReportPoolHealthcheck(ctx, poolNode, dep.ID, true); err != nil {
+		t.Fatalf("activate pool deployment: %v", err)
+	}
+	contractID, poolKeyID := seedPoolFlowContract(t, ctx, pool, "lo"+suffix, now)
+	seedTokenSession(t, ctx, pool, "ts_lo_"+suffix, contractID, poolKeyID, dep.ID, now, now.Add(time.Hour), false)
+	contractBatchID := "ub_lo_contract_" + suffix
+	if res, err := nodesSvc.ReportUsageBatch(ctx, poolNode, nodes.UsageBatchInput{
+		BatchID: contractBatchID, ContractID: contractID, SessionID: "ts_lo_" + suffix,
+		TokensIn: 50_000, TokensOut: 0, TokensCache: 0,
+		WindowStart: now, WindowEnd: now.Add(time.Second),
+	}); err != nil || !res.Accepted {
+		t.Fatalf("contract batch = %+v err=%v", res, err)
+	}
+
+	// Ingest: the lease batch is priced/charged; the contract batch is
+	// invisible to the lease-only pending read, so no error and no result.
+	billingSvc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: nowFunc})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := billingSvc.RunUsageIngest(ctx)
+	if err != nil {
+		t.Fatalf("RunUsageIngest with a pending contract batch: %v (must not error; B1-08 owns contract billing)", err)
+	}
+	var foundLease bool
+	for i := range results {
+		if results[i].LeaseID == leaseID {
+			foundLease = true
+		}
+		if results[i].LeaseID == "" {
+			t.Fatalf("ingest result without a lease owner (pending read must be lease-only): %+v", results[i])
+		}
+	}
+	if !foundLease {
+		t.Fatalf("lease batch not ingested: %+v", results)
+	}
+
+	// Steady state: the contract batch is still pending, the lease batch is
+	// marked ingested; a second ingest tick is a no-op without error.
+	var leaseIngested, contractIngested int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_batches WHERE node_id = $1 AND batch_id = $2 AND ingested_at IS NOT NULL`, leaseNode, leaseBatchID).Scan(&leaseIngested); err != nil {
+		t.Fatal(err)
+	}
+	if leaseIngested != 1 {
+		t.Fatalf("lease batch ingested rows = %d, want 1", leaseIngested)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_batches WHERE node_id = $1 AND batch_id = $2 AND ingested_at IS NULL`, poolNode, contractBatchID).Scan(&contractIngested); err != nil {
+		t.Fatal(err)
+	}
+	if contractIngested != 1 {
+		t.Fatalf("contract batch still pending rows = %d, want 1", contractIngested)
+	}
+	if _, err := billingSvc.RunUsageIngest(ctx); err != nil {
+		t.Fatalf("second RunUsageIngest: %v", err)
+	}
+}

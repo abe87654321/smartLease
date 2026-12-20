@@ -396,3 +396,73 @@ func TestGatewayPoolBindingValidation(t *testing.T) {
 		t.Error("non-loopback upstream accepted")
 	}
 }
+
+// TestGatewayLeaseScopeRejectsSessionKey pins the reverse prefix
+// separation: a VALID `qls_` session key presented to a lease-scoped
+// gateway must 401 with no upstream call and no usage batch — the prefix
+// routes it to the pool key space, which holds no binding there. The lease
+// key keeps working, proving the split is per-prefix, not a blanket
+// rejection.
+func TestGatewayLeaseScopeRejectsSessionKey(t *testing.T) {
+	now := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+	e := newGatewayEnv(t, func() time.Time { return now })
+	const leaseKey = "qlk_cn-gd_lease_scope_key_123456"
+	if err := e.gw.SetKeyHashes("ls_leasescope", [][]byte{keyHash(leaseKey)}); err != nil {
+		t.Fatalf("SetKeyHashes: %v", err)
+	}
+
+	// poolKey is a well-formed session key with no pool deployment bound —
+	// exactly the shape of a session minted for another node's deployment.
+	resp, raw := e.request(t, http.MethodPost, "/v1/chat/completions", poolKey,
+		`{"model":"m","messages":[]}`)
+	if resp.StatusCode != http.StatusUnauthorized || decodeErrorCode(t, raw) != apierr.CodeUnauthenticated {
+		t.Fatalf("qls_ key on lease scope: status=%d body=%s, want 401 UNAUTHENTICATED", resp.StatusCode, raw)
+	}
+	if got := atomic.LoadInt64(e.upCalls); got != 0 {
+		t.Fatalf("upstream calls = %d, want 0", got)
+	}
+	if n := len(e.sink.snapshot()); n != 0 {
+		t.Fatalf("usage batches = %d, want 0", n)
+	}
+
+	// The lease key on the same lease scope still authorizes.
+	resp, _ = e.request(t, http.MethodPost, "/v1/chat/completions", leaseKey, `{"model":"m","messages":[]}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("lease key on lease scope: status=%d, want 200", resp.StatusCode)
+	}
+}
+
+// TestGatewayPoolRebindAfterRevocation pins the composed revocation path:
+// desired state filters revoked/expired sessions, so the nodeagent's next
+// heartbeat rebinds the deployment with the session removed. Once the
+// rebind lands the stale key must 401 (no upstream call, no usage batch),
+// mirroring the gateway-side expiry check but driven by binding replacement
+// rather than the clock.
+func TestGatewayPoolRebindAfterRevocation(t *testing.T) {
+	now := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+	e := setPoolEnv(t, func() time.Time { return now }, now.Add(time.Hour))
+
+	// Bound: the session key authorizes.
+	resp, _ := e.request(t, http.MethodPost, "/v1/chat/completions", poolKey, `{"model":"m","messages":[]}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("pre-rebind status = %d, want 200", resp.StatusCode)
+	}
+
+	// The session is revoked upstream; the next heartbeat's desired state no
+	// longer carries it, so the nodeagent re-pushes the deployment with an
+	// empty binding set.
+	if err := e.gw.SetPoolDeployment("pd_TEST01", e.upstream.URL, "", nil); err != nil {
+		t.Fatalf("rebind without the revoked session: %v", err)
+	}
+	resp, raw := e.request(t, http.MethodPost, "/v1/chat/completions", poolKey, `{"model":"m","messages":[]}`)
+	if resp.StatusCode != http.StatusUnauthorized || decodeErrorCode(t, raw) != apierr.CodeUnauthenticated {
+		t.Fatalf("post-rebind status=%d body=%s, want 401 UNAUTHENTICATED", resp.StatusCode, raw)
+	}
+	if got := atomic.LoadInt64(e.upCalls); got != 1 {
+		t.Fatalf("upstream calls = %d, want 1 (only the pre-rebind request)", got)
+	}
+	batches := e.sink.snapshot()
+	if len(batches) != 1 {
+		t.Fatalf("usage batches = %d, want 1 (no batch on 401)", len(batches))
+	}
+}

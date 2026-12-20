@@ -61,7 +61,13 @@ var (
 	ErrPoolRecipeUnresolved = errors.New("nodes: recipe does not match the catalog")
 )
 
-var poolDeploymentIDPattern = regexp.MustCompile(`^pd_[A-Za-z0-9][A-Za-z0-9_-]{0,127}$`)
+var (
+	// poolDeploymentIDPattern validates caller-supplied pool deployment ids.
+	// The id is also used verbatim in the supervisor's Docker container name
+	// ("ql-"+id, Docker limit 128) and the SNI label, so the total length
+	// is capped at 64; generated ids ('pd_' + 26 base32 chars) are 29.
+	poolDeploymentIDPattern = regexp.MustCompile(`^pd_[A-Za-z0-9][A-Za-z0-9_-]{0,60}$`)
+)
 
 // RecipeSpec is the deployment-relevant subset of a catalog recipe.
 type RecipeSpec struct {

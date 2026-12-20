@@ -544,7 +544,7 @@ sudo systemctl restart compute-lease-api compute-lease-worker
 - 多个 `worker` 实例可同时运行（每个任务通过 PostgreSQL advisory lock 单活），但请确保它们连接同一个数据库并配置相同 `ENDPOINT_DOMAIN`。
 - 日志通过 journald 收集；worker 检测到账本断链会输出 `ALERT ledger chain verification FAILED`，需告警。
 - 轮换：`SESSION_SECRET` 轮换会让现有审批页会话失效；`PLATFORM_SIGNING_KEY_FILE` 不要随意轮换，否则历史合同的 lessor 签名身份会变化。生产必须改用 KMS/HSM（待实现）。
-- 所有密钥/环境文件保持 `0600`，不要把 `mcp-http-token`、`qla_`/`qlr_`、`qht_`、`qlk_`、webhook secret 写入日志或提交到仓库。
+- 所有密钥/环境文件保持 `0600`，不要把 `mcp-http-token`、`qla_`/`qlr_`、`qht_`、`qlk_`、`qls_`、webhook secret 写入日志或提交到仓库。
 
 ## 11. 常见问题
 
@@ -1108,7 +1108,7 @@ sudo systemctl restart compute-lease-api compute-lease-worker
 - Multiple `worker` instances can run concurrently (each job uses a PostgreSQL advisory lock); ensure they share the same database and `ENDPOINT_DOMAIN`.
 - Collect logs via journald; alert on `ALERT ledger chain verification FAILED`.
 - Rotating `SESSION_SECRET` invalidates existing approval-page sessions; do not casually rotate `PLATFORM_SIGNING_KEY_FILE` (it is the lessor signing identity). Production must move to KMS/HSM (not implemented).
-- Keep keys and env files `0600`; never log or commit `mcp-http-token`, `qla_`/`qlr_`, `qht_`, `qlk_`, or webhook secrets.
+- Keep keys and env files `0600`; never log or commit `mcp-http-token`, `qla_`/`qlr_`, `qht_`, `qlk_`, `qls_`, or webhook secrets.
 
 ## 11. Troubleshooting
 
