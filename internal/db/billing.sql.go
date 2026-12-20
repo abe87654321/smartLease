@@ -255,6 +255,47 @@ func (q *Queries) ListOpenHoldsByLeaseIDForUpdate(ctx context.Context, leaseID s
 	return items, nil
 }
 
+const listPlatformDownSlaWindowsForLease = `-- name: ListPlatformDownSlaWindowsForLease :many
+SELECT at
+FROM sla_samples
+WHERE lease_id = $1
+  AND source = 'platform'
+  AND up = FALSE
+  AND at >= $2::timestamptz
+  AND at < $3::timestamptz
+ORDER BY at
+`
+
+type ListPlatformDownSlaWindowsForLeaseParams struct {
+	LeaseID     string
+	WindowStart pgtype.Timestamptz
+	WindowEnd   pgtype.Timestamptz
+}
+
+// C-5 (DESIGN.md §4.3): platform probe samples with up=false in [from, to).
+// Billing matches each sample against the computed charge windows
+// [window_start, window_end); a window with at least one such sample is not
+// billed. Client samples never suppress billing.
+func (q *Queries) ListPlatformDownSlaWindowsForLease(ctx context.Context, arg ListPlatformDownSlaWindowsForLeaseParams) ([]pgtype.Timestamptz, error) {
+	rows, err := q.db.Query(ctx, listPlatformDownSlaWindowsForLease, arg.LeaseID, arg.WindowStart, arg.WindowEnd)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []pgtype.Timestamptz{}
+	for rows.Next() {
+		var at pgtype.Timestamptz
+		if err := rows.Scan(&at); err != nil {
+			return nil, err
+		}
+		items = append(items, at)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRentalChargeWindows = `-- name: ListRentalChargeWindows :many
 SELECT window_start
 FROM charges

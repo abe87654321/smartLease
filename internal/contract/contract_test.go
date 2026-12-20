@@ -161,7 +161,7 @@ func TestBuildMatchesDesignSchema(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if c.SpecVersion != "lease-contract/1.1" {
+	if c.SpecVersion != "lease-contract/1.2" {
 		t.Fatalf("spec_version = %q", c.SpecVersion)
 	}
 	if c.Region != "cn-gd" || c.Currency != "CNY" {
@@ -181,7 +181,7 @@ func TestBuildMatchesDesignSchema(t *testing.T) {
 		"authorization", "node", "workload", "term", "pricing", "sla",
 		"data_terms", "termination")
 
-	if root["contract_id"] != "ct_0199" || root["spec_version"] != "lease-contract/1.1" ||
+	if root["contract_id"] != "ct_0199" || root["spec_version"] != "lease-contract/1.2" ||
 		root["region"] != "cn-gd" || root["currency"] != "CNY" {
 		t.Fatalf("header fields = %v", root)
 	}
@@ -264,12 +264,15 @@ func TestBuildMatchesDesignSchema(t *testing.T) {
 		t.Fatalf("usage = %v", usage)
 	}
 	billing := mustObject(t, pricing["billing"])
-	assertKeys(t, "pricing.billing", billing, "prepay_hold", "proration", "min_billable_hours")
+	assertKeys(t, "pricing.billing", billing, "prepay_hold", "proration", "min_billable_hours", "downtime")
 	assertNumber(t, "pricing.billing.prepay_hold", billing["prepay_hold"], "69")
 	if billing["proration"] != "per_hour" {
 		t.Fatalf("proration = %v", billing["proration"])
 	}
 	assertNumber(t, "pricing.billing.min_billable_hours", billing["min_billable_hours"], "1")
+	if billing["downtime"] != "not_billed" {
+		t.Fatalf("downtime = %v, want not_billed", billing["downtime"])
+	}
 
 	sla := mustObject(t, root["sla"])
 	assertKeys(t, "sla", sla, "uptime_target", "latency", "measurement", "maintenance",
@@ -507,6 +510,9 @@ func TestValidateRejectsTamperedBody(t *testing.T) {
 	}{
 		{"empty contract id", func(c *Contract) { c.ContractID = "" }},
 		{"bad spec version", func(c *Contract) { c.SpecVersion = "lease-contract/2.0" }},
+		{"1.2 missing downtime", func(c *Contract) { c.Pricing.Billing.Downtime = "" }},
+		{"1.2 unknown downtime", func(c *Contract) { c.Pricing.Billing.Downtime = "billed" }},
+		{"1.1 with downtime term", func(c *Contract) { c.SpecVersion = SpecVersionV11 }},
 		{"bad region", func(c *Contract) { c.Region = "BAD" }},
 		{"bad currency", func(c *Contract) { c.Currency = "usd" }},
 		{"bad policy hash", func(c *Contract) { c.Authorization.PolicyHash = badHash }},
@@ -587,6 +593,142 @@ func TestValidateRejectsTamperedBody(t *testing.T) {
 				t.Fatalf("Validate error = %v, want ErrInvalidContract", err)
 			}
 		})
+	}
+}
+
+// TestContractSpecVersionsAndStoredV11Fixture covers the v1.2 dual-version
+// rule (DESIGN.md §4.1): new builds are lease-contract/1.2 with the signed
+// pricing.billing.downtime term, while stored 1.1 bodies (no downtime field)
+// keep their signed meaning — same canonical bytes, same hash, validate and
+// verify unchanged.
+func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
+	c12, err := Build(exampleInput(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c12.SpecVersion != SpecVersion {
+		t.Fatalf("new build spec_version = %q, want %q", c12.SpecVersion, SpecVersion)
+	}
+	if c12.SpecVersion != "lease-contract/1.2" || SpecVersionV11 != "lease-contract/1.1" {
+		t.Fatalf("spec version constants = %q / %q", SpecVersion, SpecVersionV11)
+	}
+	if c12.Pricing.Billing.Downtime != "not_billed" {
+		t.Fatalf("new build downtime = %q, want not_billed", c12.Pricing.Billing.Downtime)
+	}
+	if c12.Signatures != nil {
+		t.Fatal("unsigned contract must not carry signatures")
+	}
+
+	// A stored 1.1 body is exactly the 1.2 body without the 1.2 terms: no
+	// "downtime" key at all, and spec_version 1.1. This pins the canonical
+	// bytes (and therefore the hash) of 1.1 contracts built before v1.2.
+	c11 := c12
+	c11.SpecVersion = SpecVersionV11
+	c11.Pricing.Billing.Downtime = ""
+	if err := c11.Validate(); err != nil {
+		t.Fatalf("1.1 Validate: %v", err)
+	}
+	raw11, err := json.Marshal(c11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw11, []byte(`"downtime"`)) {
+		t.Fatalf("1.1 body must not emit the 1.2 downtime field: %s", raw11)
+	}
+	raw12, err := json.Marshal(c12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want11 := bytes.Replace(raw12, []byte(`,"downtime":"not_billed"`), nil, 1)
+	want11 = bytes.Replace(want11, []byte(`"spec_version":"lease-contract/1.2"`), []byte(`"spec_version":"lease-contract/1.1"`), 1)
+	if !bytes.Equal(raw11, want11) {
+		t.Fatalf("1.1 body changed shape vs pre-v1.2 1.1 body:\n got  %s\n want %s", raw11, want11)
+	}
+
+	// A stored 1.1 contract round-trips through JSON and still validates,
+	// hashes and verifies with the signatures attached to it.
+	lesseePub, lesseePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform, err := NewFileSignerFromKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{5}, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 18, 1, 2, 3, 0, time.UTC)
+	if err := SignAsLessee(&c11, lesseePriv, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := SignAsLessor(context.Background(), &c11, platform, ts); err != nil {
+		t.Fatal(err)
+	}
+	var stored Contract
+	storedRaw, err := json.Marshal(c11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(storedRaw, &stored); err != nil {
+		t.Fatalf("unmarshal stored 1.1: %v", err)
+	}
+	if err := stored.Validate(); err != nil {
+		t.Fatalf("stored 1.1 Validate: %v", err)
+	}
+	if err := VerifyContract(stored, lesseePub, platform.pub); err != nil {
+		t.Fatalf("stored 1.1 VerifyContract: %v", err)
+	}
+
+	// 1.2 signs and verifies the same way; the two versions hash differently.
+	if err := SignAsLessee(&c12, lesseePriv, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := SignAsLessor(context.Background(), &c12, platform, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyContract(c12, lesseePub, platform.pub); err != nil {
+		t.Fatalf("1.2 VerifyContract: %v", err)
+	}
+	h11, err := Hash(c11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h12, err := Hash(c12)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h11 == h12 {
+		t.Fatal("1.1 and 1.2 bodies produced the same hash")
+	}
+
+	// The signed 1.1 body must reject a silent upgrade to 1.2 (the 1.2 body
+	// requires the downtime term) and a 1.2 body must reject a stripped
+	// downtime term.
+	upgraded := c11
+	upgraded.SpecVersion = SpecVersion
+	if err := VerifyContract(upgraded, lesseePub, platform.pub); err == nil {
+		t.Fatal("1.1 signatures verified against a stripped 1.2 body")
+	} else if !errors.Is(err, ErrInvalidContract) && !errors.Is(err, ErrSignatureInvalid) {
+		t.Fatalf("upgraded 1.1 verify = %v, want contract/signature rejection", err)
+	}
+	if err := upgraded.Validate(); err == nil {
+		t.Fatal("1.2 body without downtime passed Validate")
+	}
+	stripped := c12
+	stripped.Pricing.Billing.Downtime = ""
+	if err := VerifyContract(stripped, lesseePub, platform.pub); err == nil {
+		t.Fatal("1.2 signatures verified against a body with stripped downtime")
+	}
+	if err := stripped.Validate(); err == nil {
+		t.Fatal("1.2 body with empty downtime passed Validate")
+	}
+	wrongValue := c12
+	wrongValue.Pricing.Billing.Downtime = "billed"
+	if err := wrongValue.Validate(); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("1.2 downtime=billed Validate = %v, want ErrInvalidContract", err)
+	}
+	v11WithTerm := c11
+	v11WithTerm.Pricing.Billing.Downtime = "not_billed"
+	if err := v11WithTerm.Validate(); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("1.1 with downtime Validate = %v, want ErrInvalidContract", err)
 	}
 }
 

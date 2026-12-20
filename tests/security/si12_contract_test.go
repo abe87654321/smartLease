@@ -149,3 +149,141 @@ func TestSec_SI12_ContractHashAndSignatureUseJCS(t *testing.T) {
 		t.Fatalf("tampered body verify = %v, want ErrSignatureInvalid", err)
 	}
 }
+
+// SI-12 (v1.2): dual spec-version acceptance must not weaken tamper detection.
+// Stored lease-contract/1.1 bodies (no downtime field) keep their signed
+// meaning, and any cross-version rewrite or stripped 1.2 downtime term breaks
+// validation or the signatures over the JCS body hash.
+func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
+	in := contract.BuildInput{
+		ContractID: "ct_sec0212",
+		Region: region.Region{
+			ID:           "cn-gd",
+			Currency:     "CNY",
+			Timezone:     "Asia/Shanghai",
+			Jurisdiction: "CN",
+			Enabled:      true,
+		},
+		WalletID:      "w_sec",
+		AgentID:       "ag_sec",
+		AgentKeyFP:    "ed25519:12345678",
+		NodeClass:     "dgx-spark-128g",
+		NodeTrust:     nodes.TrustPlatform,
+		LocationClass: nodes.LocationSameCity,
+		Network:       contract.Network{Mode: "frp", TunnelRegion: "cn-gd", TLS: "passthrough_sni"},
+		PolicyRef:     "pol-ag_sec",
+		PolicyVersion: 1,
+		PolicyHash:    "sha256:" + strings.Repeat("0b", 32),
+		ApprovedAt:    time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC),
+		Workload: contract.Workload{
+			Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm", RecipeID: "rc-12",
+			CtxIn: 300000, CtxOut: 32768, BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
+		},
+		Term: contract.TermInput{
+			Start:      time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
+			PeriodDays: 1,
+			Renewal: contract.RenewalInput{
+				Mode: "auto", RenewPeriodDays: 1,
+				MaxCostPerRenewal:       money.MustParse("80.00", "CNY"),
+				NoticeHoursBeforeExpiry: 24,
+			},
+		},
+		Pricing: contract.PricingInput{
+			RatePerDayList:   money.MustParse("69.00", "CNY"),
+			TOUEnabled:       true,
+			TOUScheduleRef:   "tou-cn-gd-2026",
+			UsageEnabled:     true,
+			UsagePriceRef:    "usage-cn-gd-dsv41f-2026-12",
+			PrepayHold:       money.MustParse("69.00", "CNY"),
+			Proration:        "per_hour",
+			MinBillableHours: 1,
+		},
+	}
+	lesseePub, lesseePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform, err := contract.NewFileSignerFromKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{8}, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	platformPub, err := platform.PublicKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 18, 10, 30, 0, 0, time.UTC)
+
+	// New builds are 1.2 with the signed downtime term and verify cleanly.
+	c12, err := contract.Build(in)
+	if err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if c12.SpecVersion != "lease-contract/1.2" || c12.Pricing.Billing.Downtime != "not_billed" {
+		t.Fatalf("build = spec %q downtime %q, want 1.2 / not_billed", c12.SpecVersion, c12.Pricing.Billing.Downtime)
+	}
+	if err := contract.SignAsLessee(&c12, lesseePriv, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := contract.SignAsLessor(context.Background(), &c12, platform, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := contract.VerifyContract(c12, lesseePub, platformPub); err != nil {
+		t.Fatalf("1.2 VerifyContract: %v", err)
+	}
+
+	// A stored 1.1 contract (pre-v1.2, no downtime field) still validates and
+	// verifies under dual-version acceptance.
+	c11 := c12
+	c11.SpecVersion = "lease-contract/1.1"
+	c11.Pricing.Billing.Downtime = ""
+	if err := c11.Validate(); err != nil {
+		t.Fatalf("stored 1.1 Validate: %v", err)
+	}
+	if err := contract.SignAsLessee(&c11, lesseePriv, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := contract.SignAsLessor(context.Background(), &c11, platform, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := contract.VerifyContract(c11, lesseePub, platformPub); err != nil {
+		t.Fatalf("stored 1.1 VerifyContract: %v", err)
+	}
+	raw11, err := json.Marshal(c11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(raw11, []byte(`"downtime"`)) {
+		t.Fatalf("1.1 body emits the 1.2 downtime field: %s", raw11)
+	}
+
+	// Cross-version tamper: the 1.1 signatures must not verify against the
+	// 1.2 body (different JCS hash), and vice versa after stripping the
+	// downtime term from a signed 1.2 body.
+	silentlyUpgraded := c11
+	silentlyUpgraded.SpecVersion = "lease-contract/1.2"
+	if err := contract.VerifyContract(silentlyUpgraded, lesseePub, platformPub); err == nil {
+		t.Fatal("1.1 signatures verified against a silently upgraded 1.2 body")
+	}
+	stripped12 := c12
+	stripped12.Pricing.Billing.Downtime = ""
+	if err := contract.VerifyContract(stripped12, lesseePub, platformPub); err == nil {
+		t.Fatal("1.2 signatures verified against a body with the downtime term stripped")
+	} else if !errors.Is(err, contract.ErrInvalidContract) && !errors.Is(err, contract.ErrSignatureInvalid) {
+		t.Fatalf("stripped 1.2 verify = %v, want contract/signature rejection", err)
+	}
+
+	// 1.2 without its required term, with a different value, 1.1 carrying the
+	// 1.2 term, or any other version must all be rejected by Validate.
+	for name, mutate := range map[string]func(*contract.Contract){
+		"1.2 missing downtime": func(c *contract.Contract) { c.Pricing.Billing.Downtime = "" },
+		"1.2 unknown downtime": func(c *contract.Contract) { c.Pricing.Billing.Downtime = "billed" },
+		"1.1 with downtime":    func(c *contract.Contract) { c.SpecVersion = "lease-contract/1.1" },
+		"unknown version":      func(c *contract.Contract) { c.SpecVersion = "lease-contract/0.9" },
+	} {
+		bad := c12
+		mutate(&bad)
+		if err := bad.Validate(); !errors.Is(err, contract.ErrInvalidContract) {
+			t.Fatalf("%s Validate = %v, want ErrInvalidContract", name, err)
+		}
+	}
+}

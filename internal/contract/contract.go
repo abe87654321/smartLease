@@ -26,8 +26,18 @@ import (
 )
 
 const (
-	// SpecVersion is the LeaseContract schema version (DESIGN.md §4.1).
-	SpecVersion = "lease-contract/1.1"
+	// SpecVersionV11 is the v1.1 LeaseContract schema version. Stored 1.1
+	// bodies (without the 1.2 terms) keep their signed meaning: validation
+	// and verification accept them unchanged (DESIGN.md §4.1).
+	SpecVersionV11 = "lease-contract/1.1"
+	// SpecVersion is the current LeaseContract schema version (DESIGN.md §4.1).
+	// lease-contract/1.2 adds the signed pricing.billing.downtime term (C-5);
+	// workload engine terms (C-4) and pricing.retention (C-1) land in 1.2
+	// builds in later v1.2 tasks.
+	SpecVersion = "lease-contract/1.2"
+	// DowntimeNotBilled is the v1.2 (C-5) signed billing term: a completed
+	// hour marked down by the platform probe is not billed.
+	DowntimeNotBilled = "not_billed"
 	// Platform is the lessor platform identifier in every contract.
 	Platform = "ql"
 	// DefaultRenewalNoticeHours is used when the caller does not set a notice
@@ -334,6 +344,10 @@ type Billing struct {
 	PrepayHold       Decimal `json:"prepay_hold"`
 	Proration        string  `json:"proration"`
 	MinBillableHours int     `json:"min_billable_hours"`
+	// Downtime is the v1.2 (C-5) signed term (DESIGN.md §4.3). Empty on
+	// lease-contract/1.1, "not_billed" on lease-contract/1.2; the omitempty
+	// tag keeps stored 1.1 bodies byte-identical to pre-v1.2 output.
+	Downtime string `json:"downtime,omitempty"`
 }
 
 // SLA is the local SLA profile (DESIGN.md §4.4).
@@ -638,6 +652,7 @@ func Build(in BuildInput) (Contract, error) {
 				PrepayHold:       prepay,
 				Proration:        proration,
 				MinBillableHours: minHours,
+				Downtime:         DowntimeNotBilled,
 			},
 		},
 		SLA:       sla,
@@ -660,8 +675,22 @@ func (c Contract) Validate() error {
 	if !contractIDPattern.MatchString(c.ContractID) {
 		return fmt.Errorf("%w: bad contract_id %q", ErrInvalidContract, c.ContractID)
 	}
-	if c.SpecVersion != SpecVersion {
-		return fmt.Errorf("%w: spec_version must be %q", ErrInvalidContract, SpecVersion)
+	// Dual spec-version acceptance (DESIGN.md §4.1): stored 1.1 bodies keep
+	// their signed meaning (no 1.2 terms), 1.2 bodies must carry the signed
+	// downtime term. Both versions hash/verify with the same JCS algorithm.
+	switch c.SpecVersion {
+	case SpecVersionV11:
+		if c.Pricing.Billing.Downtime != "" {
+			return fmt.Errorf("%w: spec_version %q must not set pricing.billing.downtime", ErrInvalidContract, SpecVersionV11)
+		}
+	case SpecVersion:
+		if c.Pricing.Billing.Downtime != DowntimeNotBilled {
+			return fmt.Errorf("%w: spec_version %q requires pricing.billing.downtime %q, got %q",
+				ErrInvalidContract, SpecVersion, DowntimeNotBilled, c.Pricing.Billing.Downtime)
+		}
+	default:
+		return fmt.Errorf("%w: unsupported spec_version %q (want %s or %s)",
+			ErrInvalidContract, c.SpecVersion, SpecVersionV11, SpecVersion)
 	}
 	if !regionIDPattern.MatchString(c.Region) {
 		return fmt.Errorf("%w: bad region %q", ErrInvalidContract, c.Region)

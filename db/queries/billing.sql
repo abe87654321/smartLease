@@ -35,6 +35,20 @@ FROM charges
 WHERE lease_id = $1 AND kind = 'rental_hour'
 ORDER BY window_start;
 
+-- name: ListPlatformDownSlaWindowsForLease :many
+-- C-5 (DESIGN.md §4.3): platform probe samples with up=false in [from, to).
+-- Billing matches each sample against the computed charge windows
+-- [window_start, window_end); a window with at least one such sample is not
+-- billed. Client samples never suppress billing.
+SELECT at
+FROM sla_samples
+WHERE lease_id = $1
+  AND source = 'platform'
+  AND up = FALSE
+  AND at >= sqlc.arg(window_start)::timestamptz
+  AND at < sqlc.arg(window_end)::timestamptz
+ORDER BY at;
+
 -- name: InsertCharge :exec
 INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
 VALUES ($1, $2, $3, sqlc.arg(amount)::text::numeric, $4, $5, $6, $7);

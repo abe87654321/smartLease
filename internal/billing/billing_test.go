@@ -56,3 +56,33 @@ func TestReserveRequiresTransaction(t *testing.T) {
 		t.Fatalf("Reserve(nil tx) error = %v, want ErrInvalidInput", err)
 	}
 }
+
+func TestHasPlatformDownSample(t *testing.T) {
+	// C-5 window matching: a charge window [start, end) is skipped only when
+	// at least one platform down sample timestamp falls inside it.
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	min := time.Minute
+	cases := []struct {
+		name   string
+		downAt []time.Time
+		at     time.Duration // offset of the sample being tested
+		want   bool
+	}{
+		{"no samples", nil, 30 * min, false},
+		{"sample in first hour", []time.Time{start.Add(30 * min)}, 0, true},
+		{"sample at window start counts", []time.Time{start}, 0, true},
+		{"sample at window end belongs to next hour", []time.Time{start.Add(time.Hour)}, 0, false},
+		{"sample in later hour", []time.Time{start.Add(time.Hour + 30*min)}, 0, false},
+		{"sample before window", []time.Time{start.Add(-min)}, 0, false},
+		{"many samples one in window", []time.Time{start.Add(-min), start.Add(15 * min), start.Add(2 * time.Hour)}, 0, true},
+		{"second hour window", []time.Time{start.Add(90 * min)}, time.Hour, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := hasPlatformDownSample(tc.downAt, start.Add(tc.at), start.Add(tc.at+time.Hour))
+			if got != tc.want {
+				t.Fatalf("hasPlatformDownSample = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
