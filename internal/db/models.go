@@ -243,6 +243,43 @@ type Passkey struct {
 	Credential []byte
 }
 
+type PlanGuaranteeCredit struct {
+	ContractID         string
+	WindowStart        pgtype.Timestamptz
+	WindowEnd          pgtype.Timestamptz
+	ObservedDecodeTokS pgtype.Numeric
+	ObservedTtftMs     pgtype.Numeric
+	TokensOut          int64
+	TierPercent        pgtype.Numeric
+	CreditAmount       pgtype.Numeric
+	Currency           string
+	LedgerSeq          int64
+	CreatedAt          pgtype.Timestamptz
+}
+
+type PlanQuota struct {
+	ContractID             string
+	TokensInTotal          int64
+	TokensOutTotal         int64
+	TokensCacheTotal       int64
+	TokensInRemaining      int64
+	TokensOutRemaining     int64
+	TokensCacheRemaining   int64
+	ValidUntil             pgtype.Timestamptz
+	MaxConcurrency         int32
+	MaxContext             int32
+	OverflowPolicy         string
+	Price                  pgtype.Numeric
+	Currency               string
+	PurchasedAt            pgtype.Timestamptz
+	Throttled              bool
+	RefundedAt             pgtype.Timestamptz
+	RefundAmount           pgtype.Numeric
+	GuaranteeWindowMinutes int32
+	GuaranteeMinDecodeTokS pgtype.Numeric
+	GuaranteeMaxTtftMs     pgtype.Numeric
+}
+
 type Policy struct {
 	ID         string
 	Version    int32
@@ -367,6 +404,8 @@ type UsageBatch struct {
 	AbsorbedAmount pgtype.Numeric
 	ContractID     pgtype.Text
 	SessionID      pgtype.Text
+	DurationMs     pgtype.Int8
+	TtftMs         pgtype.Numeric
 }
 
 type User struct {

@@ -87,6 +87,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"benchmarks",
 		"pool_deployments",
 		"token_sessions",
+		"plan_quotas",
+		"plan_guarantee_credits",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -365,6 +367,105 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if flowIdxCount != 8 {
 		t.Fatalf("0022 indexes present = %d, want 8", flowIdxCount)
 	}
+
+	// B2-02 schema: prepaid plan quotas, gateway-measured throughput
+	// fields, plan purchase charges and guarantee credits
+	// (IMPLEMENTATION.md §5, migration 0023). ct_plan (kind 'plan') was
+	// seeded above and owns the quota row; ct_plan2 is a spare plan
+	// contract for the negative cases (each rejected INSERT writes no row).
+	mustExec(t, ctx, db, `INSERT INTO contracts (id, kind, wallet_id, agent_id, region_id, body, body_hash) VALUES ('ct_plan2', 'plan', 'w_1', 'ag_1', 'cn-gd', '{}', '\x00')`)
+	mustExec(t, ctx, db, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
+		VALUES ('ct_plan', 1000, 2000, 300, 1000, 2000, 300, now() + interval '30 days', 4, 300000, 'flow', 99.999999, 'CNY', now())`)
+	var quotaPolicy, quotaCurrency, quotaGuaranteeWindow string
+	if err := db.QueryRowContext(ctx, `SELECT overflow_policy, currency, guarantee_window_minutes FROM plan_quotas WHERE contract_id = 'ct_plan'`).Scan(&quotaPolicy, &quotaCurrency, &quotaGuaranteeWindow); err != nil {
+		t.Fatalf("query plan quotas: %v", err)
+	}
+	if quotaPolicy != "flow" || quotaCurrency != "CNY" || quotaGuaranteeWindow != "60" {
+		t.Fatalf("plan quota row = %s/%s/%s, want flow/CNY/60", quotaPolicy, quotaCurrency, quotaGuaranteeWindow)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
+		VALUES ('ct_plan2', 1, 1, 0, 1, 1, 0, now(), 1, 1, 'bogus', 1, 'CNY', now())`); err == nil {
+		t.Fatal("plan quota with invalid overflow_policy was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
+		VALUES ('ct_plan2', -1, 0, 0, 0, 0, 0, now(), 1, 1, 'flow', 1, 'CNY', now())`); err == nil {
+		t.Fatal("plan quota with negative tokens_in_total was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
+		VALUES ('ct_plan2', 1000, 2000, 300, 1000, 2001, 300, now(), 1, 1, 'flow', 1, 'CNY', now())`); err == nil {
+		t.Fatal("plan quota with tokens_out_remaining > tokens_out_total was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
+		VALUES ('ct_plan2', 0, 0, 0, 0, 0, 0, now(), 1, 1, 'flow', -1, 'CNY', now())`); err == nil {
+		t.Fatal("plan quota with negative price was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at, refund_amount)
+		VALUES ('ct_plan2', 0, 0, 0, 0, 0, 0, now(), 1, 1, 'flow', 1, 'CNY', now(), -1)`); err == nil {
+		t.Fatal("plan quota with negative refund_amount was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
+		VALUES ('ct_plan2', 0, 0, 0, 0, 0, 0, now(), 0, 1, 'flow', 1, 'CNY', now())`); err == nil {
+		t.Fatal("plan quota with max_concurrency = 0 was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
+		VALUES ('ct_plan', 0, 0, 0, 0, 0, 0, now(), 1, 1, 'hard_stop', 1, 'CNY', now())`); err == nil {
+		t.Fatal("second plan quota for the same contract was accepted, want PRIMARY KEY violation")
+	}
+	// Guarantee measurement columns on usage batches (gateway-measured).
+	mustExec(t, ctx, db, `INSERT INTO usage_batches (node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, duration_ms, ttft_ms)
+		VALUES ('nd_2', 'b_plan', 'ct_plan', 100, 500, 10, now(), now() + interval '1 minute', 2500, 800)`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO usage_batches (node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, duration_ms)
+		VALUES ('nd_2', 'b_plan_neg_dur', 'ct_plan2', 1, 1, 0, now(), now() + interval '1 minute', -1)`); err == nil {
+		t.Fatal("usage batch with negative duration_ms was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO usage_batches (node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, ttft_ms)
+		VALUES ('nd_2', 'b_plan_neg_ttft', 'ct_plan2', 1, 1, 0, now(), now() + interval '1 minute', -1)`); err == nil {
+		t.Fatal("usage batch with negative ttft_ms was accepted, want CHECK violation")
+	}
+	// charges: plan_purchase is the purchase kind (monthly cap, B2-05);
+	// credits/refunds stay excluded kinds, and no other kind is added.
+	mustExec(t, ctx, db, `INSERT INTO charges (id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
+		VALUES ('ch_pp', 'ct_plan', 'plan_purchase', 99.999999, 'CNY', '2026-12-20T00:00:00Z', '2026-12-20T00:00:01Z', 20)`)
+	var kindCheck string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.charges'::regclass AND conname = 'charges_kind_check'`).Scan(&kindCheck); err != nil {
+		t.Fatalf("charges_kind_check constraint missing: %v", err)
+	}
+	if !strings.Contains(kindCheck, "'plan_purchase'") {
+		t.Fatalf("charges_kind_check does not allow plan_purchase: %s", kindCheck)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO charges (id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
+		VALUES ('ch_pp_bad', 'ct_plan2', 'plan_refund', 1.00, 'CNY', now(), now() + interval '1 hour', 21)`); err == nil {
+		t.Fatal("charge with kind plan_refund was accepted, want CHECK violation")
+	}
+	// Guarantee credits: one row per (contract, window), PK-deduped.
+	mustExec(t, ctx, db, `INSERT INTO plan_guarantee_credits (contract_id, window_start, window_end, observed_decode_tok_s, observed_ttft_ms, tokens_out, tier_percent, credit_amount, currency, ledger_seq, created_at)
+		VALUES ('ct_plan', '2026-12-20T00:00:00Z', '2026-12-20T01:00:00Z', 50, 1600, 150000, 25, 4.166667, 'CNY', 42, now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_guarantee_credits (contract_id, window_start, window_end, tokens_out, credit_amount, currency, ledger_seq, created_at)
+		VALUES ('ct_plan', '2026-12-20T00:00:00Z', '2026-12-20T01:00:00Z', 150000, 1.00, 'CNY', 43, now())`); err == nil {
+		t.Fatal("duplicate plan guarantee credit for the same contract/window was accepted, want PRIMARY KEY violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_guarantee_credits (contract_id, window_start, window_end, tokens_out, credit_amount, currency, ledger_seq, created_at)
+		VALUES ('ct_plan2', '2026-12-20T00:00:00Z', '2026-12-20T01:00:00Z', -1, 1.00, 'CNY', 44, now())`); err == nil {
+		t.Fatal("plan guarantee credit with negative tokens_out was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_guarantee_credits (contract_id, window_start, window_end, tokens_out, credit_amount, currency, ledger_seq, created_at)
+		VALUES ('ct_plan2', '2026-12-20T01:00:00Z', '2026-12-20T02:00:00Z', 100000, -1, 'CNY', 45, now())`); err == nil {
+		t.Fatal("plan guarantee credit with negative credit_amount was accepted, want CHECK violation")
+	}
+	// The 0023 indexes exist.
+	var planIdxCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_indexes WHERE schemaname = 'public' AND indexname IN (
+		'plan_quotas_valid_until_idx', 'plan_quotas_throttled_idx')`).Scan(&planIdxCount); err != nil {
+		t.Fatalf("count 0023 indexes: %v", err)
+	}
+	if planIdxCount != 2 {
+		t.Fatalf("0023 indexes present = %d, want 2", planIdxCount)
+	}
+
+	// Remove the plan purchase charge before the migration Down: 0023 down
+	// restores the pre-0023 kind CHECK only when no plan_purchase rows exist
+	// (the restored CHECK would reject them).
+	mustExec(t, ctx, db, `DELETE FROM charges WHERE id = 'ch_pp'`)
 
 	if err := goose.DownContext(ctx, db, dir); err != nil {
 		t.Fatalf("goose down: %v", err)
