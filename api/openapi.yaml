@@ -2627,6 +2627,15 @@ components:
         available_memory_gb:
           type: number
           minimum: 0
+          description: Total class memory in GB (sum across all accelerator cards). Not the memory usable at the quoted tensor-parallel degree; see usable_memory_gb.
+        usable_memory_gb:
+          type: number
+          minimum: 0
+          description: Maximum memory (GB) usable by one homogeneous (single-model) tensor-parallel group of the class. Mixed or non-power-of-two card classes fail closed above this value, so it can be less than available_memory_gb.
+        tensor_parallel_degree:
+          type: integer
+          minimum: 0
+          description: Tensor-parallel degree the quoted workload fits at (smallest fitting degree on any single-model card group).
         remediation:
           type: string
     QuoteBenchmark:

@@ -124,7 +124,9 @@ func TestQuoteLeaseEndpoint(t *testing.T) {
 		t.Errorf("usage_price_ref = %v", q.UsagePriceRef)
 	}
 	if !q.Fit.Fits || q.Fit.RequiredMemoryGb == nil || *q.Fit.RequiredMemoryGb != 110 ||
-		q.Fit.AvailableMemoryGb == nil || *q.Fit.AvailableMemoryGb != 128 {
+		q.Fit.AvailableMemoryGb == nil || *q.Fit.AvailableMemoryGb != 128 ||
+		q.Fit.TensorParallelDegree == nil || *q.Fit.TensorParallelDegree != 1 ||
+		q.Fit.UsableMemoryGb == nil || *q.Fit.UsableMemoryGb != 128 {
 		t.Errorf("fit = %+v", q.Fit)
 	}
 	if q.Benchmark.BenchmarkId != "bm-2026-12-dgxspark-dsv41f-fp8" || q.Benchmark.DecodeTokS != 52 || q.Benchmark.TtftMs != 1500 {
@@ -284,7 +286,9 @@ func TestQuoteDeployEndpoint(t *testing.T) {
 		t.Errorf("tou_schedule_ref = %v", q.TouScheduleRef)
 	}
 	if !q.Fit.Fits || q.Fit.RequiredMemoryGb == nil || *q.Fit.RequiredMemoryGb != 110 ||
-		q.Fit.AvailableMemoryGb == nil || *q.Fit.AvailableMemoryGb != 128 {
+		q.Fit.AvailableMemoryGb == nil || *q.Fit.AvailableMemoryGb != 128 ||
+		q.Fit.TensorParallelDegree == nil || *q.Fit.TensorParallelDegree != 1 ||
+		q.Fit.UsableMemoryGb == nil || *q.Fit.UsableMemoryGb != 128 {
 		t.Errorf("fit = %+v", q.Fit)
 	}
 	if q.Benchmark.BenchmarkId != "bm-2026-12-dgxspark-dsv41f-fp8" || q.Benchmark.DecodeTokS != 52 || q.Benchmark.TtftMs != 1500 {
@@ -305,6 +309,11 @@ func TestQuoteDeployEndpoint(t *testing.T) {
 		q.EstimatedCostPerDay.Amount != "6.80" || q.PrepayHold.Amount != "16.00" || q.Currency != "USD" ||
 		q.Benchmark.BenchmarkId != "bm-2026-12-l40s-qwen3-32b-fp8" {
 		t.Errorf("us-west deploy quote = %+v", q)
+	}
+	if !q.Fit.Fits || q.Fit.AvailableMemoryGb == nil || *q.Fit.AvailableMemoryGb != 48 ||
+		q.Fit.TensorParallelDegree == nil || *q.Fit.TensorParallelDegree != 1 ||
+		q.Fit.UsableMemoryGb == nil || *q.Fit.UsableMemoryGb != 48 {
+		t.Errorf("us-west deploy fit = %+v", q.Fit)
 	}
 
 	// No fitting option -> 422 WORKLOAD_DOES_NOT_FIT with remediation.

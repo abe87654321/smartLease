@@ -319,10 +319,12 @@ func TestQuoteDeployTOUEstimateAndSelection(t *testing.T) {
 	}
 }
 
-// B0-02 (C-2): the fit check sizes per-card memory by tensor-parallel degree.
-// It picks the smallest tp in {1,2,4,8,16,32} with tp <= total card count and
-// required <= per-card VRAM * tp; mixed or non-power-of-two card classes are
-// never fitted on summed VRAM alone and fail closed (DESIGN.md §4.5).
+// B0-02 (C-2): the fit check sizes per-card memory by tensor-parallel degree,
+// one homogeneous (single-model) card group at a time: the smallest tp in
+// {1,2,4,8,16,32} with tp <= that model's card count and required <= that
+// group's per-card VRAM * tp. A class fits only if some single-model group
+// fits; mixed or non-power-of-two card classes are never fitted on summed
+// VRAM and fail closed (DESIGN.md §4.5).
 func TestTensorParallelFitCheck(t *testing.T) {
 	regions := region.DefaultRegistry()
 	nodeCat, err := nodes.NewCatalog(regions, []nodes.NodeClass{
@@ -341,10 +343,15 @@ func TestTensorParallelFitCheck(t *testing.T) {
 				{Model: "small", Count: 2, VRAMGB: 16, Interconnect: "pcie"},
 			},
 		},
+		{
+			ID: "h200-33x96g", MemoryGB: 3168, Description: "33x 96 GB cards (tp capped at 32)",
+			Accelerators: []nodes.Accelerator{{Model: "h200", Count: 33, VRAMGB: 96, Interconnect: "nvlink"}},
+		},
 	}, []nodes.Machine{
 		{NodeClass: "gaudi2-8x96g", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
 		{NodeClass: "a10g-3x16g", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
 		{NodeClass: "mixed-4x", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
+		{NodeClass: "h200-33x96g", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
 	})
 	if err != nil {
 		t.Fatalf("nodes.NewCatalog: %v", err)
@@ -356,6 +363,12 @@ func TestTensorParallelFitCheck(t *testing.T) {
 			CtxIn: 500000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(750), KVPerTokenGB: decimal.RequireFromString("0.0001"), MemRequiredGB: decimal.NewFromInt(800)},
 		{RecipeID: "rc-48", Model: "Qwen3-32B", Quant: "fp8", Engine: "vllm",
 			CtxIn: 40000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(40), KVPerTokenGB: decimal.RequireFromString("0.0002"), MemRequiredGB: decimal.NewFromInt(48)},
+		{RecipeID: "rc-300", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			CtxIn: 400000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(100), KVPerTokenGB: decimal.RequireFromString("0.0005"), MemRequiredGB: decimal.NewFromInt(300)},
+		{RecipeID: "rc-3072", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			CtxIn: 72000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(3000), KVPerTokenGB: decimal.RequireFromString("0.001"), MemRequiredGB: decimal.NewFromInt(3072)},
+		{RecipeID: "rc-3168", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			CtxIn: 168000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(3000), KVPerTokenGB: decimal.RequireFromString("0.001"), MemRequiredGB: decimal.NewFromInt(3168)},
 	}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("NewCatalog: %v", err)
@@ -387,13 +400,31 @@ func TestTensorParallelFitCheck(t *testing.T) {
 			wantOptions: []string{"at least 48 GB"},
 		},
 		{
-			name: "mixed 4-card class sizes per-card by largest VRAM at tp 2", nodeClass: "mixed-4x", recipeID: "rc-150", ctxIn: 100000,
+			name: "mixed 4-card class fits 150 GB at tp 2 on the 100 GB group", nodeClass: "mixed-4x", recipeID: "rc-150", ctxIn: 100000,
 			wantFit: true, wantTP: 2, wantPerCard: "100", wantRequired: "150",
 		},
 		{
-			name: "mixed 4-card class fails closed on 800 GB", nodeClass: "mixed-4x", recipeID: "rc-800", ctxIn: 500000,
-			wantFit: false, wantTP: 4, wantPerCard: "100", wantRequired: "800",
+			name: "mixed 4-card class fits 200 GB at tp 2 (largest usable capacity)", nodeClass: "mixed-4x", recipeID: "rc-300", ctxIn: 200000,
+			wantFit: true, wantTP: 2, wantPerCard: "100", wantRequired: "200",
+		},
+		{
+			name: "mixed 4-card class fails closed on 300 GB (no homogeneous tp 4 group)", nodeClass: "mixed-4x", recipeID: "rc-300", ctxIn: 400000,
+			wantFit: false, wantTP: 2, wantPerCard: "100", wantRequired: "300",
+			wantOptions: []string{"reduce ctx_in to <= 200000"},
+		},
+		{
+			name: "mixed 4-card class fails closed on 800 GB (tp tried 2, one per model)", nodeClass: "mixed-4x", recipeID: "rc-800", ctxIn: 500000,
+			wantFit: false, wantTP: 2, wantPerCard: "100", wantRequired: "800",
 			wantOptions: []string{"at least 800 GB"},
+		},
+		{
+			name: "33-card class fits 3072 GB at tp 32 (33rd card unused)", nodeClass: "h200-33x96g", recipeID: "rc-3072", ctxIn: 72000,
+			wantFit: true, wantTP: 32, wantPerCard: "96", wantRequired: "3072",
+		},
+		{
+			name: "33-card class fails closed on 3168 GB (tp capped at 32)", nodeClass: "h200-33x96g", recipeID: "rc-3168", ctxIn: 168000,
+			wantFit: false, wantTP: 32, wantPerCard: "96", wantRequired: "3168",
+			wantOptions: []string{"reduce ctx_in to <= 72000"},
 		},
 	}
 	for _, tt := range tests {
@@ -465,6 +496,76 @@ func TestTensorParallelFitCheck(t *testing.T) {
 				t.Errorf("fit = %+v err = %v, want fits tp=1 perCard=%s required=%s", fit, fitErr, tc.wantPerCard, tc.wantRequired)
 			}
 		})
+	}
+}
+
+// Regression (B0-02 fix round 1, security review): remediation alternatives
+// must pass the same homogeneous-group TP fit check, not a total-memory
+// comparison — a10g-3x16g totals 48 GB but can only ever use 32 GB (tp 2),
+// so it must not be suggested for a 44 GB requirement.
+func TestFitRemediationExcludesUnfittedAlternatives(t *testing.T) {
+	regions := region.DefaultRegistry()
+	nodeCat, err := nodes.NewCatalog(regions, []nodes.NodeClass{
+		{
+			ID: "t4-1x24g", MemoryGB: 24, Description: "1x 24 GB card",
+			Accelerators: []nodes.Accelerator{{Model: "t4", Count: 1, VRAMGB: 24, Interconnect: "pcie"}},
+		},
+		{
+			ID: "a10g-3x16g", MemoryGB: 48, Description: "3x 16 GB cards (non-power-of-two count)",
+			Accelerators: []nodes.Accelerator{{Model: "a10g", Count: 3, VRAMGB: 16, Interconnect: "pcie"}},
+		},
+		{
+			ID: "gaudi2-8x96g", MemoryGB: 768, Description: "8x Gaudi 2 over RoCE",
+			Accelerators: []nodes.Accelerator{{Model: "gaudi2", Count: 8, VRAMGB: 96, PowerW: 400, Interconnect: "roce"}},
+		},
+	}, []nodes.Machine{
+		{NodeClass: "t4-1x24g", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
+		{NodeClass: "a10g-3x16g", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
+		{NodeClass: "gaudi2-8x96g", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
+	})
+	if err != nil {
+		t.Fatalf("nodes.NewCatalog: %v", err)
+	}
+	cat, err := NewCatalog(regions, nodeCat, SeedModels(), []Recipe{
+		{RecipeID: "rc-44", Model: "Qwen3-32B", Quant: "fp8", Engine: "vllm",
+			CtxIn: 40000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(40), KVPerTokenGB: decimal.RequireFromString("0.0001"), MemRequiredGB: decimal.NewFromInt(44)},
+	}, []Benchmark{
+		{ID: "bm-a10g-qwen-rc44", NodeClass: "a10g-3x16g", RecipeID: "rc-44", CtxIn: 40000,
+			DecodeTokS: decimal.NewFromInt(50), TtftMs: decimal.NewFromInt(900), MeasuredAt: quoteNow},
+		{ID: "bm-gaudi2-qwen-rc44", NodeClass: "gaudi2-8x96g", RecipeID: "rc-44", CtxIn: 40000,
+			DecodeTokS: decimal.NewFromInt(40), TtftMs: decimal.NewFromInt(1200), MeasuredAt: quoteNow},
+	}, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewCatalog: %v", err)
+	}
+
+	t4, err := cat.NodeClass("t4-1x24g")
+	if err != nil {
+		t.Fatalf("NodeClass(t4-1x24g): %v", err)
+	}
+	recipe, err := cat.Recipe("rc-44")
+	if err != nil {
+		t.Fatalf("Recipe(rc-44): %v", err)
+	}
+	fit, fitErr := cat.evaluateFit("cn-gd", t4, recipe, 40000, 8192)
+	if fitErr == nil {
+		t.Fatalf("evaluateFit fit = %+v, want WORKLOAD_DOES_NOT_FIT (24 GB < 44 GB required)", fit)
+	}
+	if !errors.Is(fitErr, ErrWorkloadDoesNotFit) {
+		t.Fatalf("error = %v, want ErrWorkloadDoesNotFit", fitErr)
+	}
+	if fitErr.TensorParallelDegree != 1 || fitErr.UsableMemoryGB != 24 || fitErr.AvailableMemoryGB != 24 {
+		t.Errorf("fit error = %+v, want tp-tried=1 usable=24 available=24", fitErr)
+	}
+	joined := strings.Join(fitErr.RemediationOptions, " | ")
+	if !strings.Contains(joined, "use node class gaudi2-8x96g (768 GB)") {
+		t.Errorf("remediation options %q missing benchmarked fitting alternative gaudi2-8x96g", joined)
+	}
+	if strings.Contains(joined, "a10g-3x16g") {
+		t.Errorf("remediation options %q suggest a10g-3x16g, which totals 48 GB but can only use 32 GB at its max tp 2", joined)
+	}
+	if strings.Contains(joined, "reduce ctx_in") {
+		t.Errorf("remediation options %q offer ctx reduction, but the 40 GB weights alone exceed the 24 GB usable", joined)
 	}
 }
 

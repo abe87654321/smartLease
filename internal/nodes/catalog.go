@@ -93,6 +93,7 @@ func (n NodeClass) Validate() error {
 		return fmt.Errorf("%w: %q must declare at least one accelerator", ErrInvalidNodeClass, n.ID)
 	}
 	total := 0
+	vramByModel := make(map[string]int, len(n.Accelerators))
 	for i, a := range n.Accelerators {
 		if a.Model == "" {
 			return fmt.Errorf("%w: %q accelerator %d has empty model", ErrInvalidNodeClass, n.ID, i)
@@ -109,6 +110,14 @@ func (n NodeClass) Validate() error {
 		if a.Interconnect == "" {
 			return fmt.Errorf("%w: %q accelerator %d (%s) has empty interconnect", ErrInvalidNodeClass, n.ID, i, a.Model)
 		}
+		// One model implies one card spec: same-model entries may split the
+		// count but must agree on per-card VRAM, or TPGroups() would be
+		// ambiguous and the fit check unsound.
+		if prev, ok := vramByModel[a.Model]; ok && prev != a.VRAMGB {
+			return fmt.Errorf("%w: %q model %q declared with %d GB per card and again with %d GB",
+				ErrInvalidNodeClass, n.ID, a.Model, prev, a.VRAMGB)
+		}
+		vramByModel[a.Model] = a.VRAMGB
 		total += a.Count * a.VRAMGB
 	}
 	if total != n.MemoryGB {
@@ -117,26 +126,32 @@ func (n NodeClass) Validate() error {
 	return nil
 }
 
-// TotalAcceleratorCount returns the total number of accelerator cards in the
-// class (sum of Count over all accelerator entries).
-func (n NodeClass) TotalAcceleratorCount() int {
-	total := 0
-	for _, a := range n.Accelerators {
-		total += a.Count
-	}
-	return total
+// AcceleratorGroup is the cards of one model within a node class: the
+// homogeneous set that may form a tensor-parallel group (DESIGN.md §4.5,
+// C-2). Same-model entries in Accelerators are coalesced.
+type AcceleratorGroup struct {
+	Model  string
+	Count  int
+	VRAMGB int // per-card VRAM in GB
 }
 
-// MaxVRAMPerCardGB returns the largest per-card VRAM among the class's
-// accelerators; it is the per-card capacity the TP fit check sizes against.
-func (n NodeClass) MaxVRAMPerCardGB() int {
-	max := 0
+// TPGroups returns the class's accelerators coalesced by model, sorted by
+// model for determinism. Only cards of a single accelerator model may form a
+// tensor-parallel group, so these groups — not summed VRAM across models —
+// bound the fit check (mixed classes fail closed).
+func (n NodeClass) TPGroups() []AcceleratorGroup {
+	counts := make(map[string]int, len(n.Accelerators))
+	vrams := make(map[string]int, len(n.Accelerators))
 	for _, a := range n.Accelerators {
-		if a.VRAMGB > max {
-			max = a.VRAMGB
-		}
+		counts[a.Model] += a.Count
+		vrams[a.Model] = a.VRAMGB
 	}
-	return max
+	groups := make([]AcceleratorGroup, 0, len(counts))
+	for model, count := range counts {
+		groups = append(groups, AcceleratorGroup{Model: model, Count: count, VRAMGB: vrams[model]})
+	}
+	sort.Slice(groups, func(i, j int) bool { return groups[i].Model < groups[j].Model })
+	return groups
 }
 
 // cloneClass returns nc with a private copy of its accelerator slice so

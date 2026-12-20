@@ -28,7 +28,15 @@ func writeQuoteError(w http.ResponseWriter, err error) {
 func toAPIQuoteFit(f pricing.FitResult) api.QuoteFit {
 	required := decimalFloat32(f.RequiredMemoryGB)
 	available := float32(f.AvailableMemoryGB)
-	out := api.QuoteFit{Fits: f.Fits, RequiredMemoryGb: &required, AvailableMemoryGb: &available}
+	usable := float32(f.UsableMemoryGB)
+	degree := f.TensorParallelDegree
+	out := api.QuoteFit{
+		Fits:                 f.Fits,
+		RequiredMemoryGb:     &required,
+		AvailableMemoryGb:    &available,
+		UsableMemoryGb:       &usable,
+		TensorParallelDegree: &degree,
+	}
 	if f.Remediation != "" {
 		rem := f.Remediation
 		out.Remediation = &rem

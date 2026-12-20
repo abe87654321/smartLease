@@ -171,6 +171,61 @@ func TestNodeClassAcceleratorValidation(t *testing.T) {
 	}
 }
 
+// B0-02 fix round 1 (C-2): tensor-parallel groups span cards of a single
+// accelerator model only. Same-model entries coalesce; same-model entries
+// with different per-card VRAM are rejected (one model implies one card spec).
+func TestNodeClassTPGroups(t *testing.T) {
+	t.Run("homogeneous class is one group", func(t *testing.T) {
+		nc := NodeClass{ID: "gaudi2-8x96g", MemoryGB: 768,
+			Accelerators: []Accelerator{{Model: "gaudi2", Count: 8, VRAMGB: 96, Interconnect: "roce"}}}
+		groups := nc.TPGroups()
+		if len(groups) != 1 || groups[0] != (AcceleratorGroup{Model: "gaudi2", Count: 8, VRAMGB: 96}) {
+			t.Fatalf("TPGroups() = %+v, want one 8x gaudi2/96GB group", groups)
+		}
+	})
+	t.Run("mixed class keeps one group per model, sorted by model", func(t *testing.T) {
+		nc := NodeClass{ID: "mixed-232g", MemoryGB: 232,
+			Accelerators: []Accelerator{
+				{Model: "small", Count: 2, VRAMGB: 16, Interconnect: "pcie"},
+				{Model: "big", Count: 2, VRAMGB: 100, Interconnect: "pcie"},
+			}}
+		groups := nc.TPGroups()
+		if len(groups) != 2 || groups[0] != (AcceleratorGroup{Model: "big", Count: 2, VRAMGB: 100}) ||
+			groups[1] != (AcceleratorGroup{Model: "small", Count: 2, VRAMGB: 16}) {
+			t.Fatalf("TPGroups() = %+v, want big then small", groups)
+		}
+	})
+	t.Run("same model entries coalesce", func(t *testing.T) {
+		nc := NodeClass{ID: "duo-4x80g", MemoryGB: 320,
+			Accelerators: []Accelerator{
+				{Model: "a100", Count: 2, VRAMGB: 80, Interconnect: "pcie"},
+				{Model: "a100", Count: 2, VRAMGB: 80, PowerW: 400, Interconnect: "pcie"},
+			}}
+		groups := nc.TPGroups()
+		if len(groups) != 1 || groups[0] != (AcceleratorGroup{Model: "a100", Count: 4, VRAMGB: 80}) {
+			t.Fatalf("TPGroups() = %+v, want one 4x a100/80GB group", groups)
+		}
+	})
+	t.Run("same model with different vram is rejected", func(t *testing.T) {
+		nc := NodeClass{ID: "duo-96g", MemoryGB: 96,
+			Accelerators: []Accelerator{
+				{Model: "x", Count: 1, VRAMGB: 48, Interconnect: "pcie"},
+				{Model: "x", Count: 1, VRAMGB: 48, Interconnect: "pcie"},
+			}}
+		if err := nc.Validate(); err != nil {
+			t.Fatalf("Validate() same-model same-vram = %v, want nil", err)
+		}
+		bad := NodeClass{ID: "bad-duo", MemoryGB: 128,
+			Accelerators: []Accelerator{
+				{Model: "x", Count: 1, VRAMGB: 48, Interconnect: "pcie"},
+				{Model: "x", Count: 1, VRAMGB: 80, Interconnect: "pcie"},
+			}}
+		if err := bad.Validate(); err == nil {
+			t.Fatal("Validate() accepted same-model entries with different per-card VRAM")
+		}
+	})
+}
+
 func TestCatalogMachinesFilterAndLookup(t *testing.T) {
 	cat := DefaultCatalog()
 

@@ -26,9 +26,10 @@ var (
 )
 
 // tpCandidates are the tensor-parallel degrees the fit check considers, in
-// preference order (DESIGN.md §4.5, C-2). Mixed or non-power-of-two card
-// classes are never fitted on summed VRAM alone — they fail closed when no
-// candidate degree fits.
+// preference order (DESIGN.md §4.5, C-2). A tensor-parallel group may only
+// span cards of a single accelerator model; mixed or non-power-of-two card
+// classes are never fitted on summed VRAM alone and fail closed when no
+// single-model group fits.
 var tpCandidates = []int{1, 2, 4, 8, 16, 32}
 
 // FitError carries the memory/context fit failure details and remediation
@@ -37,8 +38,9 @@ type FitError struct {
 	NodeClass            string
 	RecipeID             string
 	RequiredMemoryGB     decimal.Decimal
-	AvailableMemoryGB    int
-	TensorParallelDegree int
+	AvailableMemoryGB    int // total class memory (sum across all cards)
+	UsableMemoryGB       int // max memory usable by one homogeneous TP group
+	TensorParallelDegree int // largest degree any card group can form
 	Reason               string
 	RemediationOptions   []string
 }
@@ -53,8 +55,9 @@ func (e *FitError) Unwrap() error { return ErrWorkloadDoesNotFit }
 type FitResult struct {
 	Fits                 bool
 	RequiredMemoryGB     decimal.Decimal
-	AvailableMemoryGB    int
-	TensorParallelDegree int
+	AvailableMemoryGB    int // total class memory (sum across all cards)
+	UsableMemoryGB       int // max memory usable by one homogeneous TP group
+	TensorParallelDegree int // chosen degree (0 until evaluated)
 	PerCardMemoryGB      decimal.Decimal
 	Remediation          string
 }
@@ -142,28 +145,14 @@ func (c *Catalog) machineOfferedInRegion(regionID, nodeClass string) bool {
 	return false
 }
 
-// tpDegreeFor returns the smallest tensor-parallel candidate that holds
-// required memory (smallest tp with tp <= totalCards and
-// required <= perCardVRAM * tp), or 0 when none fits.
-func tpDegreeFor(totalCards int, perCard decimal.Decimal, required decimal.Decimal) int {
-	for _, tp := range tpCandidates {
-		if tp > totalCards {
-			continue
-		}
-		if required.LessThanOrEqual(perCard.Mul(decimal.NewFromInt(int64(tp)))) {
-			return tp
-		}
-	}
-	return 0
-}
-
 // maxTPCandidate returns the largest tensor-parallel candidate usable by a
-// class with totalCards cards (0 when none), i.e. the degree the failure
-// context and ctx-reduction remediation are computed at.
-func maxTPCandidate(totalCards int) int {
+// group of cardCount identical cards (0 when none). Degrees above a group's
+// card count can never be formed, so a 33-card class caps at 32 and a
+// 3-card class caps at 2 (fail closed, DESIGN.md §4.5).
+func maxTPCandidate(cardCount int) int {
 	max := 0
 	for _, tp := range tpCandidates {
-		if tp > totalCards {
+		if tp > cardCount {
 			break
 		}
 		max = tp
@@ -171,23 +160,88 @@ func maxTPCandidate(totalCards int) int {
 	return max
 }
 
-// classFitsMemory reports whether required memory fits the node class under
-// the same TP rule as evaluateFit (smallest candidate tp with
-// required <= per-card VRAM * tp). It is the check remediation alternatives
-// must use, so they never suggest a class that would fail the fit check.
-func classFitsMemory(nc nodes.NodeClass, required decimal.Decimal) bool {
-	return tpDegreeFor(nc.TotalAcceleratorCount(), decimal.NewFromInt(int64(nc.MaxVRAMPerCardGB())), required) != 0
+// groupFitDegree returns the smallest candidate degree that holds required
+// memory on one homogeneous card group (required <= vramGB * tp with
+// tp <= count), or 0 when no degree fits.
+func groupFitDegree(count, vramGB int, required decimal.Decimal) int {
+	for _, tp := range tpCandidates {
+		if tp > count {
+			continue
+		}
+		if required.LessThanOrEqual(decimal.NewFromInt(int64(vramGB * tp))) {
+			return tp
+		}
+	}
+	return 0
+}
+
+// tpFit returns the class's tensor-parallel fit: the smallest degree across
+// all homogeneous (single-model) card groups that holds required memory, plus
+// that group's per-card VRAM. A class fits only if some single-model group
+// fits — mixed card classes are never fitted on summed VRAM and fail closed
+// (DESIGN.md §4.5, C-2).
+func tpFit(nc nodes.NodeClass, required decimal.Decimal) (tp int, perCardGB int) {
+	for _, g := range nc.TPGroups() {
+		if d := groupFitDegree(g.Count, g.VRAMGB, required); d > 0 && (tp == 0 || d < tp) {
+			tp, perCardGB = d, g.VRAMGB
+		}
+	}
+	return tp, perCardGB
+}
+
+// bestGroup returns the class's largest usable homogeneous TP group: the
+// group whose (vramGB * largest candidate degree <= count) capacity is
+// greatest, ties broken by model name (groups are sorted). It defines the
+// class's usable capacity, the failure context, and the ctx-reduction
+// remediation ceiling.
+func bestGroup(nc nodes.NodeClass) (group nodes.AcceleratorGroup, capacity int) {
+	groups := nc.TPGroups()
+	for i, g := range groups {
+		if cap := g.VRAMGB * maxTPCandidate(g.Count); i == 0 || cap > capacity {
+			group, capacity = g, cap
+		}
+	}
+	return group, capacity
+}
+
+// usableMemoryGB returns the maximum memory (GB) a single homogeneous
+// tensor-parallel group of the class can use — the honest ceiling below the
+// class's summed total for mixed or non-power-of-two card classes.
+func usableMemoryGB(nc nodes.NodeClass) int {
+	_, capacity := bestGroup(nc)
+	return capacity
+}
+
+// maxTPTried returns the largest degree any of the class's homogeneous card
+// groups can form; it is the failure context carried by
+// FitError.TensorParallelDegree.
+func maxTPTried(nc nodes.NodeClass) int {
+	max := 0
+	for _, g := range nc.TPGroups() {
+		if tp := maxTPCandidate(g.Count); tp > max {
+			max = tp
+		}
+	}
+	return max
+}
+
+// classFits reports whether required memory fits the node class under the
+// same homogeneous-group TP rule as evaluateFit. It is the check remediation
+// alternatives must use, so they never suggest a class that would fail the
+// fit check (e.g. a 3x16 GB class totals 48 GB but can only use 32 GB).
+func classFits(nc nodes.NodeClass, required decimal.Decimal) bool {
+	tp, _ := tpFit(nc, required)
+	return tp != 0
 }
 
 func (c *Catalog) evaluateFit(regionID string, nc nodes.NodeClass, recipe Recipe, ctxIn, ctxOut int) (FitResult, *FitError) {
 	required := recipe.RequiredMemoryAt(ctxIn)
-	totalCards := nc.TotalAcceleratorCount()
-	perCard := decimal.NewFromInt(int64(nc.MaxVRAMPerCardGB()))
+	usable := usableMemoryGB(nc)
 	fit := FitResult{
 		Fits:                 true,
 		RequiredMemoryGB:     required,
 		AvailableMemoryGB:    nc.MemoryGB,
-		PerCardMemoryGB:      perCard,
+		UsableMemoryGB:       usable,
 		TensorParallelDegree: 0,
 	}
 	var reasons []string
@@ -197,13 +251,21 @@ func (c *Catalog) evaluateFit(regionID string, nc nodes.NodeClass, recipe Recipe
 	if ctxOut > recipe.CtxOut {
 		reasons = append(reasons, fmt.Sprintf("ctx_out %d exceeds recipe %s maximum %d", ctxOut, recipe.RecipeID, recipe.CtxOut))
 	}
-	// TP-aware fit (DESIGN.md §4.5): the workload is sized per card across
-	// tensor-parallel degrees, never on summed VRAM alone.
-	fit.TensorParallelDegree = tpDegreeFor(totalCards, perCard, required)
-	memoryShort := fit.TensorParallelDegree == 0
+	// Homogeneous-group TP fit (DESIGN.md §4.5, C-2): only cards of a single
+	// accelerator model may form a tensor-parallel group; the workload is
+	// sized per card per group, never on summed VRAM alone.
+	tp, perCardGB := tpFit(nc, required)
+	fit.TensorParallelDegree = tp
+	if tp > 0 {
+		fit.PerCardMemoryGB = decimal.NewFromInt(int64(perCardGB))
+	} else {
+		best, _ := bestGroup(nc)
+		fit.PerCardMemoryGB = decimal.NewFromInt(int64(best.VRAMGB))
+	}
+	memoryShort := tp == 0
 	if memoryShort {
-		reasons = append(reasons, fmt.Sprintf("recipe %s requires %s GB at ctx_in %d but node class %s has %d GB total (%d cards, up to %s GB per card, tensor-parallel degrees up to %d) with no degree fitting",
-			recipe.RecipeID, required.String(), ctxIn, nc.ID, nc.MemoryGB, totalCards, perCard.String(), maxTPCandidate(totalCards)))
+		reasons = append(reasons, fmt.Sprintf("recipe %s requires %s GB at ctx_in %d but node class %s has %d GB total, only %d GB usable in its largest homogeneous tensor-parallel group (tp %d) with no single-model group fitting",
+			recipe.RecipeID, required.String(), ctxIn, nc.ID, nc.MemoryGB, usable, maxTPTried(nc)))
 	}
 	if len(reasons) == 0 {
 		return fit, nil
@@ -216,7 +278,8 @@ func (c *Catalog) evaluateFit(regionID string, nc nodes.NodeClass, recipe Recipe
 		RecipeID:             recipe.RecipeID,
 		RequiredMemoryGB:     required,
 		AvailableMemoryGB:    nc.MemoryGB,
-		TensorParallelDegree: maxTPCandidate(totalCards),
+		UsableMemoryGB:       usable,
+		TensorParallelDegree: maxTPTried(nc),
 		Reason:               strings.Join(reasons, "; "),
 		RemediationOptions:   options,
 	}
@@ -229,12 +292,10 @@ func (c *Catalog) remediationOptions(regionID string, nc nodes.NodeClass, recipe
 
 	if memoryShort {
 		needsCtxReduction = true
-		// Chosen capacity = per-card VRAM at the largest TP degree the class
-		// can actually run: a non-power-of-two or mixed class cannot use all
-		// of its cards (fail closed, DESIGN.md §4.5).
-		totalCards := nc.TotalAcceleratorCount()
-		perCard := decimal.NewFromInt(int64(nc.MaxVRAMPerCardGB()))
-		capacity := perCard.Mul(decimal.NewFromInt(int64(maxTPCandidate(totalCards))))
+		// Capacity = the class's largest usable homogeneous TP group: a mixed
+		// or non-power-of-two class cannot use all of its cards (fail closed,
+		// DESIGN.md §4.5).
+		capacity := decimal.NewFromInt(int64(usableMemoryGB(nc)))
 		if capacity.GreaterThan(recipe.WeightsGB) {
 			maxCtx := capacity.Sub(recipe.WeightsGB).Div(recipe.KVPerTokenGB).Floor().IntPart()
 			if maxCtx < int64(minCtx) {
@@ -253,9 +314,11 @@ func (c *Catalog) remediationOptions(regionID string, nc nodes.NodeClass, recipe
 	if memoryShort {
 		addedAlternative := false
 		// Machines are sorted by region then node class, so alternatives are
-		// deterministic. Only classes that pass the same TP fit check and are
-		// benchmarked are offered: no benchmark means no performance claim in
-		// a quote, and an unfitted class must not be suggested.
+		// deterministic. Only classes that pass the same homogeneous-group TP
+		// fit check and are benchmarked are offered: no benchmark means no
+		// performance claim in a quote, and an unfitted class must not be
+		// suggested even if its total memory looks sufficient (e.g. 3x16 GB
+		// totals 48 GB but can only use 32 GB).
 		for _, m := range c.nodeCatalog.Machines(regionID) {
 			if m.NodeClass == nc.ID {
 				continue
@@ -264,7 +327,7 @@ func (c *Catalog) remediationOptions(regionID string, nc nodes.NodeClass, recipe
 			if err != nil {
 				continue
 			}
-			if !classFitsMemory(alt, required) {
+			if !classFits(alt, required) {
 				continue
 			}
 			if _, ok := c.benchmarkFor(alt.ID, recipe.RecipeID); !ok {
