@@ -63,10 +63,16 @@ var (
 
 var (
 	// poolDeploymentIDPattern validates caller-supplied pool deployment ids.
-	// The id is also used verbatim in the supervisor's Docker container name
-	// ("ql-"+id, Docker limit 128) and the SNI label, so the total length
-	// is capped at 64; generated ids ('pd_' + 26 base32 chars) are 29.
-	poolDeploymentIDPattern = regexp.MustCompile(`^pd_[A-Za-z0-9][A-Za-z0-9_-]{0,60}$`)
+	// The id maps to the per-deployment SNI label via the tunnel's LeaseLabel
+	// (lowercase, '_' -> '-', label capped at 63 chars) and is reused in the
+	// supervisor's Docker container name ("ql-"+id, Docker limit 128), so the
+	// total length is capped at 63 and the body is DNS-label safe by
+	// construction: lowercase/digits/hyphens, alphanumeric first and last
+	// (generated ids are 29 chars, lowercase base32).
+	poolDeploymentIDPattern = regexp.MustCompile(`^pd_[a-z0-9]([a-z0-9-]{0,58}[a-z0-9])?$`)
+	// poolIDBase32 is the lowercase RFC 4648 base32 variant, used by
+	// newPoolDeploymentID so generated ids are DNS-label safe as emitted.
+	poolIDBase32 = base32.NewEncoding("abcdefghijklmnopqrstuvwxyz234567").WithPadding(base32.NoPadding)
 )
 
 // RecipeSpec is the deployment-relevant subset of a catalog recipe.
@@ -162,7 +168,9 @@ type PoolHealthcheckResult struct {
 	Idempotent   bool   `json:"idempotent,omitempty"`
 }
 
-// newPoolDeploymentID generates a 'pd_…' id (same scheme as lease ids).
+// newPoolDeploymentID generates a 'pd_…' id: the lease-id time+random
+// scheme with lowercase base32 (instead of the lease-id uppercase form) so
+// the id is DNS-label safe as emitted and satisfies poolDeploymentIDPattern.
 func newPoolDeploymentID(now time.Time) (string, error) {
 	var raw [16]byte
 	var ms [8]byte
@@ -171,7 +179,7 @@ func newPoolDeploymentID(now time.Time) (string, error) {
 	if _, err := rand.Read(raw[6:]); err != nil {
 		return "", fmt.Errorf("nodes: generate pool deployment id: %w", err)
 	}
-	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
+	enc := poolIDBase32.EncodeToString(raw[:])
 	return PoolDeploymentIDPrefix + enc, nil
 }
 

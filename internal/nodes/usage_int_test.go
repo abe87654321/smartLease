@@ -216,10 +216,9 @@ func TestInt_PendingBatchReadStaysLeaseOnly(t *testing.T) {
 	// Lease side: fixture + signed lease attached to one node, one batch.
 	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
 	leaseID, _ := createSignedLease(t, ctx, pool, f)
-	nodesSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: nowFunc})
-	if err != nil {
-		t.Fatal(err)
-	}
+	// newPoolIntService carries the RecipeResolver: without it
+	// CreatePoolDeployment below hard-fails ("recipe catalog is required").
+	nodesSvc := newPoolIntService(t, pool, now)
 	leaseNode := "nd_lo_lease_" + suffix
 	if _, err := nodesSvc.Register(ctx, nodes.RegisterInput{
 		ID: leaseNode, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",

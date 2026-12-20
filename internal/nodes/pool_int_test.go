@@ -334,25 +334,29 @@ func TestInt_PoolDeploymentCreateValidationAndConflicts(t *testing.T) {
 		t.Fatalf("re-create err = %v, want ErrPoolConflict", err)
 	}
 
-	// Caller-supplied ids must follow the pd_ shape and length cap (the id
-	// is reused in the supervisor container name; Docker caps names at 128).
+	// Caller-supplied ids must follow the pd_ shape, the DNS-label-safe
+	// charset and the 63-char total cap (the id maps to the tunnel SNI
+	// label, capped at 63, and the supervisor container name).
 	otherID := registerPoolNode(t, ctx, pool, svc, "b"+suffix)
-	if _, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
-		ID: "ls_badshape", NodeID: otherID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
-	}); err == nil {
-		t.Fatal("caller-supplied non-pd_ id accepted")
+	for _, badID := range []string{
+		"ls_badshape",                   // wrong prefix
+		"pd_UPPERCASE1",                 // uppercase body
+		"pd_a_b",                        // underscore in the body
+		"pd_trailing-",                  // hyphen last
+		"pd_" + strings.Repeat("a", 61), // 64 total: exceeds the label cap
+		"pd_" + strings.Repeat("a", 127),
+	} {
+		if _, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
+			ID: badID, NodeID: otherID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
+		}); err == nil {
+			t.Fatalf("caller-supplied id %q accepted", badID)
+		}
 	}
-	longID := "pd_" + strings.Repeat("a", 62) // 65 total
-	if _, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
-		ID: longID, NodeID: otherID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
-	}); err == nil {
-		t.Fatalf("caller-supplied 65-char id %q accepted", longID)
-	}
-	maxID := "pd_" + strings.Repeat("a", 61) // 64 total: the cap
+	maxID := "pd_" + strings.Repeat("a", 60) // 63 total: the cap
 	if _, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
 		ID: maxID, NodeID: otherID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
 	}); err != nil {
-		t.Fatalf("caller-supplied 64-char id rejected: %v", err)
+		t.Fatalf("caller-supplied 63-char id rejected: %v", err)
 	}
 
 	// GetPoolDeploymentForNode returns the live deployment; a node without

@@ -556,7 +556,7 @@ Pool nodes are **dedicated platform nodes**: a node with a current lease assignm
 | SI-7 | Access token without agent key is useless | valid token + signature from other key → 401 |
 | SI-8 | Refresh reuse freezes agent | reuse old refresh → agent frozen, family revoked, event emitted |
 | SI-9 | Endpoint key plaintext returned once only | create, then GET endpoint/list keys → no plaintext anywhere; DB has hash only |
-| SI-10 | No secret in logs | run full e2e with log capture; scan for `qla_`, `qlr_`, `qlk_`, private-key PEM, passkey data |
+| SI-10 | No secret in logs | run full e2e with log capture; scan for `qla_`, `qlr_`, `qlk_`, `qls_`, `qht_`, `whsec_`, private-key PEM, passkey data |
 | SI-11 | Ledger immutable | UPDATE/DELETE on ledger_entries → error; chain verify after e2e passes |
 | SI-12 | Contract hash/signature uses JCS | JCS test vectors; reordering JSON keys doesn't change hash |
 | SI-13 | Idempotency scoped per agent; body mismatch → 409 | two agents same key → independent; same agent same key different body → 409 |
