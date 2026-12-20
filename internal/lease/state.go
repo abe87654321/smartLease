@@ -230,6 +230,12 @@ type TransitionResult struct {
 	Version   int
 	EventType string
 	LedgerSeq int64
+	// SuspendedAt and SuspendReleaseAt are set by Suspend so the API can
+	// report the committed suspension window without a second read of the
+	// lease row (state and window are written in one transaction; a
+	// post-commit re-fetch could race a concurrent resume). Nil otherwise.
+	SuspendedAt      *time.Time
+	SuspendReleaseAt *time.Time
 }
 
 // Transition applies one state-machine transition to lease in a transaction

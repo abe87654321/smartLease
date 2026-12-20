@@ -39,6 +39,7 @@ type fakeLeaseService struct {
 	signResult lease.SignResult
 	signErr    error
 
+	getCalls  int
 	getDetail lease.Detail
 	getErr    error
 
@@ -65,6 +66,7 @@ func (f *fakeLeaseService) List(context.Context, lease.ListInput) ([]lease.Summa
 	return nil, nil
 }
 func (f *fakeLeaseService) Get(_ context.Context, in lease.LeaseInput) (lease.Detail, error) {
+	f.getCalls++
 	return f.getDetail, f.getErr
 }
 func (f *fakeLeaseService) GetContract(context.Context, lease.LeaseInput) (lease.ContractResult, error) {
@@ -500,20 +502,23 @@ func TestSuspendResumeLeaseEndpoints(t *testing.T) {
 	}
 
 	// POST /v1/leases/{id}/suspend -> 200 with the committed state and the
-	// suspension window.
+	// suspension window. The window timestamps come from the committed
+	// TransitionResult (written in the same transaction as the state change),
+	// so the handler must not re-fetch the lease: a concurrent resume or
+	// release between commit and re-read could race the response.
 	env.svc.suspendResult = lease.TransitionResult{
 		LeaseID: "ls_1", From: lease.StateActive, To: lease.StateSuspended,
 		Version: 5, EventType: "lease.suspended", LedgerSeq: 11,
+		SuspendedAt: &suspendedAt, SuspendReleaseAt: &releaseAt,
 	}
-	env.svc.getErr = nil
-	env.svc.getDetail = lease.Detail{
-		LeaseID: "ls_1", State: string(lease.StateSuspended),
-		SuspendedAt: suspendedAt, SuspendReleaseAt: releaseAt,
-	}
+	env.svc.getErr = lease.ErrLeaseNotFound
 	status, body := env.do(t, http.MethodPost, "/v1/leases/ls_1/suspend", nil,
 		map[string]string{"Idempotency-Key": "ag_lease:suspend-1"})
 	if status != http.StatusOK {
 		t.Fatalf("POST suspend status=%d body=%s", status, body)
+	}
+	if env.svc.getCalls != 0 {
+		t.Fatalf("suspend re-fetched the lease %d times, want 0 (response built from the committed result)", env.svc.getCalls)
 	}
 	var resp suspendResumeResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -532,14 +537,17 @@ func TestSuspendResumeLeaseEndpoints(t *testing.T) {
 		t.Fatalf("suspend inputs = %+v", env.svc.suspendInputs)
 	}
 
-	// POST /v1/leases/{id}/resume -> 200, suspension window cleared.
+	// POST /v1/leases/{id}/resume -> 200, suspension window cleared (no
+	// timestamps in the response, also built from the committed result).
 	env.svc.resumeResult = lease.TransitionResult{
 		LeaseID: "ls_1", From: lease.StateSuspended, To: lease.StateActive,
 		Version: 6, EventType: "lease.resumed", LedgerSeq: 12,
 	}
-	env.svc.getDetail = lease.Detail{LeaseID: "ls_1", State: string(lease.StateActive)}
 	status, body = env.do(t, http.MethodPost, "/v1/leases/ls_1/resume", nil,
 		map[string]string{"Idempotency-Key": "ag_lease:resume-1"})
+	if env.svc.getCalls != 0 {
+		t.Fatalf("resume re-fetched the lease %d times, want 0", env.svc.getCalls)
+	}
 	if status != http.StatusOK {
 		t.Fatalf("POST resume status=%d body=%s", status, body)
 	}
@@ -609,5 +617,68 @@ func TestSuspendResumeLeaseEndpoints(t *testing.T) {
 				t.Fatalf("status=%d code=%s body=%s, want %d %s", status, decodeAPIErrorCode(t, body), body, tc.wantHTTP, tc.wantCode)
 			}
 		})
+	}
+}
+
+// TestSuspendResumeIdempotencyReplayAndReuse pins the per-route
+// Idempotency-Key semantics of the two new write routes (hard rule 9): same
+// key + same path replays the committed response without re-executing; same
+// key for a different lease id is 409 IDEMPOTENCY_KEY_REUSED; keys are
+// scoped per agent and per route.
+func TestSuspendResumeIdempotencyReplayAndReuse(t *testing.T) {
+	env := newLeaseTestEnv(t)
+	suspendedAt := env.now
+	releaseAt := env.now.Add(48 * time.Hour)
+	env.svc.suspendResult = lease.TransitionResult{
+		LeaseID: "ls_1", From: lease.StateActive, To: lease.StateSuspended,
+		Version: 5, EventType: "lease.suspended", LedgerSeq: 11,
+		SuspendedAt: &suspendedAt, SuspendReleaseAt: &releaseAt,
+	}
+	env.svc.resumeResult = lease.TransitionResult{
+		LeaseID: "ls_1", From: lease.StateSuspended, To: lease.StateActive,
+		Version: 6, EventType: "lease.resumed", LedgerSeq: 12,
+	}
+
+	// Suspend: first call executes; same key + same path replays byte-identical.
+	key := map[string]string{"Idempotency-Key": "ag_lease:suspend-replay"}
+	status, first := env.do(t, http.MethodPost, "/v1/leases/ls_1/suspend", nil, key)
+	if status != http.StatusOK {
+		t.Fatalf("first suspend status=%d body=%s", status, first)
+	}
+	status, replay := env.do(t, http.MethodPost, "/v1/leases/ls_1/suspend", nil, key)
+	if status != http.StatusOK || !bytes.Equal(replay, first) {
+		t.Fatalf("suspend replay status=%d body=%s, want original %s", status, replay, first)
+	}
+	if len(env.svc.suspendInputs) != 1 {
+		t.Fatalf("suspend executed %d times, want 1", len(env.svc.suspendInputs))
+	}
+	// Same key, different lease id -> 409 IDEMPOTENCY_KEY_REUSED, no execution.
+	status, body := env.do(t, http.MethodPost, "/v1/leases/ls_2/suspend", nil, key)
+	if status != http.StatusConflict || decodeAPIErrorCode(t, body) != apierr.CodeIdempotencyKeyReused {
+		t.Fatalf("suspend key reuse status=%d body=%s, want 409 IDEMPOTENCY_KEY_REUSED", status, body)
+	}
+	if len(env.svc.suspendInputs) != 1 {
+		t.Fatalf("key reuse executed suspend: %d calls", len(env.svc.suspendInputs))
+	}
+
+	// Resume follows the same rules on its own key space.
+	rkey := map[string]string{"Idempotency-Key": "ag_lease:resume-replay"}
+	status, firstR := env.do(t, http.MethodPost, "/v1/leases/ls_1/resume", nil, rkey)
+	if status != http.StatusOK {
+		t.Fatalf("first resume status=%d body=%s", status, firstR)
+	}
+	status, replayR := env.do(t, http.MethodPost, "/v1/leases/ls_1/resume", nil, rkey)
+	if status != http.StatusOK || !bytes.Equal(replayR, firstR) {
+		t.Fatalf("resume replay status=%d body=%s, want original %s", status, replayR, firstR)
+	}
+	if len(env.svc.resumeInputs) != 1 {
+		t.Fatalf("resume executed %d times, want 1", len(env.svc.resumeInputs))
+	}
+	status, body = env.do(t, http.MethodPost, "/v1/leases/ls_2/resume", nil, rkey)
+	if status != http.StatusConflict || decodeAPIErrorCode(t, body) != apierr.CodeIdempotencyKeyReused {
+		t.Fatalf("resume key reuse status=%d body=%s, want 409 IDEMPOTENCY_KEY_REUSED", status, body)
+	}
+	if len(env.svc.resumeInputs) != 1 {
+		t.Fatalf("key reuse executed resume: %d calls", len(env.svc.resumeInputs))
 	}
 }

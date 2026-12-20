@@ -23,6 +23,15 @@ func timeOptional(t time.Time) *time.Time {
 	return &u
 }
 
+// timePtrUTC returns a UTC copy of p, or nil if p is nil.
+func timePtrUTC(p *time.Time) *time.Time {
+	if p == nil {
+		return nil
+	}
+	u := p.UTC()
+	return &u
+}
+
 type leaseSummaryJSON struct {
 	LeaseID          string     `json:"lease_id"`
 	State            string     `json:"state"`
@@ -357,11 +366,9 @@ func (s *apiServer) SuspendLease(w http.ResponseWriter, r *http.Request, id stri
 		writeLeaseError(w, err)
 		return
 	}
-	d, err := s.leases.Get(r.Context(), lease.LeaseInput{LeaseID: leaseID, AgentID: p.AgentID, WalletID: p.WalletID})
-	if err != nil {
-		writeLeaseError(w, err)
-		return
-	}
+	// The window timestamps come from the committed TransitionResult: state
+	// and window were written in one transaction, so no post-commit re-fetch
+	// is needed (a re-read could race a concurrent resume or release).
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, struct {
 		SpecVersion      string     `json:"spec_version"`
@@ -374,7 +381,7 @@ func (s *apiServer) SuspendLease(w http.ResponseWriter, r *http.Request, id stri
 	}{
 		SpecVersion: string(api.N11), LeaseID: tr.LeaseID, State: string(tr.To),
 		LedgerSeq: tr.LedgerSeq, Version: tr.Version,
-		SuspendedAt: timeOptional(d.SuspendedAt), SuspendReleaseAt: timeOptional(d.SuspendReleaseAt),
+		SuspendedAt: timePtrUTC(tr.SuspendedAt), SuspendReleaseAt: timePtrUTC(tr.SuspendReleaseAt),
 	})
 }
 
