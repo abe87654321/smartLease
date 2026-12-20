@@ -102,8 +102,10 @@ func (r *DockerRuntime) Pull(ctx context.Context, spec Spec) error {
 // by StopRuntime is resumed with docker start on its original published port
 // (v1.2 C-1). When the in-memory state has been lost (nodeagent process
 // restart) but the container still exists on the daemon, Start recovers it
-// (docker start for a stopped one, endpoint re-read for a running one)
-// instead of colliding with its name (v1.2 B0-07 fix round 2).
+// (docker start for a stopped one, docker unpause for a paused one, endpoint
+// re-read for a running one) instead of colliding with its name (v1.2 B0-07
+// fix round 2); a daemon inspect that fails for any reason other than
+// "no such container" fails closed (v1.2 B0-07 fix round 3, N3).
 func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) {
 	if err := spec.Validate(); err != nil {
 		return Instance{}, err
@@ -158,21 +160,33 @@ func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 
 // recoverContainer looks up spec's container on the docker daemon and
 // resumes it when it exists, recovering the published loopback endpoint. It
-// returns ok=false when no such container exists, so the caller falls back to
-// a fresh docker run. Unknown container states fail closed: a half-dead
-// container is surfaced as an error rather than raced by docker start/run.
+// returns ok=false only when the daemon explicitly reports no such
+// container, so the caller falls back to a fresh docker run; any other
+// inspect failure (transient daemon outage, ...) fails closed instead of
+// racing a fresh run over a container that may exist (v1.2 B0-07 fix round
+// 3, N3). Unknown container states fail closed too: a half-dead container
+// is surfaced as an error rather than raced by docker start/run.
 func (r *DockerRuntime) recoverContainer(ctx context.Context, spec Spec) (Instance, bool, error) {
 	name := containerName(spec.LeaseID)
 	out, err := r.runner.Run(ctx, r.binary, "inspect", "--format", "{{.State.Status}}", name)
 	if err != nil {
+		if !isNoSuchObject(string(out)) {
+			return Instance{}, false, fmt.Errorf("docker inspect: cannot determine state of container %s: %w (output: %q)", name, err, strings.TrimSpace(string(out)))
+		}
 		return Instance{}, false, nil // no such container on the daemon
 	}
 	switch strings.TrimSpace(string(out)) {
 	case "running":
 		// nothing to do; re-read the endpoint
-	case "exited", "created", "paused":
+	case "exited", "created":
 		if _, err := r.runner.Run(ctx, r.binary, "start", name); err != nil {
 			return Instance{}, false, fmt.Errorf("docker start: %w", err)
+		}
+	case "paused":
+		// docker unpause, not docker start: some daemon versions reject
+		// docker start on a paused container (v1.2 B0-07 fix round 3, N3).
+		if _, err := r.runner.Run(ctx, r.binary, "unpause", name); err != nil {
+			return Instance{}, false, fmt.Errorf("docker unpause: %w", err)
 		}
 	default:
 		return Instance{}, false, fmt.Errorf("docker: container %s is in unexpected state %q; refusing to start over it", name, strings.TrimSpace(string(out)))
@@ -206,6 +220,16 @@ func (r *DockerRuntime) publishedPort(ctx context.Context, name string) (string,
 		return "", fmt.Errorf("docker: container %s has no valid 8000/tcp host port binding (%q)", name, port)
 	}
 	return port, nil
+}
+
+// isNoSuchObject reports whether a docker CLI failure is the daemon's
+// explicit "container does not exist" answer, as opposed to a transient
+// error such as a daemon outage. The docker CLI prints "Error: No such
+// object: <name>" (or "No such container: <name>" on older releases) to
+// stderr with a non-zero exit; CommandRunner returns that text as combined
+// output alongside the non-nil error.
+func isNoSuchObject(output string) bool {
+	return strings.Contains(output, "No such object") || strings.Contains(output, "No such container")
 }
 
 // Healthcheck GETs /health on the published loopback endpoint.

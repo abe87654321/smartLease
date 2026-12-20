@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +44,10 @@ type recordingRuntime struct {
 	healthChecks    int
 	stopRuntimeErr  error
 	startRuntimeErr error
+	// healthFailFirst, when > 0, makes the first N-1 healthchecks fail
+	// (cold start) before succeeding — models a container that needs time
+	// to become healthy.
+	healthFailFirst int
 }
 
 func (r *recordingRuntime) Pull(_ context.Context, spec supervisor.Spec) error {
@@ -66,6 +73,9 @@ func (r *recordingRuntime) Healthcheck(_ context.Context, inst supervisor.Instan
 	defer r.mu.Unlock()
 	r.calls = append(r.calls, "healthcheck:"+inst.LeaseID)
 	r.healthChecks++
+	if r.healthFailFirst > 0 && r.healthChecks < r.healthFailFirst {
+		return errors.New("cold start: not ready yet")
+	}
 	return r.healthErr
 }
 
@@ -161,8 +171,20 @@ func TestDeployStopsOnRuntimeFailureWithoutReadyStage(t *testing.T) {
 			t.Fatalf("ready stage reported after failure: %v", rep.stages)
 		}
 	}
-	if rt.stopCalls != 1 {
-		t.Fatalf("stop calls = %d, want 1 after failed healthcheck", rt.stopCalls)
+	if rt.stopCalls != 0 {
+		t.Fatalf("destructive stop calls = %d, want 0 after failed healthcheck (deployment state must survive retry)", rt.stopCalls)
+	}
+	foundInPlaceStop := false
+	for _, c := range rt.calls {
+		if c == "stop_runtime:ls_1" {
+			foundInPlaceStop = true
+		}
+	}
+	if !foundInPlaceStop {
+		// v1.2 B0-07 fix round 3 (N2): a failed deploy stops the runtime in
+		// place (keeps weights/container for the next retry) instead of
+		// force-removing it.
+		t.Fatalf("runtime calls = %v, want stop_runtime:ls_1 (in-place stop, no destructive stop)", rt.calls)
 	}
 
 	rtPull := &recordingRuntime{pullErr: errors.New("pull failed")}
@@ -176,6 +198,93 @@ func TestDeployStopsOnRuntimeFailureWithoutReadyStage(t *testing.T) {
 	}
 	if rtPull.stopCalls != 0 {
 		t.Fatalf("stop calls after pull failure = %d, want 0", rtPull.stopCalls)
+	}
+	for _, c := range rtPull.calls {
+		if c == "stop_runtime:ls_2" {
+			t.Fatalf("in-place stop attempted after pull failure (nothing was started): %v", rtPull.calls)
+		}
+	}
+}
+
+// TestDeployHealthPollingConvergesOnColdStart (v1.2 B0-07 fix round 3, N2):
+// with bounded healthcheck polling configured, a cold runtime that needs a
+// few probes to become healthy converges inside one Deploy — no stop of any
+// kind, all stages reported.
+func TestDeployHealthPollingConvergesOnColdStart(t *testing.T) {
+	rt := &recordingRuntime{healthFailFirst: 3}
+	rep := &recordingReporter{}
+	base, err := supervisor.New(rt, rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup := base.WithHealthPolling(time.Millisecond, 5*time.Second)
+	inst, err := sup.Deploy(context.Background(), testSpec("ls_1"))
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if inst.LeaseID != "ls_1" || inst.Endpoint == "" {
+		t.Fatalf("instance = %+v", inst)
+	}
+	if rt.healthChecks != 3 {
+		t.Fatalf("healthchecks = %d, want 3 (cold start converged on the third probe)", rt.healthChecks)
+	}
+	if rt.stopCalls != 0 {
+		t.Fatalf("destructive stop calls = %d, want 0", rt.stopCalls)
+	}
+	for _, c := range rt.calls {
+		if c == "stop:ls_1" || c == "stop_runtime:ls_1" {
+			t.Fatalf("runtime stopped despite converging healthcheck: %v", rt.calls)
+		}
+	}
+	if len(rep.stages) != 4 || rep.stages[3] != supervisor.StageReady {
+		t.Fatalf("stages = %v, want all four ending in ready", rep.stages)
+	}
+}
+
+// TestDeployHealthPollingBoundedFailureKeepsRuntime (v1.2 B0-07 fix round 3,
+// N2): a runtime that never becomes healthy fails the Deploy within the
+// bounded polling budget (not a single probe, not an unbounded wait) and is
+// stopped IN PLACE — never destructively — so the deployment (weights,
+// container) survives for the next retry.
+func TestDeployHealthPollingBoundedFailureKeepsRuntime(t *testing.T) {
+	rt := &recordingRuntime{healthErr: errors.New("never ready")}
+	rep := &recordingReporter{}
+	base, err := supervisor.New(rt, rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup := base.WithHealthPolling(time.Millisecond, 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	started := time.Now()
+	if _, err := sup.Deploy(ctx, testSpec("ls_1")); err == nil {
+		t.Fatal("Deploy succeeded despite permanent healthcheck failure")
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("Deploy took %s: healthcheck polling is not bounded", elapsed)
+	}
+	if rt.healthChecks < 2 {
+		t.Fatalf("healthchecks = %d, want >= 2 (polled, not a single attempt)", rt.healthChecks)
+	}
+	if rt.healthChecks > 1000 {
+		t.Fatalf("healthchecks = %d: polling budget not respected", rt.healthChecks)
+	}
+	if rt.stopCalls != 0 {
+		t.Fatalf("destructive stop calls = %d, want 0 (deployment state must survive)", rt.stopCalls)
+	}
+	foundStopRuntime := false
+	for _, c := range rt.calls {
+		if c == "stop_runtime:ls_1" {
+			foundStopRuntime = true
+		}
+	}
+	if !foundStopRuntime {
+		t.Fatalf("runtime calls = %v, want in-place stop_runtime:ls_1 after bounded failure", rt.calls)
+	}
+	for _, stage := range rep.stages {
+		if stage == supervisor.StageReady {
+			t.Fatalf("ready stage reported after failure: %v", rep.stages)
+		}
 	}
 }
 
@@ -232,7 +341,13 @@ func (r *fakeCommandRunner) Run(_ context.Context, name string, args ...string) 
 		return r.respond(call)
 	}
 	if len(args) > 0 && args[0] == "inspect" {
-		return nil, errors.New("no such container")
+		// Real-daemon semantics for a missing container: non-zero exit with
+		// "No such object" on the (combined) output.
+		name := ""
+		if len(args) >= 3 {
+			name = args[len(args)-1]
+		}
+		return []byte("Error: No such object: " + name + "\n"), errors.New("exit status 1")
 	}
 	return []byte("ok"), nil
 }
@@ -428,14 +543,199 @@ func TestDockerRuntimeRecoversContainerAfterProcessRestart(t *testing.T) {
 			}
 		}
 	})
+
+	t.Run("paused_container_unpauses_without_start_or_run", func(t *testing.T) {
+		// v1.2 B0-07 fix round 3 (N3): a paused container is resumed with
+		// docker unpause, not docker start (which some daemon versions
+		// reject for paused containers).
+		runner := &fakeCommandRunner{respond: respondFor("paused", "49156")}
+		rt, err := supervisor.NewDockerRuntime(supervisor.DockerConfig{Runner: runner, Image: "img"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst, err := rt.Start(ctx, spec)
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if inst.Endpoint != "http://127.0.0.1:49156" {
+			t.Fatalf("instance = %+v, want recovered endpoint on port 49156", inst)
+		}
+		joined := make([]string, len(runner.calls))
+		for i, c := range runner.calls {
+			joined[i] = strings.Join(c, " ")
+		}
+		want := []string{
+			"docker inspect --format {{.State.Status}} ql-ls_restart",
+			"docker unpause ql-ls_restart",
+			"docker inspect --format " + portFormat + " ql-ls_restart",
+		}
+		if len(joined) != len(want) {
+			t.Fatalf("calls = %v, want %v", joined, want)
+		}
+		for i := range want {
+			if joined[i] != want[i] {
+				t.Fatalf("call %d = %q, want %q (all: %v)", i, joined[i], want[i], joined)
+			}
+		}
+	})
 }
 
-// containerNameForTest mirrors the runtime's name derivation for test
-// assertions (the runtime's own helper is unexported).
-func containerNameForTest(spec supervisor.Spec) string {
-	return "ql-" + spec.LeaseID
+// TestDockerRuntimeInspectErrorFailsClosed (v1.2 B0-07 fix round 3, N3): a
+// docker inspect that fails for a reason OTHER than "no such container"
+// (transient daemon outage, permission error, ...) must NOT be treated as
+// "container absent": Start fails closed instead of racing a fresh
+// docker run over a container that may still exist on the daemon.
+func TestDockerRuntimeInspectErrorFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	spec := testSpec("ls_generic")
+	runner := &fakeCommandRunner{
+		respond: func(call []string) ([]byte, error) {
+			if len(call) > 1 && call[1] == "inspect" {
+				return []byte("Error: Cannot connect to the Docker daemon at unix:///var/run/docker.sock: dial unix: connection refused\n"),
+					errors.New("exit status 1")
+			}
+			return []byte("ok"), nil
+		},
+	}
+	rt, err := supervisor.NewDockerRuntime(supervisor.DockerConfig{Runner: runner, Image: "img"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Start(ctx, spec); err == nil {
+		t.Fatal("Start succeeded despite a non-'no such container' inspect error")
+	}
+	for _, c := range runner.calls {
+		joined := strings.Join(c, " ")
+		if strings.Contains(joined, "docker run") {
+			t.Fatalf("fresh docker run attempted over a possibly-existing container: %v", runner.calls)
+		}
+	}
 }
 
+// TestDockerRuntimeResumeHealthcheckPolling (v1.2 B0-07 fix round 3, N2): a
+// re-adopted container (process restart, daemon reconciliation) that boots
+// slowly must converge inside the bounded healthcheck poll WITHOUT the
+// supervisor destroying it — and a container that never becomes healthy
+// must fail the Deploy within the bounded budget with the container kept
+// (docker stop, never docker rm -f) so its weights survive the next retry.
+func TestDockerRuntimeResumeHealthcheckPolling(t *testing.T) {
+	portFormat := `{{(index (index .HostConfig.PortBindings "8000/tcp") 0).HostPort}}`
+
+	newScenario := func(t *testing.T, failFirst int, alwaysUnhealthy bool, pollInterval, pollTimeout time.Duration) (*fakeCommandRunner, *supervisor.DockerRuntime, *supervisor.Supervisor) {
+		t.Helper()
+		var mu sync.Mutex
+		probes := 0
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			mu.Lock()
+			probes++
+			failed := alwaysUnhealthy || probes <= failFirst
+			mu.Unlock()
+			if failed {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		t.Cleanup(srv.Close)
+		port := srv.Listener.Addr().(*net.TCPAddr).Port
+		respondFor := func(status, port string) func([]string) ([]byte, error) {
+			return func(call []string) ([]byte, error) {
+				if len(call) > 1 && call[1] == "inspect" {
+					for _, arg := range call {
+						if arg == "{{.State.Status}}" {
+							return []byte(status + "\n"), nil
+						}
+						if arg == portFormat {
+							return []byte(port + "\n"), nil
+						}
+					}
+				}
+				return []byte("ok"), nil
+			}
+		}
+		runner := &fakeCommandRunner{respond: respondFor("exited", strconv.Itoa(port))}
+		rt, err := supervisor.NewDockerRuntime(supervisor.DockerConfig{
+			Runner: runner, Image: "img",
+			Client: &http.Client{Timeout: time.Second},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		base, err := supervisor.New(rt, &recordingReporter{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sup := base.WithHealthPolling(pollInterval, pollTimeout)
+		return runner, rt, sup
+	}
+
+	t.Run("cold_readopted_container_converges_without_removal", func(t *testing.T) {
+		runner, _, sup := newScenario(t, 2, false, 2*time.Millisecond, 5*time.Second)
+		spec := testSpec("ls_cold")
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		inst, err := sup.Deploy(ctx, spec)
+		if err != nil {
+			t.Fatalf("Deploy: %v", err)
+		}
+		if inst.LeaseID != "ls_cold" || inst.Endpoint == "" {
+			t.Fatalf("instance = %+v", inst)
+		}
+		for _, c := range runner.calls {
+			joined := strings.Join(c, " ")
+			if strings.Contains(joined, "docker rm") || strings.Contains(joined, "docker run") {
+				t.Fatalf("re-adopted container removed or re-run during cold-start convergence: %v", runner.calls)
+			}
+		}
+	})
+
+	t.Run("never_healthy_fails_bounded_and_keeps_container_for_retry", func(t *testing.T) {
+		runner, rt, sup := newScenario(t, 0, true, 2*time.Millisecond, 100*time.Millisecond)
+		spec := testSpec("ls_stuck")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		started := time.Now()
+		if _, err := sup.Deploy(ctx, spec); err == nil {
+			t.Fatal("Deploy succeeded despite permanent healthcheck failure")
+		}
+		if elapsed := time.Since(started); elapsed > 5*time.Second {
+			t.Fatalf("Deploy took %s: polling not bounded", elapsed)
+		}
+		var sawStop, sawRm, sawRun bool
+		for _, c := range runner.calls {
+			joined := strings.Join(c, " ")
+			if strings.Contains(joined, "docker stop") {
+				sawStop = true
+			}
+			if strings.Contains(joined, "docker rm") {
+				sawRm = true
+			}
+			if strings.Contains(joined, "docker run") {
+				sawRun = true
+			}
+		}
+		if sawRm || sawRun {
+			t.Fatalf("re-adopted container removed or re-run after health failure: %v", runner.calls)
+		}
+		if !sawStop {
+			t.Fatalf("in-place docker stop missing after bounded health failure: %v", runner.calls)
+		}
+		// The surviving container is re-adoptable on the next retry: Start
+		// resumes the stopped container in place instead of running a fresh
+		// one.
+		inst, err := rt.Start(ctx, spec)
+		if err != nil {
+			t.Fatalf("next-retry Start: %v", err)
+		}
+		if inst.LeaseID != "ls_stuck" || inst.Endpoint == "" {
+			t.Fatalf("next-retry instance = %+v", inst)
+		}
+		last := strings.Join(runner.calls[len(runner.calls)-1], " ")
+		if !strings.Contains(last, "docker start") {
+			t.Fatalf("next-retry Start did not resume the surviving container: %v", runner.calls)
+		}
+	})
+}
 func TestDevCPURuntimeServesTinyModelOnLoopback(t *testing.T) {
 	rt := supervisor.NewDevCPURuntime()
 	ctx := context.Background()

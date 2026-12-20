@@ -217,6 +217,17 @@ type realControl struct {
 	stateOverride string // when set, the served assignment state regardless of deploy progress (restart simulation)
 	batches       chan nodes.UsageBatchInput
 	leasesHandler *nodes.Assignment
+	// servedState is the assignment state last served on a heartbeat; the
+	// deploy-stage guard below mirrors the real control plane
+	// (internal/nodes registry: deploy stages are accepted only for
+	// provisioning/active leases).
+	servedState string
+	// stageCalls counts ACCEPTED deploy-stage reports; heartbeats counts
+	// heartbeats served. Both let the tests prove liveness and that no
+	// stage report was attempted for a state the control plane would
+	// reject.
+	stageCalls int
+	heartbeats int
 }
 
 func (c *realControl) handler() http.Handler {
@@ -228,14 +239,13 @@ func (c *realControl) handler() http.Handler {
 	mux.HandleFunc("POST /node/v1/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
 		c.mu.Lock()
 		deployed := c.leasesHandler != nil || c.stateOverride != ""
+		state, suspended := "provisioning", false
 		if deployed {
-			state := "active"
+			state = "active"
 			if c.leasesHandler != nil {
 				state = c.leasesHandler.State
 			}
-			hashes := append([]string(nil), c.hashes...)
-			throttled := c.throttled
-			suspended := c.suspended
+			suspended = c.suspended
 			if c.stateOverride != "" {
 				state = c.stateOverride
 				suspended = suspended || state == "suspended"
@@ -243,7 +253,13 @@ func (c *realControl) handler() http.Handler {
 			if suspended {
 				state = "suspended"
 			}
-			c.mu.Unlock()
+		}
+		c.servedState = state
+		c.heartbeats++
+		hashes := append([]string(nil), c.hashes...)
+		throttled := c.throttled
+		c.mu.Unlock()
+		if deployed {
 			write(w, nodes.NodeState{
 				SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: nodes.NodeStatusActive,
 				Assignment: &nodes.Assignment{
@@ -255,8 +271,6 @@ func (c *realControl) handler() http.Handler {
 			})
 			return
 		}
-		hashes := append([]string(nil), c.hashes...)
-		c.mu.Unlock()
 		write(w, nodes.NodeState{
 			SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: nodes.NodeStatusAssigned,
 			Assignment: &nodes.Assignment{
@@ -273,7 +287,27 @@ func (c *realControl) handler() http.Handler {
 			Stage   string `json:"stage"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
-		write(w, nodes.DeployStageResult{SpecVersion: nodes.SpecVersion, LeaseID: req.LeaseID, Stage: req.Stage, State: "provisioning"})
+		// Mirror the real control plane (internal/nodes registry): deploy
+		// stages are accepted only for provisioning/active leases. A stage
+		// for any other state is rejected — which is exactly what takes the
+		// nodeagent into a crash loop if it ever deploys one (fix round 3).
+		c.mu.Lock()
+		st := c.servedState
+		accepted := st == "provisioning" || st == "active"
+		if accepted {
+			c.stageCalls++
+		}
+		c.mu.Unlock()
+		if !accepted {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusConflict)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"spec_version": nodes.SpecVersion,
+				"error":        map[string]any{"code": "INVALID_STATE_TRANSITION", "http": 409, "detail": "deploy stage rejected for lease state " + st},
+			})
+			return
+		}
+		write(w, nodes.DeployStageResult{SpecVersion: nodes.SpecVersion, LeaseID: req.LeaseID, Stage: req.Stage, State: st})
 	})
 	mux.HandleFunc("POST /node/v1/healthcheck", func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
@@ -708,6 +742,48 @@ func TestRealNodeAgentRestartDuringSuspension(t *testing.T) {
 		t.Fatalf("usage batches while suspended = %d, want 0", got)
 	}
 
+	// v1.2 B0-07 fix round 3 (N1): expiring/terminating after a restart must
+	// NOT trigger re-provisioning. The control plane accepts deploy stages
+	// only for provisioning/active leases, so a Deploy here would be
+	// rejected and the heartbeat loop (which exits on error) would crash in
+	// a loop, taking the whole node offline. The node must stay alive and
+	// inert: no deploy, no stage reports, endpoint not serving.
+	expectInert := func(servedState string) {
+		control.mu.Lock()
+		hbBefore, stagesBefore := control.heartbeats, control.stageCalls
+		control.mu.Unlock()
+		deadline := time.Now().Add(20 * time.Second)
+		for {
+			control.mu.Lock()
+			hb, stages := control.heartbeats, control.stageCalls
+			control.mu.Unlock()
+			if stages > stagesBefore {
+				t.Fatalf("deploy stages accepted for %s lease (before=%d now=%d), want none", servedState, stagesBefore, stages)
+			}
+			if hb >= hbBefore+2 {
+				break // two clean heartbeats: onStep ran and the node is alive
+			}
+			nodeExited("inert " + servedState + " poll")
+			if time.Now().After(deadline) {
+				t.Fatalf("node did not keep heartbeating in %s state (heartbeats=%d): it exited", servedState, hb)
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		var cerr error
+		status, body, cerr = call()
+		if status != http.StatusServiceUnavailable || !strings.Contains(string(body), "LEASE_SUSPENDED") {
+			t.Fatalf("endpoint in %s state = %d %q err=%v, want 503 LEASE_SUSPENDED (inert: no deploy)", servedState, status, body, cerr)
+		}
+	}
+	control.mu.Lock()
+	control.stateOverride = "expiring"
+	control.mu.Unlock()
+	expectInert("expiring")
+	control.mu.Lock()
+	control.stateOverride = "terminating"
+	control.mu.Unlock()
+	expectInert("terminating")
+
 	// Resume after restart (v1.2 B0-07 fix round 2): the control plane flips
 	// the lease back to active. No local instance exists (the process
 	// "restarted" during suspension) and the control plane reports active
@@ -737,6 +813,15 @@ func TestRealNodeAgentRestartDuringSuspension(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("usage batch after resume did not reach control channel")
+	}
+	// The resume re-provision reports exactly the four deploy stages (the
+	// control plane accepts them because the lease is active); the inert
+	// expiring/terminating phases reported none.
+	control.mu.Lock()
+	stages := control.stageCalls
+	control.mu.Unlock()
+	if stages != 4 {
+		t.Fatalf("accepted deploy stages after resume = %d, want 4 (scheduling pulling healthcheck ready)", stages)
 	}
 
 	// Terminal release: the control plane reports the lease terminated. The

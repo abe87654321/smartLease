@@ -63,6 +63,14 @@ type Config struct {
 	TunnelUseSystemCA  bool
 	TunnelServerName   string
 	FRPCBinary         string
+	// HealthPollInterval and HealthPollTimeout bound the post-start
+	// healthcheck poll on every deploy (v1.2 B0-07 fix round 3, N2): a cold
+	// container can take minutes to load weights before /health answers, so
+	// a single probe would fail the deploy and destroy the deployment
+	// state. Zero values select the defaults (1s poll / 5m timeout) in
+	// runRealNode.
+	HealthPollInterval time.Duration
+	HealthPollTimeout  time.Duration
 	Now                func() time.Time
 	Logger             *slog.Logger
 	// tunnelLauncher overrides the frpc process launcher in tests.

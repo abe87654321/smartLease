@@ -107,6 +107,13 @@ type StageReporter interface {
 type Supervisor struct {
 	runtime  Runtime
 	reporter StageReporter
+	// healthPollInterval / healthPollTimeout (v1.2 B0-07 fix round 3, N2)
+	// bound the post-start healthcheck: a cold container (weights still
+	// loading) can take minutes before /health answers, so instead of a
+	// single probe a deploy polls every interval for up to timeout. Zero
+	// values (New's default) keep the single-attempt legacy behavior.
+	healthPollInterval time.Duration
+	healthPollTimeout  time.Duration
 }
 
 // New validates dependencies and builds a supervisor.
@@ -120,6 +127,21 @@ func New(runtime Runtime, reporter StageReporter) (*Supervisor, error) {
 	return &Supervisor{runtime: runtime, reporter: reporter}, nil
 }
 
+// WithHealthPolling returns a copy of s whose deploys poll the post-start
+// healthcheck (every interval, for up to timeout) instead of probing once.
+// A slow cold boot (weights still loading) therefore converges inside one
+// Deploy, and a runtime that never becomes healthy fails within the bounded
+// budget with its deployment state kept for the next retry (v1.2 B0-07 fix
+// round 3, N2).
+func (s *Supervisor) WithHealthPolling(interval, timeout time.Duration) *Supervisor {
+	return &Supervisor{
+		runtime:            s.runtime,
+		reporter:           s.reporter,
+		healthPollInterval: interval,
+		healthPollTimeout:  timeout,
+	}
+}
+
 func (s *Supervisor) report(ctx context.Context, leaseID string, stage Stage) error {
 	if err := s.reporter.ReportStage(ctx, leaseID, stage); err != nil {
 		return fmt.Errorf("supervisor: report %s stage: %w", stage, err)
@@ -128,8 +150,11 @@ func (s *Supervisor) report(ctx context.Context, leaseID string, stage Stage) er
 }
 
 // Deploy pulls, starts and healthchecks the workload, reporting
-// scheduling -> pulling -> healthcheck -> ready. If a stage fails, any
-// already-started instance is stopped and ready is not reported.
+// scheduling -> pulling -> healthcheck -> ready. The post-start healthcheck
+// is a bounded poll (WithHealthPolling) so a cold boot can converge inside
+// one Deploy; with the New default it is a single attempt. If a stage fails,
+// the already-started runtime is stopped IN PLACE (deployment state kept for
+// the next retry) and ready is not reported.
 func (s *Supervisor) Deploy(ctx context.Context, spec Spec) (Instance, error) {
 	if err := spec.Validate(); err != nil {
 		return Instance{}, err
@@ -148,30 +173,61 @@ func (s *Supervisor) Deploy(ctx context.Context, spec Spec) (Instance, error) {
 		return Instance{}, fmt.Errorf("supervisor: start runtime: %w", err)
 	}
 	if inst.LeaseID != spec.LeaseID || strings.TrimSpace(inst.Endpoint) == "" {
-		s.stopBestEffort(ctx, inst)
+		s.stopBestEffort(ctx, spec, inst)
 		return Instance{}, fmt.Errorf("%w: runtime returned invalid instance", ErrInvalidSpec)
 	}
 	if err := s.report(ctx, spec.LeaseID, StageHealthcheck); err != nil {
-		s.stopBestEffort(ctx, inst)
+		s.stopBestEffort(ctx, spec, inst)
 		return Instance{}, err
 	}
-	if err := s.runtime.Healthcheck(ctx, inst); err != nil {
-		s.stopBestEffort(ctx, inst)
+	if err := s.pollHealthcheck(ctx, inst); err != nil {
+		s.stopBestEffort(ctx, spec, inst)
 		return Instance{}, fmt.Errorf("supervisor: healthcheck: %w", err)
 	}
 	if err := s.report(ctx, spec.LeaseID, StageReady); err != nil {
-		s.stopBestEffort(ctx, inst)
+		s.stopBestEffort(ctx, spec, inst)
 		return Instance{}, err
 	}
 	return inst, nil
 }
 
-// stopBestEffort tears down inst with a detached, bounded context so a
-// cancelled deploy context (shutdown) cannot kill cleanup mid-flight.
-func (s *Supervisor) stopBestEffort(ctx context.Context, inst Instance) {
+// pollHealthcheck probes the instance's healthcheck until it passes, the
+// bounded poll budget is exhausted, or the context is cancelled. With no
+// poll budget configured (New's default) it is a single attempt — the
+// legacy behavior.
+func (s *Supervisor) pollHealthcheck(ctx context.Context, inst Instance) error {
+	if s.healthPollInterval <= 0 || s.healthPollTimeout <= 0 {
+		return s.runtime.Healthcheck(ctx, inst)
+	}
+	deadline := time.Now().Add(s.healthPollTimeout)
+	var lastErr error
+	for {
+		lastErr = s.runtime.Healthcheck(ctx, inst)
+		if lastErr == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("did not pass within %s: %w", s.healthPollTimeout, lastErr)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(s.healthPollInterval):
+		}
+	}
+}
+
+// stopBestEffort stops inst's runtime in place (StopRuntime: docker stop,
+// not docker rm -f) with a detached, bounded context so a cancelled deploy
+// context (shutdown) cannot kill cleanup mid-flight. The deployment state
+// (weights, container) deliberately SURVIVES a failed deploy: the next
+// Deploy/Start reconciles the stopped container and retries, and the
+// destructive full removal (Stop) is reserved for terminal release
+// (v1.2 B0-07 fix round 3, N2).
+func (s *Supervisor) stopBestEffort(ctx context.Context, spec Spec, inst Instance) {
 	stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	_ = s.runtime.Stop(stopCtx, inst)
+	_ = s.runtime.StopRuntime(stopCtx, spec, inst)
 }
 
 // Stop tears down a deployed instance.

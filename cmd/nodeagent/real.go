@@ -82,6 +82,21 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 	if err != nil {
 		return err
 	}
+	// v1.2 B0-07 fix round 3 (N2): every deploy — fresh provisioning and
+	// resume-after-restart re-provision — polls the post-start healthcheck
+	// over a bounded budget instead of a single probe, so a cold container
+	// that needs minutes to load weights converges instead of failing the
+	// deploy (and destroying its own deployment state). Zero config selects
+	// the defaults.
+	pollInterval := cfg.HealthPollInterval
+	if pollInterval <= 0 {
+		pollInterval = time.Second
+	}
+	pollTimeout := cfg.HealthPollTimeout
+	if pollTimeout <= 0 {
+		pollTimeout = 5 * time.Minute
+	}
+	sup = sup.WithHealthPolling(pollInterval, pollTimeout)
 	certStore := tunnel.NewCertStore(cfg.Now)
 	gw, err := gateway.New(gateway.Config{
 		NodeID:      cfg.NodeID,
@@ -309,7 +324,7 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			if err := configureGateway(*a, cfg.GatewayUpstreamURL); err != nil {
 				return err
 			}
-		} else {
+		} else if a.State == "active" {
 			// v1.2 B0-07 fix round 2: the lease is active but there is no
 			// local instance — e.g. it resumed after a nodeagent process
 			// restart during suspension. The control plane reports it active
@@ -326,6 +341,21 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			if err := configureGateway(*a, inst.Endpoint); err != nil {
 				return err
 			}
+		} else {
+			// v1.2 B0-07 fix round 3 (N1): expiring or terminating with no
+			// local instance (e.g. after a process restart). The control
+			// plane accepts deploy.stage reports ONLY for provisioning/
+			// active leases (internal/nodes registry ReportDeployStage), so
+			// re-provisioning here would be rejected with
+			// INVALID_STATE_TRANSITION and the heartbeat loop — which exits
+			// on the first error — would crash-loop the whole node offline.
+			// Stay inert instead: no deploy, no stage reports, no exit, no
+			// gateway change (the endpoint keeps its last state, 503 for a
+			// lease suspended at restart). The lease winds down through the
+			// control plane; its terminal state (terminated/failed) reaches
+			// releaseLease above, and the deployer callback exclusively owns
+			// provisioning.
+			return nil
 		}
 		activeLease = a.LeaseID
 		return setTunnelLease(a.LeaseID, a.Region)
