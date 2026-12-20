@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
+
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/tokenflow"
 )
 
 // pricingRecipeResolver adapts the pricing catalog to nodes.RecipeResolver so
@@ -27,4 +30,25 @@ func (p pricingRecipeResolver) Recipe(id string) (nodes.RecipeSpec, error) {
 		CtxIn:         r.CtxIn,
 		CtxOut:        r.CtxOut,
 	}, nil
+}
+
+// nodeDeploymentLister adapts *nodes.Service to tokenflow.DeploymentLister so
+// session resolution (B1-07) admits deployments through the same deterministic
+// query the nodes service exposes, without tokenflow importing nodes.
+type nodeDeploymentLister struct {
+	svc *nodes.Service
+}
+
+func (n nodeDeploymentLister) ListActivePoolDeployments(ctx context.Context, regionID, recipeID, model string) ([]tokenflow.PoolDeploymentRef, error) {
+	deps, err := n.svc.ListActivePoolDeployments(ctx, regionID, recipeID, model)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]tokenflow.PoolDeploymentRef, 0, len(deps))
+	for _, d := range deps {
+		out = append(out, tokenflow.PoolDeploymentRef{
+			ID: d.ID, RegionID: d.RegionID, RecipeID: d.RecipeID, Model: d.Model,
+		})
+	}
+	return out, nil
 }

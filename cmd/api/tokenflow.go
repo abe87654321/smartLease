@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
@@ -20,6 +24,7 @@ type tokenflowService interface {
 	CreateFlow(ctx context.Context, in tokenflow.CreateInput) (tokenflow.CreateResult, error)
 	Sign(ctx context.Context, in tokenflow.SignInput) (tokenflow.SignResult, error)
 	Get(ctx context.Context, in tokenflow.GetInput) (tokenflow.Detail, error)
+	CreateSession(ctx context.Context, in tokenflow.SessionInput) (tokenflow.SessionResult, error)
 }
 
 type tokenContractAPIResponse struct {
@@ -189,6 +194,104 @@ func (s *apiServer) GetTokenContract(w http.ResponseWriter, r *http.Request, id 
 		ContractHash: res.ContractHash,
 		LedgerSeq:    res.LedgerSeq,
 	})
+}
+
+// CreateTokenSession implements POST /v1/token/sessions. The session key is
+// shown once: the plaintext is returned only in the 201 response; the
+// idempotency middleware redacts session_key before persisting the response
+// (tokenflow.RedactSessionResponse), and the database stores the hash only.
+func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, params api.CreateTokenSessionParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if !hasScope(p.Scopes, "lease") {
+		apierr.WriteError(w, apierr.New(apierr.CodeForbiddenScope, "agent token lacks the lease scope"))
+		return
+	}
+	if strings.TrimSpace(string(params.IdempotencyKey)) == "" {
+		apierr.WriteError(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
+		return
+	}
+	if s.tokenflow == nil {
+		apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+		return
+	}
+	raw, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	if err != nil {
+		apierr.WriteError(w, badRequest("request body too large or unreadable"))
+		return
+	}
+	var req api.TokenSessionCreateRequest
+	if len(bytes.TrimSpace(raw)) > 0 {
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if err := decodeJSON(r, &req); err != nil {
+			apierr.WriteError(w, badRequest("invalid JSON request body"))
+			return
+		}
+	}
+	poolKey := strings.TrimSpace(req.PoolKey)
+	if poolKey == "" {
+		apierr.WriteError(w, badRequest("pool_key is required"))
+		return
+	}
+	var ttl *time.Duration
+	if req.TtlSeconds != nil {
+		secs := *req.TtlSeconds
+		if secs < int(tokenflow.MinSessionTTL/time.Second) || secs > int(tokenflow.MaxSessionTTL/time.Second) {
+			apierr.WriteError(w, badRequest("ttl_seconds must be between 60 and 86400"))
+			return
+		}
+		d := time.Duration(secs) * time.Second
+		ttl = &d
+	}
+	res, err := s.tokenflow.CreateSession(r.Context(), tokenflow.SessionInput{
+		AgentID:  p.AgentID,
+		WalletID: p.WalletID,
+		PoolKey:  poolKey,
+		TTL:      ttl,
+	})
+	if err != nil {
+		writeTokenFlowSessionError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, api.TokenSessionResponse{
+		SpecVersion:       api.N11,
+		SessionId:         res.SessionID,
+		ContractId:        res.ContractID,
+		NodeUrl:           res.NodeURL,
+		SessionKey:        res.SessionKey,
+		Model:             res.Model,
+		ExpiresAt:         res.ExpiresAt,
+		SessionTtlSeconds: int(res.TTLSeconds),
+	})
+}
+
+// writeTokenFlowSessionError maps session resolution service errors to API
+// errors. Unknown, revoked, expired and foreign pool keys collapse into one
+// 401 (no existence oracle); no active deployment is 503 NO_CAPACITY.
+func writeTokenFlowSessionError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, tokenflow.ErrInvalidInput):
+		apierr.WriteError(w, badRequest("invalid token session request"))
+	case errors.Is(err, endpointkeys.ErrPoolKeyNotFound):
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "pool key rejected"))
+	case errors.Is(err, endpointkeys.ErrAgentNotActive):
+		apierr.WriteError(w, apierr.New(apierr.CodeAgentFrozen, "agent is not active"))
+	case errors.Is(err, tokenflow.ErrSessionContractKind):
+		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "token contract kind does not support token sessions"))
+	case errors.Is(err, tokenflow.ErrNoCapacity):
+		apierr.WriteError(w, apierr.New(apierr.CodeNoCapacity, "no active pool deployment for the contract workload", "retry later or raise the workload to the platform"))
+	case errors.Is(err, region.ErrRegionMismatch), errors.Is(err, money.ErrCurrencyMismatch):
+		apierr.WriteError(w, apierr.New(apierr.CodeRegionMismatch, "token contract region or currency does not match the wallet"))
+	case errors.Is(err, endpointkeys.ErrPoolContractInvalid),
+		errors.Is(err, tokenflow.ErrContractInvalid):
+		apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+	default:
+		apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+	}
 }
 
 func writeTokenFlowError(w http.ResponseWriter, err error) {

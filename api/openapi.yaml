@@ -1436,6 +1436,55 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/token/sessions:
+    post:
+      tags: [tokencontract]
+      operationId: createTokenSession
+      summary: Resolve a short-lived token session for a pool key
+      description: |
+        Resolves a contract pool key (qlk_...) to a short-lived qls_ session
+        key and the per-session node URL. The platform selects an active pool
+        deployment in the contract's region matching the contract's signed
+        recipe and model (deterministic first in B1; strategy ranking in B4)
+        and returns its node URL plus the session key, shown once: the
+        database stores only the SHA-256 hash and last-4, node desired state
+        carries hashes only, and persisted idempotency responses redact
+        session_key. Unknown, revoked, expired or foreign pool keys are
+        rejected with a generic 401 (no existence oracle); a frozen agent is
+        403 AGENT_FROZEN; no active deployment is 503 NO_CAPACITY (no session
+        created). Inference traffic goes SNI-passthrough to the node gateway
+        (hard rule 11: the platform never terminates prompt TLS).
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenSessionCreateRequest'
+      responses:
+        '201':
+          description: Token session created (session_key shown once)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenSessionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
   /v1/events:
     get:
       tags: [events]
@@ -2160,6 +2209,12 @@ components:
             $ref: '#/components/schemas/ErrorResponse'
     InternalError:
       description: Internal server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    ServiceUnavailable:
+      description: "Service temporarily unavailable (e.g. NO_CAPACITY, no active pool deployment)"
       content:
         application/json:
           schema:
@@ -4010,6 +4065,48 @@ components:
         revoked_at:
           type: string
           format: date-time
+    TokenSessionCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [pool_key]
+      properties:
+        pool_key:
+          type: string
+          minLength: 5
+          maxLength: 200
+          description: The contract pool key (qlk_...) to resolve. Shown once at pool key creation; never stored or logged by this route.
+        ttl_seconds:
+          type: integer
+          minimum: 60
+          maximum: 86400
+          default: 3600
+          description: Session lifetime in seconds. Default 3600 (1 hour); allowed 60..86400.
+    TokenSessionResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, session_id, contract_id, node_url, session_key, model, expires_at, session_ttl_seconds]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        session_id:
+          type: string
+          description: Token session identifier (ts_...).
+        contract_id:
+          type: string
+        node_url:
+          type: string
+          description: Per-session inference URL of the selected pool deployment (https://<deployment_id>.<region>.ep.<domain>); traffic is SNI-passthrough to the node gateway.
+        session_key:
+          type: string
+          description: Plaintext qls_ session key; shown once and never retrievable again. Redacted from persisted idempotency responses.
+        model:
+          type: string
+        expires_at:
+          type: string
+          format: date-time
+        session_ttl_seconds:
+          type: integer
+          description: Effective session lifetime applied to expires_at.
     SlaProbeRequest:
       type: object
       additionalProperties: false

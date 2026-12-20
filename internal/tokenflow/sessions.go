@@ -1,0 +1,348 @@
+// Session resolution (v1.2 Tier 2, B1-07; IMPLEMENTATION.md §6.11, DESIGN.md
+// §3.5/§4.2): a signed flow token contract's pool key (qlk_…) resolves to a
+// short-lived session key (qls_…) plus the per-session node URL of an active
+// pool deployment in the contract's region. The platform only ever picks the
+// node — traffic is SNI-passthrough to the node gateway (hard rule 11
+// unchanged). The plaintext session key exists in exactly one API response:
+// the database stores the SHA-256 hash + last4, node desired state carries
+// hashes only, and persisted idempotency responses redact session_key
+// (RedactSessionResponse).
+package tokenflow
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+
+	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/endpointkeys"
+	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/tokencontract"
+)
+
+const (
+	// SessionKeyPrefix prefixes short-lived token session keys. It is
+	// deliberately distinct from the endpoint key prefix (qlk_) so the node
+	// gateway can reject pool keys at the node (401).
+	SessionKeyPrefix = "qls_"
+	// DefaultSessionTTL is the session lifetime when the request omits
+	// ttl_seconds (DESIGN.md §3.5: default 1 hour).
+	DefaultSessionTTL = time.Hour
+	// MinSessionTTL is the shortest requestable session lifetime (60 s).
+	MinSessionTTL = 60 * time.Second
+	// MaxSessionTTL is the longest requestable session lifetime (86400 s).
+	MaxSessionTTL = 24 * time.Hour
+
+	// EventSessionCreated is the outbox event emitted on session resolution.
+	// TTL expiry is NOT an event (DESIGN.md §6.3): sessions die naturally and
+	// the gateway enforces expires_at/revoked_at.
+	EventSessionCreated = "token_session.created"
+
+	sessionKeyEntropyBytes = 32
+)
+
+var (
+	// ErrNoCapacity is returned when no active pool deployment in the
+	// contract's region matches the contract's recipe + model. No session is
+	// created; the API maps it to 503 NO_CAPACITY.
+	ErrNoCapacity = errors.New("tokenflow: no active pool deployment for the contract workload")
+	// ErrSessionContractKind is returned for token contract kinds that do not
+	// support token sessions in B1 (plan lands in B2).
+	ErrSessionContractKind = errors.New("tokenflow: contract kind does not support token sessions")
+	// ErrSessionNotConfigured is returned when the service is built without
+	// the pool key lookup or deployment lister (misconfiguration, fails
+	// closed with 500).
+	ErrSessionNotConfigured = errors.New("tokenflow: session resolution is not configured")
+)
+
+// PoolKeyLookup resolves an active pool key by its SHA-256 hash together with
+// its verified contract metadata. Satisfied by *endpointkeys.Service (the
+// storage side of the show-once key rule); the session service accepts no
+// other source because the lookup re-verifies the stored contract body hash.
+type PoolKeyLookup interface {
+	LookupActivePoolKeyByHash(ctx context.Context, keyHash []byte, now time.Time) (endpointkeys.PoolKeyLookup, error)
+}
+
+// PoolDeploymentRef is one active pool deployment admitted for session
+// resolution. RecipeID/Model let the caller verify the workload match; the
+// adapter over *nodes.Service fills them from the deployment row.
+type PoolDeploymentRef struct {
+	ID       string
+	RegionID string
+	RecipeID string
+	Model    string
+}
+
+// DeploymentLister lists the active pool deployments of a region in
+// deterministic order (ORDER BY id ASC) for the B1 admission query. Satisfied
+// by an adapter over *nodes.Service in the composition root; the B4 strategy
+// router replaces the selection, not this query (decision D2).
+type DeploymentLister interface {
+	ListActivePoolDeployments(ctx context.Context, regionID, recipeID, model string) ([]PoolDeploymentRef, error)
+}
+
+// GeneratedSessionKey is freshly generated session key material. Plaintext
+// exists only in the 201 response; Hash is what is stored in
+// token_sessions.session_key_hash.
+type GeneratedSessionKey struct {
+	Plaintext string
+	Hash      []byte
+	Last4     string
+}
+
+// LogValue keeps slog from printing the plaintext session key.
+func (g GeneratedSessionKey) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("last4", g.Last4),
+		slog.Int("hash_bytes", len(g.Hash)),
+	)
+}
+
+// GenerateSessionKey generates a session key for regionID in the format
+// qls_<region>_<32 random bytes base64url>, returning the plaintext,
+// SHA-256 hash and last4 (same construction as the endpoint key generator).
+func GenerateSessionKey(regionID string) (GeneratedSessionKey, error) {
+	if _, err := region.DefaultRegistry().Get(regionID); err != nil {
+		return GeneratedSessionKey{}, fmt.Errorf("%w: unknown region %q", ErrInvalidInput, regionID)
+	}
+	raw := make([]byte, sessionKeyEntropyBytes)
+	if _, err := rand.Read(raw); err != nil {
+		return GeneratedSessionKey{}, fmt.Errorf("%w: generate session key: %v", ErrInvalidInput, err)
+	}
+	plaintext := SessionKeyPrefix + regionID + "_" + base64.RawURLEncoding.EncodeToString(raw)
+	sum := sha256.Sum256([]byte(plaintext))
+	return GeneratedSessionKey{
+		Plaintext: plaintext,
+		Hash:      append([]byte(nil), sum[:]...),
+		Last4:     plaintext[len(plaintext)-4:],
+	}, nil
+}
+
+// SessionInput requests a token session for one pool key.
+type SessionInput struct {
+	AgentID  string
+	WalletID string
+	PoolKey  string
+	// TTL is optional; nil uses DefaultSessionTTL. Bounded MinSessionTTL..
+	// MaxSessionTTL (60..86400 s).
+	TTL *time.Duration
+}
+
+// SessionResult is returned once from session resolution. SessionKey is the
+// only copy of the plaintext and must never be persisted or logged.
+type SessionResult struct {
+	SessionID    string
+	ContractID   string
+	PoolKeyID    string
+	DeploymentID string
+	NodeURL      string
+	SessionKey   string
+	Last4        string
+	Model        string
+	Region       string
+	CreatedAt    time.Time
+	ExpiresAt    time.Time
+	TTLSeconds   int64
+}
+
+// LogValue keeps slog from printing the plaintext session key.
+func (r SessionResult) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("session_id", r.SessionID),
+		slog.String("contract_id", r.ContractID),
+		slog.String("deployment_id", r.DeploymentID),
+		slog.String("last4", r.Last4),
+	)
+}
+
+// CreateSession resolves an active pool key to a short-lived session on an
+// active pool deployment. The pool key is hashed (SHA-256) and looked up
+// through the endpoint key service; unknown, revoked, expired and foreign
+// (cross-agent/cross-wallet) keys all fail with the generic
+// ErrPoolKeyNotFound — no existence oracle. The deployment is admitted by the
+// contract's region + recipe + model, deterministic ORDER BY id ASC LIMIT 1
+// (B1; the B4 strategy router replaces this, decision D2). The session row,
+// the token_session.created event and the audit row commit in one
+// transaction; the event payload carries no key material.
+func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionResult, error) {
+	in.AgentID = strings.TrimSpace(in.AgentID)
+	in.WalletID = strings.TrimSpace(in.WalletID)
+	in.PoolKey = strings.TrimSpace(in.PoolKey)
+	if in.AgentID == "" || in.WalletID == "" || in.PoolKey == "" {
+		return SessionResult{}, fmt.Errorf("%w: agent_id, wallet_id and pool_key are required", ErrInvalidInput)
+	}
+	// Malformed pool keys fail with the same error as unknown ones (no
+	// oracle) before any database access.
+	if !strings.HasPrefix(in.PoolKey, endpointkeys.KeyPrefix) {
+		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
+	}
+	ttl := DefaultSessionTTL
+	if in.TTL != nil {
+		ttl = *in.TTL
+	}
+	if ttl < MinSessionTTL || ttl > MaxSessionTTL {
+		return SessionResult{}, fmt.Errorf("%w: ttl_seconds must be between %d and %d", ErrInvalidInput, int64(MinSessionTTL/time.Second), int64(MaxSessionTTL/time.Second))
+	}
+	if s.poolKeys == nil || s.deployments == nil {
+		return SessionResult{}, ErrSessionNotConfigured
+	}
+	now := s.now().UTC().Truncate(time.Microsecond)
+
+	keyHash := sha256.Sum256([]byte(in.PoolKey))
+	lookup, err := s.poolKeys.LookupActivePoolKeyByHash(ctx, keyHash[:], now)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	// A pool key that belongs to another agent or wallet is indistinguishable
+	// from an unknown key (no existence oracle).
+	if lookup.AgentID != in.AgentID || lookup.WalletID != in.WalletID {
+		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
+	}
+	// B1 serves flow contracts only (plan lands in B2); the lookup admits
+	// flow/plan rows, so this check stays fail-closed.
+	if lookup.Kind != tokencontract.KindFlow {
+		return SessionResult{}, ErrSessionContractKind
+	}
+	contract := lookup.Contract
+
+	// Admission: active pool deployments in the contract's region matching
+	// the signed recipe + model, deterministic first (ORDER BY id ASC).
+	deployments, err := s.deployments.ListActivePoolDeployments(ctx, lookup.RegionID, contract.Workload.RecipeID, contract.Workload.Model)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	if len(deployments) == 0 {
+		return SessionResult{}, ErrNoCapacity
+	}
+	deployment := deployments[0]
+	if deployment.RegionID != lookup.RegionID {
+		// The query filters by region; this check keeps the admission
+		// fail-closed if the query ever changes shape.
+		return SessionResult{}, ErrNoCapacity
+	}
+	nodeURL, err := endpointkeys.EndpointURL(deployment.ID, deployment.RegionID, s.endpointDomain)
+	if err != nil {
+		return SessionResult{}, fmt.Errorf("tokenflow: node url: %v", err)
+	}
+
+	gen, err := GenerateSessionKey(deployment.RegionID)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	sessionID, err := newID("ts", now)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	expiresAt := now.Add(ttl)
+
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := db.New(tx)
+	if err := q.InsertTokenSession(ctx, db.InsertTokenSessionParams{
+		ID:             sessionID,
+		ContractID:     lookup.ContractID,
+		PoolKeyID:      lookup.KeyID,
+		DeploymentID:   deployment.ID,
+		SessionKeyHash: gen.Hash,
+		Last4:          gen.Last4,
+		RegionID:       lookup.RegionID,
+		CreatedAt:      ts(now),
+		ExpiresAt:      ts(expiresAt),
+	}); err != nil {
+		return SessionResult{}, err
+	}
+	// No key material in the event payload (DESIGN.md §6.3).
+	eventPayload, err := json.Marshal(struct {
+		ContractID   string    `json:"contract_id"`
+		SessionID    string    `json:"session_id"`
+		PoolKeyID    string    `json:"pool_key_id"`
+		DeploymentID string    `json:"deployment_id"`
+		Region       string    `json:"region"`
+		ExpiresAt    time.Time `json:"expires_at"`
+	}{
+		ContractID: lookup.ContractID, SessionID: sessionID, PoolKeyID: lookup.KeyID,
+		DeploymentID: deployment.ID, Region: lookup.RegionID, ExpiresAt: expiresAt,
+	})
+	if err != nil {
+		return SessionResult{}, err
+	}
+	if err := q.InsertEvent(ctx, db.InsertEventParams{
+		WalletID:  lookup.WalletID,
+		AgentID:   nullableText(lookup.AgentID),
+		Type:      EventSessionCreated,
+		Payload:   eventPayload,
+		CreatedAt: ts(now),
+	}); err != nil {
+		return SessionResult{}, err
+	}
+	if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
+		AgentID:      nullableText(lookup.AgentID),
+		UserID:       pgtype.Text{},
+		Action:       EventSessionCreated,
+		ParamsDigest: gen.Hash,
+		Result:       nullableText(sessionID),
+		CreatedAt:    ts(now),
+	}); err != nil {
+		return SessionResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return SessionResult{}, err
+	}
+	return SessionResult{
+		SessionID:    sessionID,
+		ContractID:   lookup.ContractID,
+		PoolKeyID:    lookup.KeyID,
+		DeploymentID: deployment.ID,
+		NodeURL:      nodeURL,
+		SessionKey:   gen.Plaintext,
+		Last4:        gen.Last4,
+		Model:        contract.Workload.Model,
+		Region:       lookup.RegionID,
+		CreatedAt:    now,
+		ExpiresAt:    expiresAt,
+		TTLSeconds:   int64(ttl / time.Second),
+	}, nil
+}
+
+// sessionCreatePathRe matches the show-once session creation route.
+var sessionCreatePathRe = regexp.MustCompile(`^/v1/token/sessions$`)
+
+// RedactSessionResponse is an idempotency.Config.RedactResponse hook for the
+// show-once session creation response. It replaces the plaintext session_key
+// with "[REDACTED]" before the response is persisted, so replays and the
+// idempotency table never hold the secret; the first client response is
+// unchanged. If the body cannot be parsed it is dropped rather than risking
+// persistence of the plaintext session key.
+func RedactSessionResponse(r *http.Request, _ int, body []byte) []byte {
+	if r == nil || r.Method != http.MethodPost || r.URL == nil ||
+		!sessionCreatePathRe.MatchString(r.URL.Path) {
+		return body
+	}
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(body, &doc); err != nil {
+		return nil
+	}
+	if _, ok := doc["session_key"]; !ok {
+		return body
+	}
+	doc["session_key"] = json.RawMessage(`"[REDACTED]"`)
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return nil
+	}
+	return out
+}

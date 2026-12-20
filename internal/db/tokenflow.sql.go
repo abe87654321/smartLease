@@ -124,6 +124,45 @@ func (q *Queries) InsertFlowContract(ctx context.Context, arg InsertFlowContract
 	return err
 }
 
+const insertTokenSession = `-- name: InsertTokenSession :exec
+INSERT INTO token_sessions (
+    id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9
+)
+`
+
+type InsertTokenSessionParams struct {
+	ID             string
+	ContractID     string
+	PoolKeyID      string
+	DeploymentID   string
+	SessionKeyHash []byte
+	Last4          string
+	RegionID       string
+	CreatedAt      pgtype.Timestamptz
+	ExpiresAt      pgtype.Timestamptz
+}
+
+// Session resolution (B1-07): the row stores the SHA-256 hash of the
+// `qls_` session key plus last4 only (session_key_hash UNIQUE, 0022). The
+// plaintext key exists in exactly one API response; this column set has no
+// field that could hold it.
+func (q *Queries) InsertTokenSession(ctx context.Context, arg InsertTokenSessionParams) error {
+	_, err := q.db.Exec(ctx, insertTokenSession,
+		arg.ID,
+		arg.ContractID,
+		arg.PoolKeyID,
+		arg.DeploymentID,
+		arg.SessionKeyHash,
+		arg.Last4,
+		arg.RegionID,
+		arg.CreatedAt,
+		arg.ExpiresAt,
+	)
+	return err
+}
+
 const updateTokenContractSigned = `-- name: UpdateTokenContractSigned :execrows
 UPDATE contracts
 SET lessee_sig = $2, lessor_sig = $3, ledger_seq = $4

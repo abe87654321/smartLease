@@ -130,11 +130,6 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
-	tokenSvc, err := tokenflow.NewService(pool, catalog, signer, tokenflow.Config{Now: norm.Now})
-	if err != nil {
-		return nil, err
-	}
-	norm.tokenService = tokenSvc
 	nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
 		Now:            norm.Now,
 		RecipeResolver: pricingRecipeResolver{cat: catalog},
@@ -151,6 +146,15 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	norm.endpointService = endpointSvc
 	// Pool keys (B1-05) are contract-scoped operations on the same service.
 	norm.poolKeyService = endpointSvc
+	tokenSvc, err := tokenflow.NewService(pool, catalog, signer, tokenflow.Config{
+		Now:         norm.Now,
+		PoolKeys:    endpointSvc,
+		Deployments: nodeDeploymentLister{svc: nodeSvc},
+	})
+	if err != nil {
+		return nil, err
+	}
+	norm.tokenService = tokenSvc
 	eventSvc, err := eventbus.NewService(store, eventbus.NewPGSubscriber(pool), eventbus.Config{Now: norm.Now})
 	if err != nil {
 		return nil, err
@@ -306,9 +310,12 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	idemMW, err := idempotency.New(idemStore, idempotency.Config{
 		Now: cfg.Now,
 		// RedactResponse: endpointkeys.RedactResponse for endpoint keys,
-		// composed with eventbus.RedactWebhookResponse for webhook secrets.
+		// tokenflow.RedactSessionResponse for token sessions, composed with
+		// eventbus.RedactWebhookResponse for webhook secrets. Persisted
+		// idempotency responses never hold a show-once secret.
 		RedactResponse: func(req *http.Request, status int, body []byte) []byte {
 			body = endpointkeys.RedactResponse(req, status, body)
+			body = tokenflow.RedactSessionResponse(req, status, body)
 			return eventbus.RedactWebhookResponse(req, status, body)
 		},
 	})

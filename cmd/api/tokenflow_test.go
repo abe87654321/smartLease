@@ -20,6 +20,7 @@ import (
 
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
@@ -40,6 +41,10 @@ type fakeTokenflowService struct {
 	getInputs []tokenflow.GetInput
 	getDetail tokenflow.Detail
 	getErr    error
+
+	sessionInputs []tokenflow.SessionInput
+	sessionResult tokenflow.SessionResult
+	sessionErr    error
 }
 
 func (f *fakeTokenflowService) CreateFlow(_ context.Context, in tokenflow.CreateInput) (tokenflow.CreateResult, error) {
@@ -53,6 +58,10 @@ func (f *fakeTokenflowService) Sign(_ context.Context, in tokenflow.SignInput) (
 func (f *fakeTokenflowService) Get(_ context.Context, in tokenflow.GetInput) (tokenflow.Detail, error) {
 	f.getInputs = append(f.getInputs, in)
 	return f.getDetail, f.getErr
+}
+func (f *fakeTokenflowService) CreateSession(_ context.Context, in tokenflow.SessionInput) (tokenflow.SessionResult, error) {
+	f.sessionInputs = append(f.sessionInputs, in)
+	return f.sessionResult, f.sessionErr
 }
 
 type tokenFlowTestEnv struct {
@@ -119,6 +128,32 @@ func (e *tokenFlowTestEnv) do(t *testing.T, method, path string, raw []byte, hea
 	rec := httptest.NewRecorder()
 	e.handler.ServeHTTP(rec, req)
 	return rec.Code, rec.Body.Bytes()
+}
+
+// doRec is do, but returns the full recorder for header assertions.
+func (e *tokenFlowTestEnv) doRec(t *testing.T, method, path string, raw []byte, headers map[string]string) *httptest.ResponseRecorder {
+	t.Helper()
+	nonce := make([]byte, 16)
+	if _, err := rand.Read(nonce); err != nil {
+		t.Fatal(err)
+	}
+	sig := auth.SignRequest(e.priv, e.agent, "app.ql.example", method, path, raw, e.token, e.now.Unix(), base64.RawURLEncoding.EncodeToString(nonce))
+	var body io.Reader
+	if raw != nil {
+		body = bytes.NewReader(raw)
+	}
+	req := httptest.NewRequest(method, path, body)
+	if raw != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Authorization", "Bearer "+e.token)
+	req.Header.Set("X-QL-Agent-Sig", sig)
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	rec := httptest.NewRecorder()
+	e.handler.ServeHTTP(rec, req)
+	return rec
 }
 
 func tokenFlowCreateRequestJSON(t *testing.T) []byte {
@@ -427,5 +462,192 @@ func TestTokenContractIdempotencyThroughHandler(t *testing.T) {
 	}
 	if len(env.svc.signInputs) != 1 {
 		t.Fatalf("sign replay re-executed: calls = %d", len(env.svc.signInputs))
+	}
+}
+
+// TestCreateTokenSessionEndpoint pins the B1-07 session route: the 201 body is
+// exactly the DESIGN §3.5 field set, the service sees the authenticated
+// principal's agent/wallet, and the show-once response is marked no-store.
+func TestCreateTokenSessionEndpoint(t *testing.T) {
+	env := newTokenFlowTestEnv(t)
+	key := "qls_cn-gd_" + strings.Repeat("A", 43)
+	env.svc.sessionResult = tokenflow.SessionResult{
+		SessionID: "ts_1", ContractID: "ct_flow1", PoolKeyID: "ek_1", DeploymentID: "pd_1",
+		NodeURL: "https://pd-1.cn-gd.ep.ql.example", SessionKey: key,
+		Last4: key[len(key)-4:], Model: "DeepSeek-V4.1-Flash", Region: "cn-gd",
+		CreatedAt: env.now, ExpiresAt: env.now.Add(time.Hour), TTLSeconds: 3600,
+	}
+	raw, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_s3cr3t"})
+	rec := env.doRec(t, http.MethodPost, "/v1/token/sessions", raw, map[string]string{"Idempotency-Key": "ag_tokenflow:session-1"})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST /v1/token/sessions status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v body=%s", err, rec.Body.String())
+	}
+	// The response is exactly the DESIGN §3.5 field set (plus spec_version).
+	want := []string{"spec_version", "session_id", "contract_id", "node_url", "session_key", "model", "expires_at", "session_ttl_seconds"}
+	for _, k := range want {
+		if _, ok := resp[k]; !ok {
+			t.Fatalf("response missing %s: %v", k, resp)
+		}
+	}
+	if len(resp) != len(want) {
+		t.Fatalf("response has fields outside the spec: %v", resp)
+	}
+	if resp["spec_version"] != "1.1" || resp["session_id"] != "ts_1" || resp["contract_id"] != "ct_flow1" ||
+		resp["node_url"] != "https://pd-1.cn-gd.ep.ql.example" || resp["session_key"] != key ||
+		resp["model"] != "DeepSeek-V4.1-Flash" || resp["session_ttl_seconds"] != float64(3600) {
+		t.Fatalf("response = %v", resp)
+	}
+	if len(env.svc.sessionInputs) != 1 {
+		t.Fatalf("session calls = %d, want 1", len(env.svc.sessionInputs))
+	}
+	in := env.svc.sessionInputs[0]
+	if in.AgentID != "ag_tokenflow" || in.WalletID != "w_tokenflow" ||
+		in.PoolKey != "qlk_cn-gd_s3cr3t" || in.TTL != nil {
+		t.Fatalf("session input = %+v (TTL must be nil: default applies in the service)", in)
+	}
+}
+
+// TestCreateTokenSessionTTLAndValidation pins the request validation:
+// ttl_seconds is converted to a duration, out-of-range values and a missing
+// pool_key are 400 without a service call, and the middleware requires the
+// Idempotency-Key on the write.
+func TestCreateTokenSessionTTLAndValidation(t *testing.T) {
+	env := newTokenFlowTestEnv(t)
+	env.svc.sessionErr = endpointkeys.ErrPoolKeyNotFound
+	path := "/v1/token/sessions"
+
+	// Explicit ttl_seconds becomes a duration in the service input.
+	raw, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_x", "ttl_seconds": 7200})
+	status, body := env.do(t, http.MethodPost, path, raw, map[string]string{"Idempotency-Key": "ag_tokenflow:session-ttl"})
+	if status != http.StatusUnauthorized || len(env.svc.sessionInputs) != 1 {
+		t.Fatalf("ttl request status=%d body=%s calls=%d", status, body, len(env.svc.sessionInputs))
+	}
+	if got := env.svc.sessionInputs[0].TTL; got == nil || *got != 2*time.Hour {
+		t.Fatalf("TTL = %v, want 2h", got)
+	}
+
+	// Out-of-range ttl_seconds -> 400, service not called.
+	for _, bad := range []any{30, 90000} {
+		badRaw, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_x", "ttl_seconds": bad})
+		before := len(env.svc.sessionInputs)
+		status, body = env.do(t, http.MethodPost, path, badRaw, map[string]string{"Idempotency-Key": fmt.Sprintf("ag_tokenflow:session-ttl-%v", bad)})
+		if status != http.StatusBadRequest || len(env.svc.sessionInputs) != before {
+			t.Fatalf("ttl %v status=%d body=%s calls=%d, want 400 without service call", bad, status, body, len(env.svc.sessionInputs))
+		}
+	}
+
+	// Missing pool_key -> 400, service not called.
+	before := len(env.svc.sessionInputs)
+	status, body = env.do(t, http.MethodPost, path, []byte(`{}`), map[string]string{"Idempotency-Key": "ag_tokenflow:session-empty"})
+	if status != http.StatusBadRequest || len(env.svc.sessionInputs) != before {
+		t.Fatalf("empty body status=%d body=%s calls=%d, want 400 without service call", status, body, len(env.svc.sessionInputs))
+	}
+
+	// Missing Idempotency-Key -> 400 IDEMPOTENCY_KEY_REQUIRED (middleware).
+	status, body = env.do(t, http.MethodPost, path, raw, nil)
+	if status != http.StatusBadRequest || decodeAPIErrorCode(t, body) != apierr.CodeIdempotencyKeyRequired {
+		t.Fatalf("missing key status=%d body=%s", status, body)
+	}
+}
+
+// TestCreateTokenSessionErrorMapping pins the service-error to API mapping:
+// unknown/foreign/expired pool keys collapse into one 401 (no existence
+// oracle), no active deployment is 503 NO_CAPACITY, a frozen agent is
+// 403 AGENT_FROZEN.
+func TestCreateTokenSessionErrorMapping(t *testing.T) {
+	env := newTokenFlowTestEnv(t)
+	path := "/v1/token/sessions"
+	cases := []struct {
+		name     string
+		err      error
+		wantHTTP int
+		wantCode apierr.Code
+	}{
+		{"unknown pool key", endpointkeys.ErrPoolKeyNotFound, http.StatusUnauthorized, apierr.CodeUnauthenticated},
+		{"frozen agent", endpointkeys.ErrAgentNotActive, http.StatusForbidden, apierr.CodeAgentFrozen},
+		{"plan contract kind", tokenflow.ErrSessionContractKind, http.StatusConflict, apierr.CodeInvalidStateTransition},
+		{"no capacity", tokenflow.ErrNoCapacity, http.StatusServiceUnavailable, apierr.CodeNoCapacity},
+		{"region mismatch", &region.RegionMismatchError{Expected: "cn-gd", Got: "us-east"}, http.StatusUnprocessableEntity, apierr.CodeRegionMismatch},
+		{"currency mismatch", &money.CurrencyMismatchError{Expected: "CNY", Got: "USD"}, http.StatusUnprocessableEntity, apierr.CodeRegionMismatch},
+		{"invalid input", tokenflow.ErrInvalidInput, http.StatusBadRequest, apierr.CodeInternal},
+		{"unconfigured", tokenflow.ErrSessionNotConfigured, http.StatusInternalServerError, apierr.CodeInternal},
+		{"corrupt contract", endpointkeys.ErrPoolContractInvalid, http.StatusInternalServerError, apierr.CodeInternal},
+		{"unexpected", errors.New("boom"), http.StatusInternalServerError, apierr.CodeInternal},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env.svc.sessionErr = tc.err
+			raw, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_x"})
+			status, body := env.do(t, http.MethodPost, path, raw, map[string]string{
+				"Idempotency-Key": fmt.Sprintf("ag_tokenflow:session-err-%d-%s", i, tc.name),
+			})
+			if status != tc.wantHTTP || decodeAPIErrorCode(t, body) != tc.wantCode {
+				t.Fatalf("status=%d code=%s body=%s, want %d %s", status, decodeAPIErrorCode(t, body), body, tc.wantHTTP, tc.wantCode)
+			}
+		})
+	}
+}
+
+// TestCreateTokenSessionIdempotentReplayRedactsKey pins the show-once rule
+// end to end through the real middleware: the first 201 carries the
+// plaintext, the persisted idempotency response is redacted, the replay
+// returns the redacted body without re-executing the service, and key reuse
+// with a different body is 409.
+func TestCreateTokenSessionIdempotentReplayRedactsKey(t *testing.T) {
+	env := newTokenFlowTestEnv(t)
+	key := "qls_cn-gd_REPLAY_" + strings.Repeat("B", 32)
+	env.svc.sessionResult = tokenflow.SessionResult{
+		SessionID: "ts_1", ContractID: "ct_flow1", PoolKeyID: "ek_1", DeploymentID: "pd_1",
+		NodeURL: "https://pd-1.cn-gd.ep.ql.example", SessionKey: key,
+		Last4: key[len(key)-4:], Model: "DeepSeek-V4.1-Flash", Region: "cn-gd",
+		CreatedAt: env.now, ExpiresAt: env.now.Add(time.Hour), TTLSeconds: 3600,
+	}
+	path := "/v1/token/sessions"
+	raw, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_x"})
+
+	status, first := env.do(t, http.MethodPost, path, raw, map[string]string{"Idempotency-Key": "ag_tokenflow:session-replay"})
+	if status != http.StatusCreated || !strings.Contains(string(first), key) {
+		t.Fatalf("first create status=%d body=%s, want 201 with the plaintext", status, first)
+	}
+	if len(env.svc.sessionInputs) != 1 {
+		t.Fatalf("session calls = %d, want 1", len(env.svc.sessionInputs))
+	}
+
+	// Replay (same body, reordered keys): redacted, not re-executed.
+	reordered, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_x"})
+	status, replay := env.do(t, http.MethodPost, path, reordered, map[string]string{"Idempotency-Key": "ag_tokenflow:session-replay"})
+	if status != http.StatusCreated || strings.Contains(string(replay), key) {
+		t.Fatalf("replay leaked the session key: status=%d body=%s", status, replay)
+	}
+	if !strings.Contains(string(replay), `"[REDACTED]"`) {
+		t.Fatalf("replay not redacted: %s", replay)
+	}
+	var rp map[string]any
+	if err := json.Unmarshal(replay, &rp); err != nil {
+		t.Fatalf("decode replay: %v body=%s", err, replay)
+	}
+	if rp["session_id"] != "ts_1" || rp["contract_id"] != "ct_flow1" ||
+		rp["node_url"] != "https://pd-1.cn-gd.ep.ql.example" || rp["session_ttl_seconds"] != float64(3600) {
+		t.Fatalf("replay lost fields: %v", rp)
+	}
+	if len(env.svc.sessionInputs) != 1 {
+		t.Fatalf("replay re-executed: calls = %d", len(env.svc.sessionInputs))
+	}
+
+	// Same key + different body -> 409 IDEMPOTENCY_KEY_REUSED.
+	other, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_other"})
+	status, body := env.do(t, http.MethodPost, path, other, map[string]string{"Idempotency-Key": "ag_tokenflow:session-replay"})
+	if status != http.StatusConflict || decodeAPIErrorCode(t, body) != apierr.CodeIdempotencyKeyReused {
+		t.Fatalf("key reuse status=%d body=%s, want 409 IDEMPOTENCY_KEY_REUSED", status, body)
+	}
+	if len(env.svc.sessionInputs) != 1 {
+		t.Fatalf("key reuse re-executed: calls = %d", len(env.svc.sessionInputs))
 	}
 }

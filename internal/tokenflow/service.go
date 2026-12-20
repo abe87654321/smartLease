@@ -27,12 +27,14 @@ import (
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/ledger"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
 	"github.com/ql/compute-lease/internal/tokencontract"
+	"github.com/ql/compute-lease/nodeagent/tunnel"
 )
 
 // Contract states and event types from DESIGN.md §4.2.
@@ -77,14 +79,27 @@ type TxBeginner interface {
 // Config configures the tokenflow service.
 type Config struct {
 	Now func() time.Time
+	// PoolKeys resolves active pool keys for session resolution (B1-07);
+	// satisfied by *endpointkeys.Service. CreateSession fails closed when nil.
+	PoolKeys PoolKeyLookup
+	// Deployments lists active pool deployments for session admission
+	// (B1-07); satisfied by an adapter over *nodes.Service in the
+	// composition root. CreateSession fails closed when nil.
+	Deployments DeploymentLister
+	// EndpointDomain is the endpoint DNS suffix for session node URLs
+	// (defaults to the standard endpoint domain).
+	EndpointDomain string
 }
 
 // Service implements flow token contract lifecycle.
 type Service struct {
-	db      TxBeginner
-	catalog *pricing.Catalog
-	signer  contract.Signer
-	now     func() time.Time
+	db             TxBeginner
+	catalog        *pricing.Catalog
+	signer         contract.Signer
+	now            func() time.Time
+	poolKeys       PoolKeyLookup
+	deployments    DeploymentLister
+	endpointDomain string
 }
 
 // NewService validates dependencies and builds the tokenflow service. The
@@ -102,7 +117,17 @@ func NewService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Service{db: beginner, catalog: catalog, signer: signer, now: cfg.Now}, nil
+	domain := strings.TrimSpace(cfg.EndpointDomain)
+	if domain == "" {
+		domain = tunnel.DefaultEndpointDomain
+	}
+	if _, err := endpointkeys.EndpointURL("ts_check", "cn-gd", domain); err != nil {
+		return nil, fmt.Errorf("%w: endpoint domain: %v", ErrInvalidInput, err)
+	}
+	return &Service{
+		db: beginner, catalog: catalog, signer: signer, now: cfg.Now,
+		poolKeys: cfg.PoolKeys, deployments: cfg.Deployments, endpointDomain: domain,
+	}, nil
 }
 
 // CreateInput is the input to Service.CreateFlow.
