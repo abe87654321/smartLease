@@ -100,7 +100,10 @@ func (r *DockerRuntime) Pull(ctx context.Context, spec Spec) error {
 // Start launches one detached vLLM container for the lease, publishing its
 // port on 127.0.0.1 only. Start is idempotent per lease. A container stopped
 // by StopRuntime is resumed with docker start on its original published port
-// (v1.2 C-1).
+// (v1.2 C-1). When the in-memory state has been lost (nodeagent process
+// restart) but the container still exists on the daemon, Start recovers it
+// (docker start for a stopped one, endpoint re-read for a running one)
+// instead of colliding with its name (v1.2 B0-07 fix round 2).
 func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) {
 	if err := spec.Validate(); err != nil {
 		return Instance{}, err
@@ -122,6 +125,18 @@ func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 	}
 	r.mu.Unlock()
 
+	// v1.2 B0-07 fix round 2: after a nodeagent process restart the in-memory
+	// map is empty but the lease's container (no --rm: it survives a
+	// suspend-time docker stop) may still exist on the daemon. Recover it
+	// before docker run, which would otherwise fail with a container-name
+	// conflict and leave a resumed lease unable to serve (the
+	// restart-during-suspension liveness gap).
+	if inst, ok, err := r.recoverContainer(ctx, spec); err != nil {
+		return Instance{}, err
+	} else if ok {
+		return inst, nil
+	}
+
 	port, err := freeLoopbackPort()
 	if err != nil {
 		return Instance{}, err
@@ -139,6 +154,58 @@ func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 	}
 	r.containers[spec.LeaseID] = &dockerContainer{name: name, endpoint: endpoint}
 	return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, nil
+}
+
+// recoverContainer looks up spec's container on the docker daemon and
+// resumes it when it exists, recovering the published loopback endpoint. It
+// returns ok=false when no such container exists, so the caller falls back to
+// a fresh docker run. Unknown container states fail closed: a half-dead
+// container is surfaced as an error rather than raced by docker start/run.
+func (r *DockerRuntime) recoverContainer(ctx context.Context, spec Spec) (Instance, bool, error) {
+	name := containerName(spec.LeaseID)
+	out, err := r.runner.Run(ctx, r.binary, "inspect", "--format", "{{.State.Status}}", name)
+	if err != nil {
+		return Instance{}, false, nil // no such container on the daemon
+	}
+	switch strings.TrimSpace(string(out)) {
+	case "running":
+		// nothing to do; re-read the endpoint
+	case "exited", "created", "paused":
+		if _, err := r.runner.Run(ctx, r.binary, "start", name); err != nil {
+			return Instance{}, false, fmt.Errorf("docker start: %w", err)
+		}
+	default:
+		return Instance{}, false, fmt.Errorf("docker: container %s is in unexpected state %q; refusing to start over it", name, strings.TrimSpace(string(out)))
+	}
+	port, err := r.publishedPort(ctx, name)
+	if err != nil {
+		return Instance{}, false, err
+	}
+	endpoint := "http://127.0.0.1:" + port
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if existing, ok := r.containers[spec.LeaseID]; ok {
+		existing.stopped = false
+		return Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}, true, nil
+	}
+	r.containers[spec.LeaseID] = &dockerContainer{name: name, endpoint: endpoint}
+	return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, true, nil
+}
+
+// publishedPort reads the host port the container's 8000/tcp binding maps to.
+// The binding is read from HostConfig (stable across stop/start; a stopped
+// container's NetworkSettings may not carry it yet) and validated as a port.
+func (r *DockerRuntime) publishedPort(ctx context.Context, name string) (string, error) {
+	const portFormat = `{{(index (index .HostConfig.PortBindings "8000/tcp") 0).HostPort}}`
+	out, err := r.runner.Run(ctx, r.binary, "inspect", "--format", portFormat, name)
+	if err != nil {
+		return "", fmt.Errorf("docker inspect port: %w", err)
+	}
+	port := strings.TrimSpace(string(out))
+	if _, perr := strconv.Atoi(port); perr != nil {
+		return "", fmt.Errorf("docker: container %s has no valid 8000/tcp host port binding (%q)", name, port)
+	}
+	return port, nil
 }
 
 // Healthcheck GETs /health on the published loopback endpoint.

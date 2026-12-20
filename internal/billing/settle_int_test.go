@@ -908,6 +908,78 @@ func TestInt_SettleCancelValidation(t *testing.T) {
 	assertSettleHold(t, ctx, pool, f.holdID, "open", "0.000000")
 }
 
+// TestInt_SettleReleaseStateGuards pins the SettleReleaseInTx state guard
+// (v1.2 B0-07): release settlement may only run on a SUSPENDED lease — every
+// other state is rejected with ErrLeaseNotActive before any charge, hold,
+// ledger or wallet write, and a suspended lease with no open hold is
+// rejected with ErrNoOpenHold the same way.
+func TestInt_SettleReleaseStateGuards(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	clockNow := start.Add(30 * time.Minute)
+	cat := pricing.DefaultCatalog()
+
+	assertNoSettleWrites := func(t *testing.T, f settleFixture, wantHoldStatus, wantHoldCaptured string) {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM charges WHERE lease_id = $1`, f.leaseID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("charges after rejected release = %d err=%v, want 0", n, err)
+		}
+		assertSettleHold(t, ctx, pool, f.holdID, wantHoldStatus, wantHoldCaptured)
+		assertSettleWallet(t, ctx, pool, f.walletID, "931.000000", "69.000000")
+		if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM ledger_entries WHERE ref_id = $1`, f.leaseID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("ledger entries after rejected release = %d err=%v, want 0", n, err)
+		}
+	}
+
+	for _, st := range []string{"active", "expiring", "terminating", "terminated", "failed"} {
+		t.Run("state_"+st, func(t *testing.T) {
+			suffix := fmt.Sprintf("relg_%d", time.Now().UnixNano())
+			f := seedSettleFixture(t, ctx, pool, suffix, start)
+			if _, err := pool.Exec(ctx, `UPDATE leases SET state = $1 WHERE id = $2`, st, f.leaseID); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = billing.SettleReleaseInTx(ctx, tx, cat, f.leaseID, clockNow)
+			_ = tx.Rollback(ctx)
+			if !errors.Is(err, billing.ErrLeaseNotActive) {
+				t.Fatalf("SettleReleaseInTx %s lease err = %v, want ErrLeaseNotActive", st, err)
+			}
+			assertNoSettleWrites(t, f, "open", "0.000000")
+		})
+	}
+
+	t.Run("suspended_no_open_hold", func(t *testing.T) {
+		suffix := fmt.Sprintf("relg_%d", time.Now().UnixNano())
+		f := seedSettleFixture(t, ctx, pool, suffix, start)
+		if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'suspended', suspended_at = $1, suspend_release_at = $2 WHERE id = $3`,
+			clockNow, clockNow.Add(48*time.Hour), f.leaseID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE holds SET status = 'released', captured = amount WHERE id = $1`, f.holdID); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = billing.SettleReleaseInTx(ctx, tx, cat, f.leaseID, clockNow)
+		_ = tx.Rollback(ctx)
+		if !errors.Is(err, billing.ErrNoOpenHold) {
+			t.Fatalf("SettleReleaseInTx suspended lease without open hold err = %v, want ErrNoOpenHold", err)
+		}
+		assertNoSettleWrites(t, f, "released", "69.000000")
+	})
+}
+
 func TestInt_OneOpenHoldPerLeaseConstraint(t *testing.T) {
 	ctx := context.Background()
 	pool := openBillingTestPool(t)

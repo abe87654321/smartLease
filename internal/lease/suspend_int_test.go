@@ -381,7 +381,7 @@ func TestInt_B007SuspendV11ContractRejected(t *testing.T) {
 	if n != 0 {
 		t.Fatalf("lease.suspended events = %d, want 0", n)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM audit_log WHERE action = 'lease.suspended'`, f.agentID).Scan(&n); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM audit_log WHERE action = 'lease.suspended' AND agent_id = $1`, f.agentID).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
 	if n != 0 {

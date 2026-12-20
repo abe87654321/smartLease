@@ -302,9 +302,28 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			// A suspended lease needs no local runtime, so bind the gateway
 			// (key hashes, SNI domain, 503 flag) against the default upstream
 			// — requests answer 503 LEASE_SUSPENDED instead of 401 from an
-			// unknown key. The runtime stays stopped until the control plane
-			// re-provisions the lease.
+			// unknown key. The runtime stays stopped until the assignment
+			// resumes; a later resume in THIS process restarts the stopped
+			// runtime in place, and a resume after a process restart re-runs
+			// provisioning in the active branch below.
 			if err := configureGateway(*a, cfg.GatewayUpstreamURL); err != nil {
+				return err
+			}
+		} else {
+			// v1.2 B0-07 fix round 2: the lease is active but there is no
+			// local instance — e.g. it resumed after a nodeagent process
+			// restart during suspension. The control plane reports it active
+			// (not provisioning), so its deployer callback never fires and
+			// the gateway would otherwise keep the stale 503 flag forever.
+			// Re-run provisioning: deploy the runtime (the docker runtime
+			// reconciles the leftover stopped container instead of colliding
+			// on its name) and bind the gateway un-suspended.
+			inst, err := sup.Deploy(runCtx, assignmentSpec(*a))
+			if err != nil {
+				return err
+			}
+			instances[a.LeaseID] = inst
+			if err := configureGateway(*a, inst.Endpoint); err != nil {
 				return err
 			}
 		}

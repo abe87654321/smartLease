@@ -214,6 +214,10 @@ type fakeCommandRunner struct {
 	mu    sync.Mutex
 	calls [][]string
 	err   error
+	// respond, when set, supplies the per-call output (call[0] is the binary
+	// name, call[1] the subcommand). When nil, calls succeed with "ok" —
+	// except `inspect`, which fails like a real daemon with no such container.
+	respond func(call []string) ([]byte, error)
 }
 
 func (r *fakeCommandRunner) Run(_ context.Context, name string, args ...string) ([]byte, error) {
@@ -223,6 +227,12 @@ func (r *fakeCommandRunner) Run(_ context.Context, name string, args ...string) 
 	r.calls = append(r.calls, call)
 	if r.err != nil {
 		return nil, r.err
+	}
+	if r.respond != nil {
+		return r.respond(call)
+	}
+	if len(args) > 0 && args[0] == "inspect" {
+		return nil, errors.New("no such container")
 	}
 	return []byte("ok"), nil
 }
@@ -254,10 +264,16 @@ func TestDockerRuntimeBuildsContainerLifecycleCommands(t *testing.T) {
 	if inst.LeaseID != "ls_docker" || !strings.HasPrefix(inst.Endpoint, "http://127.0.0.1:") {
 		t.Fatalf("instance = %+v", inst)
 	}
-	if len(runner.calls) != 2 {
-		t.Fatalf("start calls = %v, want run command", runner.calls)
+	// v1.2 B0-07 fix round 2: a fresh Start first probes the daemon for a
+	// leftover container of the same name (docker inspect); the probe fails
+	// for a fresh lease and the run proceeds.
+	if len(runner.calls) != 3 {
+		t.Fatalf("start calls = %v, want inspect probe + run command", runner.calls)
 	}
-	runArgs := strings.Join(runner.calls[1], " ")
+	if joined := strings.Join(runner.calls[1], " "); !strings.Contains(joined, "docker inspect") || !strings.HasSuffix(joined, "ql-ls_docker") {
+		t.Fatalf("probe call = %v, want docker inspect of the lease container", runner.calls[1])
+	}
+	runArgs := strings.Join(runner.calls[2], " ")
 	for _, want := range []string{
 		"docker run -d", "--name ql-ls_docker", "compute-lease.lease_id=ls_docker",
 		"-p 127.0.0.1:", ":8000", "vllm/vllm-openai:test", "--model DeepSeek-V4.1-Flash",
@@ -276,7 +292,7 @@ func TestDockerRuntimeBuildsContainerLifecycleCommands(t *testing.T) {
 	if err != nil || instAgain.Endpoint != inst.Endpoint {
 		t.Fatalf("Start again = %+v err=%v, want same endpoint", instAgain, err)
 	}
-	if len(runner.calls) != 2 {
+	if len(runner.calls) != 3 {
 		t.Fatalf("idempotent Start ran extra command: %v", runner.calls)
 	}
 	// v1.2 C-1: StopRuntime stops the container in place (no auto-removal),
@@ -285,26 +301,26 @@ func TestDockerRuntimeBuildsContainerLifecycleCommands(t *testing.T) {
 	if err := rt.StopRuntime(ctx, spec, inst); err != nil {
 		t.Fatalf("StopRuntime: %v", err)
 	}
-	if len(runner.calls) != 3 || strings.Join(runner.calls[2], " ") != "docker stop ql-ls_docker" {
+	if len(runner.calls) != 4 || strings.Join(runner.calls[3], " ") != "docker stop ql-ls_docker" {
 		t.Fatalf("stop_runtime calls = %v, want docker stop", runner.calls)
 	}
 	instResumed, err := rt.Start(ctx, spec)
 	if err != nil || instResumed.Endpoint != inst.Endpoint {
 		t.Fatalf("Start on stopped entry = %+v err=%v, want same endpoint", instResumed, err)
 	}
-	if len(runner.calls) != 4 || strings.Join(runner.calls[3], " ") != "docker start ql-ls_docker" {
+	if len(runner.calls) != 5 || strings.Join(runner.calls[4], " ") != "docker start ql-ls_docker" {
 		t.Fatalf("resume calls = %v, want docker start", runner.calls)
 	}
 	if err := rt.Stop(ctx, instResumed); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if len(runner.calls) != 5 || strings.Join(runner.calls[4], " ") != "docker rm -f ql-ls_docker" {
+	if len(runner.calls) != 6 || strings.Join(runner.calls[5], " ") != "docker rm -f ql-ls_docker" {
 		t.Fatalf("stop calls = %v, want docker rm -f", runner.calls)
 	}
 	if err := rt.Stop(ctx, instResumed); err != nil {
 		t.Fatalf("second Stop: %v", err)
 	}
-	if len(runner.calls) != 5 {
+	if len(runner.calls) != 6 {
 		t.Fatalf("idempotent Stop ran extra command: %v", runner.calls)
 	}
 
@@ -313,6 +329,111 @@ func TestDockerRuntimeBuildsContainerLifecycleCommands(t *testing.T) {
 	if err := bad.Pull(ctx, spec); err == nil {
 		t.Fatal("Pull succeeded despite runner error")
 	}
+}
+
+// TestDockerRuntimeRecoversContainerAfterProcessRestart (v1.2 B0-07 fix
+// round 2): after a nodeagent process restart the in-memory container map is
+// empty, but the lease's container (no --rm: it survives a suspend-time
+// docker stop) still exists on the daemon. Start must resume it with
+// docker start on the original published port and recover the endpoint from
+// the port binding — NOT re-run docker run, which would fail with a
+// container-name conflict and leave a resumed lease unable to serve.
+func TestDockerRuntimeRecoversContainerAfterProcessRestart(t *testing.T) {
+	ctx := context.Background()
+	spec := testSpec("ls_restart")
+	portFormat := `{{(index (index .HostConfig.PortBindings "8000/tcp") 0).HostPort}}`
+
+	respondFor := func(status, port string) func([]string) ([]byte, error) {
+		return func(call []string) ([]byte, error) {
+			if len(call) > 1 && call[1] == "inspect" {
+				for _, arg := range call {
+					if arg == "{{.State.Status}}" {
+						return []byte(status + "\n"), nil
+					}
+					if arg == portFormat {
+						return []byte(port + "\n"), nil
+					}
+				}
+			}
+			return []byte("ok"), nil
+		}
+	}
+
+	t.Run("stopped_container_resumes_without_run", func(t *testing.T) {
+		runner := &fakeCommandRunner{respond: respondFor("exited", "49153")}
+		rt, err := supervisor.NewDockerRuntime(supervisor.DockerConfig{Runner: runner, Image: "img"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst, err := rt.Start(ctx, spec)
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if inst.LeaseID != "ls_restart" || inst.Endpoint != "http://127.0.0.1:49153" {
+			t.Fatalf("instance = %+v, want recovered endpoint on port 49153", inst)
+		}
+		joined := make([]string, len(runner.calls))
+		for i, c := range runner.calls {
+			joined[i] = strings.Join(c, " ")
+		}
+		want := []string{
+			"docker inspect --format {{.State.Status}} ql-ls_restart",
+			"docker start ql-ls_restart",
+			"docker inspect --format " + portFormat + " ql-ls_restart",
+		}
+		if len(joined) != len(want) {
+			t.Fatalf("calls = %v, want %v", joined, want)
+		}
+		for i := range want {
+			if joined[i] != want[i] {
+				t.Fatalf("call %d = %q, want %q (all: %v)", i, joined[i], want[i], joined)
+			}
+		}
+	})
+
+	t.Run("running_container_recovered_without_start", func(t *testing.T) {
+		runner := &fakeCommandRunner{respond: respondFor("running", "49154")}
+		rt, err := supervisor.NewDockerRuntime(supervisor.DockerConfig{Runner: runner, Image: "img"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst, err := rt.Start(ctx, spec)
+		if err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		if inst.Endpoint != "http://127.0.0.1:49154" {
+			t.Fatalf("instance = %+v, want recovered endpoint on port 49154", inst)
+		}
+		for _, c := range runner.calls {
+			joined := strings.Join(c, " ")
+			if strings.Contains(joined, "docker run") || strings.Contains(joined, "docker start") {
+				t.Fatalf("unexpected %q for a running container (calls: %v)", joined, runner.calls)
+			}
+		}
+	})
+
+	t.Run("unexpected_state_fails_closed", func(t *testing.T) {
+		runner := &fakeCommandRunner{respond: respondFor("dead", "49155")}
+		rt, err := supervisor.NewDockerRuntime(supervisor.DockerConfig{Runner: runner, Image: "img"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := rt.Start(ctx, spec); err == nil {
+			t.Fatal("Start succeeded on a container in the dead state")
+		}
+		for _, c := range runner.calls {
+			joined := strings.Join(c, " ")
+			if strings.Contains(joined, "docker run") || strings.Contains(joined, "docker start") {
+				t.Fatalf("mutating command %q attempted on a container in the dead state", joined)
+			}
+		}
+	})
+}
+
+// containerNameForTest mirrors the runtime's name derivation for test
+// assertions (the runtime's own helper is unexported).
+func containerNameForTest(spec supervisor.Spec) string {
+	return "ql-" + spec.LeaseID
 }
 
 func TestDevCPURuntimeServesTinyModelOnLoopback(t *testing.T) {

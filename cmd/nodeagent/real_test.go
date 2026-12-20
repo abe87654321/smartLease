@@ -708,6 +708,37 @@ func TestRealNodeAgentRestartDuringSuspension(t *testing.T) {
 		t.Fatalf("usage batches while suspended = %d, want 0", got)
 	}
 
+	// Resume after restart (v1.2 B0-07 fix round 2): the control plane flips
+	// the lease back to active. No local instance exists (the process
+	// "restarted" during suspension) and the control plane reports active
+	// rather than provisioning, so its deployer callback never fires — the
+	// nodeagent must re-provision on its own: deploy the runtime, clear the
+	// stale 503 flag, and serve the endpoint again.
+	control.mu.Lock()
+	control.stateOverride = "active"
+	control.mu.Unlock()
+	deadline = time.Now().Add(20 * time.Second)
+	for {
+		var cerr error
+		status, body, cerr = call()
+		if cerr == nil && status == http.StatusOK && strings.Contains(string(body), "dev-cpu ok") {
+			break
+		}
+		nodeExited("resumed endpoint poll")
+		if time.Now().After(deadline) {
+			t.Fatalf("resumed endpoint after restart = %d %q err=%v, want 200 dev-cpu ok (no stale 503)", status, body, cerr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	select {
+	case batch := <-control.batches:
+		if batch.LeaseID != "ls_real" {
+			t.Fatalf("usage batch after resume = %+v, want lease ls_real", batch)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("usage batch after resume did not reach control channel")
+	}
+
 	// Terminal release: the control plane reports the lease terminated. The
 	// node must clean up — the SNI certificate and the gateway binding go
 	// away (requests fail the TLS handshake, so the 503 state is gone) and the
