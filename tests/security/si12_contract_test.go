@@ -66,14 +66,16 @@ func TestSec_SI12_ContractHashAndSignatureUseJCS(t *testing.T) {
 			},
 		},
 		Pricing: contract.PricingInput{
-			RatePerDayList:   money.MustParse("69.00", "CNY"),
-			TOUEnabled:       true,
-			TOUScheduleRef:   "tou-cn-gd-2026",
-			UsageEnabled:     true,
-			UsagePriceRef:    "usage-cn-gd-2026-12",
-			PrepayHold:       money.MustParse("69.00", "CNY"),
-			Proration:        "per_hour",
-			MinBillableHours: 1,
+			RatePerDayList:             money.MustParse("69.00", "CNY"),
+			TOUEnabled:                 true,
+			TOUScheduleRef:             "tou-cn-gd-2026",
+			UsageEnabled:               true,
+			UsagePriceRef:              "usage-cn-gd-2026-12",
+			PrepayHold:                 money.MustParse("69.00", "CNY"),
+			Proration:                  "per_hour",
+			MinBillableHours:           1,
+			RetentionRatePerDay:        money.MustParse("13.80", "CNY"),
+			RetentionReleaseAfterHours: 48,
 		},
 	}
 	c, err := contract.Build(in)
@@ -191,14 +193,16 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 			},
 		},
 		Pricing: contract.PricingInput{
-			RatePerDayList:   money.MustParse("69.00", "CNY"),
-			TOUEnabled:       true,
-			TOUScheduleRef:   "tou-cn-gd-2026",
-			UsageEnabled:     true,
-			UsagePriceRef:    "usage-cn-gd-dsv41f-2026-12",
-			PrepayHold:       money.MustParse("69.00", "CNY"),
-			Proration:        "per_hour",
-			MinBillableHours: 1,
+			RatePerDayList:             money.MustParse("69.00", "CNY"),
+			TOUEnabled:                 true,
+			TOUScheduleRef:             "tou-cn-gd-2026",
+			UsageEnabled:               true,
+			UsagePriceRef:              "usage-cn-gd-dsv41f-2026-12",
+			PrepayHold:                 money.MustParse("69.00", "CNY"),
+			Proration:                  "per_hour",
+			MinBillableHours:           1,
+			RetentionRatePerDay:        money.MustParse("13.80", "CNY"),
+			RetentionReleaseAfterHours: 48,
 		},
 	}
 	lesseePub, lesseePriv, err := ed25519.GenerateKey(rand.Reader)
@@ -233,11 +237,13 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 		t.Fatalf("1.2 VerifyContract: %v", err)
 	}
 
-	// A stored 1.1 contract (pre-v1.2, no downtime field, no workload engine
-	// terms) still validates and verifies under dual-version acceptance.
+	// A stored 1.1 contract (pre-v1.2, no downtime field, no pricing
+	// retention term, no workload engine terms) still validates and verifies
+	// under dual-version acceptance.
 	c11 := c12
 	c11.SpecVersion = "lease-contract/1.1"
 	c11.Pricing.Billing.Downtime = ""
+	c11.Pricing.Retention = nil
 	c11.Workload.EngineVersion = ""
 	c11.Workload.EngineImage = ""
 	if err := c11.Validate(); err != nil {
@@ -259,6 +265,9 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 	if bytes.Contains(raw11, []byte(`"downtime"`)) {
 		t.Fatalf("1.1 body emits the 1.2 downtime field: %s", raw11)
 	}
+	if bytes.Contains(raw11, []byte(`"retention"`)) {
+		t.Fatalf("1.1 body emits the 1.2 pricing.retention term: %s", raw11)
+	}
 	if bytes.Contains(raw11, []byte(`"engine_version"`)) || bytes.Contains(raw11, []byte(`"engine_image"`)) {
 		t.Fatalf("1.1 body emits the 1.2 workload engine fields: %s", raw11)
 	}
@@ -278,6 +287,13 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 	} else if !errors.Is(err, contract.ErrInvalidContract) && !errors.Is(err, contract.ErrSignatureInvalid) {
 		t.Fatalf("stripped 1.2 verify = %v, want contract/signature rejection", err)
 	}
+	strippedRetention12 := c12
+	strippedRetention12.Pricing.Retention = nil
+	if err := contract.VerifyContract(strippedRetention12, lesseePub, platformPub); err == nil {
+		t.Fatal("1.2 signatures verified against a body with the retention term stripped")
+	} else if !errors.Is(err, contract.ErrInvalidContract) && !errors.Is(err, contract.ErrSignatureInvalid) {
+		t.Fatalf("retention-stripped 1.2 verify = %v, want contract/signature rejection", err)
+	}
 
 	// 1.2 without its required term, with a different value, 1.1 carrying the
 	// 1.2 term, or any other version must all be rejected by Validate.
@@ -289,6 +305,11 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 		"1.2 missing engine version": func(c *contract.Contract) { c.Workload.EngineVersion = "" },
 		"1.2 missing engine image":   func(c *contract.Contract) { c.Workload.EngineImage = "" },
 		"1.1 with engine terms": func(c *contract.Contract) {
+			c.SpecVersion = "lease-contract/1.1"
+			c.Pricing.Billing.Downtime = ""
+		},
+		"1.2 missing retention": func(c *contract.Contract) { c.Pricing.Retention = nil },
+		"1.1 with retention": func(c *contract.Contract) {
 			c.SpecVersion = "lease-contract/1.1"
 			c.Pricing.Billing.Downtime = ""
 		},

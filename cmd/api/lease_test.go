@@ -38,6 +38,17 @@ type fakeLeaseService struct {
 	signInputs []lease.SignInput
 	signResult lease.SignResult
 	signErr    error
+
+	getDetail lease.Detail
+	getErr    error
+
+	suspendInputs []lease.LeaseInput
+	suspendResult lease.TransitionResult
+	suspendErr    error
+
+	resumeInputs []lease.LeaseInput
+	resumeResult lease.TransitionResult
+	resumeErr    error
 }
 
 func (f *fakeLeaseService) Create(_ context.Context, in lease.CreateInput) (lease.CreateResult, error) {
@@ -53,8 +64,8 @@ func (f *fakeLeaseService) Sign(_ context.Context, in lease.SignInput) (lease.Si
 func (f *fakeLeaseService) List(context.Context, lease.ListInput) ([]lease.Summary, error) {
 	return nil, nil
 }
-func (f *fakeLeaseService) Get(context.Context, lease.LeaseInput) (lease.Detail, error) {
-	return lease.Detail{}, lease.ErrLeaseNotFound
+func (f *fakeLeaseService) Get(_ context.Context, in lease.LeaseInput) (lease.Detail, error) {
+	return f.getDetail, f.getErr
 }
 func (f *fakeLeaseService) GetContract(context.Context, lease.LeaseInput) (lease.ContractResult, error) {
 	return lease.ContractResult{}, lease.ErrLeaseNotFound
@@ -67,6 +78,14 @@ func (f *fakeLeaseService) Renew(context.Context, lease.RenewInput) (lease.Renew
 }
 func (f *fakeLeaseService) Cancel(context.Context, lease.CancelInput) (lease.CancelResult, error) {
 	return lease.CancelResult{}, lease.ErrInvalidStateTransition
+}
+func (f *fakeLeaseService) Suspend(_ context.Context, leaseID, agentID string) (lease.TransitionResult, error) {
+	f.suspendInputs = append(f.suspendInputs, lease.LeaseInput{LeaseID: leaseID, AgentID: agentID})
+	return f.suspendResult, f.suspendErr
+}
+func (f *fakeLeaseService) Resume(_ context.Context, leaseID, agentID string) (lease.TransitionResult, error) {
+	f.resumeInputs = append(f.resumeInputs, lease.LeaseInput{LeaseID: leaseID, AgentID: agentID})
+	return f.resumeResult, f.resumeErr
 }
 func (f *fakeLeaseService) RequestMigration(context.Context, string, string) (lease.TransitionResult, error) {
 	return lease.TransitionResult{}, lease.ErrInvalidStateTransition
@@ -104,7 +123,7 @@ func newLeaseTestEnv(t *testing.T, scopes ...string) *leaseTestEnv {
 		TokenHash: tokenHash[:], AgentID: "ag_lease", WalletID: "w_lease",
 		Scopes: scopes, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
 	}
-	svc := &fakeLeaseService{}
+	svc := &fakeLeaseService{getErr: lease.ErrLeaseNotFound}
 	h, err := newHandler(store, stubApprovalStore{}, stubPolicyStore{}, store, store, Config{
 		AppBaseURL:    "https://app.ql.example",
 		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
@@ -368,7 +387,16 @@ func TestLeaseEndpointsRequireLeaseScope(t *testing.T) {
 	if status != http.StatusForbidden || decodeAPIErrorCode(t, body) != apierr.CodeForbiddenScope {
 		t.Fatalf("sign without lease scope status=%d body=%s, want 403 FORBIDDEN_SCOPE", status, body)
 	}
-	if len(env.svc.createInputs) != 0 || len(env.svc.signInputs) != 0 {
+	status, body = env.do(t, http.MethodPost, "/v1/leases/ls_1/suspend", nil, map[string]string{"Idempotency-Key": "ag_lease:scope-suspend"})
+	if status != http.StatusForbidden || decodeAPIErrorCode(t, body) != apierr.CodeForbiddenScope {
+		t.Fatalf("suspend without lease scope status=%d body=%s, want 403 FORBIDDEN_SCOPE", status, body)
+	}
+	status, body = env.do(t, http.MethodPost, "/v1/leases/ls_1/resume", nil, map[string]string{"Idempotency-Key": "ag_lease:scope-resume"})
+	if status != http.StatusForbidden || decodeAPIErrorCode(t, body) != apierr.CodeForbiddenScope {
+		t.Fatalf("resume without lease scope status=%d body=%s, want 403 FORBIDDEN_SCOPE", status, body)
+	}
+	if len(env.svc.createInputs) != 0 || len(env.svc.signInputs) != 0 ||
+		len(env.svc.suspendInputs) != 0 || len(env.svc.resumeInputs) != 0 {
 		t.Fatal("service was called without lease scope")
 	}
 }
@@ -449,6 +477,134 @@ func TestSignLeaseEndpoint(t *testing.T) {
 			status, body := env.do(t, http.MethodPost, "/v1/leases/ls_1/sign", raw, map[string]string{
 				"Idempotency-Key": "ag_lease:sign-err-" + tc.name,
 			})
+			if status != tc.wantHTTP || decodeAPIErrorCode(t, body) != tc.wantCode {
+				t.Fatalf("status=%d code=%s body=%s, want %d %s", status, decodeAPIErrorCode(t, body), body, tc.wantHTTP, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestSuspendResumeLeaseEndpoints(t *testing.T) {
+	env := newLeaseTestEnv(t)
+	suspendedAt := env.now
+	releaseAt := env.now.Add(48 * time.Hour)
+
+	type suspendResumeResponse struct {
+		SpecVersion      string     `json:"spec_version"`
+		LeaseID          string     `json:"lease_id"`
+		State            string     `json:"state"`
+		LedgerSeq        int64      `json:"ledger_seq"`
+		Version          int        `json:"version"`
+		SuspendedAt      *time.Time `json:"suspended_at"`
+		SuspendReleaseAt *time.Time `json:"suspend_release_at"`
+	}
+
+	// POST /v1/leases/{id}/suspend -> 200 with the committed state and the
+	// suspension window.
+	env.svc.suspendResult = lease.TransitionResult{
+		LeaseID: "ls_1", From: lease.StateActive, To: lease.StateSuspended,
+		Version: 5, EventType: "lease.suspended", LedgerSeq: 11,
+	}
+	env.svc.getErr = nil
+	env.svc.getDetail = lease.Detail{
+		LeaseID: "ls_1", State: string(lease.StateSuspended),
+		SuspendedAt: suspendedAt, SuspendReleaseAt: releaseAt,
+	}
+	status, body := env.do(t, http.MethodPost, "/v1/leases/ls_1/suspend", nil,
+		map[string]string{"Idempotency-Key": "ag_lease:suspend-1"})
+	if status != http.StatusOK {
+		t.Fatalf("POST suspend status=%d body=%s", status, body)
+	}
+	var resp suspendResumeResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode suspend response: %v body=%s", err, body)
+	}
+	if resp.SpecVersion != "1.1" || resp.LeaseID != "ls_1" || resp.State != string(lease.StateSuspended) ||
+		resp.LedgerSeq != 11 || resp.Version != 5 {
+		t.Fatalf("suspend response = %+v", resp)
+	}
+	if resp.SuspendedAt == nil || !resp.SuspendedAt.Equal(suspendedAt) ||
+		resp.SuspendReleaseAt == nil || !resp.SuspendReleaseAt.Equal(releaseAt) {
+		t.Fatalf("suspend window = %v/%v, want %v/%v", resp.SuspendedAt, resp.SuspendReleaseAt, suspendedAt, releaseAt)
+	}
+	if len(env.svc.suspendInputs) != 1 || env.svc.suspendInputs[0].LeaseID != "ls_1" ||
+		env.svc.suspendInputs[0].AgentID != "ag_lease" {
+		t.Fatalf("suspend inputs = %+v", env.svc.suspendInputs)
+	}
+
+	// POST /v1/leases/{id}/resume -> 200, suspension window cleared.
+	env.svc.resumeResult = lease.TransitionResult{
+		LeaseID: "ls_1", From: lease.StateSuspended, To: lease.StateActive,
+		Version: 6, EventType: "lease.resumed", LedgerSeq: 12,
+	}
+	env.svc.getDetail = lease.Detail{LeaseID: "ls_1", State: string(lease.StateActive)}
+	status, body = env.do(t, http.MethodPost, "/v1/leases/ls_1/resume", nil,
+		map[string]string{"Idempotency-Key": "ag_lease:resume-1"})
+	if status != http.StatusOK {
+		t.Fatalf("POST resume status=%d body=%s", status, body)
+	}
+	var resumeResp suspendResumeResponse
+	if err := json.Unmarshal(body, &resumeResp); err != nil {
+		t.Fatalf("decode resume response: %v body=%s", err, body)
+	}
+	resp = resumeResp
+	if resp.State != string(lease.StateActive) || resp.LedgerSeq != 12 || resp.Version != 6 {
+		t.Fatalf("resume response = %+v", resp)
+	}
+	if resp.SuspendedAt != nil || resp.SuspendReleaseAt != nil {
+		t.Fatalf("resume window = %v/%v, want cleared", resp.SuspendedAt, resp.SuspendReleaseAt)
+	}
+	if len(env.svc.resumeInputs) != 1 || env.svc.resumeInputs[0].LeaseID != "ls_1" ||
+		env.svc.resumeInputs[0].AgentID != "ag_lease" {
+		t.Fatalf("resume inputs = %+v", env.svc.resumeInputs)
+	}
+
+	// Missing Idempotency-Key -> 400 IDEMPOTENCY_KEY_REQUIRED, service not called.
+	for _, path := range []string{"/v1/leases/ls_1/suspend", "/v1/leases/ls_1/resume"} {
+		status, body = env.do(t, http.MethodPost, path, nil, nil)
+		if status != http.StatusBadRequest || decodeAPIErrorCode(t, body) != apierr.CodeIdempotencyKeyRequired {
+			t.Fatalf("%s missing key status=%d body=%s", path, status, body)
+		}
+	}
+	if len(env.svc.suspendInputs) != 1 || len(env.svc.resumeInputs) != 1 {
+		t.Fatal("service was called without Idempotency-Key")
+	}
+
+	// Service errors map to the documented responses: wrong state 409,
+	// foreign lease (agent isolation) 404.
+	for _, tc := range []struct {
+		name     string
+		path     string
+		err      error
+		setErr   func(*fakeLeaseService)
+		wantHTTP int
+		wantCode apierr.Code
+	}{
+		{
+			"suspend invalid state", "/v1/leases/ls_1/suspend", lease.ErrInvalidStateTransition,
+			func(f *fakeLeaseService) { f.suspendErr = lease.ErrInvalidStateTransition },
+			http.StatusConflict, apierr.CodeInvalidStateTransition,
+		},
+		{
+			"suspend foreign lease", "/v1/leases/ls_1/suspend", lease.ErrLeaseNotFound,
+			func(f *fakeLeaseService) { f.suspendErr = lease.ErrLeaseNotFound },
+			http.StatusNotFound, apierr.CodeInternal,
+		},
+		{
+			"resume invalid state", "/v1/leases/ls_1/resume", lease.ErrInvalidStateTransition,
+			func(f *fakeLeaseService) { f.resumeErr = lease.ErrInvalidStateTransition },
+			http.StatusConflict, apierr.CodeInvalidStateTransition,
+		},
+		{
+			"resume foreign lease", "/v1/leases/ls_1/resume", lease.ErrLeaseNotFound,
+			func(f *fakeLeaseService) { f.resumeErr = lease.ErrLeaseNotFound },
+			http.StatusNotFound, apierr.CodeInternal,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.setErr(env.svc)
+			status, body := env.do(t, http.MethodPost, tc.path, nil,
+				map[string]string{"Idempotency-Key": "ag_lease:" + tc.name})
 			if status != tc.wantHTTP || decodeAPIErrorCode(t, body) != tc.wantCode {
 				t.Fatalf("status=%d code=%s body=%s, want %d %s", status, decodeAPIErrorCode(t, body), body, tc.wantHTTP, tc.wantCode)
 			}

@@ -27,6 +27,8 @@ type leaseService interface {
 	RequestRenewal(ctx context.Context, leaseID, agentID string) (lease.RenewalResult, error)
 	Renew(ctx context.Context, in lease.RenewInput) (lease.RenewalResult, error)
 	Cancel(ctx context.Context, in lease.CancelInput) (lease.CancelResult, error)
+	Suspend(ctx context.Context, leaseID, agentID string) (lease.TransitionResult, error)
+	Resume(ctx context.Context, leaseID, agentID string) (lease.TransitionResult, error)
 	RequestMigration(ctx context.Context, leaseID, agentID string) (lease.TransitionResult, error)
 	DeployStatus(ctx context.Context, in lease.DeployInput) (lease.DeployStatus, error)
 	TriggerDeploy(ctx context.Context, in lease.DeployInput) (lease.DeployStatus, error)

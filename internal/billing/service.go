@@ -273,8 +273,9 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		return Settlement{}, ErrHoldState
 	}
 	if cancel {
+		// v1.2 C-1: a suspended lease cancels like an active one.
 		switch leaseRow.State {
-		case "active", "terminating":
+		case "active", "suspended", "terminating":
 		default:
 			return Settlement{}, ErrLeaseNotActive
 		}

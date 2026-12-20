@@ -24,22 +24,24 @@ func timeOptional(t time.Time) *time.Time {
 }
 
 type leaseSummaryJSON struct {
-	LeaseID        string     `json:"lease_id"`
-	State          string     `json:"state"`
-	Region         string     `json:"region"`
-	NodeID         string     `json:"node_id,omitempty"`
-	ContractID     string     `json:"contract_id,omitempty"`
-	ContractHash   string     `json:"contract_hash"`
-	NodeClass      string     `json:"node_class,omitempty"`
-	Model          string     `json:"model,omitempty"`
-	RecipeID       string     `json:"recipe_id,omitempty"`
-	PeriodStart    *time.Time `json:"period_start,omitempty"`
-	PeriodEnd      *time.Time `json:"period_end,omitempty"`
-	PeriodDays     int        `json:"period_days"`
-	Version        int        `json:"version"`
-	SLAStatus      string     `json:"sla_status,omitempty"`
-	UsageThrottled bool       `json:"usage_throttled,omitempty"`
-	CreatedAt      time.Time  `json:"created_at"`
+	LeaseID          string     `json:"lease_id"`
+	State            string     `json:"state"`
+	Region           string     `json:"region"`
+	NodeID           string     `json:"node_id,omitempty"`
+	ContractID       string     `json:"contract_id,omitempty"`
+	ContractHash     string     `json:"contract_hash"`
+	NodeClass        string     `json:"node_class,omitempty"`
+	Model            string     `json:"model,omitempty"`
+	RecipeID         string     `json:"recipe_id,omitempty"`
+	PeriodStart      *time.Time `json:"period_start,omitempty"`
+	PeriodEnd        *time.Time `json:"period_end,omitempty"`
+	PeriodDays       int        `json:"period_days"`
+	Version          int        `json:"version"`
+	SLAStatus        string     `json:"sla_status,omitempty"`
+	UsageThrottled   bool       `json:"usage_throttled,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	SuspendedAt      *time.Time `json:"suspended_at,omitempty"`
+	SuspendReleaseAt *time.Time `json:"suspend_release_at,omitempty"`
 }
 
 // ListLeases implements GET /v1/leases.
@@ -61,22 +63,24 @@ func (s *apiServer) ListLeases(w http.ResponseWriter, r *http.Request) {
 	out := make([]leaseSummaryJSON, 0, len(rows))
 	for _, row := range rows {
 		out = append(out, leaseSummaryJSON{
-			LeaseID:        row.LeaseID,
-			State:          row.State,
-			Region:         row.Region,
-			NodeID:         row.NodeID,
-			ContractID:     row.ContractID,
-			ContractHash:   row.ContractHash,
-			NodeClass:      row.NodeClass,
-			Model:          row.Model,
-			RecipeID:       row.RecipeID,
-			PeriodStart:    timeOptional(row.PeriodStart),
-			PeriodEnd:      timeOptional(row.PeriodEnd),
-			PeriodDays:     row.PeriodDays,
-			Version:        row.Version,
-			SLAStatus:      row.SLAStatus,
-			UsageThrottled: row.UsageThrottled,
-			CreatedAt:      row.CreatedAt.UTC(),
+			LeaseID:          row.LeaseID,
+			State:            row.State,
+			Region:           row.Region,
+			NodeID:           row.NodeID,
+			ContractID:       row.ContractID,
+			ContractHash:     row.ContractHash,
+			NodeClass:        row.NodeClass,
+			Model:            row.Model,
+			RecipeID:         row.RecipeID,
+			PeriodStart:      timeOptional(row.PeriodStart),
+			PeriodEnd:        timeOptional(row.PeriodEnd),
+			PeriodDays:       row.PeriodDays,
+			Version:          row.Version,
+			SLAStatus:        row.SLAStatus,
+			UsageThrottled:   row.UsageThrottled,
+			CreatedAt:        row.CreatedAt.UTC(),
+			SuspendedAt:      timeOptional(row.SuspendedAt),
+			SuspendReleaseAt: timeOptional(row.SuspendReleaseAt),
 		})
 	}
 	w.Header().Set("Cache-Control", "no-store")
@@ -113,26 +117,28 @@ func (s *apiServer) GetLease(w http.ResponseWriter, r *http.Request, id string) 
 
 func leaseDetailResponse(d lease.Detail) any {
 	return struct {
-		SpecVersion    string            `json:"spec_version"`
-		LeaseID        string            `json:"lease_id"`
-		State          string            `json:"state"`
-		Region         string            `json:"region,omitempty"`
-		AgentID        string            `json:"agent_id,omitempty"`
-		WalletID       string            `json:"wallet_id,omitempty"`
-		NodeID         string            `json:"node_id,omitempty"`
-		ContractID     string            `json:"contract_id,omitempty"`
-		Contract       contract.Contract `json:"contract"`
-		ContractHash   string            `json:"contract_hash"`
-		NodeClass      string            `json:"node_class,omitempty"`
-		Model          string            `json:"model,omitempty"`
-		RecipeID       string            `json:"recipe_id,omitempty"`
-		PeriodStart    *time.Time        `json:"period_start,omitempty"`
-		PeriodEnd      *time.Time        `json:"period_end,omitempty"`
-		PeriodDays     int               `json:"period_days"`
-		Version        int               `json:"version"`
-		SLAStatus      string            `json:"sla_status,omitempty"`
-		UsageThrottled bool              `json:"usage_throttled,omitempty"`
-		CreatedAt      time.Time         `json:"created_at"`
+		SpecVersion      string            `json:"spec_version"`
+		LeaseID          string            `json:"lease_id"`
+		State            string            `json:"state"`
+		Region           string            `json:"region,omitempty"`
+		AgentID          string            `json:"agent_id,omitempty"`
+		WalletID         string            `json:"wallet_id,omitempty"`
+		NodeID           string            `json:"node_id,omitempty"`
+		ContractID       string            `json:"contract_id,omitempty"`
+		Contract         contract.Contract `json:"contract"`
+		ContractHash     string            `json:"contract_hash"`
+		NodeClass        string            `json:"node_class,omitempty"`
+		Model            string            `json:"model,omitempty"`
+		RecipeID         string            `json:"recipe_id,omitempty"`
+		PeriodStart      *time.Time        `json:"period_start,omitempty"`
+		PeriodEnd        *time.Time        `json:"period_end,omitempty"`
+		PeriodDays       int               `json:"period_days"`
+		Version          int               `json:"version"`
+		SLAStatus        string            `json:"sla_status,omitempty"`
+		UsageThrottled   bool              `json:"usage_throttled,omitempty"`
+		CreatedAt        time.Time         `json:"created_at"`
+		SuspendedAt      *time.Time        `json:"suspended_at,omitempty"`
+		SuspendReleaseAt *time.Time        `json:"suspend_release_at,omitempty"`
 	}{
 		SpecVersion: string(api.N11), LeaseID: d.LeaseID, State: d.State, Region: d.Region,
 		AgentID: d.AgentID, WalletID: d.WalletID, NodeID: d.NodeID, ContractID: d.ContractID,
@@ -141,6 +147,7 @@ func leaseDetailResponse(d lease.Detail) any {
 		PeriodStart: timeOptional(d.PeriodStart), PeriodEnd: timeOptional(d.PeriodEnd),
 		PeriodDays: d.PeriodDays, Version: d.Version, SLAStatus: d.SLAStatus,
 		UsageThrottled: d.UsageThrottled, CreatedAt: d.CreatedAt.UTC(),
+		SuspendedAt: timeOptional(d.SuspendedAt), SuspendReleaseAt: timeOptional(d.SuspendReleaseAt),
 	}
 }
 
@@ -318,6 +325,98 @@ func (s *apiServer) CancelLease(w http.ResponseWriter, r *http.Request, id strin
 	}{
 		SpecVersion: string(api.N11), LeaseID: res.LeaseID, State: string(res.State),
 		Captured: res.Captured, Released: res.Released, LedgerSeq: res.LedgerSeq, Version: res.Version,
+	})
+}
+
+// SuspendLease implements POST /v1/leases/{id}/suspend.
+func (s *apiServer) SuspendLease(w http.ResponseWriter, r *http.Request, id string, params api.SuspendLeaseParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if !hasScope(p.Scopes, "lease") {
+		apierr.WriteError(w, apierr.New(apierr.CodeForbiddenScope, "agent token lacks the lease scope"))
+		return
+	}
+	leaseID := strings.TrimSpace(id)
+	if leaseID == "" {
+		apierr.WriteError(w, badRequest("lease id is required"))
+		return
+	}
+	if strings.TrimSpace(string(params.IdempotencyKey)) == "" {
+		apierr.WriteError(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
+		return
+	}
+	if s.leases == nil {
+		apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+		return
+	}
+	tr, err := s.leases.Suspend(r.Context(), leaseID, p.AgentID)
+	if err != nil {
+		writeLeaseError(w, err)
+		return
+	}
+	d, err := s.leases.Get(r.Context(), lease.LeaseInput{LeaseID: leaseID, AgentID: p.AgentID, WalletID: p.WalletID})
+	if err != nil {
+		writeLeaseError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, struct {
+		SpecVersion      string     `json:"spec_version"`
+		LeaseID          string     `json:"lease_id"`
+		State            string     `json:"state"`
+		LedgerSeq        int64      `json:"ledger_seq,omitempty"`
+		Version          int        `json:"version"`
+		SuspendedAt      *time.Time `json:"suspended_at"`
+		SuspendReleaseAt *time.Time `json:"suspend_release_at"`
+	}{
+		SpecVersion: string(api.N11), LeaseID: tr.LeaseID, State: string(tr.To),
+		LedgerSeq: tr.LedgerSeq, Version: tr.Version,
+		SuspendedAt: timeOptional(d.SuspendedAt), SuspendReleaseAt: timeOptional(d.SuspendReleaseAt),
+	})
+}
+
+// ResumeLease implements POST /v1/leases/{id}/resume.
+func (s *apiServer) ResumeLease(w http.ResponseWriter, r *http.Request, id string, params api.ResumeLeaseParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if !hasScope(p.Scopes, "lease") {
+		apierr.WriteError(w, apierr.New(apierr.CodeForbiddenScope, "agent token lacks the lease scope"))
+		return
+	}
+	leaseID := strings.TrimSpace(id)
+	if leaseID == "" {
+		apierr.WriteError(w, badRequest("lease id is required"))
+		return
+	}
+	if strings.TrimSpace(string(params.IdempotencyKey)) == "" {
+		apierr.WriteError(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
+		return
+	}
+	if s.leases == nil {
+		apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+		return
+	}
+	tr, err := s.leases.Resume(r.Context(), leaseID, p.AgentID)
+	if err != nil {
+		writeLeaseError(w, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, struct {
+		SpecVersion string `json:"spec_version"`
+		LeaseID     string `json:"lease_id"`
+		State       string `json:"state"`
+		LedgerSeq   int64  `json:"ledger_seq,omitempty"`
+		Version     int    `json:"version"`
+	}{
+		SpecVersion: string(api.N11), LeaseID: tr.LeaseID, State: string(tr.To),
+		LedgerSeq: tr.LedgerSeq, Version: tr.Version,
 	})
 }
 

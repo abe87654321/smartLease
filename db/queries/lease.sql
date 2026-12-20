@@ -17,13 +17,15 @@ FOR UPDATE OF a;
 
 -- name: GetLeaseByID :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled
+       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled,
+       suspended_at, suspend_release_at
 FROM leases
 WHERE id = $1;
 
 -- name: GetLeaseByIDForUpdate :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled
+       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled,
+       suspended_at, suspend_release_at
 FROM leases
 WHERE id = $1
 FOR UPDATE;
@@ -53,11 +55,33 @@ VALUES ($1, $2, sqlc.arg(body)::text::jsonb, $3);
 -- name: ListLeasesByAgent :many
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
        l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.usage_throttled,
+       l.suspended_at, l.suspend_release_at,
        c.body AS contract_body
 FROM leases l
 LEFT JOIN contracts c ON c.lease_id = l.id
 WHERE l.agent_id = $1 AND l.wallet_id = $2
 ORDER BY l.created_at DESC, l.id DESC;
+
+-- name: SetLeaseSuspensionWindow :exec
+-- Sets the suspension window after the lease row has already transitioned to
+-- 'suspended' (version already bumped by TransitionLeaseState).
+UPDATE leases
+SET suspended_at = $2, suspend_release_at = $3
+WHERE id = $1 AND state = 'suspended' AND version = $4;
+
+-- name: ClearLeaseSuspension :exec
+-- Clears the suspension window after the lease row has already transitioned
+-- back to 'active' (version already bumped by TransitionLeaseState).
+UPDATE leases
+SET suspended_at = NULL, suspend_release_at = NULL
+WHERE id = $1 AND state = 'active' AND version = $2;
+
+-- name: ClearLeaseSuspensionOnCancel :exec
+-- Clears the suspension window after a suspended lease has been cancelled
+-- (already transitioned suspended -> terminating, version already bumped).
+UPDATE leases
+SET suspended_at = NULL, suspend_release_at = NULL
+WHERE id = $1 AND state = 'terminating' AND version = $2;
 
 -- name: ListDeployStagesForLease :many
 SELECT (payload->>'stage')::text AS stage, created_at

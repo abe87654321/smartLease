@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -206,6 +207,29 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state) VALUES ('ls_bad', 'w_1', 'ag_1', 'cn-gd', 'bogus')`); err == nil {
 		t.Fatal("invalid lease state was accepted, want CHECK violation")
 	}
+	// B0-06 schema: C-1 suspended lease state and suspension window
+	// (DESIGN.md §4.2, §4.3).
+	mustExec(t, ctx, db, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, suspended_at, suspend_release_at) VALUES ('ls_susp', 'w_1', 'ag_1', 'cn-gd', 'nd_1', 'suspended', now(), now() + interval '48 hours')`)
+	var stateCheck string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.leases'::regclass AND conname = 'leases_state_check'`).Scan(&stateCheck); err != nil {
+		t.Fatalf("leases_state_check constraint missing: %v", err)
+	}
+	if !strings.Contains(stateCheck, "'suspended'") {
+		t.Fatalf("leases_state_check does not allow the suspended state: %s", stateCheck)
+	}
+	var suspensionCols int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM information_schema.columns WHERE table_name = 'leases' AND column_name IN ('suspended_at', 'suspend_release_at')`).Scan(&suspensionCols); err != nil {
+		t.Fatalf("count suspension columns: %v", err)
+	}
+	if suspensionCols != 2 {
+		t.Fatalf("lease suspension columns = %d, want 2", suspensionCols)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND indexname = 'leases_state_suspend_release_idx'`).Scan(new(string)); err != nil {
+		t.Fatalf("leases_state_suspend_release_idx index missing: %v", err)
+	}
+	// Remove the suspended row before the migration Down: the down script
+	// restores the pre-0021 state constraint, which does not allow suspended.
+	mustExec(t, ctx, db, `DELETE FROM leases WHERE id = 'ls_susp'`)
 	mustExec(t, ctx, db, `INSERT INTO contracts (id, lease_id, body, body_hash) VALUES ('ct_1', 'ls_1', '{}', '\x00')`)
 	mustExec(t, ctx, db, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status) VALUES ('hd_1', 'ls_1', 'w_1', 69, 'CNY', now(), now() + interval '1 day', 'open')`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status) VALUES ('hd_bad', 'ls_1', 'w_1', 69, 'CNY', now(), now(), 'bogus')`); err == nil {

@@ -337,6 +337,11 @@ func TestStateMachineTransitionsMatchDesign42(t *testing.T) {
 		{From: StateExpiring, To: StateTerminated, Trigger: TriggerGraceExpired, Event: "lease.terminated"},
 		{From: StateActive, To: StateTerminating, Trigger: TriggerLesseeCancel, Event: "lease.terminating"},
 		{From: StateTerminating, To: StateTerminated, Trigger: TriggerTerminated, Event: "lease.terminated"},
+		// v1.2 C-1 suspended lifecycle (DESIGN.md §4.2).
+		{From: StateActive, To: StateSuspended, Trigger: TriggerSuspend, Event: "lease.suspended"},
+		{From: StateSuspended, To: StateActive, Trigger: TriggerResume, Event: "lease.resumed"},
+		{From: StateSuspended, To: StateTerminating, Trigger: TriggerLesseeCancel, Event: "lease.terminating"},
+		{From: StateSuspended, To: StateTerminated, Trigger: TriggerSuspendExpired, Event: "lease.terminated"},
 	}
 	actual := Transitions()
 	if len(actual) != len(expected) {
@@ -367,7 +372,7 @@ func TestStateMachineTransitionsMatchDesign42(t *testing.T) {
 			t.Errorf("ValidateTransition(%s -> %s via %s): %v", want.From, want.To, want.Trigger, err)
 		}
 	}
-	for _, state := range []State{StateDraft, StateSigned, StateProvisioning, StateActive, StateExpiring, StateTerminating, StateTerminated, StateFailed} {
+	for _, state := range []State{StateDraft, StateSigned, StateProvisioning, StateActive, StateExpiring, StateSuspended, StateTerminating, StateTerminated, StateFailed} {
 		if !state.Valid() {
 			t.Errorf("state %q should be valid", state)
 		}
@@ -382,7 +387,7 @@ func TestStateMachineTransitionsMatchDesign42(t *testing.T) {
 			}
 		}
 	}
-	for _, nonTerminal := range []State{StateDraft, StateSigned, StateProvisioning, StateActive, StateExpiring, StateTerminating} {
+	for _, nonTerminal := range []State{StateDraft, StateSigned, StateProvisioning, StateActive, StateExpiring, StateSuspended, StateTerminating} {
 		if nonTerminal.IsTerminal() {
 			t.Errorf("state %q should not be terminal", nonTerminal)
 		}
@@ -410,6 +415,16 @@ func TestStateMachineTransitionsMatchDesign42(t *testing.T) {
 		{StateTerminating, StateTerminated, TriggerLesseeCancel},
 		{StateTerminated, StateActive, TriggerRenewalAllowed},
 		{StateFailed, StateActive, TriggerRenewalAllowed},
+		// C-1 suspended edges are only allowed from/to the states above.
+		{StateSigned, StateSuspended, TriggerSuspend},
+		{StateProvisioning, StateSuspended, TriggerSuspend},
+		{StateExpiring, StateSuspended, TriggerSuspend},
+		{StateSuspended, StateExpiring, TriggerResume},
+		{StateSuspended, StateSuspended, TriggerSuspend},
+		{StateSuspended, StateTerminated, TriggerLesseeCancel},
+		{StateActive, StateTerminated, TriggerSuspendExpired},
+		{StateActive, StateSuspended, TriggerResume},
+		{StateTerminated, StateSuspended, TriggerResume},
 		{"bogus", StateActive, TriggerSign},
 		{StateDraft, StateSigned, "bogus"},
 		{StateDraft, StateSigned, ""},

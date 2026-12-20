@@ -35,6 +35,7 @@ func TestQuoteLeaseListPriceTOUFitAndBenchmark(t *testing.T) {
 		wantPrepay     string
 		wantTOURef     string
 		wantUsageRef   string
+		wantRetention  string
 		wantRequiredGB string
 		wantAvailable  int
 		wantBenchmark  string
@@ -49,6 +50,7 @@ func TestQuoteLeaseListPriceTOUFitAndBenchmark(t *testing.T) {
 			wantPrepay:     "69.00",
 			wantTOURef:     "tou-cn-gd-2026",
 			wantUsageRef:   "usage-cn-gd-dsv41f-2026-12",
+			wantRetention:  "13.80",
 			wantRequiredGB: "110",
 			wantAvailable:  128,
 			wantBenchmark:  "bm-2026-12-dgxspark-dsv41f-fp8",
@@ -63,6 +65,7 @@ func TestQuoteLeaseListPriceTOUFitAndBenchmark(t *testing.T) {
 			wantPrepay:     "24.00",
 			wantTOURef:     "tou-us-west-2026",
 			wantUsageRef:   "usage-us-west-qwen3-32b-2026-12",
+			wantRetention:  "1.60",
 			wantRequiredGB: "40",
 			wantAvailable:  48,
 			wantBenchmark:  "bm-2026-12-l40s-qwen3-32b-fp8",
@@ -77,6 +80,7 @@ func TestQuoteLeaseListPriceTOUFitAndBenchmark(t *testing.T) {
 			wantPrepay:     "69.00",
 			wantTOURef:     "tou-cn-gd-2026",
 			wantUsageRef:   "usage-cn-gd-dsv41f-2026-12",
+			wantRetention:  "13.80",
 			wantRequiredGB: "70",
 			wantAvailable:  128,
 			wantBenchmark:  "bm-2026-12-dgxspark-dsv41f-fp8",
@@ -106,6 +110,12 @@ func TestQuoteLeaseListPriceTOUFitAndBenchmark(t *testing.T) {
 			if q.UsagePriceRef != tt.wantUsageRef {
 				t.Errorf("usage_price_ref = %q, want %q", q.UsagePriceRef, tt.wantUsageRef)
 			}
+			if q.RetentionRatePerDay.Currency() != tt.wantCurrency || q.RetentionRatePerDay.ValueString() != tt.wantRetention {
+				t.Errorf("retention_rate_per_day = %s, want %s %s", q.RetentionRatePerDay, tt.wantRetention, tt.wantCurrency)
+			}
+			if q.SuspendReleaseHours != DefaultSuspendReleaseHours {
+				t.Errorf("suspend_release_hours = %d, want %d", q.SuspendReleaseHours, DefaultSuspendReleaseHours)
+			}
 			if !q.Fit.Fits || q.Fit.AvailableMemoryGB != tt.wantAvailable ||
 				!q.Fit.RequiredMemoryGB.Equal(decimal.RequireFromString(tt.wantRequiredGB)) {
 				t.Errorf("fit = %+v, want fits required=%s available=%d", q.Fit, tt.wantRequiredGB, tt.wantAvailable)
@@ -121,6 +131,47 @@ func TestQuoteLeaseListPriceTOUFitAndBenchmark(t *testing.T) {
 				t.Errorf("generated_at = %v, want %v UTC", q.GeneratedAt, quoteNow)
 			}
 		})
+	}
+}
+
+func TestRetentionRatePerDay(t *testing.T) {
+	cat := mustDefaultQuoteCatalog(t)
+
+	tests := []struct {
+		name         string
+		regionID     string
+		nodeClass    string
+		wantValue    string
+		wantCurrency money.Currency
+	}{
+		{"dgx cn-gd is 20% of the 69 list rate", "cn-gd", "dgx-spark-128g", "13.80", "CNY"},
+		{"l40s us-west is 20% of the 8 list rate", "us-west", "l40s-48g", "1.60", "USD"},
+		{"dgx sg scales to region minor units", "sg", "dgx-spark-128g", "3.00", "SGD"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := cat.RetentionRatePerDay(tt.regionID, tt.nodeClass)
+			if err != nil {
+				t.Fatalf("RetentionRatePerDay(%q, %q): %v", tt.regionID, tt.nodeClass, err)
+			}
+			if got.Currency() != tt.wantCurrency || got.ValueString() != tt.wantValue {
+				t.Fatalf("retention rate = %s, want %s %s", got, tt.wantValue, tt.wantCurrency)
+			}
+			if !got.IsPositive() {
+				t.Fatalf("retention rate %s must be positive", got)
+			}
+		})
+	}
+
+	if _, err := cat.RetentionRatePerDay("cn-gd", "no-such-class"); !errors.Is(err, ErrInvalidQuote) {
+		t.Fatalf("unknown node class err = %v, want ErrInvalidQuote", err)
+	}
+	if _, err := cat.RetentionRatePerDay("no-such-region", "dgx-spark-128g"); err == nil {
+		t.Fatal("unknown region err = nil, want error")
+	}
+	var nilCat *Catalog
+	if _, err := nilCat.RetentionRatePerDay("cn-gd", "dgx-spark-128g"); !errors.Is(err, ErrInvalidQuote) {
+		t.Fatalf("nil catalog err = %v, want ErrInvalidQuote", err)
 	}
 }
 

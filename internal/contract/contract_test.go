@@ -91,14 +91,16 @@ func exampleInput(t *testing.T) BuildInput {
 			},
 		},
 		Pricing: PricingInput{
-			RatePerDayList:   money.MustParse("69.00", "CNY"),
-			TOUEnabled:       true,
-			TOUScheduleRef:   "tou-cn-gd-2026",
-			UsageEnabled:     true,
-			UsagePriceRef:    "usage-cn-gd-2026-12",
-			PrepayHold:       money.MustParse("69.00", "CNY"),
-			Proration:        "per_hour",
-			MinBillableHours: 1,
+			RatePerDayList:             money.MustParse("69.00", "CNY"),
+			TOUEnabled:                 true,
+			TOUScheduleRef:             "tou-cn-gd-2026",
+			UsageEnabled:               true,
+			UsagePriceRef:              "usage-cn-gd-2026-12",
+			PrepayHold:                 money.MustParse("69.00", "CNY"),
+			Proration:                  "per_hour",
+			MinBillableHours:           1,
+			RetentionRatePerDay:        money.MustParse("13.80", "CNY"),
+			RetentionReleaseAfterHours: 48,
 		},
 	}
 }
@@ -252,7 +254,7 @@ func TestBuildMatchesDesignSchema(t *testing.T) {
 	assertNumber(t, "renewal.notice_hours_before_expiry", renewal["notice_hours_before_expiry"], "24")
 
 	pricing := mustObject(t, root["pricing"])
-	assertKeys(t, "pricing", pricing, "rental", "usage", "billing")
+	assertKeys(t, "pricing", pricing, "rental", "usage", "billing", "retention")
 	rental := mustObject(t, pricing["rental"])
 	assertKeys(t, "pricing.rental", rental, "rate_per_day_list", "time_of_use")
 	assertNumber(t, "pricing.rental.rate_per_day_list", rental["rate_per_day_list"], "69")
@@ -276,6 +278,11 @@ func TestBuildMatchesDesignSchema(t *testing.T) {
 	if billing["downtime"] != "not_billed" {
 		t.Fatalf("downtime = %v, want not_billed", billing["downtime"])
 	}
+	retention := mustObject(t, pricing["retention"])
+	assertKeys(t, "pricing.retention", retention, "rate_per_day", "release_after_hours")
+	// 13.80 CNY rendered as the JCS-canonical number 13.8 (no trailing zeros).
+	assertNumber(t, "pricing.retention.rate_per_day", retention["rate_per_day"], "13.8")
+	assertNumber(t, "pricing.retention.release_after_hours", retention["release_after_hours"], "48")
 
 	sla := mustObject(t, root["sla"])
 	assertKeys(t, "sla", sla, "uptime_target", "latency", "measurement", "maintenance",
@@ -483,6 +490,11 @@ func TestBuildRejectsInvalidInputs(t *testing.T) {
 		{"prepay not JCS representable", func(in *BuildInput) { in.Pricing.PrepayHold = hugeB }},
 		{"bad proration", func(in *BuildInput) { in.Pricing.Proration = "per_second" }},
 		{"negative min billable", func(in *BuildInput) { in.Pricing.MinBillableHours = -1 }},
+		{"zero retention rate", func(in *BuildInput) { in.Pricing.RetentionRatePerDay = zero }},
+		{"negative retention rate", func(in *BuildInput) { in.Pricing.RetentionRatePerDay = neg }},
+		{"retention rate wrong currency", func(in *BuildInput) { in.Pricing.RetentionRatePerDay = usd }},
+		{"zero retention release hours", func(in *BuildInput) { in.Pricing.RetentionReleaseAfterHours = 0 }},
+		{"negative retention release hours", func(in *BuildInput) { in.Pricing.RetentionReleaseAfterHours = -1 }},
 		{"invalid sla override", func(in *BuildInput) {
 			sla := DefaultSLA(nodes.LocationSameCity)
 			bad, _ := DecimalFromString("1.2")
@@ -626,17 +638,25 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 	if c12.Pricing.Billing.Downtime != "not_billed" {
 		t.Fatalf("new build downtime = %q, want not_billed", c12.Pricing.Billing.Downtime)
 	}
+	// v1.2 C-1: every new build carries the signed pricing.retention term.
+	if c12.Pricing.Retention == nil ||
+		c12.Pricing.Retention.RatePerDay.String() != "13.8" ||
+		c12.Pricing.Retention.ReleaseAfterHours != 48 {
+		t.Fatalf("new build retention = %+v, want rate 13.80 CNY / 48h", c12.Pricing.Retention)
+	}
 	if c12.Signatures != nil {
 		t.Fatal("unsigned contract must not carry signatures")
 	}
 
 	// A stored 1.1 body is exactly the 1.2 body without the 1.2 terms: no
-	// "downtime" key, no workload engine_image/engine_version keys, and
-	// spec_version 1.1. This pins the canonical bytes (and therefore the
-	// hash) of 1.1 contracts built before v1.2.
+	// "downtime" key, no pricing.retention object, no workload
+	// engine_image/engine_version keys, and spec_version 1.1. This pins the
+	// canonical bytes (and therefore the hash) of 1.1 contracts built before
+	// v1.2.
 	c11 := c12
 	c11.SpecVersion = SpecVersionV11
 	c11.Pricing.Billing.Downtime = ""
+	c11.Pricing.Retention = nil
 	c11.Workload.EngineVersion = ""
 	c11.Workload.EngineImage = ""
 	if err := c11.Validate(); err != nil {
@@ -649,6 +669,9 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 	if bytes.Contains(raw11, []byte(`"downtime"`)) {
 		t.Fatalf("1.1 body must not emit the 1.2 downtime field: %s", raw11)
 	}
+	if bytes.Contains(raw11, []byte(`"retention"`)) {
+		t.Fatalf("1.1 body must not emit the 1.2 pricing.retention term: %s", raw11)
+	}
 	if bytes.Contains(raw11, []byte(`"engine_version"`)) || bytes.Contains(raw11, []byte(`"engine_image"`)) {
 		t.Fatalf("1.1 body must not emit the 1.2 workload engine fields: %s", raw11)
 	}
@@ -657,6 +680,7 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 		t.Fatal(err)
 	}
 	want11 := bytes.Replace(raw12, []byte(`,"downtime":"not_billed"`), nil, 1)
+	want11 = bytes.Replace(want11, []byte(`,"retention":{"rate_per_day":13.8,"release_after_hours":48}`), nil, 1)
 	want11 = bytes.Replace(want11, []byte(`,"engine_image":"vllm/vllm-openai","engine_version":"0.11.0"`), nil, 1)
 	want11 = bytes.Replace(want11, []byte(`"spec_version":"lease-contract/1.2"`), []byte(`"spec_version":"lease-contract/1.1"`), 1)
 	if !bytes.Equal(raw11, want11) {
@@ -765,6 +789,42 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 	v11WithEngine.Workload.EngineVersion = "0.11.0"
 	if err := v11WithEngine.Validate(); !errors.Is(err, ErrInvalidContract) {
 		t.Fatalf("1.1 with engine_version Validate = %v, want ErrInvalidContract", err)
+	}
+
+	// The same dual-version rule covers the C-1 retention term: a signed 1.2
+	// body with a stripped pricing.retention fails verification, a 1.2 body
+	// without it (or with an invalid value) fails Validate, and a 1.1 body
+	// carrying the term is rejected.
+	strippedRetention := c12
+	strippedRetention.Pricing.Retention = nil
+	if err := VerifyContract(strippedRetention, lesseePub, platform.pub); err == nil {
+		t.Fatal("1.2 signatures verified against a body with stripped retention")
+	}
+	if err := strippedRetention.Validate(); err == nil {
+		t.Fatal("1.2 body without pricing.retention passed Validate")
+	}
+	v11WithRetention := c11
+	v11WithRetention.Pricing.Retention = c12.Pricing.Retention
+	if err := v11WithRetention.Validate(); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("1.1 with pricing.retention Validate = %v, want ErrInvalidContract", err)
+	}
+	zeroHours := c12
+	zeroHours.Pricing.Retention = &Retention{RatePerDay: c12.Pricing.Retention.RatePerDay, ReleaseAfterHours: 0}
+	if err := zeroHours.Validate(); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("1.2 retention release_after_hours=0 Validate = %v, want ErrInvalidContract", err)
+	}
+	zeroRate := c12
+	zeroRate.Pricing.Retention = &Retention{RatePerDay: MustDecimal("0"), ReleaseAfterHours: 48}
+	if err := zeroRate.Validate(); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("1.2 retention rate_per_day=0 Validate = %v, want ErrInvalidContract", err)
+	}
+
+	// Building a 1.2 contract without the retention terms fails closed.
+	noRetentionInput := exampleInput(t)
+	noRetentionInput.Pricing.RetentionRatePerDay = money.Amount{}
+	noRetentionInput.Pricing.RetentionReleaseAfterHours = 0
+	if _, err := Build(noRetentionInput); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("Build without retention input err = %v, want ErrInvalidContract", err)
 	}
 }
 

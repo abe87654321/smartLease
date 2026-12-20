@@ -22,6 +22,7 @@ const (
 	StateProvisioning = "provisioning"
 	StateActive       = "active"
 	StateExpiring     = "expiring"
+	StateSuspended    = "suspended"
 	StateTerminating  = "terminating"
 	StateTerminated   = "terminated"
 	StateFailed       = "failed"
@@ -43,6 +44,10 @@ const (
 	TriggerLesseeCancel         = "lessee_cancel"
 	TriggerTerminated           = "terminated"
 	TriggerMigrationOffered     = "migration_offered"
+	// v1.2 C-1 (DESIGN.md §4.2): lessee suspension at the retention rate.
+	TriggerSuspend        = "suspend"
+	TriggerResume         = "resume"
+	TriggerSuspendExpired = "suspend_expired"
 )
 
 // State is a lease state machine state.
@@ -51,7 +56,7 @@ type State string
 // Valid reports whether s is a known lease state.
 func (s State) Valid() bool {
 	switch s {
-	case StateDraft, StateSigned, StateProvisioning, StateActive, StateExpiring, StateTerminating, StateTerminated, StateFailed:
+	case StateDraft, StateSigned, StateProvisioning, StateActive, StateExpiring, StateSuspended, StateTerminating, StateTerminated, StateFailed:
 		return true
 	default:
 		return false
@@ -72,7 +77,8 @@ func (t Trigger) Valid() bool {
 	case TriggerSign, TriggerDraftExpired, TriggerSchedulingOK, TriggerSchedulingFail,
 		TriggerHealthcheckPass, TriggerWeightsPullFail, TriggerRenewalAllowed,
 		TriggerRenewalNeedsApproval, TriggerRenewalOffOrDenied, TriggerRenewalApproved,
-		TriggerGraceExpired, TriggerLesseeCancel, TriggerTerminated, TriggerMigrationOffered:
+		TriggerGraceExpired, TriggerLesseeCancel, TriggerTerminated, TriggerMigrationOffered,
+		TriggerSuspend, TriggerResume, TriggerSuspendExpired:
 		return true
 	default:
 		return false
@@ -104,6 +110,13 @@ var transitions = []Transition{
 	{From: StateExpiring, To: StateTerminated, Trigger: TriggerGraceExpired, Event: "lease.terminated"},
 	{From: StateActive, To: StateTerminating, Trigger: TriggerLesseeCancel, Event: "lease.terminating"},
 	{From: StateTerminating, To: StateTerminated, Trigger: TriggerTerminated, Event: "lease.terminated"},
+	// v1.2 C-1 (DESIGN.md §4.2): suspended lifecycle. A suspended lease keeps
+	// its hold and bills the retention rate; it can resume, be cancelled or
+	// expire out of its suspension window.
+	{From: StateActive, To: StateSuspended, Trigger: TriggerSuspend, Event: "lease.suspended"},
+	{From: StateSuspended, To: StateActive, Trigger: TriggerResume, Event: "lease.resumed"},
+	{From: StateSuspended, To: StateTerminating, Trigger: TriggerLesseeCancel, Event: "lease.terminating"},
+	{From: StateSuspended, To: StateTerminated, Trigger: TriggerSuspendExpired, Event: "lease.terminated"},
 }
 
 // Transitions returns a copy of the allowed state-machine table.

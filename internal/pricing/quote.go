@@ -87,12 +87,19 @@ type LeaseQuote struct {
 	RecipeID       string
 	PeriodDays     int
 	ListRatePerDay money.Amount
-	TOUScheduleRef string
-	UsagePriceRef  string
-	PrepayHold     money.Amount
-	Fit            FitResult
-	Benchmark      BenchmarkRef
-	GeneratedAt    time.Time
+	// RetentionRatePerDay is the v1.2 (C-1) suspended-lease daily rate signed
+	// into the lease contract (list rate x RetentionRateMultiplier, rounded to
+	// region minor units).
+	RetentionRatePerDay money.Amount
+	// SuspendReleaseHours is the suspension window (in hours) signed into the
+	// lease contract; suspended leases are released after it elapses.
+	SuspendReleaseHours int
+	TOUScheduleRef      string
+	UsagePriceRef       string
+	PrepayHold          money.Amount
+	Fit                 FitResult
+	Benchmark           BenchmarkRef
+	GeneratedAt         time.Time
 }
 
 // QuoteDeployRequest is the input to QuoteDeploy. NodeClass and RecipeID are
@@ -404,6 +411,10 @@ func (c *Catalog) QuoteLease(req QuoteLeaseRequest, now time.Time) (LeaseQuote, 
 	if err != nil {
 		return LeaseQuote{}, err
 	}
+	retention, err := c.RetentionRatePerDay(req.Region, req.NodeClass)
+	if err != nil {
+		return LeaseQuote{}, err
+	}
 	sched, err := c.TOUSchedule(req.Region, now)
 	if err != nil {
 		return LeaseQuote{}, err
@@ -413,15 +424,17 @@ func (c *Catalog) QuoteLease(req QuoteLeaseRequest, now time.Time) (LeaseQuote, 
 		return LeaseQuote{}, err
 	}
 	out := LeaseQuote{
-		Region:         req.Region,
-		Currency:       reg.Currency,
-		NodeClass:      req.NodeClass,
-		RecipeID:       req.RecipeID,
-		PeriodDays:     req.PeriodDays,
-		ListRatePerDay: rate.RatePerDay,
-		TOUScheduleRef: sched.ID,
-		PrepayHold:     prepay,
-		Fit:            fit,
+		Region:              req.Region,
+		Currency:            reg.Currency,
+		NodeClass:           req.NodeClass,
+		RecipeID:            req.RecipeID,
+		PeriodDays:          req.PeriodDays,
+		ListRatePerDay:      rate.RatePerDay,
+		RetentionRatePerDay: retention,
+		SuspendReleaseHours: DefaultSuspendReleaseHours,
+		TOUScheduleRef:      sched.ID,
+		PrepayHold:          prepay,
+		Fit:                 fit,
 		Benchmark: BenchmarkRef{
 			BenchmarkID: bench.ID,
 			DecodeTokS:  bench.DecodeTokS,

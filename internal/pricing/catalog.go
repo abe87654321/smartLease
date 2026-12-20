@@ -895,6 +895,41 @@ func (c *Catalog) TOUScheduleByID(id string) (TOUSchedule, error) {
 	return s, nil
 }
 
+// RetentionRateMultiplier is the v1.2 (C-1) factor applied to the daily list
+// rate to derive the suspended-lease retention rate (DESIGN.md §4.3: 20% of
+// list). It is a plain decimal string, never a binary float (SI-1).
+const RetentionRateMultiplier = "0.20"
+
+// DefaultSuspendReleaseHours is the default suspension window in hours
+// (DESIGN.md §4.3: a suspended lease is retained for 48 hours).
+const DefaultSuspendReleaseHours = 48
+
+// RetentionRatePerDay returns the per-day retention rate for a node class in a
+// region: the daily list rate scaled by RetentionRateMultiplier and rounded to
+// the region's minor currency units (e.g. 69.00 CNY list -> 13.80 CNY).
+func (c *Catalog) RetentionRatePerDay(regionID, nodeClass string) (money.Amount, error) {
+	if c == nil {
+		return money.Amount{}, fmt.Errorf("%w: pricing catalog is nil", ErrInvalidQuote)
+	}
+	reg, err := c.regions.Get(regionID)
+	if err != nil {
+		return money.Amount{}, err
+	}
+	rate, err := c.ListRate(regionID, nodeClass)
+	if err != nil {
+		return money.Amount{}, err
+	}
+	scaled, err := rate.RatePerDay.MulDecimal(decimal.RequireFromString(RetentionRateMultiplier))
+	if err != nil {
+		return money.Amount{}, err
+	}
+	places, err := reg.Currency.Decimals()
+	if err != nil {
+		return money.Amount{}, err
+	}
+	return scaled.Round(places)
+}
+
 // ListRate returns the daily list rate for a node class in a region.
 func (c *Catalog) ListRate(regionID, nodeClass string) (ListRate, error) {
 	if c == nil {

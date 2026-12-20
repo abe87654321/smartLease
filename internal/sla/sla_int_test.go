@@ -84,13 +84,15 @@ func testContract(t *testing.T, walletID, agentID, contractID string, start time
 			},
 		},
 		Pricing: contract.PricingInput{
-			RatePerDayList:   money.MustParse("69.00", "CNY"),
-			TOUEnabled:       true,
-			TOUScheduleRef:   "tou-cn-gd-2026",
-			UsageEnabled:     true,
-			UsagePriceRef:    "usage-cn-gd-dsv41f-2026-12",
-			PrepayHold:       money.MustParse("69.00", "CNY"),
-			MinBillableHours: 1,
+			RatePerDayList:             money.MustParse("69.00", "CNY"),
+			TOUEnabled:                 true,
+			TOUScheduleRef:             "tou-cn-gd-2026",
+			UsageEnabled:               true,
+			UsagePriceRef:              "usage-cn-gd-dsv41f-2026-12",
+			PrepayHold:                 money.MustParse("69.00", "CNY"),
+			MinBillableHours:           1,
+			RetentionRatePerDay:        money.MustParse("13.80", "CNY"),
+			RetentionReleaseAfterHours: 48,
 		},
 	})
 	if err != nil {

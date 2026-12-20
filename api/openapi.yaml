@@ -773,6 +773,90 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/suspend:
+    post:
+      tags: [lease]
+      operationId: suspendLease
+      summary: Suspend an active lease at the retention rate
+      description: |
+        Suspends an active lease (v1.2 C-1, DESIGN.md §4.2/§4.3). The lease
+        keeps its hold and node, bills the signed pricing.retention rate
+        instead of the rental rate, and stays suspended until it resumes, is
+        cancelled, or its suspension window elapses, which terminates it. The
+        window is signed into the contract as
+        pricing.retention.release_after_hours (platform default 48 hours) and
+        is reported as suspend_release_at.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Lease suspended
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseSuspendResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/leases/{id}/resume:
+    post:
+      tags: [lease]
+      operationId: resumeLease
+      summary: Resume a suspended lease
+      description: |
+        Resumes a suspended lease (v1.2 C-1, DESIGN.md §4.2/§4.3). The lease
+        returns to active, bills the full rental rate again, and its
+        suspension window is cleared.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Lease identifier
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Lease resumed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LeaseResumeResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/leases/{id}/migrate:
     post:
       tags: [lease]
@@ -3051,6 +3135,12 @@ components:
         created_at:
           type: string
           format: date-time
+        suspended_at:
+          type: string
+          format: date-time
+        suspend_release_at:
+          type: string
+          format: date-time
     LeaseListResponse:
       type: object
       additionalProperties: false
@@ -3111,6 +3201,12 @@ components:
         usage_throttled:
           type: boolean
         created_at:
+          type: string
+          format: date-time
+        suspended_at:
+          type: string
+          format: date-time
+        suspend_release_at:
           type: string
           format: date-time
     LeaseContractResponse:
@@ -3211,6 +3307,46 @@ components:
           type: string
         migration_offered:
           type: boolean
+        ledger_seq:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          minimum: 0
+    LeaseSuspendResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, state, version, suspended_at, suspend_release_at]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        state:
+          type: string
+        ledger_seq:
+          type: integer
+          minimum: 1
+        version:
+          type: integer
+          minimum: 0
+        suspended_at:
+          type: string
+          format: date-time
+        suspend_release_at:
+          type: string
+          format: date-time
+    LeaseResumeResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, lease_id, state, version]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        lease_id:
+          type: string
+        state:
+          type: string
         ledger_seq:
           type: integer
           minimum: 1

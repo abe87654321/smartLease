@@ -50,6 +50,9 @@ type Summary struct {
 	SLAStatus      string
 	UsageThrottled bool
 	CreatedAt      time.Time
+	// v1.2 C-1: suspension window (both zero when not suspended).
+	SuspendedAt      time.Time
+	SuspendReleaseAt time.Time
 }
 
 // Detail is the full agent-scoped lease read including the signed contract.
@@ -73,6 +76,9 @@ type Detail struct {
 	UsageThrottled bool
 	CreatedAt      time.Time
 	Contract       contract.Contract
+	// v1.2 C-1: suspension window (both zero when not suspended).
+	SuspendedAt      time.Time
+	SuspendReleaseAt time.Time
 }
 
 // ContractResult is the contract read response.
@@ -169,22 +175,24 @@ func (s *Service) List(ctx context.Context, in ListInput) ([]Summary, error) {
 			}
 		}
 		out = append(out, Summary{
-			LeaseID:        row.ID,
-			State:          row.State,
-			Region:         row.RegionID,
-			NodeID:         row.NodeID.String,
-			ContractID:     row.ContractID.String,
-			ContractHash:   hash,
-			NodeClass:      nodeClass,
-			Model:          model,
-			RecipeID:       recipeID,
-			PeriodStart:    timeFrom(row.PeriodStart),
-			PeriodEnd:      timeFrom(row.PeriodEnd),
-			PeriodDays:     int(row.PeriodDays),
-			Version:        int(row.Version),
-			SLAStatus:      row.SlaStatus,
-			UsageThrottled: row.UsageThrottled,
-			CreatedAt:      timeFrom(row.CreatedAt),
+			LeaseID:          row.ID,
+			State:            row.State,
+			Region:           row.RegionID,
+			NodeID:           row.NodeID.String,
+			ContractID:       row.ContractID.String,
+			ContractHash:     hash,
+			NodeClass:        nodeClass,
+			Model:            model,
+			RecipeID:         recipeID,
+			PeriodStart:      timeFrom(row.PeriodStart),
+			PeriodEnd:        timeFrom(row.PeriodEnd),
+			PeriodDays:       int(row.PeriodDays),
+			Version:          int(row.Version),
+			SLAStatus:        row.SlaStatus,
+			UsageThrottled:   row.UsageThrottled,
+			CreatedAt:        timeFrom(row.CreatedAt),
+			SuspendedAt:      timeFrom(row.SuspendedAt),
+			SuspendReleaseAt: timeFrom(row.SuspendReleaseAt),
 		})
 	}
 	return out, nil
@@ -296,25 +304,27 @@ func (s *Service) Get(ctx context.Context, in LeaseInput) (Detail, error) {
 		return Detail{}, err
 	}
 	return Detail{
-		LeaseID:        row.ID,
-		State:          row.State,
-		Region:         row.RegionID,
-		AgentID:        row.AgentID,
-		WalletID:       row.WalletID,
-		NodeID:         row.NodeID.String,
-		ContractID:     row.ContractID.String,
-		ContractHash:   hash,
-		NodeClass:      c.Parties.Lessor.NodeClass,
-		Model:          c.Workload.Model,
-		RecipeID:       c.Workload.RecipeID,
-		PeriodStart:    timeFrom(row.PeriodStart),
-		PeriodEnd:      timeFrom(row.PeriodEnd),
-		PeriodDays:     int(row.PeriodDays),
-		Version:        int(row.Version),
-		SLAStatus:      row.SlaStatus,
-		UsageThrottled: row.UsageThrottled,
-		CreatedAt:      timeFrom(row.CreatedAt),
-		Contract:       c,
+		LeaseID:          row.ID,
+		State:            row.State,
+		Region:           row.RegionID,
+		AgentID:          row.AgentID,
+		WalletID:         row.WalletID,
+		NodeID:           row.NodeID.String,
+		ContractID:       row.ContractID.String,
+		ContractHash:     hash,
+		NodeClass:        c.Parties.Lessor.NodeClass,
+		Model:            c.Workload.Model,
+		RecipeID:         c.Workload.RecipeID,
+		PeriodStart:      timeFrom(row.PeriodStart),
+		PeriodEnd:        timeFrom(row.PeriodEnd),
+		PeriodDays:       int(row.PeriodDays),
+		Version:          int(row.Version),
+		SLAStatus:        row.SlaStatus,
+		UsageThrottled:   row.UsageThrottled,
+		CreatedAt:        timeFrom(row.CreatedAt),
+		Contract:         c,
+		SuspendedAt:      timeFrom(row.SuspendedAt),
+		SuspendReleaseAt: timeFrom(row.SuspendReleaseAt),
 	}, nil
 }
 
@@ -487,13 +497,22 @@ func (s *Service) Cancel(ctx context.Context, in CancelInput) (CancelResult, err
 		return CancelResult{}, ErrLeaseNotFound
 	}
 	switch State(row.State) {
-	case StateActive:
+	case StateActive, StateSuspended:
+		// v1.2 C-1: a suspended lease cancels like an active one
+		// (suspended -> terminating -> terminated, hold settled).
 		tr, err := transitionLocked(ctx, tx, row, TriggerLesseeCancel, "", nil, now)
 		if err != nil {
 			return CancelResult{}, err
 		}
 		row.State = string(tr.To)
 		row.Version = int32(tr.Version)
+		if tr.From == StateSuspended {
+			if err := q.ClearLeaseSuspensionOnCancel(ctx, db.ClearLeaseSuspensionOnCancelParams{
+				ID: row.ID, Version: int32(tr.Version),
+			}); err != nil {
+				return CancelResult{}, err
+			}
+		}
 	case StateTerminating:
 	default:
 		return CancelResult{}, ErrInvalidStateTransition

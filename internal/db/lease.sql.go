@@ -11,6 +11,42 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const clearLeaseSuspension = `-- name: ClearLeaseSuspension :exec
+UPDATE leases
+SET suspended_at = NULL, suspend_release_at = NULL
+WHERE id = $1 AND state = 'active' AND version = $2
+`
+
+type ClearLeaseSuspensionParams struct {
+	ID      string
+	Version int32
+}
+
+// Clears the suspension window after the lease row has already transitioned
+// back to 'active' (version already bumped by TransitionLeaseState).
+func (q *Queries) ClearLeaseSuspension(ctx context.Context, arg ClearLeaseSuspensionParams) error {
+	_, err := q.db.Exec(ctx, clearLeaseSuspension, arg.ID, arg.Version)
+	return err
+}
+
+const clearLeaseSuspensionOnCancel = `-- name: ClearLeaseSuspensionOnCancel :exec
+UPDATE leases
+SET suspended_at = NULL, suspend_release_at = NULL
+WHERE id = $1 AND state = 'terminating' AND version = $2
+`
+
+type ClearLeaseSuspensionOnCancelParams struct {
+	ID      string
+	Version int32
+}
+
+// Clears the suspension window after a suspended lease has been cancelled
+// (already transitioned suspended -> terminating, version already bumped).
+func (q *Queries) ClearLeaseSuspensionOnCancel(ctx context.Context, arg ClearLeaseSuspensionOnCancelParams) error {
+	_, err := q.db.Exec(ctx, clearLeaseSuspensionOnCancel, arg.ID, arg.Version)
+	return err
+}
+
 const consumeLeaseConfirmation = `-- name: ConsumeLeaseConfirmation :execrows
 UPDATE confirmations
 SET status = 'consumed'
@@ -211,7 +247,8 @@ func (q *Queries) GetLeaseAgentContextForUpdate(ctx context.Context, id string) 
 
 const getLeaseByID = `-- name: GetLeaseByID :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled
+       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled,
+       suspended_at, suspend_release_at
 FROM leases
 WHERE id = $1
 `
@@ -235,13 +272,16 @@ func (q *Queries) GetLeaseByID(ctx context.Context, id string) (Lease, error) {
 		&i.CreatedAt,
 		&i.PeriodDays,
 		&i.UsageThrottled,
+		&i.SuspendedAt,
+		&i.SuspendReleaseAt,
 	)
 	return i, err
 }
 
 const getLeaseByIDForUpdate = `-- name: GetLeaseByIDForUpdate :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled
+       period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled,
+       suspended_at, suspend_release_at
 FROM leases
 WHERE id = $1
 FOR UPDATE
@@ -266,6 +306,8 @@ func (q *Queries) GetLeaseByIDForUpdate(ctx context.Context, id string) (Lease, 
 		&i.CreatedAt,
 		&i.PeriodDays,
 		&i.UsageThrottled,
+		&i.SuspendedAt,
+		&i.SuspendReleaseAt,
 	)
 	return i, err
 }
@@ -671,6 +713,7 @@ func (q *Queries) ListExpiringLeasesForTimers(ctx context.Context) ([]ListExpiri
 const listLeasesByAgent = `-- name: ListLeasesByAgent :many
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
        l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.usage_throttled,
+       l.suspended_at, l.suspend_release_at,
        c.body AS contract_body
 FROM leases l
 LEFT JOIN contracts c ON c.lease_id = l.id
@@ -684,22 +727,24 @@ type ListLeasesByAgentParams struct {
 }
 
 type ListLeasesByAgentRow struct {
-	ID             string
-	WalletID       string
-	AgentID        string
-	RegionID       string
-	NodeID         pgtype.Text
-	ContractID     pgtype.Text
-	State          string
-	SlaStatus      string
-	PeriodStart    pgtype.Timestamptz
-	PeriodEnd      pgtype.Timestamptz
-	Version        int32
-	ConfirmationID pgtype.Text
-	CreatedAt      pgtype.Timestamptz
-	PeriodDays     int32
-	UsageThrottled bool
-	ContractBody   []byte
+	ID               string
+	WalletID         string
+	AgentID          string
+	RegionID         string
+	NodeID           pgtype.Text
+	ContractID       pgtype.Text
+	State            string
+	SlaStatus        string
+	PeriodStart      pgtype.Timestamptz
+	PeriodEnd        pgtype.Timestamptz
+	Version          int32
+	ConfirmationID   pgtype.Text
+	CreatedAt        pgtype.Timestamptz
+	PeriodDays       int32
+	UsageThrottled   bool
+	SuspendedAt      pgtype.Timestamptz
+	SuspendReleaseAt pgtype.Timestamptz
+	ContractBody     []byte
 }
 
 func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentParams) ([]ListLeasesByAgentRow, error) {
@@ -727,6 +772,8 @@ func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentPa
 			&i.CreatedAt,
 			&i.PeriodDays,
 			&i.UsageThrottled,
+			&i.SuspendedAt,
+			&i.SuspendReleaseAt,
 			&i.ContractBody,
 		); err != nil {
 			return nil, err
@@ -756,6 +803,31 @@ func (q *Queries) MarkLeaseSigned(ctx context.Context, arg MarkLeaseSignedParams
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const setLeaseSuspensionWindow = `-- name: SetLeaseSuspensionWindow :exec
+UPDATE leases
+SET suspended_at = $2, suspend_release_at = $3
+WHERE id = $1 AND state = 'suspended' AND version = $4
+`
+
+type SetLeaseSuspensionWindowParams struct {
+	ID               string
+	SuspendedAt      pgtype.Timestamptz
+	SuspendReleaseAt pgtype.Timestamptz
+	Version          int32
+}
+
+// Sets the suspension window after the lease row has already transitioned to
+// 'suspended' (version already bumped by TransitionLeaseState).
+func (q *Queries) SetLeaseSuspensionWindow(ctx context.Context, arg SetLeaseSuspensionWindowParams) error {
+	_, err := q.db.Exec(ctx, setLeaseSuspensionWindow,
+		arg.ID,
+		arg.SuspendedAt,
+		arg.SuspendReleaseAt,
+		arg.Version,
+	)
+	return err
 }
 
 const transitionLeaseState = `-- name: TransitionLeaseState :execrows

@@ -221,6 +221,14 @@ type PricingInput struct {
 	PrepayHold       money.Amount
 	Proration        string
 	MinBillableHours int
+	// RetentionRatePerDay is the v1.2 (C-1) suspended-lease daily rate in the
+	// region's currency (list rate x pricing.RetentionRateMultiplier, rounded
+	// to region minor units). Required for every build: v1.2 bodies always
+	// carry the signed pricing.retention term.
+	RetentionRatePerDay money.Amount
+	// RetentionReleaseAfterHours is the signed suspension window in hours
+	// (>= 1); the platform default is pricing.DefaultSuspendReleaseHours.
+	RetentionReleaseAfterHours int
 }
 
 // Contract is the LeaseContract JSON body from DESIGN.md §4.1.
@@ -323,6 +331,11 @@ type Pricing struct {
 	Rental  Rental  `json:"rental"`
 	Usage   Usage   `json:"usage"`
 	Billing Billing `json:"billing"`
+	// Retention is the v1.2 (C-1) signed pricing term (DESIGN.md §4.3): the
+	// per-day rate a suspended lease bills and how long it is retained before
+	// release. Nil on lease-contract/1.1; required on lease-contract/1.2. The
+	// omitempty tag keeps stored 1.1 bodies byte-identical to pre-v1.2 output.
+	Retention *Retention `json:"retention,omitempty"`
 }
 
 // Rental is the list rate and time-of-use schedule reference.
@@ -353,6 +366,14 @@ type Billing struct {
 	// lease-contract/1.1, "not_billed" on lease-contract/1.2; the omitempty
 	// tag keeps stored 1.1 bodies byte-identical to pre-v1.2 output.
 	Downtime string `json:"downtime,omitempty"`
+}
+
+// Retention is the v1.2 (C-1) signed pricing term: a suspended lease bills
+// RatePerDay (no time-of-use multiplier) and is retained for
+// ReleaseAfterHours before it is released/terminated (DESIGN.md §4.3).
+type Retention struct {
+	RatePerDay        Decimal `json:"rate_per_day"`
+	ReleaseAfterHours int     `json:"release_after_hours"`
 }
 
 // SLA is the local SLA profile (DESIGN.md §4.4).
@@ -558,6 +579,14 @@ func Build(in BuildInput) (Contract, error) {
 	if err != nil {
 		return Contract{}, err
 	}
+	// v1.2 (C-1): every build carries the signed pricing.retention term.
+	retention, err := checkAmount("retention_rate_per_day", in.Pricing.RetentionRatePerDay, in.Region, true)
+	if err != nil {
+		return Contract{}, err
+	}
+	if in.Pricing.RetentionReleaseAfterHours < 1 {
+		return Contract{}, fmt.Errorf("%w: retention_release_after_hours must be >= 1", ErrInvalidContract)
+	}
 	maxRenew, err := checkAmount("max_cost_per_renewal", in.Term.Renewal.MaxCostPerRenewal, in.Region, false)
 	if err != nil {
 		return Contract{}, err
@@ -659,6 +688,10 @@ func Build(in BuildInput) (Contract, error) {
 				MinBillableHours: minHours,
 				Downtime:         DowntimeNotBilled,
 			},
+			Retention: &Retention{
+				RatePerDay:        retention,
+				ReleaseAfterHours: in.Pricing.RetentionReleaseAfterHours,
+			},
 		},
 		SLA:       sla,
 		DataTerms: DefaultDataTerms(in.Region, in.NodeTrust),
@@ -689,6 +722,9 @@ func (c Contract) Validate() error {
 		if c.Pricing.Billing.Downtime != "" {
 			return fmt.Errorf("%w: spec_version %q must not set pricing.billing.downtime", ErrInvalidContract, SpecVersionV11)
 		}
+		if c.Pricing.Retention != nil {
+			return fmt.Errorf("%w: spec_version %q must not set pricing.retention", ErrInvalidContract, SpecVersionV11)
+		}
 		if c.Workload.EngineVersion != "" || c.Workload.EngineImage != "" {
 			return fmt.Errorf("%w: spec_version %q must not set workload.engine_version or workload.engine_image", ErrInvalidContract, SpecVersionV11)
 		}
@@ -696,6 +732,9 @@ func (c Contract) Validate() error {
 		if c.Pricing.Billing.Downtime != DowntimeNotBilled {
 			return fmt.Errorf("%w: spec_version %q requires pricing.billing.downtime %q, got %q",
 				ErrInvalidContract, SpecVersion, DowntimeNotBilled, c.Pricing.Billing.Downtime)
+		}
+		if c.Pricing.Retention == nil {
+			return fmt.Errorf("%w: spec_version %q requires pricing.retention", ErrInvalidContract, SpecVersion)
 		}
 		if strings.TrimSpace(c.Workload.EngineVersion) == "" {
 			return fmt.Errorf("%w: spec_version %q requires workload.engine_version", ErrInvalidContract, SpecVersion)
@@ -887,6 +926,14 @@ func (p Pricing) validate() error {
 	}
 	if p.Billing.MinBillableHours < 1 {
 		return fmt.Errorf("%w: pricing.billing.min_billable_hours must be >= 1", ErrInvalidContract)
+	}
+	if p.Retention != nil {
+		if !p.Retention.RatePerDay.value.IsPositive() {
+			return fmt.Errorf("%w: pricing.retention.rate_per_day must be positive", ErrInvalidContract)
+		}
+		if p.Retention.ReleaseAfterHours < 1 {
+			return fmt.Errorf("%w: pricing.retention.release_after_hours must be >= 1", ErrInvalidContract)
+		}
 	}
 	return nil
 }
