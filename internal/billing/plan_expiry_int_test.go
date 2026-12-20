@@ -28,6 +28,7 @@ import (
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/contract"
+	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/ledger"
 	"github.com/ql/compute-lease/internal/money"
@@ -126,6 +127,35 @@ func setPlanExpiryRemaining(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 		WHERE contract_id = $1`, contractID, remIn, remOut, remCache, throttled); err != nil {
 		t.Fatalf("set plan remaining: %v", err)
 	}
+}
+
+// cleanupPlanContractRows removes a plan contract's rows (usage batches,
+// token sessions, pool keys, plan_quotas, contract) at test end so a
+// FAIL-CLOSED test — which deliberately leaves an expired-unsettled plan or
+// a pending batch behind — cannot poison a LATER test on a shared
+// TEST_DATABASE_URL pool: ListExpiredUnsettledPlans and
+// ListPendingUsageBatches are unscoped whole-table sweeps, so a leftover
+// expired-unsettled plan (healthy or tampered) would be settled or
+// re-errored by a later RunPlanExpiry, and a leftover pending batch would be
+// ingested by a later RunUsageIngest (breaking its len(results) assertion).
+// The fail-closed paths write no money rows, so no charge/ledger cleanup is
+// needed. Children are deleted before the contract (0022 FKs). Registered
+// via t.Cleanup so the rows are removed even when the test fails.
+func cleanupPlanContractRows(t *testing.T, ctx context.Context, pool *pgxpool.Pool, contractID string) {
+	t.Helper()
+	t.Cleanup(func() {
+		for _, stmt := range []string{
+			`DELETE FROM usage_batches WHERE contract_id = $1`,
+			`DELETE FROM token_sessions WHERE contract_id = $1`,
+			`DELETE FROM endpoint_keys WHERE contract_id = $1`,
+			`DELETE FROM plan_quotas WHERE contract_id = $1`,
+			`DELETE FROM contracts WHERE id = $1`,
+		} {
+			if _, err := pool.Exec(ctx, stmt, contractID); err != nil {
+				t.Logf("cleanup plan contract %s: %v", contractID, err)
+			}
+		}
+	})
 }
 
 // expirePlanQuotas forces the plan's valid_until into the past so the
@@ -563,6 +593,7 @@ func TestInt_PlanExpiryFailsClosedOnTamperedContract(t *testing.T) {
 
 	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
 		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow)
+	cleanupPlanContractRows(t, ctx, pool, planID) // fail-closed: the expired-unsettled tampered plan must not outlive the test
 	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
 
 	sessSvc, keys := newPlanExpirySessionServices(t, pool, platform, func() time.Time { return now })
@@ -751,6 +782,7 @@ func TestInt_PlanExpiryNilPlatformSignerSettlesNothing(t *testing.T) {
 
 	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
 		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow)
+	cleanupPlanContractRows(t, ctx, pool, planID) // fail-closed: the expired-unsettled plan must not outlive the test
 	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
 	setPlanExpiryRemaining(t, ctx, pool, planID, 6_000_000, 500_000, 0, false)
 	expirePlanQuotas(t, ctx, pool, planID, now.Add(-time.Hour))
@@ -788,6 +820,7 @@ func TestInt_PlanExpiryStoredPriceDriftFailsClosed(t *testing.T) {
 
 	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
 		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow) // signed price 28.00
+	cleanupPlanContractRows(t, ctx, pool, planID) // fail-closed: the expired-unsettled plan must not outlive the test
 	// Tamper the stored price (not the signed contract): 28.00 -> 27.00.
 	if _, err := pool.Exec(ctx, `UPDATE plan_quotas SET price = 27.00 WHERE contract_id = $1`, planID); err != nil {
 		t.Fatal(err)
@@ -828,6 +861,7 @@ func TestInt_PlanExpiryCrossRegionFailsClosed(t *testing.T) {
 
 	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
 		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow)
+	cleanupPlanContractRows(t, ctx, pool, planID) // fail-closed: the expired-unsettled plan must not outlive the test
 	// Retag the contract row to a different region than its wallet (cn-gd).
 	if _, err := pool.Exec(ctx, `UPDATE contracts SET region_id = 'cn-bj' WHERE id = $1`, planID); err != nil {
 		t.Fatal(err)
@@ -1117,5 +1151,205 @@ func TestInt_PlanExpiryJPYZeroDecimal(t *testing.T) {
 	}
 	if n := countPlanRefundCharges(t, ctx, pool, planID); n != 1 {
 		t.Fatalf("refund charges = %d, want 1", n)
+	}
+}
+
+// TestInt_PlanExpirySettleDriftFailsClosed pins the settle-side drift guards
+// (B2-06 fix round): any drift between the stored plan_quotas row and the
+// signed plan body / wallet fails closed with ErrContractInvalid BEFORE the
+// one-shot settle claim — the plan is left unsettled with no refund, no
+// charge, no event. (The remaining > total guard is pinned statically in
+// SI-33: the 0023 CHECK (remaining <= total) makes that state unreachable
+// through the DB, so it is defense-in-depth, not a live tamper vector.)
+func TestInt_PlanExpirySettleDriftFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	for _, tc := range []struct {
+		name   string
+		tamper func(t *testing.T, ctx context.Context, pool *pgxpool.Pool, planID string)
+	}{
+		{
+			// plan_quotas.currency != wallet currency: the stored price would
+			// be parsed on the wrong minor-unit scale for the refund math.
+			name: "currency_drift",
+			tamper: func(t *testing.T, ctx context.Context, pool *pgxpool.Pool, planID string) {
+				if _, err := pool.Exec(ctx, `UPDATE plan_quotas SET currency = 'USD' WHERE contract_id = $1`, planID); err != nil {
+					t.Fatalf("tamper currency: %v", err)
+				}
+			},
+		},
+		{
+			// stored quota total != signed plan quota: the signed body is
+			// authoritative for the pro-rata weights. 9M stays >= remaining
+			// 6M, so the 0023 remaining<=total CHECK passes and only the
+			// signed-body drift check fires.
+			name: "quota_total_drift",
+			tamper: func(t *testing.T, ctx context.Context, pool *pgxpool.Pool, planID string) {
+				if _, err := pool.Exec(ctx, `UPDATE plan_quotas SET tokens_in_total = 9_000_000 WHERE contract_id = $1`, planID); err != nil {
+					t.Fatalf("tamper total: %v", err)
+				}
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix := fmt.Sprintf("plandrft_%s_%d", tc.name, time.Now().UnixNano())
+			f := seedFlowBillingFixture(t, ctx, pool, suffix, "100.00", "3000.00", "10000.00", now)
+			platform := newFlowPlatformSigner(t)
+			planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
+				10_000_000, 1_000_000, 0, tokencontract.OverflowFlow) // signed price 28.00
+			cleanupPlanContractRows(t, ctx, pool, planID) // fail-closed: the expired-unsettled plan must not outlive the test
+			assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
+			setPlanExpiryRemaining(t, ctx, pool, planID, 6_000_000, 500_000, 0, false)
+			tc.tamper(t, ctx, pool, planID)
+			expirePlanQuotas(t, ctx, pool, planID, now.Add(-time.Hour))
+
+			svc := newFlowBillingService(t, pool, platform, now)
+			results, err := svc.RunPlanExpiry(ctx)
+			if err == nil {
+				t.Fatalf("RunPlanExpiry on a %s plan succeeded", tc.name)
+			}
+			if len(results) != 0 {
+				t.Fatalf("results = %+v, want none", results)
+			}
+			assertPlanUnsettled(t, ctx, pool, planID)
+			assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
+			if n := countPlanRefundCharges(t, ctx, pool, planID); n != 0 {
+				t.Fatalf("refund charges = %d, want 0", n)
+			}
+			if n := countEvents(t, ctx, pool, f.walletID, billing.EventPlanRefunded); n != 0 {
+				t.Fatalf("plan.refunded events = %d, want 0", n)
+			}
+		})
+	}
+}
+
+// TestInt_PlanQuotasDrawdownGuardSettledPlan pins the DB-level backstop in
+// UpdatePlanQuotasDrawdown (AND refunded_at IS NULL, B2-06 fix round): a
+// direct drawdown against a settled plan misses with 0 rows and changes
+// nothing, even though the tokens fit the stored remaining. The service
+// never reaches this state (a settled plan's batches are absorbed before
+// any drawdown), so the SQL guard is pinned directly.
+func TestInt_PlanQuotasDrawdownGuardSettledPlan(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("plangrd_%d", time.Now().UnixNano())
+	f := seedFlowBillingFixture(t, ctx, pool, suffix, "100.00", "3000.00", "10000.00", now)
+	platform := newFlowPlatformSigner(t)
+
+	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
+		10_000_000, 0, 0, tokencontract.OverflowFlow)
+	assertPlanQuotas(t, ctx, pool, planID, 10_000_000, 0, 0, false)
+	q := db.New(pool)
+
+	// Control: an unsettled plan draws down normally.
+	n, err := q.UpdatePlanQuotasDrawdown(ctx, db.UpdatePlanQuotasDrawdownParams{
+		TokensIn: 3_000_000, TokensOut: 0, TokensCache: 0, ContractID: planID,
+	})
+	if err != nil || n != 1 {
+		t.Fatalf("control drawdown rows=%d err=%v, want 1", n, err)
+	}
+	assertPlanQuotas(t, ctx, pool, planID, 7_000_000, 0, 0, false)
+
+	// Mark the plan settled (the service does this atomically in
+	// SettlePlanQuotas; a raw timestamp simulates the settled state for the
+	// SQL guard).
+	if _, err := pool.Exec(ctx, `UPDATE plan_quotas SET refunded_at = $2, refund_amount = 0
+		WHERE contract_id = $1`, planID, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// The guarded drawdown must now miss: 0 rows, no remaining change.
+	n, err = q.UpdatePlanQuotasDrawdown(ctx, db.UpdatePlanQuotasDrawdownParams{
+		TokensIn: 1_000_000, TokensOut: 0, TokensCache: 0, ContractID: planID,
+	})
+	if err != nil {
+		t.Fatalf("guarded drawdown: %v", err)
+	}
+	if n != 0 {
+		t.Fatalf("guarded drawdown rows = %d, want 0 (refunded_at IS NULL guard)", n)
+	}
+	assertPlanQuotas(t, ctx, pool, planID, 7_000_000, 0, 0, false)
+}
+
+// TestInt_PlanExpiryNilSignerLateBatchStaysPending pins the verify-first
+// ordering on the ingest path (B2-06 fix round): a batch for an
+// already-settled plan ingested with a NIL platform signer fails closed in
+// verifyStoredPlanContract (the nil-signer check) BEFORE the absorbed-tail
+// branch — the batch stays pending (no absorb mark, no money), and a later
+// healthy tick (with the signer configured) still absorbs it: one retry is
+// enough, nothing is lost and nothing is double-counted.
+func TestInt_PlanExpiryNilSignerLateBatchStaysPending(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	lateStart := now.Add(-2 * time.Hour)
+	suffix := fmt.Sprintf("plansigning_%d", time.Now().UnixNano())
+	f := seedFlowBillingFixture(t, ctx, pool, suffix, "100.00", "3000.00", "10000.00", now)
+	platform := newFlowPlatformSigner(t)
+
+	// Settle the plan with a healthy service first: 10M in + 1M out = 28.00,
+	// wallet 100 -> 72; remaining 6M in + 0.5M out -> refund 16.00 -> 88.00.
+	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
+		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow)
+	cleanupPlanContractRows(t, ctx, pool, planID) // in case a mid-test failure leaves the late batch pending
+	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
+	setPlanExpiryRemaining(t, ctx, pool, planID, 6_000_000, 500_000, 0, false)
+	expirePlanQuotas(t, ctx, pool, planID, now.Add(-time.Hour))
+	results, err := newFlowBillingService(t, pool, platform, now).RunPlanExpiry(ctx)
+	if err != nil {
+		t.Fatalf("RunPlanExpiry: %v", err)
+	}
+	if len(results) != 1 || results[0].Refund.ValueString() != "16.00" {
+		t.Fatalf("settle = %+v err=%v, want one 16.00 refund", results, err)
+	}
+	assertFlowWallet(t, ctx, pool, f.walletID, "88.000000", "0.000000")
+	assertPlanSettled(t, ctx, pool, planID, "16.000000", false)
+
+	// A late batch now ingested with a NIL platform signer: the nil-signer
+	// check in verifyStoredPlanContract precedes the absorbed-tail branch,
+	// so the ingest fails closed and the batch stays pending.
+	insertFlowUsageBatch(t, ctx, pool, "nd_plansigning", "ub_late_nil", planID, "", 1_000_000, 0, 0, lateStart)
+	res, err := newFlowBillingService(t, pool, nil, now).RunUsageIngest(ctx)
+	if err == nil {
+		t.Fatal("ingest of a settled plan's late batch without a platform signer succeeded")
+	}
+	if len(res) != 0 {
+		t.Fatalf("nil-signer results = %+v, want none (the batch must stay pending, unabsorbed)", res)
+	}
+	assertBatchStillPending(t, ctx, pool, "nd_plansigning", "ub_late_nil")
+	assertPlanQuotas(t, ctx, pool, planID, 6_000_000, 500_000, 0, false)
+	assertFlowWallet(t, ctx, pool, f.walletID, "88.000000", "0.000000")
+	if n := countPlanRefundCharges(t, ctx, pool, planID); n != 1 {
+		t.Fatalf("refund charges = %d, want 1 (the earlier settle only)", n)
+	}
+
+	// A healthy tick later still absorbs the pending batch: no drawdown, no
+	// charge, no wallet movement (the mark is committed — B2-06 fix round 2).
+	res, err = newFlowBillingService(t, pool, platform, now).RunUsageIngest(ctx)
+	if err != nil {
+		t.Fatalf("healthy RunUsageIngest: %v", err)
+	}
+	if len(res) != 1 {
+		t.Fatalf("healthy ingest results = %+v, want 1", res)
+	}
+	lr := res[0]
+	if !lr.PlanSettled || lr.Priced.ValueString() != "0.00" || lr.Charged.ValueString() != "0.00" ||
+		lr.Absorbed.ValueString() != "0.00" || lr.ChargeID != "" {
+		t.Fatalf("late batch = %+v, want absorbed (PlanSettled, all-zero money, no charge)", lr)
+	}
+	assertPlanQuotas(t, ctx, pool, planID, 6_000_000, 500_000, 0, false)
+	assertFlowWallet(t, ctx, pool, f.walletID, "88.000000", "0.000000")
+	var ingested bool
+	var chargeID string
+	if err := pool.QueryRow(ctx, `SELECT ingested_at IS NOT NULL, coalesce(charge_id, '')
+		FROM usage_batches WHERE node_id = 'nd_plansigning' AND batch_id = 'ub_late_nil'`).
+		Scan(&ingested, &chargeID); err != nil {
+		t.Fatal(err)
+	}
+	if !ingested || chargeID != "" {
+		t.Fatalf("late batch row ingested=%v charge=%q, want true/'' (mark committed)", ingested, chargeID)
 	}
 }

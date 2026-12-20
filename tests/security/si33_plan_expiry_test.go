@@ -43,6 +43,10 @@ import (
 //     cap (the cap union stays rental_hour/usage/plan_purchase — AUDIT-M2).
 //  9. The worker job plan.expire runs PLAN_EXPIRE_INTERVAL (default 5 min)
 //     under the advisory lock worker:plan.expire.
+// 10. B2-06 fix round: settle-side drift fails closed BEFORE the one-shot
+//     claim — plan currency == wallet currency, stored quota totals ==
+//     signed plan quota, remaining <= total per bucket (all
+//     ErrContractInvalid, no money movement).
 
 // SI-33(1): the candidate scan is lock-free and predicate-pinned.
 func TestSec_SI33_ExpiryScanLockFree(t *testing.T) {
@@ -413,5 +417,39 @@ func TestSec_SI33_WorkerWiring(t *testing.T) {
 	loop := funcBody(t, src, "func runLoop(")
 	if !strings.Contains(loop, "case <-planExpireTicker.C:") || !strings.Contains(loop, "runPlanExpireTick(ctx, pool, billingSvc, cfg.Logger)") {
 		t.Error("runLoop must run plan.expire on its ticker under the lock")
+	}
+}
+
+// SI-33(10): B2-06 fix round — settle-side drift fails closed BEFORE the
+// one-shot claim. The stored price cross-check (pinned in
+// TestSec_SI33_SettleLockOrderAndVerification) is joined by three more
+// drift guards, all ErrContractInvalid with no money movement: the plan's
+// currency must be the wallet (region) currency (a drifted column would put
+// the refund math on the wrong minor-unit scale), the stored quota TOTALS
+// must equal the signed plan quota (the signed body is authoritative for
+// the pro-rata weights), and remaining can never exceed total per bucket
+// (an inflated remaining would over-refund; the 0023 CHECK already bounds
+// it at the DB level, so this is defense-in-depth against a future schema
+// relaxation or a different write path).
+func TestSec_SI33_SettleDriftFailsClosed(t *testing.T) {
+	src := readSource(t, "internal/billing/plan_expiry.go")
+	body := funcBody(t, src, "func (s *Service) settlePlanExpiry(")
+	claim := strings.Index(body, "q.SettlePlanQuotas(")
+	if claim < 0 {
+		t.Fatal("SettlePlanQuotas claim not found in settlePlanExpiry")
+	}
+	for _, frag := range []string{
+		"quota.Currency != walletRow.Currency",
+		"quota.TokensInTotal != c.Plan.Quota.In",
+		"quota.TokensInRemaining > quota.TokensInTotal",
+	} {
+		idx := strings.Index(body, frag)
+		if idx < 0 {
+			t.Errorf("settlePlanExpiry missing drift guard %q", frag)
+			continue
+		}
+		if idx > claim {
+			t.Errorf("drift guard %q must fail closed BEFORE the one-shot settle claim (guard=%d claim=%d)", frag, idx, claim)
+		}
 	}
 }

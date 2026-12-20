@@ -203,9 +203,11 @@ func (s *Service) settlePlanExpiry(ctx context.Context, contractID string, now t
 	// price was parsed in the wallet currency above, and a drifted currency
 	// column would put the refund math on the wrong minor-unit scale. The
 	// quota TOTALS must equal the signed plan quota (the signed body is
-	// authoritative for the pro-rata weights) and remaining can never exceed
-	// total (drawdown only decreases; the 0023 CHECK keeps them non-negative
-	// but not bounded above, so an inflated remaining would over-refund).
+	// authoritative for the pro-rata weights). remaining can never exceed
+	// total: the 0023 CHECK already enforces that at the DB level (drawdown
+	// only decreases), so this check is defense-in-depth — an inflated
+	// remaining would over-refund if the constraint were ever relaxed or a
+	// new write path bypassed it.
 	if quota.Currency != walletRow.Currency {
 		return PlanExpiryResult{}, fmt.Errorf("%w: plan currency %q drifted from wallet currency %q",
 			ErrContractInvalid, quota.Currency, walletRow.Currency)

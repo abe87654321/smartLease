@@ -231,6 +231,13 @@ func (s *Service) ingestPlanUsageBatch(ctx context.Context, tx pgx.Tx, q *db.Que
 		if updatedBatch != 1 {
 			return nil, ErrUsageBatchAlreadyIngested
 		}
+		// Commit the mark: this branch returns BEFORE the main path's
+		// commit, and the caller (ingestUsageBatch) only defers a rollback —
+		// without this commit the mark would be discarded and the batch
+		// left pending forever (retried and re-rolled-back on every tick).
+		if err := tx.Commit(ctx); err != nil {
+			return nil, err
+		}
 		return &UsageIngestResult{
 			NodeID: batch.NodeID, BatchID: batch.BatchID, ContractID: contractRow.ID,
 			TokensIn: tokensIn, TokensOut: tokensOut, TokensCache: tokensCache,
