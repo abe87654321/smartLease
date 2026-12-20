@@ -49,8 +49,12 @@ SET state = $2, version = version + 1
 WHERE id = $1 AND state = $3 AND version = $4;
 
 -- name: InsertContract :exec
-INSERT INTO contracts (id, lease_id, body, body_hash)
-VALUES ($1, $2, sqlc.arg(body)::text::jsonb, $3);
+-- Lease contracts are inserted with their owner columns populated from the
+-- lease row (0022 made wallet/agent/region NOT NULL); kind is fixed to
+-- 'lease' here — flow/plan contracts are inserted by the token-contract
+-- service (B1-04).
+INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+VALUES ($1, $2, 'lease', $3, $4, $5, sqlc.arg(body)::text::jsonb, $6);
 
 -- name: ListLeasesByAgent :many
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,

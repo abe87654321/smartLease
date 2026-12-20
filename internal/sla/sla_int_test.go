@@ -204,8 +204,9 @@ func seedSLALease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix 
 		}
 	}
 	body, hash := testContract(t, seed.walletID, seed.agentID, seed.contractID, periodStart)
-	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash) VALUES ($1, $2, $3::jsonb, $4)`,
-		seed.contractID, seed.leaseID, string(body), hash); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`,
+		seed.contractID, seed.leaseID, seed.walletID, seed.agentID, string(body), hash); err != nil {
 		t.Fatalf("seed contract: %v", err)
 	}
 	if rental != "" {

@@ -157,8 +157,9 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 
 	seedLease := func(leaseID, contractID, nodeID, state string, migrateAfterMin int) {
 		body, hash := outageContract(t, walletID, agentID, contractID, map[bool]string{true: "l40s-48g", false: "dgx-spark-128g"}[nodeID == ndDownL40], t0, migrateAfterMin)
-		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, body, body_hash) VALUES ($1, $2, $3::jsonb, $4)`,
-			contractID, leaseID, string(body), hash)
+		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`,
+			contractID, leaseID, walletID, agentID, string(body), hash)
 		outageExec(t, ctx, pool, `INSERT INTO leases
 			(id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status, period_start, period_end, version, created_at)
 			VALUES ($1, $2, $3, 'cn-gd', $4, $5, $6, 'ok', $7, $8, 0, $7)`,
@@ -373,8 +374,9 @@ func TestInt_SiteOutageOfferIsolatesInvalidContractsAndConcurrentSweeps(t *testi
 		nodeID, fmt.Sprintf("sha256:%064x", 11), t0)
 
 	seedLeaseContract := func(leaseID, contractID string, body, hash []byte) {
-		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, body, body_hash) VALUES ($1, $2, $3::jsonb, $4)`,
-			contractID, leaseID, string(body), hash)
+		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`,
+			contractID, leaseID, walletID, agentID, string(body), hash)
 		outageExec(t, ctx, pool, `INSERT INTO leases
 			(id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status, period_start, period_end, version, created_at)
 			VALUES ($1, $2, $3, 'cn-gd', $4, $5, 'active', 'ok', $6, $7, 0, $6)`,

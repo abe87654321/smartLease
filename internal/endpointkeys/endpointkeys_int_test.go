@@ -101,8 +101,8 @@ func seedEndpointLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 	}
 	body := `{"contract_id":"ct_` + suffix + `","workload":{"model":"DeepSeek-V4.1-Flash"}}`
 	hash := make([]byte, 32)
-	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash)
-		VALUES ($1, $2, $3::jsonb, $4)`, "ct_"+suffix, leaseID, body, hash); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`, "ct_"+suffix, leaseID, walletID, agentID, body, hash); err != nil {
 		t.Fatal(err)
 	}
 	return endpointLeaseFixture{agentID: agentID, walletID: walletID, leaseID: leaseID}
@@ -386,7 +386,9 @@ func TestInt_EndpointKeysCreateListRotateRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	failedLease := "ls_fail_" + suffix
-	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash) SELECT 'ct_fail_' || $2, $1, body, body_hash FROM contracts WHERE lease_id = $3`, failedLease, suffix, other.leaseID); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+		SELECT 'ct_fail_' || $2, $1, 'lease', wallet_id, agent_id, region_id, body, body_hash
+		FROM contracts WHERE lease_id = $3`, failedLease, suffix, other.leaseID); err != nil {
 		t.Fatal(err)
 	}
 	failedKey, err := svc.CreateKey(ctx, endpointkeys.CreateInput{LeaseID: failedLease, AgentID: other.agentID, WalletID: other.walletID})

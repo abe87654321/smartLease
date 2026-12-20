@@ -55,6 +55,10 @@ ALTER TABLE usage_batches ADD COLUMN session_id text;
 ALTER TABLE usage_batches ADD CONSTRAINT usage_batches_exactly_one_owner_check
     CHECK ((lease_id IS NOT NULL AND contract_id IS NULL)
         OR (lease_id IS NULL AND contract_id IS NOT NULL));
+-- A session belongs to a token session, which belongs to a contract: a
+-- session_id may only accompany a contract-owned batch.
+ALTER TABLE usage_batches ADD CONSTRAINT usage_batches_session_owner_check
+    CHECK (session_id IS NULL OR contract_id IS NOT NULL);
 CREATE INDEX usage_batches_contract_id_ingested_at_idx ON usage_batches (contract_id, ingested_at);
 
 -- platform pool deployments (dedicated nodes; one deployment per node).
@@ -95,6 +99,7 @@ DROP TABLE pool_deployments;
 
 DROP INDEX IF EXISTS usage_batches_contract_id_ingested_at_idx;
 ALTER TABLE usage_batches
+    DROP CONSTRAINT IF EXISTS usage_batches_session_owner_check,
     DROP CONSTRAINT IF EXISTS usage_batches_exactly_one_owner_check,
     DROP COLUMN IF EXISTS session_id,
     DROP COLUMN IF EXISTS contract_id;

@@ -56,9 +56,9 @@ func TestInt_AskReportsRowIsolation(t *testing.T) {
 			(id, wallet_id, agent_id, region_id, contract_id, state, sla_status, period_start, period_end, created_at)
 			VALUES ($1, $2, $3, 'cn-gd', $4, 'active', 'ok', $5, $6, $5)`,
 			id, wallet, agent, contractID, periodStart, periodEnd)
-		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, body, body_hash)
-			VALUES ($1, $2, $3::jsonb, sha256($3::bytea))`,
-			contractID, id, contractBody(contractID, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8"))
+		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, sha256($5::bytea))`,
+			contractID, id, wallet, agent, contractBody(contractID, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8"))
 	}
 	insertLease(ls1, w1, ag1, "ct_ask1_"+suffix)
 	insertLease(ls2, w2, ag2, "ct_ask2_"+suffix)

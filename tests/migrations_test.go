@@ -101,6 +101,20 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	mustExec(t, ctx, db, `INSERT INTO access_tokens (token_hash, agent_id, scopes, expires_at) VALUES ('\x0a', 'ag_bf', ARRAY['read','lease'], now() + interval '1 hour')`)
 	mustExec(t, ctx, db, `INSERT INTO refresh_tokens (token_hash, agent_id, family_id, expires_at) VALUES ('\x0b', 'ag_bf', 'rf_bf', now() + interval '30 days')`)
 
+	// B1-02 backfill smoke: stage at 0021 (pre-token-flow) with a legacy
+	// lease chain — contracts has no kind/wallet/agent/region columns yet —
+	// then let 0022 apply and backfill the owner columns from the lease.
+	if err := goose.UpToContext(ctx, db, dir, 21); err != nil {
+		t.Fatalf("goose up to 21: %v", err)
+	}
+	mustExec(t, ctx, db, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled) VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true)`)
+	mustExec(t, ctx, db, `INSERT INTO users (id, created_at) VALUES ('u_1', now())`)
+	mustExec(t, ctx, db, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES ('w_1', 'u_1', 'cn-gd', 'CNY', 100, 10)`)
+	mustExec(t, ctx, db, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at) VALUES ('ag_1', 'w_1', 'agent', '\x00', 'ed25519:00000000', 'active', now())`)
+	mustExec(t, ctx, db, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_1', 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-fp', 'active')`)
+	mustExec(t, ctx, db, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end) VALUES ('ls_1', 'w_1', 'ag_1', 'cn-gd', 'nd_1', 'signed', now(), now() + interval '1 day')`)
+	mustExec(t, ctx, db, `INSERT INTO contracts (id, lease_id, body, body_hash) VALUES ('ct_1', 'ls_1', '{}', '\x00')`)
+
 	if err := goose.UpContext(ctx, db, dir); err != nil {
 		t.Fatalf("goose up: %v", err)
 	}
@@ -133,13 +147,11 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 
 	// Smoke-test the schema constraints that protect money and auth state.
-	mustExec(t, ctx, db, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled) VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true)`)
-	mustExec(t, ctx, db, `INSERT INTO users (id, created_at) VALUES ('u_1', now())`)
-	mustExec(t, ctx, db, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES ('w_1', 'u_1', 'cn-gd', 'CNY', 100, 10)`)
+	// cn-gd/u_1/w_1/ag_1/nd_1/ls_1/ct_1 were staged at 0021 above so the 0022
+	// backfill is exercised; only the negative cases are seeded here.
 	if _, err := db.ExecContext(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES ('w_2', 'u_1', 'cn-gd', 'CNY', -1, 0)`); err == nil {
 		t.Fatal("negative wallet balance was accepted, want CHECK violation")
 	}
-	mustExec(t, ctx, db, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at) VALUES ('ag_1', 'w_1', 'agent', '\x00', 'ed25519:00000000', 'active', now())`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at) VALUES ('ag_2', 'w_1', 'agent', '\x00', 'ed25519:00000000', 'bogus', now())`); err == nil {
 		t.Fatal("invalid agent status was accepted, want CHECK violation")
 	}
@@ -160,7 +172,6 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatal("invalid confirmation kind was accepted, want CHECK violation")
 	}
 	mustExec(t, ctx, db, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at) VALUES ('\x10', 'cf_1', 'u_1', now() + interval '15 minutes')`)
-	mustExec(t, ctx, db, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_1', 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-fp', 'active')`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_bad', 'cn-gd', 'dgx-spark-128g', 'same_city', 'bogus', 'cert-fp', 'active')`); err == nil {
 		t.Fatal("invalid node trust was accepted, want CHECK violation")
 	}
@@ -205,7 +216,6 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, method, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_noengine', 'dgx-spark-128g', 'rc_1', 'vllm-bench-serving', 300000, 52, 1500, now())`); err == nil {
 		t.Fatal("benchmark row without engine_version was accepted, want NOT NULL violation")
 	}
-	mustExec(t, ctx, db, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end) VALUES ('ls_1', 'w_1', 'ag_1', 'cn-gd', 'nd_1', 'signed', now(), now() + interval '1 day')`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state) VALUES ('ls_bad', 'w_1', 'ag_1', 'cn-gd', 'bogus')`); err == nil {
 		t.Fatal("invalid lease state was accepted, want CHECK violation")
 	}
@@ -232,7 +242,6 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	// Remove the suspended row before the migration Down: the down script
 	// restores the pre-0021 state constraint, which does not allow suspended.
 	mustExec(t, ctx, db, `DELETE FROM leases WHERE id = 'ls_susp'`)
-	mustExec(t, ctx, db, `INSERT INTO contracts (id, lease_id, body, body_hash) VALUES ('ct_1', 'ls_1', '{}', '\x00')`)
 	mustExec(t, ctx, db, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status) VALUES ('hd_1', 'ls_1', 'w_1', 69, 'CNY', now(), now() + interval '1 day', 'open')`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status) VALUES ('hd_bad', 'ls_1', 'w_1', 69, 'CNY', now(), now(), 'bogus')`); err == nil {
 		t.Fatal("invalid hold status was accepted, want CHECK violation")
@@ -276,9 +285,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatal("duplicate migration offer for same lease/node/outage was accepted, want UNIQUE violation")
 	}
 
-	// B1-02 schema: token flow generalization (IMPLEMENTATION.md §5). Existing
-	// lease contracts keep kind='lease' and get their owner columns
-	// backfilled from the lease.
+	// B1-02 schema: token flow generalization (IMPLEMENTATION.md §5). The
+	// legacy ct_1 contract was seeded at 0021 with the pre-0022 columns;
+	// 0022 must have backfilled its owner columns from lease ls_1.
 	var ctWallet, ctAgent, ctRegion, ctKind string
 	if err := db.QueryRowContext(ctx, `SELECT wallet_id, agent_id, region_id, kind FROM contracts WHERE id = 'ct_1'`).Scan(&ctWallet, &ctAgent, &ctRegion, &ctKind); err != nil {
 		t.Fatalf("query backfilled lease contract: %v", err)
@@ -286,8 +295,10 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if ctWallet != "w_1" || ctAgent != "ag_1" || ctRegion != "cn-gd" || ctKind != "lease" {
 		t.Fatalf("backfilled lease contract = %s/%s/%s/%s, want w_1/ag_1/cn-gd/lease", ctWallet, ctAgent, ctRegion, ctKind)
 	}
-	// A flow contract carries no lease; a lease contract requires one.
+	// A flow contract carries no lease; a lease contract requires one;
+	// 'plan' is schema-valid now (its product behaviour lands in B2).
 	mustExec(t, ctx, db, `INSERT INTO contracts (id, kind, wallet_id, agent_id, region_id, body, body_hash) VALUES ('ct_flow', 'flow', 'w_1', 'ag_1', 'cn-gd', '{}', '\x00')`)
+	mustExec(t, ctx, db, `INSERT INTO contracts (id, kind, wallet_id, agent_id, region_id, body, body_hash) VALUES ('ct_plan', 'plan', 'w_1', 'ag_1', 'cn-gd', '{}', '\x00')`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash) VALUES ('ct_flow_ls', 'ls_1', 'flow', 'w_1', 'ag_1', 'cn-gd', '{}', '\x00')`); err == nil {
 		t.Fatal("flow contract with a lease_id was accepted, want CHECK violation")
 	}
@@ -307,6 +318,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	// endpoint_keys: scope_kind and exactly one owner.
 	mustExec(t, ctx, db, `INSERT INTO endpoint_keys (id, contract_id, scope_kind, key_hash, last4, created_at) VALUES ('ek_flow', 'ct_flow', 'flow', '\x02', 'wxyz', now())`)
+	mustExec(t, ctx, db, `INSERT INTO endpoint_keys (id, contract_id, scope_kind, key_hash, last4, created_at) VALUES ('ek_plan', 'ct_plan', 'plan', '\x07', 'pqrs', now())`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO endpoint_keys (id, lease_id, contract_id, scope_kind, key_hash, last4, created_at) VALUES ('ek_lease_contract', 'ls_1', 'ct_flow', 'lease', '\x03', 'abcd', now())`); err == nil {
 		t.Fatal("lease-scope key with a contract_id was accepted, want CHECK violation")
 	}
@@ -336,6 +348,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO usage_batches (node_id, batch_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_2', 'b_none', 1, 1, 0, now(), now() + interval '1 minute')`); err == nil {
 		t.Fatal("usage batch without an owner was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO usage_batches (node_id, batch_id, lease_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_2', 'b_session_lease', 'ls_1', 'ts_1', 1, 1, 0, now(), now() + interval '1 minute')`); err == nil {
+		t.Fatal("lease-owned usage batch with a session_id was accepted, want CHECK violation")
 	}
 	// The 0022 indexes exist.
 	var flowIdxCount int

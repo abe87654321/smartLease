@@ -468,21 +468,31 @@ func (q *Queries) HasPendingContractProposal(ctx context.Context, leaseID string
 }
 
 const insertContract = `-- name: InsertContract :exec
-INSERT INTO contracts (id, lease_id, body, body_hash)
-VALUES ($1, $2, $4::text::jsonb, $3)
+INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+VALUES ($1, $2, 'lease', $3, $4, $5, $7::text::jsonb, $6)
 `
 
 type InsertContractParams struct {
 	ID       string
 	LeaseID  pgtype.Text
+	WalletID string
+	AgentID  string
+	RegionID string
 	BodyHash []byte
 	Body     string
 }
 
+// Lease contracts are inserted with their owner columns populated from the
+// lease row (0022 made wallet/agent/region NOT NULL); kind is fixed to
+// 'lease' here — flow/plan contracts are inserted by the token-contract
+// service (B1-04).
 func (q *Queries) InsertContract(ctx context.Context, arg InsertContractParams) error {
 	_, err := q.db.Exec(ctx, insertContract,
 		arg.ID,
 		arg.LeaseID,
+		arg.WalletID,
+		arg.AgentID,
+		arg.RegionID,
 		arg.BodyHash,
 		arg.Body,
 	)

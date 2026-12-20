@@ -69,8 +69,8 @@ func cloneLeaseForSameAgent(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 		newLeaseID, f.walletID, f.agentID, newContractID, now, now.Add(24*time.Hour)); err != nil {
 		t.Fatalf("insert cloned lease: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash)
-		VALUES ($1, $2, $3::jsonb, $4)`, newContractID, newLeaseID, string(canonical), hash[:]); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`, newContractID, newLeaseID, f.walletID, f.agentID, string(canonical), hash[:]); err != nil {
 		t.Fatalf("insert cloned contract: %v", err)
 	}
 }

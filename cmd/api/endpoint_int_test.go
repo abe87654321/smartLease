@@ -102,8 +102,8 @@ func TestInt_EndpointKeysEndToEndShowOnceRedactedInDB(t *testing.T) {
 		t.Fatal(err)
 	}
 	body := `{"workload":{"model":"DeepSeek-V4.1-Flash"}}`
-	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash)
-		VALUES ($1, $2, $3::jsonb, $4)`, "ct_"+suffix, leaseID, body, make([]byte, 32)); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`, "ct_"+suffix, leaseID, walletID, agentID, body, make([]byte, 32)); err != nil {
 		t.Fatal(err)
 	}
 

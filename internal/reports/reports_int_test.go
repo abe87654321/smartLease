@@ -103,8 +103,8 @@ func TestInt_ReportsWalletScopingAndFigures(t *testing.T) {
 			(id, wallet_id, agent_id, region_id, contract_id, state, sla_status, period_start, period_end, created_at)
 			VALUES ($1, $2, $3, 'cn-gd', $4, $5, $6, $7, $8, $7)`,
 			id, wallet, agent, contractID, state, slaStatus, periodStart, periodEnd)
-		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, body, body_hash)
-			VALUES ($1, $2, $3::jsonb, sha256($3::bytea))`, contractID, id, contractBody(contractID, model, recipe, bench))
+		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, sha256($5::bytea))`, contractID, id, wallet, agent, contractBody(contractID, model, recipe, bench))
 	}
 	insertLease(ls1, w1, ag1, "active", "ok", "ct_r1_"+suffix, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8")
 	insertLease(ls2, w1, ag1, "expiring", "ok", "ct_r2_"+suffix, "Qwen3-32B", "rc-20", "bm-2026-12-dgxspark-qwen3-32b-fp8")

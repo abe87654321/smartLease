@@ -966,6 +966,9 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 	if err := q.InsertContract(ctx, db.InsertContractParams{
 		ID:       contractID,
 		LeaseID:  nullableText(leaseID),
+		WalletID: walletID,
+		AgentID:  agent.ID,
+		RegionID: in.Region,
 		Body:     string(bodyBytes),
 		BodyHash: contractHash[:],
 	}); err != nil {

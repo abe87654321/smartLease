@@ -178,8 +178,8 @@ func seedSettleFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 		f.leaseID, f.walletID, f.agentID, f.contractID, f.periodStart, f.periodEnd, start); err != nil {
 		t.Fatalf("seed lease: %v", err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash)
-		VALUES ($1, $2, $3::jsonb, $4)`, f.contractID, f.leaseID, string(body), hash[:]); err != nil {
+	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`, f.contractID, f.leaseID, f.walletID, f.agentID, string(body), hash[:]); err != nil {
 		t.Fatalf("seed contract: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO holds (
