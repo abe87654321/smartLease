@@ -271,7 +271,9 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 
 // writeTokenFlowSessionError maps session resolution service errors to API
 // errors. Unknown, revoked, expired and foreign pool keys collapse into one
-// 401 (no existence oracle); no active deployment is 503 NO_CAPACITY.
+// 401 (no existence oracle); no active deployment is 503 NO_CAPACITY; an
+// admission invariant violation (a deployment admitted from another region)
+// is a contract integrity failure, 500.
 func writeTokenFlowSessionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, tokenflow.ErrInvalidInput):

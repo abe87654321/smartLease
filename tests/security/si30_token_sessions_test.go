@@ -304,7 +304,9 @@ func TestSec_SI30_TokenSessionShowOnceRedaction(t *testing.T) {
 
 // TestSec_SI30_TokenSessionSQLPinning pins the storage invariants: the
 // session insert stores the hash + last4 (no column can hold the plaintext),
-// and the node desired-state query selects the hash exclusively.
+// the session transaction re-verifies the pool key under row locks in the
+// revocation path's lock order (TOCTOU, DESIGN §3.5), and the node
+// desired-state query selects the hash exclusively.
 func TestSec_SI30_TokenSessionSQLPinning(t *testing.T) {
 	read := func(name string) string {
 		t.Helper()
@@ -315,8 +317,8 @@ func TestSec_SI30_TokenSessionSQLPinning(t *testing.T) {
 		return strings.Join(strings.Fields(string(raw)), " ")
 	}
 
-	insert := read("tokenflow.sql")
-	insert = insert[strings.Index(insert, "name: InsertTokenSession"):]
+	tf := read("tokenflow.sql")
+	insert := tf[strings.Index(tf, "name: InsertTokenSession"):]
 	for _, fragment := range []string{
 		"INSERT INTO token_sessions (",
 		"id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at",
@@ -329,6 +331,38 @@ func TestSec_SI30_TokenSessionSQLPinning(t *testing.T) {
 	// No column named session_key (the plaintext) exists in the insert.
 	if strings.Contains(insert, "session_key ,") || strings.Contains(insert, "session_key)") {
 		t.Error("InsertTokenSession must not contain a plaintext session_key column")
+	}
+
+	// The session transaction re-verifies the pool key under row locks in
+	// the same order the revocation path takes them (the contracts row
+	// before the endpoint_keys row), closing the lookup->insert TOCTOU:
+	// DESIGN §3.5 forbids new sessions once the key is revoked/expired, so
+	// the insert must see revocation/rotation state changes committed
+	// concurrently (a live session for a revoked key was the MEDIUM review
+	// finding).
+	if strings.Index(tf, "name: LockTokenContractForSession") < 0 ||
+		strings.Index(tf, "name: LockPoolKeyForSession") < 0 {
+		t.Fatal("tokenflow.sql is missing the session lock re-verification queries")
+	}
+	if strings.Index(tf, "name: LockTokenContractForSession") > strings.Index(tf, "name: LockPoolKeyForSession") {
+		t.Error("session lock order must be contracts before endpoint_keys (matches RevokePoolKey)")
+	}
+	contractLock := tf[strings.Index(tf, "name: LockTokenContractForSession"):]
+	keyLock := tf[strings.Index(tf, "name: LockPoolKeyForSession"):]
+	if !strings.Contains(contractLock, "FROM contracts") || !strings.Contains(contractLock, "FOR UPDATE") {
+		t.Error("LockTokenContractForSession must take the contracts row FOR UPDATE")
+	}
+	if !strings.Contains(keyLock, "FROM endpoint_keys") || !strings.Contains(keyLock, "FOR UPDATE") {
+		t.Error("LockPoolKeyForSession must take the endpoint_keys row FOR UPDATE")
+	}
+	for _, fragment := range []string{
+		"scope_kind IN ('flow','plan')",
+		"revoked_at IS NULL",
+		"expires_at IS NULL OR expires_at >",
+	} {
+		if !strings.Contains(keyLock, fragment) {
+			t.Errorf("LockPoolKeyForSession missing predicate %q", fragment)
+		}
 	}
 
 	// The desired-state binding query selects the hash exclusively.

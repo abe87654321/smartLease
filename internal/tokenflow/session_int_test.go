@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -116,6 +117,18 @@ func TestInt_TokenSessionResolutionLifecycle(t *testing.T) {
 	}
 	if !strings.HasPrefix(pk.APIKey, "qlk_cn-gd_") {
 		t.Fatalf("pool key = %q, want qlk_cn-gd_ prefix", pk.APIKey)
+	}
+
+	// No deployment yet -> 503 NO_CAPACITY at the API; no session row.
+	if _, err := svc.CreateSession(ctx, tokenflow.SessionInput{
+		AgentID: f.agentID, WalletID: f.walletID, PoolKey: pk.APIKey,
+	}); !errors.Is(err, tokenflow.ErrNoCapacity) {
+		t.Fatalf("no-capacity CreateSession err = %v, want ErrNoCapacity", err)
+	}
+	var noCapCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM token_sessions WHERE pool_key_id = $1`, pk.KeyID).
+		Scan(&noCapCount); err != nil || noCapCount != 0 {
+		t.Fatalf("sessions after no-capacity attempt = %d err=%v, want 0", noCapCount, err)
 	}
 
 	depID := "pd_sess_" + suffix
@@ -300,5 +313,232 @@ func TestInt_TokenSessionResolutionLifecycle(t *testing.T) {
 	}
 	if !seen[sess.SessionID] || seen[sess3.SessionID] {
 		t.Fatalf("desired state sessions = %v, want only the live session", seen)
+	}
+}
+
+// TestInt_TokenSessionRevocationRace pins the TOCTOU fix against Postgres:
+// a pool key revocation racing session creation must either cascade-revoke
+// a session that committed before it, or reject the session creation under
+// the locked re-verification — never leave a live session for the revoked
+// key (DESIGN §3.5: no new sessions resolve once the key is revoked/expired;
+// revocation makes live sessions fail closed immediately).
+func TestInt_TokenSessionRevocationRace(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("race_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	svc, keys, _ := newFlowSessionService(t, pool, func() time.Time { return now })
+
+	res, err := svc.CreateFlow(ctx, flowCreateInput(f))
+	if err != nil {
+		t.Fatalf("CreateFlow: %v", err)
+	}
+	sig := flowLesseeSignature(t, res.Contract, f.lesseePriv, now)
+	if _, err := svc.Sign(ctx, tokenflow.SignInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID, LesseeSig: sig,
+	}); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	pk, err := keys.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePoolKey: %v", err)
+	}
+	seedPoolDeployment(t, ctx, pool, "pd_race_"+suffix, "nd_race_"+suffix, suffix, now)
+
+	// Barrier-start 8 concurrent session creations against one revocation.
+	// Whichever commits first wins: a session that commits before the
+	// revocation is cascade-revoked by it; a session that starts after is
+	// rejected under the lock with the generic error.
+	const nCreates = 8
+	type outcome struct {
+		res tokenflow.SessionResult
+		err error
+	}
+	outcomes := make([]outcome, nCreates)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < nCreates; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			r, e := svc.CreateSession(ctx, tokenflow.SessionInput{
+				AgentID: f.agentID, WalletID: f.walletID, PoolKey: pk.APIKey,
+			})
+			outcomes[i] = outcome{res: r, err: e}
+		}(i)
+	}
+	var revokeErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, revokeErr = keys.RevokePoolKey(ctx, endpointkeys.RevokePoolKeyInput{
+			ContractID: res.ContractID, KeyID: pk.KeyID, AgentID: f.agentID, WalletID: f.walletID,
+		})
+	}()
+	close(start)
+	wg.Wait()
+	if revokeErr != nil {
+		t.Fatalf("RevokePoolKey: %v", revokeErr)
+	}
+
+	created := 0
+	for i, o := range outcomes {
+		switch {
+		case o.err == nil:
+			created++
+		case errors.Is(o.err, endpointkeys.ErrPoolKeyNotFound):
+			// Lost the race: rejected under the lock, generic error.
+		default:
+			t.Fatalf("goroutine %d err = %v, want nil or ErrPoolKeyNotFound", i, o.err)
+		}
+	}
+
+	// Every session row of the key exists and — the key being revoked now —
+	// every row is revoked. A live session for a revoked key would be the
+	// TOCTOU regression.
+	rows, err := pool.Query(ctx,
+		`SELECT id, revoked_at IS NOT NULL FROM token_sessions WHERE pool_key_id = $1`, pk.KeyID)
+	if err != nil {
+		t.Fatalf("query session rows: %v", err)
+	}
+	var sessionRows []struct {
+		id      string
+		revoked bool
+	}
+	for rows.Next() {
+		var r struct {
+			id      string
+			revoked bool
+		}
+		if err := rows.Scan(&r.id, &r.revoked); err != nil {
+			t.Fatalf("scan session row: %v", err)
+		}
+		sessionRows = append(sessionRows, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate session rows: %v", err)
+	}
+	if len(sessionRows) != created {
+		t.Fatalf("session rows = %d, successful creations = %d", len(sessionRows), created)
+	}
+	ids := make([]string, 0, len(sessionRows))
+	for _, r := range sessionRows {
+		if !r.revoked {
+			t.Fatalf("live session %s for a revoked pool key (TOCTOU regression)", r.id)
+		}
+		ids = append(ids, r.id)
+	}
+
+	// Event discipline: exactly one created and one revoked event per row.
+	for _, etype := range []string{"token_session.created", "token_session.revoked"} {
+		var n int
+		if err := pool.QueryRow(ctx,
+			`SELECT count(*) FROM events WHERE type = $1 AND payload->>'session_id' = ANY($2::text[])`,
+			etype, ids).Scan(&n); err != nil || n != len(sessionRows) {
+			t.Fatalf("%s events = %d err=%v, want %d (one per session row)", etype, n, err, len(sessionRows))
+		}
+	}
+
+	// The key stays closed for new sessions after the race.
+	if _, err := svc.CreateSession(ctx, tokenflow.SessionInput{
+		AgentID: f.agentID, WalletID: f.walletID, PoolKey: pk.APIKey,
+	}); !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
+		t.Fatalf("post-race CreateSession err = %v, want ErrPoolKeyNotFound", err)
+	}
+}
+
+// TestInt_TokenSessionConcurrentUniqueHashes pins that concurrent session
+// creation on a live key yields one row per creation, all with unique ids
+// and hashes, each with its own created event (no lost writes, no hash
+// collisions).
+func TestInt_TokenSessionConcurrentUniqueHashes(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("uniq_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	svc, keys, _ := newFlowSessionService(t, pool, func() time.Time { return now })
+
+	res, err := svc.CreateFlow(ctx, flowCreateInput(f))
+	if err != nil {
+		t.Fatalf("CreateFlow: %v", err)
+	}
+	sig := flowLesseeSignature(t, res.Contract, f.lesseePriv, now)
+	if _, err := svc.Sign(ctx, tokenflow.SignInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID, LesseeSig: sig,
+	}); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	pk, err := keys.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePoolKey: %v", err)
+	}
+	seedPoolDeployment(t, ctx, pool, "pd_uniq_"+suffix, "nd_uniq_"+suffix, suffix, now)
+
+	const n = 6
+	results := make([]tokenflow.SessionResult, n)
+	errs := make([]error, n)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start
+			results[i], errs[i] = svc.CreateSession(ctx, tokenflow.SessionInput{
+				AgentID: f.agentID, WalletID: f.walletID, PoolKey: pk.APIKey,
+			})
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("goroutine %d: %v", i, e)
+		}
+	}
+
+	// The returned keys are all distinct (ids and hashes).
+	seenID := map[string]bool{}
+	seenHash := map[string]bool{}
+	for _, r := range results {
+		if r.SessionID == "" || seenID[r.SessionID] {
+			t.Fatalf("duplicate session id %q", r.SessionID)
+		}
+		sum := sha256.Sum256([]byte(r.SessionKey))
+		h := hex.EncodeToString(sum[:])
+		if seenHash[h] {
+			t.Fatalf("duplicate session key hash %s", h)
+		}
+		seenID[r.SessionID] = true
+		seenHash[h] = true
+	}
+
+	var total, distinctHash, distinctID int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*), count(DISTINCT session_key_hash), count(DISTINCT id)
+		 FROM token_sessions WHERE pool_key_id = $1`, pk.KeyID).
+		Scan(&total, &distinctHash, &distinctID); err != nil {
+		t.Fatalf("query rows: %v", err)
+	}
+	if total != n || distinctHash != n || distinctID != n {
+		t.Fatalf("rows=%d distinct hash=%d distinct id=%d, want %d/%d/%d", total, distinctHash, distinctID, n, n, n)
+	}
+	ids := make([]string, n)
+	for i, r := range results {
+		ids[i] = r.SessionID
+	}
+	var createdEvents int
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM events WHERE type = 'token_session.created'
+		 AND payload->>'session_id' = ANY($1::text[])`, ids).Scan(&createdEvents); err != nil || createdEvents != n {
+		t.Fatalf("created events = %d err=%v, want %d", createdEvents, err, n)
 	}
 }

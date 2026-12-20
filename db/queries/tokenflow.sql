@@ -30,6 +30,38 @@ WHERE id = $1
   AND kind IN ('flow','plan')
   AND lessee_sig IS NULL AND lessor_sig IS NULL AND ledger_seq IS NULL;
 
+-- name: LockTokenContractForSession :one
+-- Session resolution (B1-07 fix): re-verify the token contract under a row
+-- lock INSIDE the session transaction. The pre-transaction pool key lookup
+-- is an unlocked snapshot; revocation and rotation commit their state
+-- changes to rows this transaction must see under lock, or a live session
+-- could be created for an already-revoked key (DESIGN.md §3.5: no new
+-- sessions resolve once the key is revoked/expired). The lock order matches
+-- the revocation path (contracts row before endpoint_keys row; revocation
+-- additionally takes the agents row in between, which this path never
+-- touches), so concurrent CreateSession and RevokePoolKey transactions
+-- cannot form a lock-wait cycle.
+SELECT id, kind, lessee_sig, lessor_sig, ledger_seq
+FROM contracts
+WHERE id = $1 AND kind IN ('flow','plan')
+FOR UPDATE;
+
+-- name: LockPoolKeyForSession :one
+-- The pool key row under lock: pool scope, bound to the contract, not
+-- revoked, not expired — the same predicates as the unlocked lookup, taken
+-- under the row lock so a concurrent RevokePoolKey (or rotation expiry)
+-- cannot commit between the lookup and the session insert. Any mismatch is
+-- a no-row: generic failure, no existence oracle. The selected columns are
+-- re-asserted in Go so a future edit cannot silently drop a predicate.
+SELECT id, contract_id, scope_kind, revoked_at, expires_at
+FROM endpoint_keys
+WHERE id = $1
+  AND scope_kind IN ('flow','plan')
+  AND contract_id = $2
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > $3::timestamptz)
+FOR UPDATE;
+
 -- name: InsertTokenSession :exec
 -- Session resolution (B1-07): the row stores the SHA-256 hash of the
 -- `qls_` session key plus last4 only (session_key_hash UNIQUE, 0022). The

@@ -23,6 +23,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/ql/compute-lease/internal/db"
@@ -174,7 +175,12 @@ func (r SessionResult) LogValue() slog.Value {
 // contract's region + recipe + model, deterministic ORDER BY id ASC LIMIT 1
 // (B1; the B4 strategy router replaces this, decision D2). The session row,
 // the token_session.created event and the audit row commit in one
-// transaction; the event payload carries no key material.
+// transaction; the event payload carries no key material. Inside that
+// transaction the contract and the pool key row are re-verified under row
+// locks (contracts before endpoint_keys, matching the revocation path's lock
+// order), closing the lookup-to-insert TOCTOU: a key revoked or expired by a
+// concurrent RevokePoolKey/rotation is seen under the lock and the session is
+// rejected with the same generic error.
 func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionResult, error) {
 	in.AgentID = strings.TrimSpace(in.AgentID)
 	in.WalletID = strings.TrimSpace(in.WalletID)
@@ -227,9 +233,12 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	}
 	deployment := deployments[0]
 	if deployment.RegionID != lookup.RegionID {
-		// The query filters by region; this check keeps the admission
-		// fail-closed if the query ever changes shape.
-		return SessionResult{}, ErrNoCapacity
+		// The lister query filters by region; a mismatch here means the
+		// admission query lied about its own filter (invariant violation,
+		// not a capacity condition): fail closed as a contract integrity
+		// error (500), never as NO_CAPACITY (503).
+		return SessionResult{}, fmt.Errorf("%w: admitted deployment region %q does not match contract region %q",
+			endpointkeys.ErrPoolContractInvalid, deployment.RegionID, lookup.RegionID)
 	}
 	nodeURL, err := endpointkeys.EndpointURL(deployment.ID, deployment.RegionID, s.endpointDomain)
 	if err != nil {
@@ -252,6 +261,50 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := db.New(tx)
+
+	// Re-verify the pool key under row locks inside the session transaction.
+	// The pre-transaction lookup is an unlocked snapshot: a concurrent
+	// RevokePoolKey (or rotation expiry) could commit between the lookup and
+	// the insert, leaving a live session for a revoked key (DESIGN.md §3.5:
+	// no new sessions resolve once the key is revoked/expired). Lock order
+	// matches the revocation path — the contracts row before the
+	// endpoint_keys row (revocation also takes the agents row in between,
+	// which this path never touches) — so the two cannot deadlock.
+	ctr, err := q.LockTokenContractForSession(ctx, lookup.ContractID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
+		}
+		return SessionResult{}, err
+	}
+	if ctr.Kind != tokencontract.KindFlow {
+		return SessionResult{}, ErrSessionContractKind
+	}
+	if len(ctr.LesseeSig) == 0 || len(ctr.LessorSig) == 0 || !ctr.LedgerSeq.Valid {
+		// Nothing in the platform clears a contract's signatures after
+		// signing; a mismatch under the lock is a data integrity failure.
+		return SessionResult{}, fmt.Errorf("%w: contract signed state changed under lock", endpointkeys.ErrPoolContractInvalid)
+	}
+	keyRow, err := q.LockPoolKeyForSession(ctx, db.LockPoolKeyForSessionParams{
+		ID:         lookup.KeyID,
+		ContractID: nullableText(lookup.ContractID),
+		Column3:    ts(now),
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
+		}
+		return SessionResult{}, err
+	}
+	// Re-assert the predicates the query already enforces (fail closed if
+	// the query shape ever changes).
+	if keyRow.RevokedAt.Valid {
+		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
+	}
+	if keyRow.ExpiresAt.Valid && !keyRow.ExpiresAt.Time.After(now) {
+		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
+	}
+
 	if err := q.InsertTokenSession(ctx, db.InsertTokenSessionParams{
 		ID:             sessionID,
 		ContractID:     lookup.ContractID,

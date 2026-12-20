@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -39,12 +40,16 @@ func (stubTxBeginner) Begin(context.Context) (pgx.Tx, error) {
 
 // recordingTx records the statements executed inside the session transaction
 // without touching a database. Only the methods used by the generated
-// queries (and Commit/Rollback) are overridden.
+// queries (and Commit/Rollback) are overridden. QueryRow results are queued
+// in call order (the session transaction issues exactly two row reads: the
+// contract lock, then the pool key lock).
 type recordingTx struct {
-	pgx.Tx // embedded: unoverridden methods must not be called
-	sqls   []string
-	args   [][]any
-	commit bool
+	pgx.Tx   // embedded: unoverridden methods must not be called
+	sqls     []string
+	args     [][]any
+	rows     []pgx.Row
+	commit   bool
+	rowCalls int
 }
 
 func (r *recordingTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
@@ -52,12 +57,100 @@ func (r *recordingTx) Exec(_ context.Context, sql string, args ...any) (pgconn.C
 	r.args = append(r.args, args)
 	return pgconn.CommandTag{}, nil
 }
+func (r *recordingTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
+	r.sqls = append(r.sqls, sql)
+	r.args = append(r.args, args)
+	r.rowCalls++
+	if len(r.rows) == 0 {
+		return queuedRow{err: fmt.Errorf("recordingTx: unexpected QueryRow %q", sql)}
+	}
+	row, rest := r.rows[0], r.rows[1:]
+	r.rows = rest
+	return row
+}
 func (r *recordingTx) Commit(context.Context) error   { r.commit = true; return nil }
 func (r *recordingTx) Rollback(context.Context) error { return nil }
 
 type recordingBeginner struct{ tx *recordingTx }
 
 func (b recordingBeginner) Begin(context.Context) (pgx.Tx, error) { return b.tx, nil }
+
+// queuedRow is a canned pgx.Row for the locked re-verification reads.
+type queuedRow struct {
+	err  error
+	cols []any
+}
+
+func (q queuedRow) Scan(dest ...any) error {
+	if q.err != nil {
+		return q.err
+	}
+	for i, d := range dest {
+		if i >= len(q.cols) {
+			return fmt.Errorf("queuedRow: column %d missing", i)
+		}
+		switch p := d.(type) {
+		case *string:
+			v, ok := q.cols[i].(string)
+			if !ok {
+				return fmt.Errorf("queuedRow: column %d is %T, want string", i, q.cols[i])
+			}
+			*p = v
+		case *[]byte:
+			v, ok := q.cols[i].([]byte)
+			if !ok {
+				return fmt.Errorf("queuedRow: column %d is %T, want []byte", i, q.cols[i])
+			}
+			*p = v
+		case *pgtype.Int8:
+			v, ok := q.cols[i].(pgtype.Int8)
+			if !ok {
+				return fmt.Errorf("queuedRow: column %d is %T, want pgtype.Int8", i, q.cols[i])
+			}
+			*p = v
+		case *pgtype.Text:
+			v, ok := q.cols[i].(pgtype.Text)
+			if !ok {
+				return fmt.Errorf("queuedRow: column %d is %T, want pgtype.Text", i, q.cols[i])
+			}
+			*p = v
+		case *pgtype.Timestamptz:
+			v, ok := q.cols[i].(pgtype.Timestamptz)
+			if !ok {
+				return fmt.Errorf("queuedRow: column %d is %T, want pgtype.Timestamptz", i, q.cols[i])
+			}
+			*p = v
+		default:
+			return fmt.Errorf("queuedRow: unsupported dest %T", d)
+		}
+	}
+	return nil
+}
+
+// lockedContractRow is the row the contract lock read returns: signed (or
+// not) flow/plan contract with the given id and kind.
+func lockedContractRow(id, kind string, signed bool) queuedRow {
+	sig := []byte(nil)
+	seq := pgtype.Int8{}
+	if signed {
+		sig = []byte{1}
+		seq = pgtype.Int8{Int64: 1, Valid: true}
+	}
+	return queuedRow{cols: []any{id, kind, sig, append([]byte(nil), sig...), seq}}
+}
+
+// lockedKeyRow is the row the pool key lock read returns.
+func lockedKeyRow(id, contractID string, revoked, expired bool, now time.Time) queuedRow {
+	revokedAt := pgtype.Timestamptz{}
+	if revoked {
+		revokedAt = pgtype.Timestamptz{Time: now, Valid: true}
+	}
+	expiresAt := pgtype.Timestamptz{}
+	if expired {
+		expiresAt = pgtype.Timestamptz{Time: now.Add(-time.Second), Valid: true}
+	}
+	return queuedRow{cols: []any{id, pgtype.Text{String: contractID, Valid: true}, "flow", revokedAt, expiresAt}}
+}
 
 // stubPoolKeys fakes the endpoint-key lookup side of session resolution.
 type stubPoolKeys struct {
@@ -234,15 +327,16 @@ func TestCreateSessionNoCapacityAndFailClosed(t *testing.T) {
 		t.Fatalf("no-capacity must not write or commit: sqls=%d commit=%v", len(tx.sqls), tx.commit)
 	}
 
-	// A deployment reported from another region is rejected fail-closed
-	// (the lister is trusted, but the admission stays region-pinned).
+	// A deployment reported from another region is an admission invariant
+	// violation (the lister query lied about its region filter), not a
+	// capacity condition: contract integrity error (500), never NO_CAPACITY.
 	other := &stubDeployments{refs: []tokenflow.PoolDeploymentRef{
 		{ID: "pd_x", RegionID: "us-east", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"},
 	}}
 	tx = &recordingTx{}
 	svc = newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup}, other, now)
-	if _, err := svc.CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrNoCapacity) {
-		t.Fatalf("cross-region deployment err = %v, want ErrNoCapacity", err)
+	if _, err := svc.CreateSession(ctx, in); !errors.Is(err, endpointkeys.ErrPoolContractInvalid) {
+		t.Fatalf("cross-region deployment err = %v, want ErrPoolContractInvalid (500, not NO_CAPACITY)", err)
 	}
 	if len(tx.sqls) != 0 || tx.commit {
 		t.Fatalf("cross-region admission must not write: sqls=%d commit=%v", len(tx.sqls), tx.commit)
@@ -268,6 +362,90 @@ func TestCreateSessionNoCapacityAndFailClosed(t *testing.T) {
 	}
 }
 
+// TestCreateSessionLockedRecheck pins the TOCTOU fix: inside the session
+// transaction the contract and the pool key row are re-verified under row
+// locks (contracts before endpoint_keys, the revocation path's lock order),
+// and every state change that a concurrent RevokePoolKey or rotation can
+// commit is seen under the lock and rejected with the pre-transaction error
+// mapping — no session row is written, nothing is committed.
+func TestCreateSessionLockedRecheck(t *testing.T) {
+	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	lookup := flowSessionLookup(t, "ek_1", "ct_1", "ag_1", "w_1", "cn-gd")
+	dep := tokenflow.PoolDeploymentRef{ID: "pd_1", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"}
+	in := tokenflow.SessionInput{AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc"}
+
+	newEnv := func(contract, key pgx.Row) (*recordingTx, *tokenflow.Service) {
+		tx := &recordingTx{rows: []pgx.Row{contract, key}}
+		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
+			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}, now)
+		return tx, svc
+	}
+	noInsert := func(t *testing.T, tx *recordingTx) {
+		t.Helper()
+		for i, s := range tx.sqls {
+			if strings.Contains(s, "INSERT INTO token_sessions") {
+				t.Fatalf("statement %d wrote a session row: %q", i, s)
+			}
+		}
+		if tx.commit {
+			t.Fatal("transaction committed")
+		}
+	}
+
+	t.Run("contract vanished under lock", func(t *testing.T) {
+		tx, svc := newEnv(queuedRow{err: pgx.ErrNoRows}, nil)
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
+			t.Fatalf("err = %v, want ErrPoolKeyNotFound", err)
+		}
+		if len(tx.sqls) != 1 || !strings.Contains(tx.sqls[0], "FROM contracts") {
+			t.Fatalf("statements = %v, want the contract lock only", tx.sqls)
+		}
+		noInsert(t, tx)
+	})
+
+	t.Run("key revoked or expired under lock", func(t *testing.T) {
+		for name, row := range map[string]pgx.Row{
+			"revoked": lockedKeyRow("ek_1", "ct_1", true, false, now),
+			"expired": lockedKeyRow("ek_1", "ct_1", false, true, now),
+			"gone":    queuedRow{err: pgx.ErrNoRows},
+		} {
+			t.Run(name, func(t *testing.T) {
+				tx, svc := newEnv(lockedContractRow("ct_1", tokencontract.KindFlow, true), row)
+				_, err := svc.CreateSession(ctx, in)
+				if !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
+					t.Fatalf("err = %v, want ErrPoolKeyNotFound (no oracle)", err)
+				}
+				if len(tx.sqls) != 2 {
+					t.Fatalf("statements = %d, want both locks", len(tx.sqls))
+				}
+				noInsert(t, tx)
+			})
+		}
+	})
+
+	t.Run("contract kind changed to plan under lock", func(t *testing.T) {
+		tx, svc := newEnv(lockedContractRow("ct_1", tokencontract.KindPlan, true),
+			lockedKeyRow("ek_1", "ct_1", false, false, now))
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, tokenflow.ErrSessionContractKind) {
+			t.Fatalf("err = %v, want ErrSessionContractKind", err)
+		}
+		noInsert(t, tx)
+	})
+
+	t.Run("contract unsigned under lock is an integrity failure", func(t *testing.T) {
+		tx, svc := newEnv(lockedContractRow("ct_1", tokencontract.KindFlow, false),
+			lockedKeyRow("ek_1", "ct_1", false, false, now))
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, endpointkeys.ErrPoolContractInvalid) {
+			t.Fatalf("err = %v, want ErrPoolContractInvalid (500)", err)
+		}
+		noInsert(t, tx)
+	})
+}
+
 func TestCreateSessionHappyPathUnit(t *testing.T) {
 	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
 	ctx := context.Background()
@@ -275,7 +453,10 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 	dep := tokenflow.PoolDeploymentRef{ID: "pd_1", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"}
 	keys := &stubPoolKeys{lookup: lookup}
 	deps := &stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}
-	tx := &recordingTx{}
+	tx := &recordingTx{rows: []pgx.Row{
+		lockedContractRow("ct_1", tokencontract.KindFlow, true),
+		lockedKeyRow("ek_1", "ct_1", false, false, now),
+	}}
 	svc := newSessionUnitService(t, recordingBeginner{tx}, keys, deps, now)
 
 	ttl := 2 * time.Hour
@@ -326,16 +507,32 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 		t.Fatalf("admission calls = %+v", deps.calls)
 	}
 
-	// One transaction: session row, event, audit — then commit.
-	if len(tx.sqls) != 3 || len(tx.args) != 3 || !tx.commit {
-		t.Fatalf("transaction = %d statements committed=%v, want 3 committed", len(tx.sqls), tx.commit)
+	// One transaction: contract lock, key lock, session row, event, audit —
+	// then commit (the two FOR UPDATE reads serialize the insert against a
+	// concurrent RevokePoolKey, which takes the same locks in the same
+	// order).
+	if len(tx.sqls) != 5 || len(tx.args) != 5 || !tx.commit {
+		t.Fatalf("transaction = %d statements committed=%v, want 5 committed", len(tx.sqls), tx.commit)
 	}
-	if !strings.Contains(tx.sqls[0], "INSERT INTO token_sessions") ||
-		!strings.Contains(tx.sqls[1], "INSERT INTO events") ||
-		!strings.Contains(tx.sqls[2], "INSERT INTO audit_log") {
+	if !strings.Contains(tx.sqls[0], "FROM contracts") || !strings.Contains(tx.sqls[0], "FOR UPDATE") {
+		t.Fatalf("first statement = %q, want the contracts row lock", tx.sqls[0])
+	}
+	if !strings.Contains(tx.sqls[1], "FROM endpoint_keys") || !strings.Contains(tx.sqls[1], "FOR UPDATE") {
+		t.Fatalf("second statement = %q, want the endpoint_keys row lock", tx.sqls[1])
+	}
+	if !strings.Contains(tx.sqls[2], "INSERT INTO token_sessions") ||
+		!strings.Contains(tx.sqls[3], "INSERT INTO events") ||
+		!strings.Contains(tx.sqls[4], "INSERT INTO audit_log") {
 		t.Fatalf("statement order = %q", tx.sqls)
 	}
-	row := tx.args[0]
+	// The locks targeted the verified key and its contract, in lock order.
+	if tx.args[0][0] != "ct_1" {
+		t.Fatalf("contract lock target = %v, want ct_1", tx.args[0])
+	}
+	if tx.args[1][0] != "ek_1" || tx.args[1][1] != (pgtype.Text{String: "ct_1", Valid: true}) {
+		t.Fatalf("key lock target = %v, want ek_1/ct_1", tx.args[1][:2])
+	}
+	row := tx.args[2]
 	keySum := sha256.Sum256([]byte(res.SessionKey))
 	if row[0] != res.SessionID || row[1] != "ct_1" || row[2] != "ek_1" || row[3] != "pd_1" {
 		t.Fatalf("session row ids = %v", row[:4])
@@ -349,7 +546,7 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 
 	// The event: documented payload fields, no key material.
 	// (InsertEvent Exec args: wallet, type, payload, created_at, agent.)
-	event := tx.args[1]
+	event := tx.args[3]
 	if event[0] != "w_1" || event[1] != tokenflow.EventSessionCreated {
 		t.Fatalf("event owner/type = %v / %v", event[0], event[1])
 	}
@@ -370,7 +567,7 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 
 	// The audit: action + hash digest, never the plaintext.
 	// (InsertAuditLog Exec args: agent, user, action, digest, result, ledger_seq, created_at.)
-	audit := tx.args[2]
+	audit := tx.args[4]
 	agentCol, ok := audit[0].(pgtype.Text)
 	if !ok || !agentCol.Valid || agentCol.String != "ag_1" {
 		t.Fatalf("audit agent = %v, want ag_1", audit[0])

@@ -163,6 +163,88 @@ func (q *Queries) InsertTokenSession(ctx context.Context, arg InsertTokenSession
 	return err
 }
 
+const lockPoolKeyForSession = `-- name: LockPoolKeyForSession :one
+SELECT id, contract_id, scope_kind, revoked_at, expires_at
+FROM endpoint_keys
+WHERE id = $1
+  AND scope_kind IN ('flow','plan')
+  AND contract_id = $2
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > $3::timestamptz)
+FOR UPDATE
+`
+
+type LockPoolKeyForSessionParams struct {
+	ID         string
+	ContractID pgtype.Text
+	Column3    pgtype.Timestamptz
+}
+
+type LockPoolKeyForSessionRow struct {
+	ID         string
+	ContractID pgtype.Text
+	ScopeKind  string
+	RevokedAt  pgtype.Timestamptz
+	ExpiresAt  pgtype.Timestamptz
+}
+
+// The pool key row under lock: pool scope, bound to the contract, not
+// revoked, not expired — the same predicates as the unlocked lookup, taken
+// under the row lock so a concurrent RevokePoolKey (or rotation expiry)
+// cannot commit between the lookup and the session insert. Any mismatch is
+// a no-row: generic failure, no existence oracle. The selected columns are
+// re-asserted in Go so a future edit cannot silently drop a predicate.
+func (q *Queries) LockPoolKeyForSession(ctx context.Context, arg LockPoolKeyForSessionParams) (LockPoolKeyForSessionRow, error) {
+	row := q.db.QueryRow(ctx, lockPoolKeyForSession, arg.ID, arg.ContractID, arg.Column3)
+	var i LockPoolKeyForSessionRow
+	err := row.Scan(
+		&i.ID,
+		&i.ContractID,
+		&i.ScopeKind,
+		&i.RevokedAt,
+		&i.ExpiresAt,
+	)
+	return i, err
+}
+
+const lockTokenContractForSession = `-- name: LockTokenContractForSession :one
+SELECT id, kind, lessee_sig, lessor_sig, ledger_seq
+FROM contracts
+WHERE id = $1 AND kind IN ('flow','plan')
+FOR UPDATE
+`
+
+type LockTokenContractForSessionRow struct {
+	ID        string
+	Kind      string
+	LesseeSig []byte
+	LessorSig []byte
+	LedgerSeq pgtype.Int8
+}
+
+// Session resolution (B1-07 fix): re-verify the token contract under a row
+// lock INSIDE the session transaction. The pre-transaction pool key lookup
+// is an unlocked snapshot; revocation and rotation commit their state
+// changes to rows this transaction must see under lock, or a live session
+// could be created for an already-revoked key (DESIGN.md §3.5: no new
+// sessions resolve once the key is revoked/expired). The lock order matches
+// the revocation path (contracts row before endpoint_keys row; revocation
+// additionally takes the agents row in between, which this path never
+// touches), so concurrent CreateSession and RevokePoolKey transactions
+// cannot form a lock-wait cycle.
+func (q *Queries) LockTokenContractForSession(ctx context.Context, id string) (LockTokenContractForSessionRow, error) {
+	row := q.db.QueryRow(ctx, lockTokenContractForSession, id)
+	var i LockTokenContractForSessionRow
+	err := row.Scan(
+		&i.ID,
+		&i.Kind,
+		&i.LesseeSig,
+		&i.LessorSig,
+		&i.LedgerSeq,
+	)
+	return i, err
+}
+
 const updateTokenContractSigned = `-- name: UpdateTokenContractSigned :execrows
 UPDATE contracts
 SET lessee_sig = $2, lessor_sig = $3, ledger_seq = $4

@@ -228,8 +228,8 @@ func TestSec_SI28_TokenFlowKindPinning(t *testing.T) {
 		"WHERE id = $1 AND kind IN ('flow','plan')",
 	} {
 		count := strings.Count(query, fragment)
-		if count != 3 { // GetTokenContract + GetTokenContractForUpdate + UpdateTokenContractSigned
-			t.Errorf("kind filter %q appears %d times, want 3", fragment, count)
+		if count != 4 { // GetTokenContract + GetTokenContractForUpdate + UpdateTokenContractSigned + LockTokenContractForSession
+			t.Errorf("kind filter %q appears %d times, want 4", fragment, count)
 		}
 	}
 	// The update guard keeps re-signing fail-closed.
