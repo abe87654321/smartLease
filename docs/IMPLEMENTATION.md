@@ -2,7 +2,7 @@
 
 > Companion to `docs/DESIGN.md` (v1.2). DESIGN.md says **what** the system does; this document says **how to build it**: stack, repository layout, components, data model, algorithms, security invariants, and an ordered task list with acceptance tests.
 > Audience: the opencode build agent and human reviewers.
-> Version 1.1 · 2026-12-19
+> Version 1.2 · 2026-12-20 · v1.2 Tier 2 (flow contracts + pool keys + session resolution); Tier 1 (B0) content included
 
 ---
 
@@ -308,7 +308,68 @@ CREATE TABLE sla_samples (lease_id text, at timestamptz, source text CHECK (sour
 CREATE TABLE usage_batches (node_id text, batch_id text, lease_id text, tokens_in bigint, tokens_out bigint, tokens_cache bigint, window_start timestamptz, window_end timestamptz, PRIMARY KEY (node_id, batch_id));
 ```
 
-Indexes: add for every foreign key and for `leases(state, period_end)`, `events(wallet_id, id)`, `charges(lease_id, window_start)`.
+v1.2 Tier 2 (migration `0022_token_flow.sql`, B1-02) — generalize for token contracts; every existing row keeps `kind='lease'` / `scope_kind='lease'` semantics:
+
+```sql
+-- contracts: kind + owner (wallet/agent/region) columns; backfill lease rows from leases, then NOT NULL
+ALTER TABLE contracts ALTER COLUMN lease_id DROP NOT NULL;
+ALTER TABLE contracts ADD COLUMN kind text NOT NULL DEFAULT 'lease' CHECK (kind IN ('lease','flow','plan'));
+ALTER TABLE contracts ADD COLUMN wallet_id text REFERENCES wallets;
+ALTER TABLE contracts ADD COLUMN agent_id text REFERENCES agents;
+ALTER TABLE contracts ADD COLUMN region_id text REFERENCES regions;
+-- UPDATE contracts c SET (wallet_id, agent_id, region_id) = (l.wallet_id, l.agent_id, l.region_id)
+--     FROM leases l WHERE c.lease_id = l.id;  then SET NOT NULL on the three columns
+ALTER TABLE contracts ADD CHECK ((kind = 'lease' AND lease_id IS NOT NULL) OR (kind IN ('flow','plan') AND lease_id IS NULL));
+
+-- charges: exactly one owner (lease_id XOR contract_id); flow usage uses kind 'usage' (kind CHECK unchanged)
+ALTER TABLE charges ALTER COLUMN lease_id DROP NOT NULL;
+ALTER TABLE charges ADD COLUMN contract_id text REFERENCES contracts;
+ALTER TABLE charges ADD CHECK ((lease_id IS NOT NULL) <> (contract_id IS NOT NULL));
+
+-- endpoint_keys: lease keys vs pool keys are mutually exclusive
+ALTER TABLE endpoint_keys ALTER COLUMN lease_id DROP NOT NULL;
+ALTER TABLE endpoint_keys ADD COLUMN contract_id text REFERENCES contracts;
+ALTER TABLE endpoint_keys ADD COLUMN scope_kind text NOT NULL DEFAULT 'lease' CHECK (scope_kind IN ('lease','flow','plan'));
+ALTER TABLE endpoint_keys ADD CHECK ((scope_kind = 'lease' AND lease_id IS NOT NULL AND contract_id IS NULL) OR (scope_kind IN ('flow','plan') AND contract_id IS NOT NULL AND lease_id IS NULL));
+
+-- usage_batches: lease batches vs contract (pool) batches are mutually exclusive
+ALTER TABLE usage_batches ALTER COLUMN lease_id DROP NOT NULL;
+ALTER TABLE usage_batches ADD COLUMN contract_id text REFERENCES contracts;
+ALTER TABLE usage_batches ADD COLUMN session_id text;
+ALTER TABLE usage_batches ADD CHECK ((lease_id IS NOT NULL AND contract_id IS NULL) OR (lease_id IS NULL AND contract_id IS NOT NULL));
+
+-- platform pool deployments (dedicated nodes; one deployment per node)
+CREATE TABLE pool_deployments (
+  id text PRIMARY KEY,                 -- 'pd_…'
+  node_id text NOT NULL UNIQUE REFERENCES nodes,
+  region_id text NOT NULL REFERENCES regions,
+  node_class text NOT NULL,
+  recipe_id text NOT NULL,
+  model text NOT NULL,
+  status text NOT NULL CHECK (status IN ('provisioning','active','disabled')),
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL
+);
+CREATE INDEX pool_deployments_region_model_status_idx ON pool_deployments (region_id, model, status);
+
+-- short-lived token sessions (session resolution, decision R)
+CREATE TABLE token_sessions (
+  id text PRIMARY KEY,                 -- 'ts_…'
+  contract_id text NOT NULL REFERENCES contracts,
+  pool_key_id text NOT NULL REFERENCES endpoint_keys,
+  deployment_id text NOT NULL REFERENCES pool_deployments,
+  session_key_hash bytea NOT NULL UNIQUE,     -- sha256 of the show-once qls_ session key
+  last4 text NOT NULL,
+  region_id text NOT NULL,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz
+);
+CREATE INDEX token_sessions_contract_expires_idx ON token_sessions (contract_id, expires_at);
+CREATE INDEX token_sessions_deployment_expires_idx ON token_sessions (deployment_id, expires_at);
+```
+
+Indexes: add for every foreign key and for `leases(state, period_end)`, `events(wallet_id, id)`, `charges(lease_id, window_start)`, plus (0022) `contracts(wallet_id, kind)`, `contracts(kind)`, `charges_contract_id_window_start_idx (contract_id, window_start)`, `endpoint_keys_contract_id_idx (contract_id)`, `usage_batches (contract_id, ingested_at)`. The 0022 down migration reverses cleanly (drop new tables/columns/indexes/checks; re-add NOT NULL only after data absent, guarded as existing migrations do).
 
 ---
 
@@ -415,6 +476,65 @@ Append(tx, region, kind, ref_id, body):
 
 ### 6.10 Events
 Every state change writes to `events` in the same transaction (outbox). SSE `/v1/events/stream` uses `LISTEN events_new` + `Last-Event-ID`. Polling `/v1/events?after=`. Webhooks: HMAC-SHA256 over `ts.body` with per-subscription secret (shown once), header `X-QL-Signature: t=<ts>,v1=<hex>`; URL validation at registration and before each delivery (resolve, reject private/loopback/link-local/metadata ranges, no redirects).
+
+### 6.11 Token flow contracts + pool keys + session resolution (v1.2 Tier 2, B1)
+
+```
+POST /v1/token-contracts {kind:"flow", region, recipe_id, model?}   (Idempotency-Key)
+  tx:
+    load agent (active), wallet (FOR UPDATE), region; wallet region == contract region
+    latest approved policy exists (policy currency == wallet currency)
+    recipe exists and model matches; benchmark exists (no perf claim without); recipe ctx/fit sanity
+    build TokenContract (token-contract/1.0) via internal/tokencontract; body_hash = sha256(JCS(body without signatures))
+    insert contracts row (kind='flow', lease_id NULL, wallet_id, agent_id, region_id, body, body_hash)
+    event token_contract.created + audit
+  return 201 {contract_id, contract_hash, state:"draft"}
+
+POST /v1/token-contracts/{id}/sign {lessee_sig}     (agent signs contract_hash with its key)
+  tx:
+    lock contract row FOR UPDATE; verify agent ownership + active, state draft
+    verify lessee sig over the 32-byte body hash with agent pubkey (else CONTRACT_SIGNATURE_INVALID)
+    lessor_sig = platform Signer signs body hash
+    ledger.Append(region, 'token_contract.signed', {contract_id, contract_hash, kind, region})
+    event token_contract.signed + audit
+  (NO hold: flow contracts never reserve wallet balance)
+
+Pool keys (endpoint_keys, scope_kind='flow', contract_id set; lease keys keep lease scope):
+  POST /v1/token-contracts/{id}/keys          — same show-once/hashed/overlap/revoke rules as lease keys
+    (qlk_ prefix; rotation overlap default 1h, 0–24h; events endpoint.issued/key_rotated/key_revoked carry
+     additive contract_id + scope_kind; plaintext never in DB/events/logs/idempotency replays)
+  GET /v1/token-contracts/{id}/keys           — metadata only (key ids, last4, scope, timestamps)
+  DELETE /v1/token-contracts/{id}/keys/{key_id} — immediate, idempotent
+
+POST /v1/token/sessions {pool_key}   (Idempotency-Key)
+  tx:
+    hash pool key (sha256); lookup active pool key (scope_kind flow/plan, not revoked/expired)
+      + signed flow contract + agent active + wallet/region ownership
+      (unknown/revoked/expired/cross-agent → generic 401/403, no existence oracle)
+    select active pool_deployments in contract region matching contract recipe_id + model
+      (B1: deterministic ORDER BY id ASC LIMIT 1 — B4 replaces with the strategy router;
+       decision D2 session-sticky by construction)
+      → none: NO_CAPACITY (no session created)
+    create token_sessions row (session_key_hash, last4, region, expires_at = now + ttl)
+    event token_session.created + audit
+  return 201 {session_id, contract_id, node_url, session_key (shown once), model, expires_at, session_ttl_seconds}
+    node_url = https://<deployment_id>.<region>.ep.<endpoint-domain>   (DESIGN §2.3; hard rule 11 preserved)
+```
+
+Session keys: prefix `qls_` (`internal/tokenflow.GenerateSessionKey`); TTL default 1 h (`DefaultSessionTTL`), request `ttl_seconds` bounded 60..86400. Idempotency `RedactResponse` redacts `session_key` before persistence (same pattern as endpoint keys — replays return the redacted stored response). Node desired state for a pool deployment joins active unexpired `token_sessions` → `PoolKeyBinding{KeyHashHex, ContractID, SessionID, ExpiresAt}` (hashes only; updated on every desired-state poll).
+
+Gateway pool mode (`nodeagent/gateway`): `SetPoolDeployment(deploymentID, upstreamURL, domain, bindings)` — authorizes `qls_` session keys only (pool keys `qlk_` rejected 401 at the node); expired session → 401 gateway-side at `expires_at` even if control-plane push lags; SNI domain enforced; per-scope in-flight cap; throttling/suspension (lease concepts) not applicable to pool; usage batches carry `contract_id` + `session_id` (+ `lease_id` empty). No plaintext keys in logs or desired state.
+
+Pool nodes are **dedicated platform nodes**: a node with a current lease assignment never serves a pool deployment (and vice versa — checked at pool-deployment creation); lease scheduling (`FreeCounts`) excludes pool nodes.
+
+### 6.12 Flow usage billing (v1.2 Tier 2, B1)
+- **No hold**: flow contracts never open holds; exposure is bounded by wallet available balance + the agent's monthly spend cap.
+- `ingestUsageBatch` branches on `batch.contract_id` non-null: lock order `usage_batch → wallet (FOR UPDATE) → contract`; verify contract row `kind='flow'`, JCS body hash + both signatures, wallet/agent/region/currency match, contract signed; usage price from the contract's pinned `usage.price_ref` (valid_from ≤ now), model/region match.
+- Compute the exact usage charge with the existing `ComputeUsageCharge` (per_1M_tokens in/out/cache, exact decimals, wallet never negative).
+- Monthly cap: `GetCapsMonthlyChargesForAgent` is extended to sum lease charges + flow charges (charges with `contract_id`, agent/region/currency, kinds `rental_hour`/`usage`; credits/refunds excluded).
+  `charge = min(priced, monthlyRemaining, walletAvailable)`; `absorbed = priced − charge`. Positive charge: debit wallet balance, insert `charges(kind='usage', lease_id NULL, contract_id)`, append ledger `billing.usage` (ref contract_id), mark batch ingested (idempotent by `(node_id, batch_id)`). Overage above cap/balance is absorbed — never charged.
+- **No per-contract daily usage throttle in B1** (monthly cap + wallet bound exposure; a per-contract daily cap is a later decision). Lease usage billing is unchanged; flow usage consumes the same monthly cap as lease charges and vice versa.
+- Reports (B1): summary/cost/usage include flow usage charges + tokens (wallet-scoped, typed Money, `source_refs`); anomalies/performance may exclude flow rows in B1 (documented in DECISIONS).
 
 ---
 
@@ -541,6 +661,23 @@ All B0 changes are additive: no `/v1` response shapes change, contract 1.1 docum
 | B0-07 | C-1b suspended billing, caps/renewal, gateway 503, nodeagent, auto-release | `internal/billing`, `internal/caps`, `internal/lease`, `internal/nodes`, `internal/endpointkeys`, `nodeagent`, `cmd/nodeagent`, `api/openapi.yaml` | suspended hours bill `retention.rate_per_day / 24` as `rental_hour`; suspended counts toward `max_concurrent_leases`; suspended never auto-renews; gateway 503 `LEASE_SUSPENDED` (no usage batch); nodeagent stops runtime keeping weights; auto-release settles the hold, revokes keys and terminates exactly once |
 | B0-08 | Final verification, docs, B1 handoff | `docs/PROGRESS.md`, `docs/DECISIONS.md`, `docs/IMPLEMENTATION.md` | `make gen lint test test-sec` green locally (integration/e2e CI-gated); `security-reviewer` PASS on the full B0 diff; open v1.2 decisions (R, A, C, D2, L) recorded in DECISIONS |
 
+### B1 — v1.2 Tier 2a: flow contracts + pool keys + session resolution on platform nodes (target 2 weeks; per `docs/superpowers/plans/2026-12-20-v1.2-b1-flow-poolkey.md`)
+
+B1 decisions (owner-confirmed 2026-12-20): **R** = session resolution (hard rule 11 preserved — the platform never terminates prompt TLS), **D2** = session-sticky first; **A** (plans guarantee throughput as well as money — concrete terms defined in B2), **C** (platform pricing + owner share) and **L** (`users` + `lessor` role) apply from B2/B3. B1 implements `flow` only: plans/quota/expiry refunds in B2, lessors in B3, strategy routing in B4. All changes are additive: lease contracts, lease keys, lease usage billing, reports and gateway behaviour are unchanged for `lease_id` rows; stored 1.1/1.2 lease contracts keep validating/verifying. Every task touching `internal/tokencontract`, `internal/billing`, `internal/endpointkeys`, `nodeagent/gateway` or `api/openapi.yaml` gets a `security-reviewer` PASS before done.
+
+| ID | Task | Main files | Acceptance |
+|---|---|---|---|
+| B1-01 | Sync DESIGN/IMPLEMENTATION to v1.2 Tier 2 (flow/pool key) + record decisions R/A/C/D2/L + B1 rulings | `docs/DESIGN.md`, `docs/IMPLEMENTATION.md`, `docs/DECISIONS.md`, `docs/PROGRESS.md` | DESIGN carries the `token-contract/1.0` flow body, pool keys + session resolution (hard rule 11 preserved), pool deployments, flow billing (no hold; wallet + monthly cap; no per-contract daily throttle in B1), new events/API/CLI; IMPLEMENTATION §5/§6/§9/§10 updated; decisions + B1 rulings recorded |
+| B1-02 | Migration 0022 token flow schema | `db/migrations/0022_token_flow.sql`, `tests/migrations_test.go` | `contracts`/`charges`/`endpoint_keys`/`usage_batches` generalized per §5 (kind, wallet/agent/region backfill, `contract_id`, `scope_kind`, `session_id`; exactly-one-owner CHECKs); `pool_deployments` + `token_sessions` created; constraint smoke (both/none owner rejected, bad `scope_kind` rejected); up/down/up/down clean |
+| B1-03 | `internal/tokencontract` flow contract package | `internal/tokencontract`, `tests/security/si12_contract_test.go` | `SpecVersion = "token-contract/1.0"`, kinds flow/plan (B1 allows flow only); Build/Validate/CanonicalBody/Hash/Sign/Verify per DESIGN §4.1 (JCS deterministic, Ed25519 over body hash, ledger attach); tamper/spec/kind/region/currency/missing-usage-ref rejected; no rental/hold fields accepted; SI-12 security test; 1.1/1.2 lease contract tests unaffected |
+| B1-04 | Token contract service + API | `internal/tokenflow`, `db/queries/tokenflow.sql`, `cmd/api`, `api/openapi.yaml` | `POST /v1/token-contracts` (201 draft; agent/wallet/policy/recipe/benchmark validation), `POST /v1/token-contracts/{id}/sign` (lessee sig verified → platform lessor sig → ledger `token_contract.signed`; bad sig → `CONTRACT_SIGNATURE_INVALID`), `GET /v1/token-contracts/{id}` (wallet/agent scoped, stored body hash re-verified, cross-agent 404); events `token_contract.created`/`signed`; signed + Idempotency-Key; additive OpenAPI |
+| B1-05 | Pool key lifecycle (contract-scoped endpoint keys) | `internal/endpointkeys`, `db/queries/endpointkeys.sql`, `cmd/api`, `api/openapi.yaml` | `POST /v1/token-contracts/{id}/keys`, `GET …/keys`, `DELETE …/keys/{key_id}`; `scope_kind='flow'` + `contract_id` (lease keys explicitly filter `lease_id`); show-once (SI-9 style), hash-only DB, rotation overlap, immediate revoke; events carry additive `contract_id`/`scope_kind`; cross-agent 404 (no oracle); lease key behaviour unchanged |
+| B1-06 | Platform pool deployments + node desired state + nodeagent/gateway pool mode | `internal/nodes`, `db/queries/nodes.sql`, `cmd/nodeagent`, `nodeagent/gateway`, `nodeagent/tunnel` | pool deployment CRUD (node exists/platform trust/region match; no lease-assignment or pool conflict; recipe/model from catalog; status provisioning→active via healthcheck); desired state `Pool` carries hashes-only session-key bindings; lease scheduling (FreeCounts) excludes pool nodes; gateway: `qls_` session key 200 + usage batch with `contract_id`/`session_id`, `qlk_` pool key 401, expired session 401 gateway-side, SNI isolation, no usage on 401; pool cert domain `<deployment_id>.<region>.ep.<domain>` (CA stays §12.1); lease gateway tests unchanged |
+| B1-07 | Session resolution service + API | `internal/tokenflow/sessions.go`, `db/queries/tokenflow.sql`, `cmd/api`, `api/openapi.yaml`, `tests/security` | `POST /v1/token/sessions {pool_key}` → 201 `{session_id, contract_id, node_url, session_key, model, expires_at, session_ttl_seconds}`; `qls_` prefix, TTL default 1 h, `ttl_seconds` bounded 60..86400; active-deployment admission by region/recipe/model (none → `NO_CAPACITY`); event `token_session.created`; idempotent replay redacts `session_key` and creates no second session; unknown/revoked/expired/cross-agent pool key rejected with no oracle; SI test: session key plaintext never stored/logged/desired-state |
+| B1-08 | Flow usage billing + caps/reports integration | `internal/billing`, `db/queries/{usage,caps,reports}.sql`, `internal/caps`, `internal/reports`, `docs/DECISIONS.md` | flow batch charges wallet in exact decimals, no hold, wallet never negative; monthly cap includes lease + flow charges (credits/refunds excluded); insufficient balance absorbs overage; idempotent batch replay (no double charge); wrong region/model/price ref/tampered contract fails closed with no money movement; reports summary/cost/usage include flow usage with `source_refs`; existing lease usage tests green |
+| B1-09 | CLI thin shim for token flow | `internal/butler`, `cmd/butler` | `butler token contract create\|sign\|get`, `butler token key create\|list\|revoke`, `butler token session --pool-key` (prints `node_url` + `session_key` once + model + expires_at; `--format md` prints an OpenAI-compatible `OPENAI_BASE_URL`/`OPENAI_API_KEY` example); exit codes 0/2/3/4/5; no secrets in error output |
+| B1-10 | Verification, security review, docs & handoff | `docs/PROGRESS.md`, `docs/DECISIONS.md`, `docs/IMPLEMENTATION.md` | `make gen` + lint + unit + `tests/security` + repo compile green locally; CI-gated int/migration list recorded (0022, token flow lifecycle, pool key/session, pool deployment/gateway, flow billing/caps/reports); `security-reviewer` PASS on the full B1 diff; B1 rulings + B2/B3/B4 handoff notes (platform CA for pool certs §12.1, per-contract daily cap, throughput terms) recorded |
+
 ### Launch gate (humans, not the build agent)
 External security review + pen test; regional compliance checklist (DESIGN §9.4); production frps fleet; real payment rails.
 
@@ -554,6 +691,7 @@ External security review + pen test; regional compliance checklist (DESIGN §9.4
 - **E2E (`tests/e2e`)**: docker-compose stack with fake node (and a real tiny CPU model behind gateway for A1-12/13); simulated clock (`internal/clock` interface — never call `time.Now()` directly outside it).
 - **Property tests**: caps and renewal (random policies, costs, concurrency).
 - **v1.2 Tier 1 (B0) suites**: TP-aware fit (multi-card / mixed / non-power-of-two classes fail closed when no power-of-two TP degree fits); downtime billing (down hour not charged, no-sample hour billed normally, reruns idempotent, SLA credit on charged rental only); `suspended` lifecycle (counts toward caps, no auto-renew, gateway 503 with no usage batch, retention-rate billing, auto-release settles hold + revokes keys + terminates exactly once, cancel-while-suspended, suspend/resume optimistic concurrency).
+- **v1.2 Tier 2 (B1) suites**: token contract JCS/signature tamper + no-rental/no-hold guard (`token-contract/1.0`, SI-12 style, 1.1/1.2 lease suites stay green); pool keys show-once/hashed/rotation/revoke (SI-9 style; `scope_kind`/`contract_id` in event payloads; lease keys unaffected; cross-agent 404 no oracle); session resolution (TTL default 1 h + 60..86400 bounds, deployment admission by region/recipe/model, `NO_CAPACITY`, idempotent replay redacts `session_key` and creates one session, unknown/revoked/expired/cross-agent pool key rejected without oracle); gateway pool mode (`qls_` session key accepted, `qlk_` pool key 401, expired session 401 gateway-side, SNI isolation, usage batch carries `contract_id`/`session_id`, no usage on 401, lease gateway unchanged); flow billing (exact decimals, no hold, wallet never negative, monthly cap includes lease + flow with credits/refunds excluded, overage absorbed, idempotent batch replay, fail-closed on tampered contract/price ref/region/model); migration 0022 up/down constraint smoke (exactly-one-owner CHECKs, bad `scope_kind`/`kind` rejected, `pool_deployments`/`token_sessions` shape).
 - **Golden files**: md reports, contract JSON, approval page HTML.
 
 ## 11. Definition of done (per task)

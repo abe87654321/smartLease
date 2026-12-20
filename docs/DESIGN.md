@@ -3,7 +3,7 @@
 > Core thesis: **Bring Your Own Agent (BYOA).** The user's home agent (Claude Code / Codex / Devin / OpenClaw / opencode / pi / hermes / workbuddy…) **is** the front end. The website is demoted from "experience entrance" to a **headless service + trustworthy contract ledger + reporting surface**.
 > What we build is four things: **an MCP server, a CLI, a machine-readable lease contract, and a reporting + trust layer.**
 > Design priority order: **security > correctness of money > agent experience > everything else.**
-> Version v1.2 · 2026-12-19 · Supersedes v1.1 · Prereading: "Compute Butler — Conversational Design", "qlsoulmate Feature Inventory"
+> Version v1.2 · 2026-12-19 (Tier 1) + 2026-12-20 (Tier 2: token flow and plans) · Supersedes v1.1 · Prereading: "Compute Butler — Conversational Design", "qlsoulmate Feature Inventory", "smartLease design v1.2 proposal"
 
 ---
 
@@ -45,6 +45,24 @@ All v1.2 Tier 1 changes are additive: every v1.1 hard rule, the A0–A3 code and
 | C-5 | Downtime billing | charge the hour, then SLA-credit it | a completed hour marked down by the platform probe is not billed (`pricing.billing.downtime: "not_billed"`); SLA credits apply to the smaller charged-rental base, never both (§4.3) |
 | T | Tenancy granularity | whole node per lease (implicit) | whole-node tenancy kept (decision T); a single-card passthrough VM is allowed as its own node class with its own node certificate — per-card sales with VM-level isolation, no tenancy change (§4.5) |
 | S | Pricing while suspended | unspecified | suspended retention rate = 20% of the daily list rate, auto-release after 48 hours (decision S); the signed `pricing.retention` term is authoritative (§4.1, §4.3) |
+
+### 0.2 Changes from v1.1 (v1.2 — Tier 2: token flow and plans)
+
+Tier 2 adds two new contract kinds next to the lease — `flow` (pay per token, no rental) and `plan` (prepaid quota) — reusing the existing trust layer (contracts, signatures, ledger, caps, confirmations, show-once keys). Every v1.1 / v1.2-Tier-1 hard rule, the A0–A3 code and the `/v1` response shapes are unchanged; everything below is additive. Tier 2 ships in stages: **B1 = `flow` contracts + pool keys + session resolution on platform nodes only** (the Tier 2 text in this document describes B1; `plan` terms marked "B2" arrive with the quota work; lessors in B3; strategy routing in B4).
+
+| # | Area | v1.1 | v1.2 decision |
+|---|---|---|---|
+| Contract kinds | only `lease` contracts | `contract.kind`: `lease` (today) · `flow` (pay per token, no rental, no hold) · `plan` (prepaid quota: recipe, region, in/out/cache tokens, valid days, max concurrency, max context, price, `overflow_policy: flow \| hard_stop`); flow/plan use a new signed spec `token-contract/1.0` with its own body; B1 implements `flow` only, `plan` in B2 (§4.1) |
+| Pool keys | endpoint key bound to one lease | **Pool key**: endpoint key bound to a signed `flow`/`plan` contract instead of one lease (`endpoint_keys` gains `contract_id` + `scope_kind`); caps and wallet balance bound the worst-case loss; lease keys and hard rule 6 unchanged (§3.5) |
+| Routing (decision R) | fixed per-lease endpoint URL | **Session resolution (owner-confirmed):** the client calls `POST /v1/token/sessions` with the pool key; the platform picks a node and returns a per-session node URL + short-lived `qls_` session key. Traffic stays SNI-passthrough to the node gateway — **hard rule 11 preserved** (the platform never terminates prompt TLS); plain OpenAI clients use a thin shim (butler / MCP / SDK) instead of a single `base_url` (§2.3, §3.5) |
+| Pool nodes | platform nodes serve leases | **Platform pool deployments**: dedicated platform nodes (a node with a lease assignment never serves a pool deployment) pinned to a recipe/model from the catalog serve pool sessions (§4.1) |
+| Flow billing | prepay hold for rental; usage charged daily | **No hold on flow**: usage is charged directly against wallet balance at the contract's pinned `usage_prices` ref (`per_1M_tokens`); the agent's **monthly spend cap includes lease + flow usage** (credits/refunds excluded); overage above cap/balance is absorbed by the platform (same ≤ 60 s metering rule as lease usage); **no per-contract daily throttle in B1** — the monthly cap + wallet bound exposure (§4.3, §5.5) |
+| Plans (B2) | — | `plan` draws down a quota counter first (same transaction as the usage charge), then overflows to the flow price or 429; unused quota refunded pro-rata within 24 h at expiry; **decision A (owner-confirmed): plans guarantee throughput as well as money in v1.2** — the concrete throughput terms (benchmark-backed) are defined in B2 (§4.1) |
+| Routing (decision D2) | — | strategy routing (`cheapest` / `best_value` / `strongest`) is **session-sticky by default** (decision D2, owner-confirmed; per-request ranking opt-in); B1 routes deterministically (admission by data class/region, then first active pool deployment) until B4 adds strategy ranking (§8.6) |
+| Lessor supply (B3) | platform-only supply | lessor identity = existing `users` + a `lessor` role, not a new principal (decision L, owner-confirmed, applies from B3); pricing: the **platform sets the price and the owner gets a share** (decision C, owner-confirmed, applies from B3; owner-set pricing later); sale calendar, drain, reputation, retirement, revenue ledger — B3 (§9.3) |
+| Events | lease/endpoint/… catalog | new events `token_contract.created / token_contract.signed`, `token_session.created / token_session.revoked`; `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` payloads gain additive `contract_id` + `scope_kind` for pool keys (§6.3) |
+| API | lease endpoint keys | new paths `POST /v1/token-contracts`, `POST /v1/token-contracts/{id}/sign`, `GET /v1/token-contracts/{id}`, `POST /v1/token-contracts/{id}/keys`, `GET /v1/token-contracts/{id}/keys`, `DELETE /v1/token-contracts/{id}/keys/{key_id}`, `POST /v1/token/sessions` (§10.1) |
+| CLI | lease/endpoint commands | `butler token contract create\|sign\|get`, `butler token key create\|list\|revoke`, `butler token session --pool-key qlk_…` (§10.3) |
 
 ---
 
@@ -105,6 +123,7 @@ Rules:
 - frps runs **in the same region/city as its nodes** to keep latency low; at least **2 frps per region** behind DNS failover — the tunnel must not be a single point of failure.
 - Only the node's inference port is exposed; no SSH or admin ports through frp.
 - `location_class: onprem` may use `lan_direct` (no tunnel) when the user and node share a LAN.
+- **Pool sessions (v1.2 Tier 2).** A platform node that serves a pool deployment exposes the endpoint domain `<deployment_id>.<region>.ep.ql.example`; the `node_url` returned by `POST /v1/token/sessions` uses it. frps still routes by SNI only and TLS terminates on the node gateway — **hard rule 11 unchanged for pool traffic** (the tunnel operator and the platform both never see prompts; the platform only ever picks the node, it never terminates the session).
 
 Contract field: `"network": { "mode": "frp", "tunnel_region": "cn-gd", "tls": "passthrough_sni" }` or `{ "mode": "lan_direct" }`.
 
@@ -173,6 +192,26 @@ One wallet can bind N agents, each with its own key, scopes, caps, renewal polic
 | `GET /leases/{id}/endpoint` | returns URL, model, status, key ids and last-4 — **no secrets** |
 
 Lost key → rotate. The agent writes the key into the user's secret store / `.env` once, at creation time.
+
+**Pool keys (v1.2 Tier 2, contract-scoped).** A pool key is an endpoint key bound to a signed `flow` (later `plan`) token contract instead of one lease: same `qlk_` prefix, shown once, stored hashed, rotatable with overlap, revocable — but it never names a node.
+
+| Rule | Detail |
+|---|---|
+| shown once / stored hashed | same rules as lease keys: the plaintext exists only in the `POST /v1/token-contracts/{id}/keys` response (and the `endpoint.issued` event payload for the subscribing agent); the server keeps only a hash + last 4 chars (hard rule 6 unchanged) |
+| scoped | one key = one token contract (`scope_kind: "flow"`, `contract_id` set, `lease_id` null); `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` event payloads gain additive `contract_id` + `scope_kind` for pool keys |
+| rotation / revocation | `POST /v1/token-contracts/{id}/keys` rotates (overlap window default 1 h, 0–24 h); `DELETE /v1/token-contracts/{id}/keys/{key_id}` revokes immediately; `GET /v1/token-contracts/{id}/keys` returns metadata only — **no secrets** |
+| not an inference URL | a pool key is **never accepted by a node gateway** (401 at the node) — it only authorizes `POST /v1/token/sessions`, which returns a per-session node URL + session key |
+| on contract end / key revoke | no new sessions resolve; already-issued session keys die at their TTL gateway-side (hard rule 11 preserved — the control plane never has to push a revocation to kill inference) |
+
+**Session keys (v1.2 Tier 2, per-session).** `POST /v1/token/sessions {pool_key}` returns `{session_id, contract_id, node_url, session_key, model, expires_at, session_ttl_seconds}`:
+
+| Rule | Detail |
+|---|---|
+| prefix / lifetime | `qls_`-prefixed opaque keys; TTL default **1 hour** (`session_ttl_seconds`), request-bounded 60 s–86400 s |
+| shown once | the plaintext session key exists only in the response; the DB stores the SHA-256 hash + last 4 (`token_sessions.session_key_hash`); node desired state carries hashes only; idempotent replays return the redacted stored response (same pattern as endpoint keys) |
+| routing | the platform selects an active `pool_deployments` row in the contract's region matching the contract's recipe + model (B1: deterministic first; strategy ranking in B4, session-sticky by construction — decision D2) and returns its `node_url` (`<deployment_id>.<region>.ep.<domain>`, §2.3); no active deployment → `NO_CAPACITY`, no session |
+| gateway | the node gateway in pool mode accepts `qls_` session keys only (pool keys `qlk_` are rejected 401 at the node); an expired/revoked session fails closed 401 at `expires_at` gateway-side even if control-plane push lags; SNI domain enforced |
+| metering | usage batches carry `contract_id` + `session_id` (no `lease_id`); billed per the flow contract's pinned usage price (§4.3); events `token_session.created / token_session.revoked` |
 
 ---
 
@@ -263,6 +302,51 @@ Key points:
 - **`data_residency` is a signed term**, not marketing copy.
 - **`lease-contract/1.2` (v1.2)** adds signed terms: `pricing.billing.downtime` (C-5), `workload.engine_version` + `engine_image` (C-4) and `pricing.retention` (C-1). Existing 1.1 contracts keep their signed meaning; validation and verification accept both versions, and a 1.2 body is rejected without its new terms.
 
+**Token contracts (v1.2 Tier 2).** Flow and plan rentals mint a **TokenContract JSON** under their own signed spec `token-contract/1.0` — distinct from `lease-contract/1.x` (a token contract has no `term`, no `node`, no `sla`, no `data_terms`, and no rental and no `prepay_hold`). `contract.kind` is `lease` (existing body shape), `flow` (B1) or `plan` (B2):
+
+```json
+{
+  "contract_id": "ct-4f21",
+  "spec_version": "token-contract/1.0",
+  "kind": "flow",
+  "region": "cn-gd",
+  "currency": "CNY",
+  "parties": {
+    "wallet": "w_8a3f",
+    "agent": "ag_c3d2",
+    "agent_key_fp": "ed25519:ab12…",
+    "platform": "ql"
+  },
+  "authorization": {
+    "policy_ref": "pol-ag_c3d2",
+    "policy_version": 3,
+    "policy_hash": "sha256:…",
+    "approved_by": "human_token (passkey) 2026-12-20T09:00:00+08:00"
+  },
+  "workload": {
+    "model": "DeepSeek-V4.1-Flash",
+    "quant": "fp8", "engine": "vllm", "recipe_id": "rc-12",
+    "engine_image": "vllm/vllm-openai", "engine_version": "0.11.0",
+    "ctx_in": 300000, "ctx_out": 32768,
+    "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8"
+  },
+  "pricing": {
+    "usage": { "enabled": true, "price_ref": "usage-cn-gd-2026-12", "unit": "per_1M_tokens" }
+  },
+  "signatures": {
+    "lessee_agent": { "alg": "ed25519", "sig": "…", "ts": "…" },
+    "lessor":       { "alg": "ed25519", "sig": "…", "ts": "…" },
+    "ledger": { "hash": "sha256:…", "seq": 512 }
+  }
+}
+```
+
+Token-contract key points:
+- **Same trust layer**: JCS-canonical body (signatures excluded), Ed25519 lessee/lessor signatures over the 32-byte body hash, appended to the region ledger; `authorization` links the agent's signature to a human-approved policy version exactly as for leases.
+- **Flow (B1)**: pay per token — **no rental, no hold, no term**. `pricing.usage` pins a versioned `usage_prices` ref (`unit: per_1M_tokens`). The workload (model, recipe, engine image + version, context) and region are signed in, so a session can never drift to another model/region/price. B1 implements `flow` only: a `token-contract/1.0` body with `kind: "plan"` is rejected until B2.
+- **Plan (B2)**: adds a signed quota term (recipe, region, in/out/cache tokens, valid days, max concurrency, max context, price, `overflow_policy: flow | hard_stop`); the quota counter draws down in the same transaction as the usage charge, then overflows to the flow price or 429. Unused quota is refunded pro-rata within 24 h at expiry. **Decision A (owner-confirmed 2026-12-20): plans guarantee throughput as well as money in v1.2** — the concrete throughput terms (benchmark-backed) are defined in B2.
+- **Pool nodes**: a signed flow contract serves sessions on **platform pool deployments** — dedicated platform nodes (a node with a lease assignment never serves a pool deployment, and vice versa) pinned to the contract's recipe/model/region. Pool-node certificate issuance for the per-deployment SNI domain is the open §12.1 CA/domain decision.
+
 ### 4.2 Lease state machine
 
 ```
@@ -285,6 +369,8 @@ suspended ──lessee cancels──▶ terminating
 
 Every transition = one ledger record + one event (§6.3).
 
+**Flow/plan contract lifecycle (v1.2 Tier 2):** token contracts have no node state machine. `draft ──agent signs (lessee_sig) + platform signs (lessor)──▶ signed`; every transition = one ledger record + one event (`token_contract.created`, `token_contract.signed`). A `signed` flow contract serves sessions on demand (`POST /v1/token/sessions` → `token_session.created`); there is no `provisioning`/`active`/`suspended` lease state, no hold and no renewal. B1 flow contracts have no expiry term: revoking the contract's pool keys ends session resolution, and live `qls_` session keys die at their TTL (≤ 24 h) gateway-side. `plan` (B2) adds an expiry term with pro-rata quota refund.
+
 ### 4.3 Billing model (replaces `commit_amount`)
 
 - **`prepay_hold`**: amount reserved from the wallet at signing = list rate × period (upper bound of time-of-use price). Not yet charged.
@@ -295,6 +381,7 @@ Every transition = one ledger record + one event (§6.3).
 - **On cancel**: hours used (min 1) charged; remainder released within 24h. A down-only hour counts as not used for the minimum-hour rule.
 - **Usage (tokens)** is metered separately and charged daily against the wallet, never against the hold.
 - **SLA credits** are issued as wallet credit in the lease's currency, **computed on the rental actually charged** — a down hour that was not billed cannot also earn a credit (no double compensation).
+- **Flow usage (v1.2 Tier 2, B1)**: flow-contract usage is metered per usage batch (`contract_id` + `session_id`, no `lease_id`) and charged daily against the **wallet balance** at the contract's pinned `usage_prices` ref — **no hold** (a flow contract never opens one) and the wallet never goes negative. The agent's **monthly spend cap includes lease + flow usage** (credits/refunds excluded, as for AUDIT-M2); overage above the cap or the available balance is **absorbed by the platform** (same rule as lease usage, ≤ 60 s metering window). There is **no per-contract daily usage throttle in B1** — the monthly cap + wallet balance bound exposure; a per-contract daily cap (analogue of `usage_per_lease_per_day_max`) is a later product decision.
 
 ### 4.4 Local SLA factors
 
@@ -358,6 +445,7 @@ Every transition = one ledger record + one event (§6.3).
 | renew | ✅ if §5.4 conditions pass and within caps; else `pending_confirmation` |
 | deploy / cancel | ✅ | cancel always allowed (it only reduces spend) |
 | rotate / revoke endpoint keys | ✅ | — |
+| create/sign token contract, create pool keys (v1.2 Tier 2, B1: flow) | ✅ | a flow contract opens **no hold**, so nothing is spend at creation time — spend happens at usage time and is bounded then by wallet balance + the monthly spend cap (§4.3) |
 | top-up | ❌ by default | if `topup.enabled`: ≤ `max_topup` autonomous |
 | change policy / raise caps / revoke agents | ❌ | always human_token |
 
@@ -426,6 +514,8 @@ All reports in the wallet's currency and local timezone; ETags for cheap polling
 
 **`cost_per_1k_tokens` (v1.2, C-3):** `(rental + usage − credits) ÷ (tokens_out / 1000)`, computed with exact decimals (never floats), rounded half-up to 6 decimal places, in the wallet's currency; present in `reports/summary` (month-to-date) and per lease in `reports/performance`; `null` with a basis note when `tokens_out` is zero; refunds excluded.
 
+**Flow contract usage (v1.2 Tier 2, B1):** `reports/summary` (month-to-date cost, `cost_per_1k_tokens`), `reports/usage` (tokens) and `reports/cost` include flow-contract usage charges and tokens for the wallet — exact decimals, typed Money, `source_refs` as for lease rows; flow rows are keyed by `contract_id` (no lease id) and never mix currencies (region isolation). Existing lease rows and report keys are unchanged; `reports/anomalies` / `reports/performance` may exclude flow usage in B1 (documented in DECISIONS).
+
 ### 6.2 Delivery
 
 1. **`butler watch`** — server-sent events stream (primary; works behind NAT, no public URL needed).
@@ -439,7 +529,9 @@ All reports in the wallet's currency and local timezone; ETags for cheap polling
 | `lease.created / signed / provisioning / ready / expiring / renewed / suspended / resumed / terminated` | state transitions |
 | `lease.migration_offered` | site outage > 60 min |
 | `deploy.stage` | scheduling → pulling → healthcheck → ready |
-| `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` | key lifecycle (`issued` carries the secret once, to the subscribing agent only) |
+| `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` | key lifecycle (`issued` carries the secret once, to the subscribing agent only); v1.2 Tier 2 pool-key payloads gain additive `contract_id` + `scope_kind` |
+| `token_contract.created / token_contract.signed` | flow/plan token contract lifecycle (v1.2 Tier 2) |
+| `token_session.created / token_session.revoked` | pool session lifecycle (v1.2 Tier 2) |
 | `sla_breach / sla_recovered` | SLA flag changes + credit applied |
 | `maintenance.scheduled` | ≥ 72h notice |
 | `cap.warning / cap.reached` | spend or usage caps |
@@ -532,6 +624,26 @@ therefore always needs one human tap before its first renewal.
 anytime                   → butler audit --since 7d   (every action: agent, params digest, result, ledger seq)
 ```
 
+### 8.6 Token flow — pool key + session (v1.2 Tier 2)
+
+```
+user: "give me on-demand tokens for DeepSeek-V4.1-Flash in cn-gd"
+agent → butler token contract create --region cn-gd --recipe rc-12 --model DeepSeek-V4.1-Flash
+      → 201 draft token-contract/1.0 (usage price pinned; no rental, no hold)
+agent → butler token contract sign ct-4f21        (agent signs contract hash; platform signs lessor)
+      → token_contract.signed (ledger + event)
+agent → butler token key create ct-4f21
+      → { api_key: "qlk_cn-gd_…" (shown once), last4, scope_kind: "flow", contract_id }
+agent → butler token session --pool-key qlk_cn-gd_…
+      → { node_url: "https://pd-01.<cn-gd>.ep.ql.example", session_key: "qls_…" (shown once),
+          model, expires_at (default 1 h) }
+agent → user's app: OPENAI_BASE_URL=node_url + OPENAI_API_KEY=session_key (any plain OpenAI client works for the session's life)
+      → inference is SNI-passthrough to the pool node gateway (hard rule 11);
+        usage batches (contract_id, session_id) bill the wallet at the pinned price
+session expires → agent calls token session again (the platform may pick a different node);
+key revoke / contract revoked → no new sessions; live session keys die at their TTL
+```
+
 ---
 
 ## 9. Trust & Security
@@ -596,6 +708,7 @@ These are open items, not legal conclusions.
 | lease | `POST /leases` `GET /leases` `GET /leases/{id}` `GET /leases/{id}/contract` `POST /leases/{id}/renew` `POST /leases/{id}/suspend` `POST /leases/{id}/resume` `POST /leases/{id}/cancel` `POST /leases/{id}/migrate` |
 | deploy | `POST /leases/{id}/deploy` `GET /leases/{id}/deploy` (streaming) |
 | endpoint | `GET /leases/{id}/endpoint` `POST /leases/{id}/endpoint/keys` `DELETE /leases/{id}/endpoint/keys/{key_id}` |
+| token flow (v1.2 Tier 2) | `POST /v1/token-contracts` `POST /v1/token-contracts/{id}/sign` `GET /v1/token-contracts/{id}` `POST /v1/token-contracts/{id}/keys` `GET /v1/token-contracts/{id}/keys` `DELETE /v1/token-contracts/{id}/keys/{key_id}` `POST /v1/token/sessions` — writes take `Idempotency-Key`; `POST /v1/token/sessions` returns a show-once `qls_` session key (redacted in idempotency replays) |
 | wallet | `GET /wallet` `POST /wallet/topup` `GET /wallet/transactions` |
 | reports | §6.1 |
 | events | `GET /events?after=` `GET /events/stream` (SSE) `POST /events/subscriptions` `GET /events/subscriptions` |
@@ -621,6 +734,9 @@ butler lease create|list|get|contract|renew|cancel|migrate
 butler deploy run|status
 butler endpoint show
 butler endpoint key create|rotate|revoke
+butler token contract create|sign|get
+butler token key create|list|revoke
+butler token session --pool-key qlk_... [--format json|md]    # POST /v1/token/sessions; prints node_url + session_key (once) + model + expires_at; --format md prints an OpenAI-compatible base_url/key example
 butler wallet get|topup|tx
 butler reports summary|usage|cost|performance|sla|anomalies [--format md|json]
 butler ask "…"
