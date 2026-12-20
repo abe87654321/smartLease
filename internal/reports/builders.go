@@ -320,6 +320,14 @@ func (kt kindTotals) amount(kind string) decimal.Decimal {
 	return decimal.Zero
 }
 
+// has reports whether the window produced any charge of the kind (B2-05:
+// additive report keys are present-conditional, so lease/flow-only wallets
+// keep byte-identical report shapes).
+func (kt kindTotals) has(kind string) bool {
+	_, ok := kt.amounts[kind]
+	return ok
+}
+
 func (kt kindTotals) net() decimal.Decimal {
 	return kt.amount("rental_hour").Add(kt.amount("usage")).Sub(kt.amount("credit")).Sub(kt.amount("refund"))
 }
@@ -630,22 +638,36 @@ func BuildSummary(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, e
 		f.nil("cost_per_1k_tokens", metricRef("no_tokens", w.From, w.To))
 	}
 
+	// B2-05 (DESIGN.md §6.1): month-to-date cost includes plan purchases.
+	// Additive present-conditional key: shown only when the wallet has
+	// plan_purchase charges in the window, so lease/flow-only output stays
+	// byte-identical (the net formula stays rental + usage − credits −
+	// refunds — DECISIONS B2-05).
+	monthToDatum := map[string]any{
+		"rental":  f.money("month_to_date/rental", rentalAmt, kt.kindRef(meta.Region, "rental_hour", w)),
+		"usage":   f.money("month_to_date/usage", usageAmt, kt.kindRef(meta.Region, "usage", w)),
+		"credits": f.money("month_to_date/credits", creditsAmt, kt.kindRef(meta.Region, "credit", w)),
+		"refunds": f.money("month_to_date/refunds", refundsAmt, kt.kindRef(meta.Region, "refund", w)),
+		"net":     f.money("month_to_date/net", netAmt, netRef),
+	}
+	if kt.has("plan_purchase") {
+		planPurchaseAmt, err := amountOf(meta.Currency, kt.amount("plan_purchase"))
+		if err != nil {
+			return Report{}, err
+		}
+		monthToDatum["plan_purchase"] = f.money("month_to_date/plan_purchase", planPurchaseAmt, kt.kindRef(meta.Region, "plan_purchase", w))
+	}
+
 	data := map[string]any{
 		"window":             windowMap(w),
 		"active_leases":      f.num("active_leases", active, metricRef("leases", w.From, w.To)),
 		"expiring_leases":    f.num("expiring_leases", expiring, metricRef("leases.expiring", w.From, w.To)),
 		"cost_per_1k_tokens": costPer1KValue,
-		"month_to_date": map[string]any{
-			"rental":  f.money("month_to_date/rental", rentalAmt, kt.kindRef(meta.Region, "rental_hour", w)),
-			"usage":   f.money("month_to_date/usage", usageAmt, kt.kindRef(meta.Region, "usage", w)),
-			"credits": f.money("month_to_date/credits", creditsAmt, kt.kindRef(meta.Region, "credit", w)),
-			"refunds": f.money("month_to_date/refunds", refundsAmt, kt.kindRef(meta.Region, "refund", w)),
-			"net":     f.money("month_to_date/net", netAmt, netRef),
-		},
-		"performance": map[string]any{"by_model": perfByModel},
-		"sla":         slaBlock,
-		"anomalies":   f.num("anomalies", anomalyCount, metricRef("anomalies", w.From, w.To)),
-		"suggestions": suggestions,
+		"month_to_date":      monthToDatum,
+		"performance":        map[string]any{"by_model": perfByModel},
+		"sla":                slaBlock,
+		"anomalies":          f.num("anomalies", anomalyCount, metricRef("anomalies", w.From, w.To)),
+		"suggestions":        suggestions,
 	}
 	return Report{
 		Type: TypeSummary, Region: meta.Region, Currency: meta.Currency, Timezone: meta.Timezone,
@@ -971,12 +993,34 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 				cNetRef = ledgerRef(meta.Region, mm[0], mm[1])
 			}
 			base := "by_contract/" + id + "/"
-			byContract[id] = map[string]any{
+			entry := map[string]any{
 				"model":      contractModels[id],
 				"usage":      f.money(base+"usage", cUsage, refFor("usage")),
 				"net":        f.money(base+"net", cNetAmt, cNetRef),
 				"source_ref": cNetRef,
 			}
+			// B2-05 (DESIGN.md §6.1): plan contracts carry kinds the flow
+			// shape has no key for — the purchase, and (from B2-06/07) the
+			// expiry refund and guarantee credit. Additive keys, present
+			// only when the contract has charges of that kind in the window
+			// (flow entries stay byte-identical; net stays rental + usage −
+			// credits − refunds).
+			for key, kind := range map[string]string{
+				"plan_purchase": "plan_purchase",
+				"credits":       "credit",
+				"refunds":       "refund",
+			} {
+				row, ok := kinds[kind]
+				if !ok {
+					continue
+				}
+				amt, err := amountOf(meta.Currency, row.Amount)
+				if err != nil {
+					return Report{}, err
+				}
+				entry[key] = f.money(base+key, amt, refFor(kind))
+			}
+			byContract[id] = entry
 		}
 	}
 

@@ -144,6 +144,33 @@ FROM plan_quotas
 WHERE contract_id = $1
 FOR UPDATE;
 
+-- name: UpdatePlanQuotasDrawdown :execrows
+-- B2-05 quota drawdown (IMPLEMENTATION.md §6.14): each bucket is decremented
+-- by its consumed amount, guarded so a remaining can never go negative —
+-- the 0023 CHECK (remaining >= 0) is the backstop, the guard makes a stale
+-- caller row fail closed with 0 rows instead of violating it. The caller
+-- holds the plan_quotas FOR UPDATE row lock (ingest lock order contract ->
+-- plan_quotas -> wallet -> agent), so a non-1 result under the lock is
+-- data drift: the ingest rolls back and the batch stays pending.
+UPDATE plan_quotas
+SET tokens_in_remaining = tokens_in_remaining - sqlc.arg(tokens_in),
+    tokens_out_remaining = tokens_out_remaining - sqlc.arg(tokens_out),
+    tokens_cache_remaining = tokens_cache_remaining - sqlc.arg(tokens_cache)
+WHERE contract_id = sqlc.arg(contract_id)
+  AND tokens_in_remaining >= sqlc.arg(tokens_in)
+  AND tokens_out_remaining >= sqlc.arg(tokens_out)
+  AND tokens_cache_remaining >= sqlc.arg(tokens_cache);
+
+-- name: SetPlanQuotasThrottled :execrows
+-- B2-05 hard-stop exhaustion: the guarded flip (NOT throttled) is the
+-- first-exhaustion detector — rows == 1 only for the ingest that first
+-- exhausts the plan (no top-up in B2, so at most once per plan lifetime;
+-- the expiry settlement, B2-06, resets the flag as part of settling).
+UPDATE plan_quotas
+SET throttled = true
+WHERE contract_id = $1
+  AND NOT throttled;
+
 -- name: CountActiveTokenSessionsForContract :one
 -- Plan max_concurrency (B2-04): the count of the contract's non-revoked,
 -- unexpired token sessions, read under the plan_quotas row lock held by the

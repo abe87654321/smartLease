@@ -890,3 +890,158 @@ func TestFlowContractReportShape(t *testing.T) {
 		t.Errorf("cost markdown missing the By contract row for ct_f1:\n%s", cMd)
 	}
 }
+
+// TestPlanContractReportShape pins the B2-05 additive plan report shape
+// (DECISIONS B2-05, DESIGN.md §6.1):
+//   - summary month_to_date.plan_purchase is PRESENT-CONDITIONAL: the key
+//     appears only when the wallet has plan_purchase charges in the window;
+//     net stays rental + usage − credits − refunds (the purchase is not net
+//     cost);
+//   - cost by_contract entries gain additive plan_purchase/credits/refunds
+//     keys only when that contract has charges of that kind; flow-only
+//     entries stay byte-identical (no additive keys);
+//   - cost totals carry NO plan_purchase key (deferred to B2-08);
+//   - usage token totals and the cost_per_1k_tokens denominator already
+//     include contract (plan) rows (B1-08 merge) — verified, not changed.
+func TestPlanContractReportShape(t *testing.T) {
+	cat := pricing.DefaultCatalog()
+	meta := fixtureMeta(t)
+
+	build := func(typ Type, d reportData) Report {
+		t.Helper()
+		var (
+			fn  func(buildMeta, reportData, *pricing.Catalog) (Report, error)
+			r   Report
+			err error
+		)
+		switch typ {
+		case TypeSummary:
+			fn = BuildSummary
+		case TypeUsage:
+			fn = BuildUsage
+		case TypeCost:
+			fn = BuildCost
+		default:
+			t.Fatalf("unexpected type %s", typ)
+		}
+		if r, err = fn(meta, d, cat); err != nil {
+			t.Fatalf("build %s: %v", typ, err)
+		}
+		return r
+	}
+
+	// Lease-only: no plan keys anywhere.
+	leaseOnly := fixtureData()
+	s0 := build(TypeSummary, leaseOnly)
+	if v, _ := lookup(s0.Data, "month_to_date/plan_purchase"); v != nil {
+		t.Fatalf("lease-only summary has month_to_date/plan_purchase")
+	}
+	c0 := build(TypeCost, leaseOnly)
+	if v, _ := lookup(c0.Data, "totals/plan_purchase"); v != nil {
+		t.Fatalf("lease-only cost totals have plan_purchase (deferred to B2-08)")
+	}
+
+	// One flow contract (usage only) plus one plan contract (purchase +
+	// overflow usage + guarantee credit + expiry refund).
+	d := leaseOnly
+	flow := contractChargeAgg{ContractID: "ct_f1", Kind: "usage", Model: "Qwen3-32B",
+		Amount: dec("20.00"), Count: 2, MinSeq: 51, MaxSeq: 52}
+	planPurchase := contractChargeAgg{ContractID: "ct_p1", Kind: "plan_purchase", Model: "DeepSeek-V4.1-Flash",
+		Amount: dec("290.00"), Count: 1, MinSeq: 61, MaxSeq: 61}
+	planUsage := contractChargeAgg{ContractID: "ct_p1", Kind: "usage", Model: "DeepSeek-V4.1-Flash",
+		Amount: dec("14.50"), Count: 1, MinSeq: 62, MaxSeq: 62}
+	planCredit := contractChargeAgg{ContractID: "ct_p1", Kind: "credit", Model: "DeepSeek-V4.1-Flash",
+		Amount: dec("5.00"), Count: 1, MinSeq: 63, MaxSeq: 63}
+	planRefund := contractChargeAgg{ContractID: "ct_p1", Kind: "refund", Model: "DeepSeek-V4.1-Flash",
+		Amount: dec("2.00"), Count: 1, MinSeq: 64, MaxSeq: 64}
+	for _, row := range []contractChargeAgg{flow, planPurchase, planUsage, planCredit, planRefund} {
+		d.contractChargesByKind = append(d.contractChargesByKind, row)
+		d.contractChargesByContract = append(d.contractChargesByContract, row)
+	}
+	d.usageByContract = append(d.usageByContract,
+		usageContractAgg{ContractID: "ct_f1", Model: "Qwen3-32B",
+			TokensIn: 500, TokensOut: 350, TokensCache: 100, Batches: 2, PendingBatches: 1},
+		usageContractAgg{ContractID: "ct_p1", Model: "DeepSeek-V4.1-Flash",
+			TokensIn: 400, TokensOut: 300, TokensCache: 100, Batches: 1, PendingBatches: 0},
+	)
+
+	// Summary: the present-conditional plan_purchase key appears; usage and
+	// net merge the plan overflow charge (14.50) and the plan credit/refund
+	// but NOT the purchase (290.00): net = 597 + 20 + 14.50 − 5.00 − 2.00
+	// = 624.50.
+	s := build(TypeSummary, d)
+	assertMoney(t, s.Data, "month_to_date/plan_purchase", "290.00", "CNY")
+	assertMoney(t, s.Data, "month_to_date/usage", "193.50", "CNY") // 159 lease + 20 flow + 14.50 plan
+	assertMoney(t, s.Data, "month_to_date/net", "624.50", "CNY")
+	// cost_per_1k_tokens: basis 453 + 193.50 − (10 + 5) = 631.50 over 1750
+	// output tokens (lease 1100 + flow 350 + plan 300 — plan rows in the
+	// denominator, purchase not in the basis).
+	assertMoney(t, s.Data, "cost_per_1k_tokens", "360.857143", "CNY")
+
+	// Usage: totals include the plan batches; by_contract carries both
+	// contracts.
+	u := build(TypeUsage, d)
+	assertInt(t, u.Data, "tokens/in", 2500) // 1600 lease + 500 flow + 400 plan
+	assertInt(t, u.Data, "tokens/out", 1750)
+	assertInt(t, u.Data, "tokens/cache", 400)
+	assertInt(t, u.Data, "tokens/batches", 7)
+	assertInt(t, u.Data, "tokens/pending_batches", 2)
+	assertInt(t, u.Data, "by_contract/ct_p1/tokens_in", 400)
+	assertInt(t, u.Data, "by_contract/ct_p1/tokens_out", 300)
+	assertInt(t, u.Data, "by_contract/ct_p1/tokens_cache", 100)
+	assertInt(t, u.Data, "by_contract/ct_p1/batches", 1)
+	assertString(t, u.Data, "by_contract/ct_p1/model", "DeepSeek-V4.1-Flash")
+
+	// Cost: totals are byte-identical in shape (no plan_purchase key —
+	// B2-08), usage/net merge the plan overflow charge; by_contract/ct_p1
+	// gains the three additive keys (all present in this window), and its
+	// net stays the flow formula usage − credits − refunds (the purchase is
+	// not net cost).
+	c := build(TypeCost, d)
+	if v, _ := lookup(c.Data, "totals/plan_purchase"); v != nil {
+		t.Fatalf("cost totals gained plan_purchase before B2-08")
+	}
+	assertMoney(t, c.Data, "totals/usage", "193.50", "CNY")
+	assertMoney(t, c.Data, "totals/net", "624.50", "CNY")
+	assertMoney(t, c.Data, "by_contract/ct_p1/plan_purchase", "290.00", "CNY")
+	assertMoney(t, c.Data, "by_contract/ct_p1/credits", "5.00", "CNY")
+	assertMoney(t, c.Data, "by_contract/ct_p1/refunds", "2.00", "CNY")
+	assertMoney(t, c.Data, "by_contract/ct_p1/usage", "14.50", "CNY")
+	assertMoney(t, c.Data, "by_contract/ct_p1/net", "7.50", "CNY") // 14.50 − 5.00 − 2.00
+	if ref := c.SourceRefs["by_contract/ct_p1/plan_purchase"]; ref != "ledger:cn-gd:61" {
+		t.Errorf("by_contract plan_purchase source_ref = %q, want ledger:cn-gd:61", ref)
+	}
+
+	// The flow-only entry stays byte-identical: no additive keys.
+	f1, _ := c.Data["by_contract"].(map[string]any)["ct_f1"].(map[string]any)
+	if f1 == nil {
+		t.Fatal("cost by_contract missing ct_f1")
+	}
+	for _, key := range []string{"plan_purchase", "credits", "refunds"} {
+		if _, ok := f1[key]; ok {
+			t.Errorf("flow entry ct_f1 gained additive key %q", key)
+		}
+	}
+	assertMoney(t, c.Data, "by_contract/ct_f1/net", "20.00", "CNY")
+
+	// A plan contract with ONLY a purchase in the window: additive usage/
+	// credits/refunds keys stay absent, plan_purchase present.
+	d2 := leaseOnly
+	d2.contractChargesByKind = append(d2.contractChargesByKind, planPurchase)
+	d2.contractChargesByContract = append(d2.contractChargesByContract, planPurchase)
+	d2.usageByContract = append(d2.usageByContract,
+		usageContractAgg{ContractID: "ct_p1", Model: "DeepSeek-V4.1-Flash",
+			TokensIn: 400, TokensOut: 300, TokensCache: 100, Batches: 1, PendingBatches: 0},
+	)
+	c2 := build(TypeCost, d2)
+	assertMoney(t, c2.Data, "by_contract/ct_p1/plan_purchase", "290.00", "CNY")
+	for _, key := range []string{"credits", "refunds"} {
+		if _, ok := c2.Data["by_contract"].(map[string]any)["ct_p1"].(map[string]any)[key]; ok {
+			t.Errorf("purchase-only plan entry gained %q without charges of that kind", key)
+		}
+	}
+	s2 := build(TypeSummary, d2)
+	assertMoney(t, s2.Data, "month_to_date/plan_purchase", "290.00", "CNY")
+	// Net ignores the purchase.
+	assertMoney(t, s2.Data, "month_to_date/net", "597.00", "CNY")
+}

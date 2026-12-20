@@ -31,6 +31,27 @@ import (
 //     row lock in the create transaction — an expired or refunded plan
 //     accepts no new keys or rotations (B2-04 fix round 1); listing and
 //     revocation stay available for cleanup.
+//
+// B2-05 (plan usage billing, IMPLEMENTATION.md §6.14) adds:
+//
+//  7. The plan ingest transaction locks contract -> plan_quotas -> wallet
+//     -> agent (the contract-first prefix shared by every plan path) and
+//     draws the quota buckets down in the SAME tx as the charge/ledger/batch
+//     mark — tokens within the quota are never charged (no double charge);
+//     no hold on the plan path.
+//  8. Overflow is exact-decimal and bounded: flow overflow is charged
+//     min(priced, monthly headroom, wallet available) from the shared
+//     agent:<id>:month:<ym> cap scope; hard_stop overflow is absorbed,
+//     never priced or charged.
+//  9. hard_stop throttles ONLY at zero total remaining (all three buckets),
+//     first exhaustion only (guarded flip), events plan.quota_exhausted
+//     (once) + plan.throttled (deduped, plan:<contract_id> scope); the
+//     flag reaches the gateway through desired state and the gateway
+//     answers 429 CAP_REACHED before slot/upstream/metering (no usage
+//     batch).
+//  10. The stored plan contract is re-verified exactly as the flow path
+//     (constant-time JCS hash + both signatures + fail-closed nil platform
+//     signer) plus the signed plan term.
 
 func TestSec_SI32_PlanSignOneShotPurchase(t *testing.T) {
 	src := readSource(t, "internal/tokenflow/plans.go")
@@ -326,6 +347,264 @@ func TestSec_SI32_PlanPurchaseAPIErrorMapping(t *testing.T) {
 	sign := spec[start : start+1+end]
 	if !strings.Contains(sign, "'402':") || !strings.Contains(sign, "ErrorResponse") {
 		t.Error("the sign endpoint must document a 402 INSUFFICIENT_BALANCE response for plan purchases")
+	}
+}
+
+// SI-32(10): plan usage ingest (B2-05) locks contract -> plan_quotas ->
+// wallet -> agent (the contract-first prefix shared by every plan path; the
+// flow/lease wallet-first paths never lock plan contracts, so there is no
+// cross-kind lock cycle), draws the quota buckets down in the SAME
+// transaction as the charge/ledger/batch-mark (atomic — a crash never loses
+// quota or double-charges), and opens no hold on the plan path.
+func TestSec_SI32_PlanIngestLockOrderAndDrawdown(t *testing.T) {
+	src := readSource(t, "internal/billing/plan_usage.go")
+	body := funcBody(t, src, "func (s *Service) ingestPlanUsageBatch(")
+
+	contractLock := strings.Index(body, "q.GetTokenContractForUpdate(")
+	planLock := strings.Index(body, "q.GetPlanQuotasForUpdate(")
+	walletLock := strings.Index(body, "q.GetWalletByIDForUpdate(")
+	agentLock := strings.Index(body, "q.GetLeaseAgentContextForUpdate(")
+	if contractLock < 0 || planLock < 0 || walletLock < 0 || agentLock < 0 ||
+		contractLock > planLock || planLock > walletLock || walletLock > agentLock {
+		t.Fatalf("plan ingest lock order wrong: contract=%d plan_quotas=%d wallet=%d agent=%d (want contract < plan_quotas < wallet < agent)",
+			contractLock, planLock, walletLock, agentLock)
+	}
+	// Quota drawdown, batch mark and commit all live in one transaction,
+	// after the locks.
+	drawdown := strings.Index(body, "q.UpdatePlanQuotasDrawdown(")
+	mark := strings.Index(body, "q.MarkUsageBatchIngested(")
+	commit := strings.Index(body, "tx.Commit(")
+	if drawdown < 0 || mark < 0 || commit < 0 ||
+		agentLock > drawdown || drawdown > mark || mark > commit {
+		t.Fatalf("plan ingest must draw down and mark the batch in the locked transaction: agent=%d drawdown=%d mark=%d commit=%d",
+			agentLock, drawdown, mark, commit)
+	}
+	// No hold, ever, on the plan path (DESIGN.md §4.1 "no hold").
+	for _, frag := range []string{"Reserve(", "InsertHold"} {
+		if strings.Contains(body, frag) {
+			t.Errorf("ingestPlanUsageBatch must not open a hold (found %q)", frag)
+		}
+	}
+}
+
+// SI-32(10b): the ingest dispatch branches on the contract kind — plan
+// batches to the plan branch, everything else keeps the pinned flow branch
+// (SI-31(5) stays green: the flow call literal is untouched).
+func TestSec_SI32_PlanIngestDispatch(t *testing.T) {
+	src := readSource(t, "internal/billing/usage_service.go")
+	body := funcBody(t, src, "func (s *Service) ingestUsageBatch(")
+	if !strings.Contains(body, "preRow.Kind == tokencontract.KindPlan") ||
+		!strings.Contains(body, "ingestPlanUsageBatch(ctx, tx, q, batch, now)") {
+		t.Error("ingestUsageBatch must dispatch plan batches to the plan branch")
+	}
+	if !strings.Contains(body, "ingestFlowUsageBatch(ctx, tx, q, batch, now)") {
+		t.Error("ingestUsageBatch must keep the flow branch for flow batches")
+	}
+}
+
+// SI-32(11): tokens within the quota are never charged — the overflow
+// branch is the ONLY money path: the charge split is min(priced, monthly
+// headroom, wallet available) (the flow split, shared cap scope), the
+// charge row + ledger append happen only when charged > 0, and the
+// hard_stop case contains no pricing/charging call at all (the overflow is
+// absorbed, never priced).
+func TestSec_SI32_PlanNoDoubleCharge(t *testing.T) {
+	src := readSource(t, "internal/billing/plan_usage.go")
+	body := funcBody(t, src, "func (s *Service) ingestPlanUsageBatch(")
+
+	// Flow overflow: priced from the pinned ref, split by the shared
+	// headroom/balance bounds, charged only when positive.
+	for _, frag := range []string{
+		"ComputeUsageCharge(price, draw.OverflowIn, draw.OverflowOut, draw.OverflowCache)",
+		"flowChargeSplit(priced, monthlyRemaining, walletAvailable)",
+		"if charged.IsPositive() {",
+		"q.ChargeWalletBalance(",
+		`Kind: "billing.usage"`,
+		"ContractID: billingNullableText(contractRow.ID), Kind: \"usage\"",
+	} {
+		if !strings.Contains(body, frag) {
+			t.Errorf("ingestPlanUsageBatch missing %q", frag)
+		}
+	}
+	// The billing branch keys on the SIGNED body's policy (cross-checked
+	// against the plan_quotas row: a flipped row would either charge
+	// overflow that is contractually absorbed or silently absorb overflow
+	// that is contractually charged).
+	for _, frag := range []string{
+		`c.Plan.OverflowPolicy != quota.OverflowPolicy`,
+		"switch overflowPolicy {",
+	} {
+		if !strings.Contains(body, frag) {
+			t.Errorf("ingestPlanUsageBatch missing %q", frag)
+		}
+	}
+	// The hard_stop case (up to the default label) must contain no pricing
+	// or money movement: the overflow is absorbed.
+	hardStop := strings.Index(body, "case tokencontract.OverflowHardStop:")
+	if hardStop < 0 {
+		t.Fatal("ingestPlanUsageBatch missing the hard_stop case")
+	}
+	blockEnd := strings.Index(body[hardStop:], "\n\tdefault:")
+	if blockEnd < 0 {
+		t.Fatal("hard_stop case has no following default label")
+	}
+	hardBlock := body[hardStop : hardStop+blockEnd]
+	for _, frag := range []string{
+		"ComputeUsageCharge(", "flowChargeSplit(", "ChargeWalletBalance(",
+		"q.InsertCharge(", "ledger.Append(",
+	} {
+		if strings.Contains(hardBlock, frag) {
+			t.Errorf("hard_stop overflow must be absorbed, never priced or charged (found %q)", frag)
+		}
+	}
+}
+
+// SI-32(12): hard_stop never silently overruns — throttled is set ONLY at
+// zero TOTAL remaining (all three buckets), first exhaustion only (the
+// guarded flag flip is the detector; a non-1 result fails closed), and the
+// events are plan.quota_exhausted (once) + plan.throttled (deduped like cap
+// events, plan:<contract_id> scope) with audit.
+func TestSec_SI32_PlanHardStopThrottle(t *testing.T) {
+	src := readSource(t, "internal/billing/plan_usage.go")
+	body := funcBody(t, src, "func (s *Service) ingestPlanUsageBatch(")
+	for _, frag := range []string{
+		"planQuotaExhausted(newIn, newOut, newCache) && !quota.Throttled",
+		"q.SetPlanQuotasThrottled(",
+		"setRows != 1",
+		"recordPlanThrottleEvents(",
+	} {
+		if !strings.Contains(body, frag) {
+			t.Errorf("ingestPlanUsageBatch missing %q", frag)
+		}
+	}
+	ev := funcBody(t, src, "func (s *Service) recordPlanThrottleEvents(")
+	for _, frag := range []string{
+		"Type: EventPlanQuotaExhausted",
+		"Type: EventPlanThrottled",
+		"q.HasCapEvent(",
+		"q.InsertEventIfAbsent(",
+		"q.InsertAuditLog(",
+		"planEventScopeKey(contractRow.ID)",
+	} {
+		if !strings.Contains(ev, frag) {
+			t.Errorf("recordPlanThrottleEvents missing %q", frag)
+		}
+	}
+	// The event constants match the DESIGN.md §6.3 catalog exactly.
+	for _, want := range []string{
+		`EventPlanQuotaExhausted = "plan.quota_exhausted"`,
+		`EventPlanThrottled = "plan.throttled"`,
+	} {
+		if !strings.Contains(src, want) {
+			t.Errorf("plan_usage.go missing constant %q", want)
+		}
+	}
+}
+
+// SI-32(13): the stored plan contract is re-verified exactly as the flow
+// path (constant-time JCS body hash + both signatures + fail-closed nil
+// platform signer) and additionally requires the signed plan term — a
+// kind-plan body without it is invalid, whatever the signatures.
+func TestSec_SI32_PlanContractVerification(t *testing.T) {
+	src := readSource(t, "internal/billing/plan_usage.go")
+	body := funcBody(t, src, "func (s *Service) verifyStoredPlanContract(")
+	for _, fragment := range []string{
+		"constantTimeEqual(recomputedHash[:], contractRow.BodyHash)",
+		"tokencontract.VerifyLessee(",
+		"tokencontract.VerifyLessor(",
+		"ErrNoPlatformSigner",
+		"tokencontract.KindPlan",
+		"c.Plan == nil",
+	} {
+		if !strings.Contains(body, fragment) {
+			t.Errorf("verifyStoredPlanContract missing %q", fragment)
+		}
+	}
+	// Fail closed: the nil-signer check precedes the lessor verification,
+	// and the unsigned-row rejection precedes both.
+	nilCheck := strings.Index(body, "s.signer == nil")
+	lessorVerify := strings.Index(body, "tokencontract.VerifyLessor(")
+	if nilCheck < 0 || lessorVerify < 0 || nilCheck > lessorVerify {
+		t.Fatalf("nil platform signer must fail closed before VerifyLessor (nil=%d lessor=%d)", nilCheck, lessorVerify)
+	}
+	unsignedCheck := strings.Index(body, "contract is not signed")
+	if unsignedCheck < 0 || unsignedCheck > nilCheck {
+		t.Fatal("unsigned-contract rejection must precede signature verification")
+	}
+}
+
+// SI-32(14): the quota SQL is fail-closed and float-free — the drawdown
+// guard makes a stale row miss with 0 rows instead of writing a negative
+// remaining, and the throttle flip is guarded (first exhaustion only).
+func TestSec_SI32_PlanQuotaSQLGuards(t *testing.T) {
+	qf := readQuery(t, "tokenflow.sql")
+	draw := querySQL(t, qf, "UpdatePlanQuotasDrawdown")
+	for _, frag := range []string{
+		"tokens_in_remaining = tokens_in_remaining - sqlc.arg(tokens_in)",
+		"tokens_out_remaining = tokens_out_remaining - sqlc.arg(tokens_out)",
+		"tokens_cache_remaining = tokens_cache_remaining - sqlc.arg(tokens_cache)",
+		"AND tokens_in_remaining >= sqlc.arg(tokens_in)",
+		"AND tokens_out_remaining >= sqlc.arg(tokens_out)",
+		"AND tokens_cache_remaining >= sqlc.arg(tokens_cache)",
+	} {
+		if !strings.Contains(draw, frag) {
+			t.Errorf("UpdatePlanQuotasDrawdown missing %q", frag)
+		}
+	}
+	if strings.Contains(draw, "float") || strings.Contains(draw, "double") {
+		t.Error("UpdatePlanQuotasDrawdown must never convert to a float")
+	}
+	set := querySQL(t, qf, "SetPlanQuotasThrottled")
+	for _, frag := range []string{"SET throttled = true", "AND NOT throttled"} {
+		if !strings.Contains(set, frag) {
+			t.Errorf("SetPlanQuotasThrottled missing %q", frag)
+		}
+	}
+}
+
+// SI-32(15): the throttle reaches the gateway fail-closed — desired state
+// carries the plan_quotas flag per session binding (flow sessions read
+// false), the gateway answers 429 CAP_REACHED for a throttled plan session
+// BEFORE slot acquisition/upstream/metering (no usage batch), and the flag
+// is pushed on every rebind (not sticky).
+func TestSec_SI32_PlanThrottleGatewayFailClosed(t *testing.T) {
+	// Desired state: the session binding query reads plan_quotas.throttled.
+	nodesSQL := readQuery(t, "nodes.sql")
+	q := querySQL(t, nodesSQL, "ListActiveTokenSessionsForDeployment")
+	if !strings.Contains(q, "plan_quotas") || !strings.Contains(q, "throttled") {
+		t.Error("ListActiveTokenSessionsForDeployment must carry the plan_quotas throttled flag")
+	}
+	// The SI-30 pinned fragment survives: hash exclusively, never last4.
+	if !strings.Contains(q, "SELECT id, contract_id, deployment_id, session_key_hash, expires_at") {
+		t.Error("ListActiveTokenSessionsForDeployment lost the pinned session-hash SELECT list")
+	}
+	if strings.Contains(q, "last4") {
+		t.Error("ListActiveTokenSessionsForDeployment must not select last4 into desired state")
+	}
+	// The binding type carries the flag end to end.
+	nodes := readSource(t, "internal/nodes/pool.go")
+	if !strings.Contains(nodes, "Throttled bool `json:\"throttled\"`") {
+		t.Error("PoolKeyBinding must carry the additive Throttled field")
+	}
+	// Gateway: the 429 fires before slot acquisition, and the binding's
+	// flag feeds the auth scope.
+	gw := readSource(t, "nodeagent/gateway/gateway.go")
+	serve := funcBody(t, gw, "func (g *Gateway) ServeHTTP(")
+	throttle429 := strings.Index(serve, "plan quota exhausted for this session")
+	slotAcq := strings.Index(serve, "g.acquirePoolSlot(auth.deployment)")
+	if throttle429 < 0 || slotAcq < 0 || throttle429 > slotAcq {
+		t.Fatalf("the throttled plan 429 must fire before slot acquisition (429=%d slot=%d)", throttle429, slotAcq)
+	}
+	if !strings.Contains(serve[throttle429-120:throttle429], "apierr.CodeCapReached") {
+		t.Error("the throttled plan 429 must use code CAP_REACHED")
+	}
+	for _, frag := range []string{
+		"throttled:  b.Throttled",
+		"throttled:  matchedBinding.throttled",
+	} {
+		if !strings.Contains(gw, frag) {
+			t.Errorf("gateway missing pool throttle wiring %q", frag)
+		}
 	}
 }
 

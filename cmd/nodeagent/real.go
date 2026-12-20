@@ -97,6 +97,7 @@ func decodeSessionKeyHashes(keys []nodes.PoolKeyBinding) ([]gateway.PoolBinding,
 			ContractID: k.ContractID,
 			SessionID:  k.SessionID,
 			ExpiresAt:  k.ExpiresAt,
+			Throttled:  k.Throttled,
 		})
 	}
 	return out, nil

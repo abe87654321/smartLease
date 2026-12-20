@@ -629,6 +629,73 @@ func TestInt_PoolDesiredStateHashesOnly(t *testing.T) {
 	}
 }
 
+// TestInt_PoolDesiredStateCarriesPlanThrottle pins B2-05: the desired-state
+// session binding carries plan_quotas.throttled (the plan's hard-stop
+// quota-exhaustion flag) so the gateway can 429 the plan's sessions; flow
+// sessions (no plan_quotas row) read false.
+func TestInt_PoolDesiredStateCarriesPlanThrottle(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	suffix := fmt.Sprintf("pthr%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	svc := newPoolIntService(t, pool, now)
+	nodeID := registerPoolNode(t, ctx, pool, svc, "pthr"+suffix)
+	dep, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
+		NodeID: nodeID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
+	})
+	if err != nil {
+		t.Fatalf("create deployment: %v", err)
+	}
+	if _, err := svc.ReportPoolHealthcheck(ctx, nodeID, dep.ID, true); err != nil {
+		t.Fatalf("activate: %v", err)
+	}
+	// One exhausted plan contract (plan_quotas.throttled = true) and one
+	// plain flow contract (no plan_quotas row) — both bound to the
+	// deployment through active sessions.
+	planContractID, planKeyID := seedPoolFlowContract(t, ctx, pool, "pthrplan"+suffix, now)
+	if _, err := pool.Exec(ctx, `INSERT INTO plan_quotas (
+		contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
+		tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
+		valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at, throttled
+	) VALUES ($1, 0, 0, 0, 0, 0, 0, $2, 1, 1, 'hard_stop', 60.000000, 'CNY', $3, true)`,
+		planContractID, now.AddDate(0, 0, 30), now); err != nil {
+		t.Fatalf("seed throttled plan_quotas: %v", err)
+	}
+	flowContractID, flowKeyID := seedPoolFlowContract(t, ctx, pool, "pthrflow"+suffix, now)
+	seedTokenSession(t, ctx, pool, "ts_pthr_plan_"+suffix, planContractID, planKeyID, dep.ID, now, now.Add(time.Hour), false)
+	seedTokenSession(t, ctx, pool, "ts_pthr_flow_"+suffix, flowContractID, flowKeyID, dep.ID, now, now.Add(time.Hour), false)
+
+	state, err := svc.Heartbeat(ctx, nodeID, 30*time.Second)
+	if err != nil {
+		t.Fatalf("Heartbeat: %v", err)
+	}
+	if state.Pool == nil || len(state.Pool.SessionKeys) != 2 {
+		t.Fatalf("pool desired state = %+v, want 2 session keys", state.Pool)
+	}
+	bySession := map[string]nodes.PoolKeyBinding{}
+	for _, b := range state.Pool.SessionKeys {
+		bySession[b.SessionID] = b
+	}
+	if b := bySession["ts_pthr_plan_"+suffix]; !b.Throttled || b.ContractID != planContractID {
+		t.Fatalf("plan session binding = %+v, want throttled=true for %s", b, planContractID)
+	}
+	if b := bySession["ts_pthr_flow_"+suffix]; b.Throttled || b.ContractID != flowContractID {
+		t.Fatalf("flow session binding = %+v, want throttled=false for %s", b, flowContractID)
+	}
+	// The flag crosses the node control channel as additive JSON.
+	raw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"throttled":true`) {
+		t.Fatalf("desired state JSON missing the throttled flag: %s", raw)
+	}
+}
+
 // TestInt_PoolContractUsageBatch verifies contract (pool) usage batches:
 // session -> contract ownership, deployment node/region checks, and the
 // lease/contract owner XOR in storage.

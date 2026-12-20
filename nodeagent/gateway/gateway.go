@@ -135,6 +135,12 @@ type PoolBinding struct {
 	ContractID string
 	SessionID  string
 	ExpiresAt  time.Time
+	// Throttled marks a plan session of a hard_stop plan whose total
+	// remaining quota reached zero (B2-05): the gateway answers 429
+	// CAP_REACHED before upstream, metering and slot acquisition — no usage
+	// batch is emitted for a throttled request. Pushed, not sticky: every
+	// desired-state rebind carries the current flag.
+	Throttled bool
 }
 
 // poolBinding is the stored form of a PoolBinding.
@@ -143,6 +149,7 @@ type poolBinding struct {
 	contractID string
 	sessionID  string
 	expiresAt  time.Time
+	throttled  bool
 }
 
 // poolState is the per-deployment gateway state for one pool deployment:
@@ -573,6 +580,7 @@ func (g *Gateway) SetPoolDeployment(deploymentID, upstreamURL, domain string, bi
 			contractID: b.ContractID,
 			sessionID:  b.SessionID,
 			expiresAt:  b.ExpiresAt,
+			throttled:  b.Throttled,
 		})
 	}
 	g.mu.Lock()
@@ -621,7 +629,9 @@ func (g *Gateway) releasePoolSlot(deploymentID string) {
 
 // authScope is the outcome of gateway authorization for one bearer token.
 // Exactly one of the lease or pool fields is populated; a pool scope never
-// carries lease throttle/suspension state and vice versa.
+// carries lease suspension state and vice versa. `throttled` is set by both
+// scopes but from different sources: lease cap/metering state (lease) or the
+// plan hard-stop quota-exhaustion flag (pool, B2-05).
 type authScope struct {
 	kind       string // "lease" or "pool"
 	leaseID    string
@@ -701,8 +711,10 @@ func (g *Gateway) authorize(token string) (authScope, bool) {
 		deployment:     matchedDep,
 		upstream:       matchedState.upstream,
 		meteringFailed: matchedState.meteringFailed,
-		contractID:     matchedBinding.contractID,
-		sessionID:      matchedBinding.sessionID,
+		// B2-05: the plan hard-stop quota-exhaustion flag rides the binding.
+		throttled:  matchedBinding.throttled,
+		contractID: matchedBinding.contractID,
+		sessionID:  matchedBinding.sessionID,
 	}, true
 }
 
@@ -774,12 +786,19 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if auth.kind == "pool" {
-		// Pool mode: no control-plane throttling or suspension (lease
-		// concepts), but the sticky fail-closed metering flag still applies —
-		// no unmetered tokens flow until the deployment is re-bound or
-		// removed.
+		// Pool mode: no control-plane suspension (lease concept), and no
+		// lease-style cap throttle — but the sticky fail-closed metering
+		// flag still applies (no unmetered tokens flow until the deployment
+		// is re-bound or removed), and B2-05 adds the plan hard-stop
+		// quota-exhaustion flag: a throttled plan session answers 429
+		// CAP_REACHED before slot/upstream/metering — no usage batch is
+		// emitted for it (DESIGN.md §5.5).
 		if auth.meteringFailed {
 			writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage metering failed for this pool deployment"))
+			return
+		}
+		if auth.throttled {
+			writeGatewayError(w, apierr.New(apierr.CodeCapReached, "plan quota exhausted for this session"))
 			return
 		}
 	} else {

@@ -80,11 +80,25 @@ func (s *Service) ingestUsageBatch(ctx context.Context, nodeID, batchID string, 
 		return nil, err
 	}
 	// B1-08 (IMPLEMENTATION.md §6.12): pool (contract) batches carry
-	// contract_id with a NULL lease_id (0022 XOR CHECK); they take the flow
-	// branch. Lease batches keep the existing path below.
+	// contract_id with a NULL lease_id (0022 XOR CHECK). B2-05
+	// (IMPLEMENTATION.md §6.14): the branch is selected by the contract's
+	// kind — plan batches take the quota-drawdown branch (contract-first
+	// lock prefix), flow batches keep the wallet-first flow branch. The
+	// kind pre-read is unlocked: each branch takes its own locks in the
+	// pinned order and re-verifies under lock.
 	if batch.ContractID.Valid && strings.TrimSpace(batch.ContractID.String) != "" {
 		if batch.LeaseID.Valid && strings.TrimSpace(batch.LeaseID.String) != "" {
 			return nil, fmt.Errorf("%w: batch has both lease_id and contract_id", ErrInvalidInput)
+		}
+		preRow, err := q.GetTokenContract(ctx, strings.TrimSpace(batch.ContractID.String))
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrContractNotFound
+			}
+			return nil, err
+		}
+		if preRow.Kind == tokencontract.KindPlan {
+			return s.ingestPlanUsageBatch(ctx, tx, q, batch, now)
 		}
 		return s.ingestFlowUsageBatch(ctx, tx, q, batch, now)
 	}
@@ -384,8 +398,10 @@ func (s *Service) ingestFlowUsageBatch(ctx context.Context, tx pgx.Tx, q *db.Que
 		return nil, err
 	}
 	if preRow.Kind != tokencontract.KindFlow {
-		// kind plan is rejected in B1 (DESIGN §4.1): a batch for any
-		// non-flow contract fails closed before locks or money movement.
+		// The dispatch pre-read already routed plan batches to
+		// ingestPlanUsageBatch; a kind change under the lock (or a corrupt
+		// row) fails closed before locks or money movement (defense in
+		// depth, B2-05).
 		return nil, fmt.Errorf("%w: batch contract kind %q", ErrContractInvalid, preRow.Kind)
 	}
 	walletRow, err := q.GetWalletByIDForUpdate(ctx, preRow.WalletID)

@@ -150,8 +150,14 @@ WHERE id = $1;
 -- Desired-state session bindings (B1-06/§6.11): only active (unrevoked,
 -- unexpired) sessions of the deployment. Hashes only — the plaintext
 -- session key exists in exactly one API response (0022 stores
--- session_key_hash bytea only).
-SELECT id, contract_id, deployment_id, session_key_hash, expires_at
+-- session_key_hash bytea only). B2-05: the plan's hard-stop exhaustion flag
+-- (plan_quotas.throttled) rides the same binding so the gateway can answer
+-- 429 CAP_REACHED to the plan's sessions before upstream/metering; flow
+-- sessions have no plan_quotas row and read false.
+SELECT id, contract_id, deployment_id, session_key_hash, expires_at,
+       COALESCE((SELECT pq.throttled
+                 FROM plan_quotas pq
+                 WHERE pq.contract_id = token_sessions.contract_id), false)::boolean AS throttled
 FROM token_sessions
 WHERE deployment_id = $1
   AND revoked_at IS NULL

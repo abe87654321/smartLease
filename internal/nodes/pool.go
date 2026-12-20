@@ -140,6 +140,13 @@ type PoolKeyBinding struct {
 	ContractID string    `json:"contract_id"`
 	SessionID  string    `json:"session_id"`
 	ExpiresAt  time.Time `json:"expires_at"`
+	// Throttled carries the plan's hard-stop exhaustion flag (B2-05,
+	// plan_quotas.throttled): the gateway answers 429 CAP_REACHED to this
+	// session before upstream, metering or slot acquisition (no usage
+	// batch). Always false for flow sessions (no plan_quotas row). The flag
+	// is pushed on every desired-state poll and does not clear in B2 (no
+	// top-up; the expiry settlement resets it, B2-06).
+	Throttled bool `json:"throttled"`
 }
 
 // PoolAssignment is the desired state for a node's pool deployment. It is
@@ -373,6 +380,7 @@ func loadPoolAssignment(ctx context.Context, s *Service, q *db.Queries, node Nod
 			ContractID: sess.ContractID,
 			SessionID:  sess.ID,
 			ExpiresAt:  timeFrom(sess.ExpiresAt),
+			Throttled:  sess.Throttled,
 		})
 	}
 	return &PoolAssignment{

@@ -397,6 +397,51 @@ func TestGatewayPoolBindingValidation(t *testing.T) {
 	}
 }
 
+// TestGatewayPoolThrottledPlan429BeforeUpstream pins B2-05: a pool binding
+// carrying the plan hard-stop exhaustion flag (Throttled, pushed with the
+// desired state) answers 429 CAP_REACHED before slot acquisition, upstream
+// and metering — no usage batch is emitted for a throttled request. The
+// flag is pushed, not sticky: rebinding the same deployment with the flag
+// cleared restores 200 (the expiry settlement resets the flag, B2-06).
+func TestGatewayPoolThrottledPlan429BeforeUpstream(t *testing.T) {
+	now := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+	e := newGatewayEnv(t, func() time.Time { return now })
+	bind := func(throttled bool) {
+		if err := e.gw.SetPoolDeployment("pd_PLAN", e.upstream.URL, "", []gateway.PoolBinding{
+			{KeyHash: keyHash(poolKey), ContractID: "ct_plan", SessionID: "ss_plan",
+				ExpiresAt: now.Add(time.Hour), Throttled: throttled},
+		}); err != nil {
+			t.Fatalf("SetPoolDeployment(throttled=%v): %v", throttled, err)
+		}
+	}
+	bind(true)
+
+	// Throttled: 429 CAP_REACHED, upstream untouched, no batch.
+	resp, raw := e.request(t, http.MethodPost, "/v1/chat/completions", poolKey,
+		`{"model":"m","messages":[]}`)
+	if resp.StatusCode != http.StatusTooManyRequests || decodeErrorCode(t, raw) != apierr.CodeCapReached {
+		t.Fatalf("throttled plan: status=%d body=%s, want 429 CAP_REACHED", resp.StatusCode, raw)
+	}
+	if got := atomic.LoadInt64(e.upCalls); got != 0 {
+		t.Fatalf("upstream calls = %d, want 0 (throttled before upstream)", got)
+	}
+	if n := len(e.sink.snapshot()); n != 0 {
+		t.Fatalf("usage batches = %d, want 0 (no metering on 429)", n)
+	}
+
+	// Rebound with the flag cleared (desired state re-poll after the
+	// settlement resets it): the same session key authorizes again.
+	bind(false)
+	resp, _ = e.request(t, http.MethodPost, "/v1/chat/completions", poolKey,
+		`{"model":"m","messages":[]}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("unthrottled plan: status = %d, want 200", resp.StatusCode)
+	}
+	if got := atomic.LoadInt64(e.upCalls); got != 1 {
+		t.Fatalf("upstream calls = %d, want 1 (only the unthrottled request)", got)
+	}
+}
+
 // TestGatewayLeaseScopeRejectsSessionKey pins the reverse prefix
 // separation: a VALID `qls_` session key presented to a lease-scoped
 // gateway must 401 with no upstream call and no usage batch — the prefix

@@ -543,6 +543,63 @@ func (q *Queries) LockTokenContractForSession(ctx context.Context, id string) (L
 	return i, err
 }
 
+const setPlanQuotasThrottled = `-- name: SetPlanQuotasThrottled :execrows
+UPDATE plan_quotas
+SET throttled = true
+WHERE contract_id = $1
+  AND NOT throttled
+`
+
+// B2-05 hard-stop exhaustion: the guarded flip (NOT throttled) is the
+// first-exhaustion detector — rows == 1 only for the ingest that first
+// exhausts the plan (no top-up in B2, so at most once per plan lifetime;
+// the expiry settlement, B2-06, resets the flag as part of settling).
+func (q *Queries) SetPlanQuotasThrottled(ctx context.Context, contractID string) (int64, error) {
+	result, err := q.db.Exec(ctx, setPlanQuotasThrottled, contractID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updatePlanQuotasDrawdown = `-- name: UpdatePlanQuotasDrawdown :execrows
+UPDATE plan_quotas
+SET tokens_in_remaining = tokens_in_remaining - $1,
+    tokens_out_remaining = tokens_out_remaining - $2,
+    tokens_cache_remaining = tokens_cache_remaining - $3
+WHERE contract_id = $4
+  AND tokens_in_remaining >= $1
+  AND tokens_out_remaining >= $2
+  AND tokens_cache_remaining >= $3
+`
+
+type UpdatePlanQuotasDrawdownParams struct {
+	TokensIn    int64
+	TokensOut   int64
+	TokensCache int64
+	ContractID  string
+}
+
+// B2-05 quota drawdown (IMPLEMENTATION.md §6.14): each bucket is decremented
+// by its consumed amount, guarded so a remaining can never go negative —
+// the 0023 CHECK (remaining >= 0) is the backstop, the guard makes a stale
+// caller row fail closed with 0 rows instead of violating it. The caller
+// holds the plan_quotas FOR UPDATE row lock (ingest lock order contract ->
+// plan_quotas -> wallet -> agent), so a non-1 result under the lock is
+// data drift: the ingest rolls back and the batch stays pending.
+func (q *Queries) UpdatePlanQuotasDrawdown(ctx context.Context, arg UpdatePlanQuotasDrawdownParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updatePlanQuotasDrawdown,
+		arg.TokensIn,
+		arg.TokensOut,
+		arg.TokensCache,
+		arg.ContractID,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const updateTokenContractSigned = `-- name: UpdateTokenContractSigned :execrows
 UPDATE contracts
 SET lessee_sig = $2, lessor_sig = $3, ledger_seq = $4
