@@ -405,6 +405,51 @@ func (e SpecVersion) Valid() bool {
 	}
 }
 
+// Defines values for TokenContractKind.
+const (
+	TokenContractKindFlow TokenContractKind = "flow"
+)
+
+// Valid indicates whether the value is a known member of the TokenContractKind enum.
+func (e TokenContractKind) Valid() bool {
+	switch e {
+	case TokenContractKindFlow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TokenContractCreateRequestKind.
+const (
+	TokenContractCreateRequestKindFlow TokenContractCreateRequestKind = "flow"
+)
+
+// Valid indicates whether the value is a known member of the TokenContractCreateRequestKind enum.
+func (e TokenContractCreateRequestKind) Valid() bool {
+	switch e {
+	case TokenContractCreateRequestKindFlow:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for TokenContractResponseKind.
+const (
+	TokenContractResponseKindFlow TokenContractResponseKind = "flow"
+)
+
+// Valid indicates whether the value is a known member of the TokenContractResponseKind enum.
+func (e TokenContractResponseKind) Valid() bool {
+	switch e {
+	case TokenContractResponseKindFlow:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for TokenResponseTokenType.
 const (
 	Bearer TokenResponseTokenType = "Bearer"
@@ -1559,6 +1604,95 @@ type SlaProbeResponse struct {
 // SpecVersion Response schema version carried by every API response.
 type SpecVersion string
 
+// TokenContract Token contract JSON per DESIGN section 4.1 (spec_version token-contract/1.0). A flow contract has no term, node, SLA, data terms or prepay hold.
+type TokenContract struct {
+	Authorization struct {
+		ApprovedBy    string `json:"approved_by"`
+		PolicyHash    string `json:"policy_hash"`
+		PolicyRef     string `json:"policy_ref"`
+		PolicyVersion int    `json:"policy_version"`
+	} `json:"authorization"`
+	ContractId string            `json:"contract_id"`
+	Currency   string            `json:"currency"`
+	Kind       TokenContractKind `json:"kind"`
+	Parties    struct {
+		Agent      string `json:"agent"`
+		AgentKeyFp string `json:"agent_key_fp"`
+		Platform   string `json:"platform"`
+		Wallet     string `json:"wallet"`
+	} `json:"parties"`
+	Pricing struct {
+		Usage struct {
+			Enabled bool `json:"enabled"`
+
+			// PriceRef Versioned per-1M-token usage price reference pinned at contract time.
+			PriceRef string `json:"price_ref"`
+			Unit     string `json:"unit"`
+		} `json:"usage"`
+	} `json:"pricing"`
+	Region string `json:"region"`
+
+	// Signatures Present once the contract is signed (lessee agent, lessor platform, ledger anchor).
+	Signatures  *map[string]any `json:"signatures,omitempty"`
+	SpecVersion string          `json:"spec_version"`
+	Workload    struct {
+		// BenchmarkId Benchmark citation backing the performance claim (no perf claim without a benchmark).
+		BenchmarkId   string `json:"benchmark_id"`
+		CtxIn         int    `json:"ctx_in"`
+		CtxOut        int    `json:"ctx_out"`
+		Engine        string `json:"engine"`
+		EngineImage   string `json:"engine_image"`
+		EngineVersion string `json:"engine_version"`
+		Model         string `json:"model"`
+		Quant         string `json:"quant"`
+		RecipeId      string `json:"recipe_id"`
+	} `json:"workload"`
+}
+
+// TokenContractKind defines model for TokenContract.Kind.
+type TokenContractKind string
+
+// TokenContractCreateRequest defines model for TokenContractCreateRequest.
+type TokenContractCreateRequest struct {
+	// Kind Contract kind; B1 supports flow (pay per token) only, plan lands in B2.
+	Kind TokenContractCreateRequestKind `json:"kind"`
+
+	// Model Optional model pin; must match the recipe's model when provided.
+	Model    *string `json:"model,omitempty"`
+	RecipeId string  `json:"recipe_id"`
+
+	// Region Must match the agent's wallet region.
+	Region string `json:"region"`
+}
+
+// TokenContractCreateRequestKind Contract kind; B1 supports flow (pay per token) only, plan lands in B2.
+type TokenContractCreateRequestKind string
+
+// TokenContractResponse defines model for TokenContractResponse.
+type TokenContractResponse struct {
+	// Contract Token contract JSON per DESIGN section 4.1 (spec_version token-contract/1.0). A flow contract has no term, node, SLA, data terms or prepay hold.
+	Contract     TokenContract             `json:"contract"`
+	ContractHash string                    `json:"contract_hash"`
+	ContractId   string                    `json:"contract_id"`
+	Kind         TokenContractResponseKind `json:"kind"`
+	LedgerSeq    *int                      `json:"ledger_seq,omitempty"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+
+	// State Contract state; draft until both signatures and the ledger anchor are recorded, then signed.
+	State string `json:"state"`
+}
+
+// TokenContractResponseKind defines model for TokenContractResponse.Kind.
+type TokenContractResponseKind string
+
+// TokenContractSignRequest defines model for TokenContractSignRequest.
+type TokenContractSignRequest struct {
+	// LesseeSig base64url raw Ed25519 signature over the contract hash.
+	LesseeSig string `json:"lessee_sig"`
+}
+
 // TokenMarketCatalogResponse defines model for TokenMarketCatalogResponse.
 type TokenMarketCatalogResponse struct {
 	Items []TokenMarketItem `json:"items"`
@@ -1943,6 +2077,18 @@ type CreateSlaProbeParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// CreateTokenContractParams defines parameters for CreateTokenContract.
+type CreateTokenContractParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// SignTokenContractParams defines parameters for SignTokenContract.
+type SignTokenContractParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // GetTokenMarketCatalogParams defines parameters for GetTokenMarketCatalog.
 type GetTokenMarketCatalogParams struct {
 	// Region Region identifier, e.g. cn-gd or us-east
@@ -2011,6 +2157,12 @@ type AskReportJSONRequestBody = ReportAskRequest
 
 // CreateSlaProbeJSONRequestBody defines body for CreateSlaProbe for application/json ContentType.
 type CreateSlaProbeJSONRequestBody = SlaProbeRequest
+
+// CreateTokenContractJSONRequestBody defines body for CreateTokenContract for application/json ContentType.
+type CreateTokenContractJSONRequestBody = TokenContractCreateRequest
+
+// SignTokenContractJSONRequestBody defines body for SignTokenContract for application/json ContentType.
+type SignTokenContractJSONRequestBody = TokenContractSignRequest
 
 // TopupWalletJSONRequestBody defines body for TopupWallet for application/json ContentType.
 type TopupWalletJSONRequestBody = WalletTopupRequest
@@ -2690,6 +2842,68 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /v1/sla/probes (the `CreateSlaProbe` operationId).
 	CreateSlaProbe(ctx context.Context, params *CreateSlaProbeParams, body CreateSlaProbeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CreateTokenContractWithBody Create a flow token contract draft
+	//
+	// Builds a token-contract/1.0 flow contract draft: pins the wallet's
+	// approved policy reference, the validated model recipe, engine image
+	// and version, the benchmark citation and a versioned per-1M-token
+	// usage price into the signed body. Flow contracts pay per token and
+	// never open a prepay hold. Returns 201 with the draft contract and its
+	// JCS body hash.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/token-contracts (the `CreateTokenContract` operationId).
+	CreateTokenContractWithBody(ctx context.Context, params *CreateTokenContractParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// CreateTokenContract Create a flow token contract draft
+	//
+	// Builds a token-contract/1.0 flow contract draft: pins the wallet's
+	// approved policy reference, the validated model recipe, engine image
+	// and version, the benchmark citation and a versioned per-1M-token
+	// usage price into the signed body. Flow contracts pay per token and
+	// never open a prepay hold. Returns 201 with the draft contract and its
+	// JCS body hash.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/token-contracts (the `CreateTokenContract` operationId).
+	CreateTokenContract(ctx context.Context, params *CreateTokenContractParams, body CreateTokenContractJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetTokenContract Get one token contract with its signatures
+	//
+	// Returns the token contract scoped to the calling agent and wallet,
+	// with the stored body hash re-verified and the signatures
+	// reconstructed from the ledger anchor. Cross-agent reads return 404
+	// (no existence oracle).
+	//
+	// Corresponds with GET /v1/token-contracts/{id} (the `GetTokenContract` operationId).
+	GetTokenContract(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// SignTokenContractWithBody Sign a draft token contract
+	//
+	// Verifies the agent's Ed25519 lessee signature over the contract's JCS
+	// body hash, signs as lessor through the platform key and appends
+	// token_contract.signed to the region ledger atomically. No prepay hold
+	// is reserved: flow contracts pay per token.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/token-contracts/{id}/sign (the `SignTokenContract` operationId).
+	SignTokenContractWithBody(ctx context.Context, id string, params *SignTokenContractParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// SignTokenContract Sign a draft token contract
+	//
+	// Verifies the agent's Ed25519 lessee signature over the contract's JCS
+	// body hash, signs as lessor through the platform key and appends
+	// token_contract.signed to the region ledger atomically. No prepay hold
+	// is reserved: flow contracts pay per token.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/token-contracts/{id}/sign (the `SignTokenContract` operationId).
+	SignTokenContract(ctx context.Context, id string, params *SignTokenContractParams, body SignTokenContractJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetTokenMarketCatalog List token usage prices
 	//
@@ -3923,6 +4137,118 @@ func (c *Client) CreateSlaProbeWithBody(ctx context.Context, params *CreateSlaPr
 // Corresponds with POST /v1/sla/probes (the `CreateSlaProbe` operationId).
 func (c *Client) CreateSlaProbe(ctx context.Context, params *CreateSlaProbeParams, body CreateSlaProbeJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewCreateSlaProbeRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CreateTokenContractWithBody Create a flow token contract draft
+//
+// Builds a token-contract/1.0 flow contract draft: pins the wallet's
+// approved policy reference, the validated model recipe, engine image
+// and version, the benchmark citation and a versioned per-1M-token
+// usage price into the signed body. Flow contracts pay per token and
+// never open a prepay hold. Returns 201 with the draft contract and its
+// JCS body hash.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/token-contracts (the `CreateTokenContract` operationId).
+func (c *Client) CreateTokenContractWithBody(ctx context.Context, params *CreateTokenContractParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCreateTokenContractRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// CreateTokenContract Create a flow token contract draft
+//
+// Builds a token-contract/1.0 flow contract draft: pins the wallet's
+// approved policy reference, the validated model recipe, engine image
+// and version, the benchmark citation and a versioned per-1M-token
+// usage price into the signed body. Flow contracts pay per token and
+// never open a prepay hold. Returns 201 with the draft contract and its
+// JCS body hash.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/token-contracts (the `CreateTokenContract` operationId).
+func (c *Client) CreateTokenContract(ctx context.Context, params *CreateTokenContractParams, body CreateTokenContractJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewCreateTokenContractRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetTokenContract Get one token contract with its signatures
+//
+// Returns the token contract scoped to the calling agent and wallet,
+// with the stored body hash re-verified and the signatures
+// reconstructed from the ledger anchor. Cross-agent reads return 404
+// (no existence oracle).
+//
+// Corresponds with GET /v1/token-contracts/{id} (the `GetTokenContract` operationId).
+func (c *Client) GetTokenContract(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetTokenContractRequest(c.Server, id)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// SignTokenContractWithBody Sign a draft token contract
+//
+// Verifies the agent's Ed25519 lessee signature over the contract's JCS
+// body hash, signs as lessor through the platform key and appends
+// token_contract.signed to the region ledger atomically. No prepay hold
+// is reserved: flow contracts pay per token.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/token-contracts/{id}/sign (the `SignTokenContract` operationId).
+func (c *Client) SignTokenContractWithBody(ctx context.Context, id string, params *SignTokenContractParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSignTokenContractRequestWithBody(c.Server, id, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// SignTokenContract Sign a draft token contract
+//
+// Verifies the agent's Ed25519 lessee signature over the contract's JCS
+// body hash, signs as lessor through the platform key and appends
+// token_contract.signed to the region ledger atomically. No prepay hold
+// is reserved: flow contracts pay per token.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/token-contracts/{id}/sign (the `SignTokenContract` operationId).
+func (c *Client) SignTokenContract(ctx context.Context, id string, params *SignTokenContractParams, body SignTokenContractJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewSignTokenContractRequest(c.Server, id, params, body)
 	if err != nil {
 		return nil, err
 	}
@@ -6266,6 +6592,153 @@ func NewCreateSlaProbeRequestWithBody(server string, params *CreateSlaProbeParam
 	return req, nil
 }
 
+// NewCreateTokenContractRequest calls the generic CreateTokenContract builder with application/json body
+func NewCreateTokenContractRequest(server string, params *CreateTokenContractParams, body CreateTokenContractJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewCreateTokenContractRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewCreateTokenContractRequestWithBody constructs an http.Request for the CreateTokenContract method, with any body, and a specified content type
+func NewCreateTokenContractRequestWithBody(server string, params *CreateTokenContractParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/token-contracts"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewGetTokenContractRequest constructs an http.Request for the GetTokenContract method
+func NewGetTokenContractRequest(server string, id string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/token-contracts/" + pathParam0
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewSignTokenContractRequest calls the generic SignTokenContract builder with application/json body
+func NewSignTokenContractRequest(server string, id string, params *SignTokenContractParams, body SignTokenContractJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewSignTokenContractRequestWithBody(server, id, params, "application/json", bodyReader)
+}
+
+// NewSignTokenContractRequestWithBody constructs an http.Request for the SignTokenContract method, with any body, and a specified content type
+func NewSignTokenContractRequestWithBody(server string, id string, params *SignTokenContractParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/token-contracts/" + pathParam0 + "/sign"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
 // NewGetTokenMarketCatalogRequest constructs an http.Request for the GetTokenMarketCatalog method
 func NewGetTokenMarketCatalogRequest(server string, params *GetTokenMarketCatalogParams) (*http.Request, error) {
 	var err error
@@ -7183,6 +7656,70 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /v1/sla/probes (the `CreateSlaProbe` operationId).
 	CreateSlaProbeWithResponse(ctx context.Context, params *CreateSlaProbeParams, body CreateSlaProbeJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateSlaProbeResponse, error)
+
+	// CreateTokenContractWithBodyWithResponse Create a flow token contract draft
+	//
+	// Builds a token-contract/1.0 flow contract draft: pins the wallet's
+	// approved policy reference, the validated model recipe, engine image
+	// and version, the benchmark citation and a versioned per-1M-token
+	// usage price into the signed body. Flow contracts pay per token and
+	// never open a prepay hold. Returns 201 with the draft contract and its
+	// JCS body hash.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/token-contracts (the `CreateTokenContract` operationId).
+	CreateTokenContractWithBodyWithResponse(ctx context.Context, params *CreateTokenContractParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CreateTokenContractResponse, error)
+
+	// CreateTokenContractWithResponse Create a flow token contract draft
+	//
+	// Builds a token-contract/1.0 flow contract draft: pins the wallet's
+	// approved policy reference, the validated model recipe, engine image
+	// and version, the benchmark citation and a versioned per-1M-token
+	// usage price into the signed body. Flow contracts pay per token and
+	// never open a prepay hold. Returns 201 with the draft contract and its
+	// JCS body hash.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/token-contracts (the `CreateTokenContract` operationId).
+	CreateTokenContractWithResponse(ctx context.Context, params *CreateTokenContractParams, body CreateTokenContractJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateTokenContractResponse, error)
+
+	// GetTokenContractWithResponse Get one token contract with its signatures
+	//
+	// Returns the token contract scoped to the calling agent and wallet,
+	// with the stored body hash re-verified and the signatures
+	// reconstructed from the ledger anchor. Cross-agent reads return 404
+	// (no existence oracle).
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/token-contracts/{id} (the `GetTokenContract` operationId).
+	GetTokenContractWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetTokenContractResponse, error)
+
+	// SignTokenContractWithBodyWithResponse Sign a draft token contract
+	//
+	// Verifies the agent's Ed25519 lessee signature over the contract's JCS
+	// body hash, signs as lessor through the platform key and appends
+	// token_contract.signed to the region ledger atomically. No prepay hold
+	// is reserved: flow contracts pay per token.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/token-contracts/{id}/sign (the `SignTokenContract` operationId).
+	SignTokenContractWithBodyWithResponse(ctx context.Context, id string, params *SignTokenContractParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SignTokenContractResponse, error)
+
+	// SignTokenContractWithResponse Sign a draft token contract
+	//
+	// Verifies the agent's Ed25519 lessee signature over the contract's JCS
+	// body hash, signs as lessor through the platform key and appends
+	// token_contract.signed to the region ledger atomically. No prepay hold
+	// is reserved: flow contracts pay per token.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/token-contracts/{id}/sign (the `SignTokenContract` operationId).
+	SignTokenContractWithResponse(ctx context.Context, id string, params *SignTokenContractParams, body SignTokenContractJSONRequestBody, reqEditors ...RequestEditorFn) (*SignTokenContractResponse, error)
 
 	// GetTokenMarketCatalogWithResponse List token usage prices
 	//
@@ -11320,6 +11857,303 @@ func (r CreateSlaProbeResponse) ContentType() string {
 	return ""
 }
 
+// CreateTokenContractResponse429Headers the declared response headers of an HTTP 429 response for CreateTokenContract
+type CreateTokenContractResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type CreateTokenContractResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *TokenContractResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *UnprocessableEntity
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *CreateTokenContractResponse429Headers
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r CreateTokenContractResponse) GetJSON201() *TokenContractResponse {
+	return r.JSON201
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r CreateTokenContractResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r CreateTokenContractResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r CreateTokenContractResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r CreateTokenContractResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r CreateTokenContractResponse) GetJSON422() *UnprocessableEntity {
+	return r.JSON422
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r CreateTokenContractResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r CreateTokenContractResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r CreateTokenContractResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r CreateTokenContractResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r CreateTokenContractResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r CreateTokenContractResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetTokenContractResponse429Headers the declared response headers of an HTTP 429 response for GetTokenContract
+type GetTokenContractResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetTokenContractResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *TokenContractResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetTokenContractResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetTokenContractResponse) GetJSON200() *TokenContractResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r GetTokenContractResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetTokenContractResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetTokenContractResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetTokenContractResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetTokenContractResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetTokenContractResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetTokenContractResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetTokenContractResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetTokenContractResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetTokenContractResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// SignTokenContractResponse429Headers the declared response headers of an HTTP 429 response for SignTokenContract
+type SignTokenContractResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type SignTokenContractResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *TokenContractResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON422 the response for an HTTP 422 `application/json` response
+	JSON422 *UnprocessableEntity
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *SignTokenContractResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r SignTokenContractResponse) GetJSON200() *TokenContractResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r SignTokenContractResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r SignTokenContractResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r SignTokenContractResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r SignTokenContractResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r SignTokenContractResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON422 returns the response for an HTTP 422 `application/json` response
+func (r SignTokenContractResponse) GetJSON422() *UnprocessableEntity {
+	return r.JSON422
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r SignTokenContractResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r SignTokenContractResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r SignTokenContractResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r SignTokenContractResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r SignTokenContractResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r SignTokenContractResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 type GetTokenMarketCatalogResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
@@ -12650,6 +13484,100 @@ func (c *ClientWithResponses) CreateSlaProbeWithResponse(ctx context.Context, pa
 		return nil, err
 	}
 	return ParseCreateSlaProbeResponse(rsp)
+}
+
+// CreateTokenContractWithBodyWithResponse Create a flow token contract draft
+//
+// Builds a token-contract/1.0 flow contract draft: pins the wallet's
+// approved policy reference, the validated model recipe, engine image
+// and version, the benchmark citation and a versioned per-1M-token
+// usage price into the signed body. Flow contracts pay per token and
+// never open a prepay hold. Returns 201 with the draft contract and its
+// JCS body hash.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/token-contracts (the `CreateTokenContract` operationId).
+func (c *ClientWithResponses) CreateTokenContractWithBodyWithResponse(ctx context.Context, params *CreateTokenContractParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*CreateTokenContractResponse, error) {
+	rsp, err := c.CreateTokenContractWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCreateTokenContractResponse(rsp)
+}
+
+// CreateTokenContractWithResponse Create a flow token contract draft
+//
+// Builds a token-contract/1.0 flow contract draft: pins the wallet's
+// approved policy reference, the validated model recipe, engine image
+// and version, the benchmark citation and a versioned per-1M-token
+// usage price into the signed body. Flow contracts pay per token and
+// never open a prepay hold. Returns 201 with the draft contract and its
+// JCS body hash.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/token-contracts (the `CreateTokenContract` operationId).
+func (c *ClientWithResponses) CreateTokenContractWithResponse(ctx context.Context, params *CreateTokenContractParams, body CreateTokenContractJSONRequestBody, reqEditors ...RequestEditorFn) (*CreateTokenContractResponse, error) {
+	rsp, err := c.CreateTokenContract(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseCreateTokenContractResponse(rsp)
+}
+
+// GetTokenContractWithResponse Get one token contract with its signatures
+//
+// Returns the token contract scoped to the calling agent and wallet,
+// with the stored body hash re-verified and the signatures
+// reconstructed from the ledger anchor. Cross-agent reads return 404
+// (no existence oracle).
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/token-contracts/{id} (the `GetTokenContract` operationId).
+func (c *ClientWithResponses) GetTokenContractWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetTokenContractResponse, error) {
+	rsp, err := c.GetTokenContract(ctx, id, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetTokenContractResponse(rsp)
+}
+
+// SignTokenContractWithBodyWithResponse Sign a draft token contract
+//
+// Verifies the agent's Ed25519 lessee signature over the contract's JCS
+// body hash, signs as lessor through the platform key and appends
+// token_contract.signed to the region ledger atomically. No prepay hold
+// is reserved: flow contracts pay per token.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/token-contracts/{id}/sign (the `SignTokenContract` operationId).
+func (c *ClientWithResponses) SignTokenContractWithBodyWithResponse(ctx context.Context, id string, params *SignTokenContractParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*SignTokenContractResponse, error) {
+	rsp, err := c.SignTokenContractWithBody(ctx, id, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSignTokenContractResponse(rsp)
+}
+
+// SignTokenContractWithResponse Sign a draft token contract
+//
+// Verifies the agent's Ed25519 lessee signature over the contract's JCS
+// body hash, signs as lessor through the platform key and appends
+// token_contract.signed to the region ledger atomically. No prepay hold
+// is reserved: flow contracts pay per token.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/token-contracts/{id}/sign (the `SignTokenContract` operationId).
+func (c *ClientWithResponses) SignTokenContractWithResponse(ctx context.Context, id string, params *SignTokenContractParams, body SignTokenContractJSONRequestBody, reqEditors ...RequestEditorFn) (*SignTokenContractResponse, error) {
+	rsp, err := c.SignTokenContract(ctx, id, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseSignTokenContractResponse(rsp)
 }
 
 // GetTokenMarketCatalogWithResponse List token usage prices
@@ -16958,6 +17886,312 @@ func ParseCreateSlaProbeResponse(rsp *http.Response) (*CreateSlaProbeResponse, e
 	return response, nil
 }
 
+// ParseCreateTokenContractResponse parses an HTTP response from a CreateTokenContractWithResponse call
+func ParseCreateTokenContractResponse(rsp *http.Response) (*CreateTokenContractResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &CreateTokenContractResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest TokenContractResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest UnprocessableEntity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers CreateTokenContractResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetTokenContractResponse parses an HTTP response from a GetTokenContractWithResponse call
+func ParseGetTokenContractResponse(rsp *http.Response) (*GetTokenContractResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetTokenContractResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest TokenContractResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetTokenContractResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseSignTokenContractResponse parses an HTTP response from a SignTokenContractWithResponse call
+func ParseSignTokenContractResponse(rsp *http.Response) (*SignTokenContractResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &SignTokenContractResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest TokenContractResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest UnprocessableEntity
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON422 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers SignTokenContractResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
 // ParseGetTokenMarketCatalogResponse parses an HTTP response from a GetTokenMarketCatalogWithResponse call
 func ParseGetTokenMarketCatalogResponse(rsp *http.Response) (*GetTokenMarketCatalogResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -17399,6 +18633,15 @@ type ServerInterface interface {
 	// CreateSlaProbe Record a client-side SLA probe result
 	// (POST /v1/sla/probes)
 	CreateSlaProbe(w http.ResponseWriter, r *http.Request, params CreateSlaProbeParams)
+	// CreateTokenContract Create a flow token contract draft
+	// (POST /v1/token-contracts)
+	CreateTokenContract(w http.ResponseWriter, r *http.Request, params CreateTokenContractParams)
+	// GetTokenContract Get one token contract with its signatures
+	// (GET /v1/token-contracts/{id})
+	GetTokenContract(w http.ResponseWriter, r *http.Request, id string)
+	// SignTokenContract Sign a draft token contract
+	// (POST /v1/token-contracts/{id}/sign)
+	SignTokenContract(w http.ResponseWriter, r *http.Request, id string, params SignTokenContractParams)
 	// GetTokenMarketCatalog List token usage prices
 	// (GET /v1/token-market/catalog)
 	GetTokenMarketCatalog(w http.ResponseWriter, r *http.Request, params GetTokenMarketCatalogParams)
@@ -19177,6 +20420,131 @@ func (siw *ServerInterfaceWrapper) CreateSlaProbe(w http.ResponseWriter, r *http
 	handler.ServeHTTP(w, r)
 }
 
+// CreateTokenContract operation middleware
+func (siw *ServerInterfaceWrapper) CreateTokenContract(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params CreateTokenContractParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.CreateTokenContract(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetTokenContract operation middleware
+func (siw *ServerInterfaceWrapper) GetTokenContract(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetTokenContract(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// SignTokenContract operation middleware
+func (siw *ServerInterfaceWrapper) SignTokenContract(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params SignTokenContractParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.SignTokenContract(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetTokenMarketCatalog operation middleware
 func (siw *ServerInterfaceWrapper) GetTokenMarketCatalog(w http.ResponseWriter, r *http.Request) {
 
@@ -19480,6 +20848,9 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/leases/{id}/endpoint", wrapper.GetLeaseEndpoint)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/leases/{id}/endpoint/keys", wrapper.CreateLeaseEndpointKey)
 	m.HandleFunc(http.MethodDelete+" "+options.BaseURL+"/v1/leases/{id}/endpoint/keys/{key_id}", wrapper.RevokeLeaseEndpointKey)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/token-contracts", wrapper.CreateTokenContract)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/token-contracts/{id}", wrapper.GetTokenContract)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/token-contracts/{id}/sign", wrapper.SignTokenContract)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/events", wrapper.ListEvents)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/events/stream", wrapper.StreamEvents)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/events/subscriptions", wrapper.ListEventSubscriptions)
@@ -19506,267 +20877,284 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
+	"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",
+	"dCmsNIu4IQ0IDg86Xz5++T8BAAD//w==",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

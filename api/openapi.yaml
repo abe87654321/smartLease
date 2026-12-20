@@ -27,6 +27,8 @@ tags:
     description: Pricing and fit quotations
   - name: lease
     description: Lease drafts, confirmation gating and contract signing
+  - name: tokencontract
+    description: Flow token contract drafts and two-party signing (pay per token, no hold)
   - name: endpoint
     description: Lease inference endpoint metadata and show-once API key lifecycle
   - name: wallet
@@ -1162,6 +1164,134 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/token-contracts:
+    post:
+      tags: [tokencontract]
+      operationId: createTokenContract
+      summary: Create a flow token contract draft
+      description: |
+        Builds a token-contract/1.0 flow contract draft: pins the wallet's
+        approved policy reference, the validated model recipe, engine image
+        and version, the benchmark citation and a versioned per-1M-token
+        usage price into the signed body. Flow contracts pay per token and
+        never open a prepay hold. Returns 201 with the draft contract and its
+        JCS body hash.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenContractCreateRequest'
+      responses:
+        '201':
+          description: Token contract draft created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenContractResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/token-contracts/{id}:
+    get:
+      tags: [tokencontract]
+      operationId: getTokenContract
+      summary: Get one token contract with its signatures
+      description: |
+        Returns the token contract scoped to the calling agent and wallet,
+        with the stored body hash re-verified and the signatures
+        reconstructed from the ledger anchor. Cross-agent reads return 404
+        (no existence oracle).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Token contract identifier (ct_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Token contract detail
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenContractResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/token-contracts/{id}/sign:
+    post:
+      tags: [tokencontract]
+      operationId: signTokenContract
+      summary: Sign a draft token contract
+      description: |
+        Verifies the agent's Ed25519 lessee signature over the contract's JCS
+        body hash, signs as lessor through the platform key and appends
+        token_contract.signed to the region ledger atomically. No prepay hold
+        is reserved: flow contracts pay per token.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Token contract identifier (ct_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenContractSignRequest'
+      responses:
+        '200':
+          description: Token contract signed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenContractResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -3063,6 +3193,153 @@ components:
           pattern: '^sha256:[0-9a-f]{64}$'
         hold_id:
           type: string
+        ledger_seq:
+          type: integer
+          minimum: 1
+    TokenContractCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [kind, region, recipe_id]
+      properties:
+        kind:
+          type: string
+          enum: [flow]
+          description: Contract kind; B1 supports flow (pay per token) only, plan lands in B2.
+        region:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: Must match the agent's wallet region.
+        recipe_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        model:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional model pin; must match the recipe's model when provided.
+    TokenContractSignRequest:
+      type: object
+      additionalProperties: false
+      required: [lessee_sig]
+      properties:
+        lessee_sig:
+          type: string
+          minLength: 1
+          maxLength: 256
+          description: base64url raw Ed25519 signature over the contract hash.
+    TokenContract:
+      type: object
+      additionalProperties: false
+      description: Token contract JSON per DESIGN section 4.1 (spec_version token-contract/1.0). A flow contract has no term, node, SLA, data terms or prepay hold.
+      required: [contract_id, spec_version, kind, region, currency, parties, authorization, workload, pricing]
+      properties:
+        contract_id:
+          type: string
+        spec_version:
+          type: string
+        kind:
+          type: string
+          enum: [flow]
+        region:
+          type: string
+        currency:
+          type: string
+        parties:
+          type: object
+          additionalProperties: false
+          required: [wallet, agent, agent_key_fp, platform]
+          properties:
+            wallet:
+              type: string
+            agent:
+              type: string
+            agent_key_fp:
+              type: string
+            platform:
+              type: string
+        authorization:
+          type: object
+          additionalProperties: false
+          required: [policy_ref, policy_version, policy_hash, approved_by]
+          properties:
+            policy_ref:
+              type: string
+            policy_version:
+              type: integer
+            policy_hash:
+              type: string
+              pattern: '^sha256:[0-9a-f]{64}$'
+            approved_by:
+              type: string
+        workload:
+          type: object
+          additionalProperties: false
+          required: [model, quant, engine, recipe_id, engine_image, engine_version, ctx_in, ctx_out, benchmark_id]
+          properties:
+            model:
+              type: string
+            quant:
+              type: string
+            engine:
+              type: string
+            recipe_id:
+              type: string
+            engine_image:
+              type: string
+            engine_version:
+              type: string
+            ctx_in:
+              type: integer
+              minimum: 1
+            ctx_out:
+              type: integer
+              minimum: 1
+            benchmark_id:
+              type: string
+              description: Benchmark citation backing the performance claim (no perf claim without a benchmark).
+        pricing:
+          type: object
+          additionalProperties: false
+          required: [usage]
+          properties:
+            usage:
+              type: object
+              additionalProperties: false
+              required: [enabled, price_ref, unit]
+              properties:
+                enabled:
+                  type: boolean
+                price_ref:
+                  type: string
+                  description: Versioned per-1M-token usage price reference pinned at contract time.
+                unit:
+                  type: string
+        signatures:
+          type: object
+          additionalProperties: true
+          description: Present once the contract is signed (lessee agent, lessor platform, ledger anchor).
+    TokenContractResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, contract_id, kind, state, contract, contract_hash]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        contract_id:
+          type: string
+        kind:
+          type: string
+          enum: [flow]
+        state:
+          type: string
+          description: Contract state; draft until both signatures and the ledger anchor are recorded, then signed.
+        contract:
+          $ref: '#/components/schemas/TokenContract'
+        contract_hash:
+          type: string
+          pattern: '^sha256:[0-9a-f]{64}$'
         ledger_seq:
           type: integer
           minimum: 1

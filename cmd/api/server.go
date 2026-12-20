@@ -40,6 +40,7 @@ import (
 	"github.com/ql/compute-lease/internal/reports"
 	"github.com/ql/compute-lease/internal/requestid"
 	"github.com/ql/compute-lease/internal/sla"
+	"github.com/ql/compute-lease/internal/tokenflow"
 	"github.com/ql/compute-lease/internal/wallet"
 )
 
@@ -64,9 +65,10 @@ type Config struct {
 	// DevFakePayments enables the dev-only Fake payment rail for wallet
 	// top-ups. It must stay false outside development.
 	DevFakePayments bool
-	// PlatformSigner signs lease contracts as lessor. Production must provide
-	// a KMS/HSM implementation or a configured file signer; the ephemeral
-	// dev fallback requires an explicit DevEphemeralPlatformSigner opt-in.
+	// PlatformSigner signs lease and token contracts as lessor. Production
+	// must provide a KMS/HSM implementation or a configured file signer; the
+	// ephemeral dev fallback requires an explicit DevEphemeralPlatformSigner
+	// opt-in.
 	PlatformSigner             contract.Signer
 	DevEphemeralPlatformSigner bool
 	// NodeControlAddr enables the mTLS node control-channel listener when
@@ -80,6 +82,7 @@ type Config struct {
 
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
+	tokenService    tokenflowService
 	events          eventService
 	webhooks        webhookService
 	reports         reportService
@@ -126,6 +129,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, err
 	}
+	tokenSvc, err := tokenflow.NewService(pool, catalog, signer, tokenflow.Config{Now: norm.Now})
+	if err != nil {
+		return nil, err
+	}
+	norm.tokenService = tokenSvc
 	nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: norm.Now})
 	if err != nil {
 		return nil, err
@@ -310,6 +318,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		wallets:         walletSvc,
 		policies:        policySvc,
 		leases:          leaseSvc,
+		tokenflow:       cfg.tokenService,
 		nodes:           cfg.nodeRegistry,
 		endpoints:       cfg.endpointService,
 		events:          cfg.events,
@@ -353,6 +362,7 @@ type apiServer struct {
 	wallets         *wallet.Service
 	policies        *policy.Service
 	leases          leaseService
+	tokenflow       tokenflowService
 	nodes           freeCountProvider
 	endpoints       endpointService
 	events          eventService
