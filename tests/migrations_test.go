@@ -83,6 +83,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"sla_evaluation_state",
 		"migration_offers",
 		"node_accelerators",
+		"benchmarks",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -182,6 +183,25 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 
 	mustExec(t, ctx, db, `INSERT INTO recipes (id, model, quant, engine, params, mem_required_gb) VALUES ('rc_1', 'DeepSeek-V4.1-Flash', 'fp8', 'vllm', '{}', 110)`)
+	// B0-05 schema: C-4 engine pinning on recipes (defaults backfill existing
+	// rows) and the persisted benchmarks table.
+	var defImage, defVersion string
+	if err := db.QueryRowContext(ctx, `SELECT engine_image, engine_version FROM recipes WHERE id = 'rc_1'`).Scan(&defImage, &defVersion); err != nil {
+		t.Fatalf("query recipe engine defaults: %v", err)
+	}
+	if defImage != "vllm/vllm-openai" || defVersion != "0.11.0" {
+		t.Fatalf("recipe engine defaults = %q/%q, want vllm/vllm-openai/0.11.0", defImage, defVersion)
+	}
+	mustExec(t, ctx, db, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_1', 'dgx-spark-128g', 'rc_1', '0.11.0', 'vllm-bench-serving', 300000, 52, 1500, now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_dup', 'dgx-spark-128g', 'rc_1', '0.11.0', 'vllm-bench-serving', 300000, 52, 1500, now())`); err == nil {
+		t.Fatal("duplicate benchmark id was accepted, want PRIMARY KEY violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_version, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_nomethod', 'dgx-spark-128g', 'rc_1', '0.11.0', 300000, 52, 1500, now())`); err == nil {
+		t.Fatal("benchmark row without method was accepted, want NOT NULL violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, method, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_noengine', 'dgx-spark-128g', 'rc_1', 'vllm-bench-serving', 300000, 52, 1500, now())`); err == nil {
+		t.Fatal("benchmark row without engine_version was accepted, want NOT NULL violation")
+	}
 	mustExec(t, ctx, db, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end) VALUES ('ls_1', 'w_1', 'ag_1', 'cn-gd', 'nd_1', 'signed', now(), now() + interval '1 day')`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state) VALUES ('ls_bad', 'w_1', 'ag_1', 'cn-gd', 'bogus')`); err == nil {
 		t.Fatal("invalid lease state was accepted, want CHECK violation")

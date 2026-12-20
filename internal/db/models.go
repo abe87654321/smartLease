@@ -40,6 +40,18 @@ type AuditLog struct {
 	CreatedAt    pgtype.Timestamptz
 }
 
+type Benchmark struct {
+	ID            string
+	NodeClass     string
+	RecipeID      string
+	EngineVersion string
+	Method        string
+	CtxIn         int32
+	DecodeTokS    pgtype.Numeric
+	TtftMs        pgtype.Numeric
+	MeasuredAt    pgtype.Timestamptz
+}
+
 type Charge struct {
 	ID          string
 	LeaseID     string
@@ -247,6 +259,8 @@ type Recipe struct {
 	Engine        pgtype.Text
 	Params        []byte
 	MemRequiredGb pgtype.Numeric
+	EngineImage   string
+	EngineVersion string
 }
 
 type RefreshToken struct {

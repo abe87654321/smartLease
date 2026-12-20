@@ -2510,6 +2510,13 @@ components:
           type: string
         engine:
           type: string
+          description: Engine family, e.g. vllm.
+        engine_image:
+          type: string
+          description: Engine image pinned by the recipe (v1.2, C-4, DESIGN section 4.1), e.g. vllm/vllm-openai.
+        engine_version:
+          type: string
+          description: Engine version pinned by the recipe (v1.2, C-4, DESIGN section 4.1), e.g. 0.11.0.
         ctx_in:
           type: integer
           minimum: 1
@@ -2530,6 +2537,12 @@ components:
           type: string
         recipe_id:
           type: string
+        engine_version:
+          type: string
+          description: Engine version the benchmark was measured with (v1.2, C-4); must match the recipe's engine_version.
+        method:
+          type: string
+          description: Measurement method (v1.2, C-4), e.g. vllm-bench-serving.
         ctx_in:
           type: integer
           minimum: 1
@@ -2904,7 +2917,7 @@ components:
     LeaseContract:
       type: object
       additionalProperties: false
-      description: LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.1).
+      description: LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.1 or lease-contract/1.2; 1.2 adds pricing.billing.downtime and workload.engine_image/engine_version).
       required: [contract_id, spec_version, region, currency, parties, authorization, node, workload, term, pricing, sla, data_terms, termination]
       properties:
         contract_id:
@@ -2927,6 +2940,7 @@ components:
         workload:
           type: object
           additionalProperties: true
+          description: Deployed model recipe and benchmark citation; lease-contract/1.2 adds engine_image and engine_version (C-4, DESIGN section 4.1).
         term:
           type: object
           additionalProperties: true

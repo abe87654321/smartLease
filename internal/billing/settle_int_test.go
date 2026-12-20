@@ -124,13 +124,15 @@ func seedSettleFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 		PolicyHash:    polHashStr,
 		ApprovedAt:    start,
 		Workload: contract.Workload{
-			Model:       "DeepSeek-V4.1-Flash",
-			Quant:       "fp8",
-			Engine:      "vllm",
-			RecipeID:    "rc-12",
-			CtxIn:       100000,
-			CtxOut:      4096,
-			BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
+			Model:         "DeepSeek-V4.1-Flash",
+			Quant:         "fp8",
+			Engine:        "vllm",
+			RecipeID:      "rc-12",
+			EngineImage:   "vllm/vllm-openai",
+			EngineVersion: "0.11.0",
+			CtxIn:         100000,
+			CtxOut:        4096,
+			BenchmarkID:   "bm-2026-12-dgxspark-dsv41f-fp8",
 		},
 		Term: contract.TermInput{
 			Start:      start,
@@ -1164,6 +1166,8 @@ func TestInt_SettleDowntimeSkipGatedOnContractVersion(t *testing.T) {
 	updateFixtureContract(t, ctx, pool, fA, func(c *contract.Contract) {
 		c.SpecVersion = contract.SpecVersionV11
 		c.Pricing.Billing.Downtime = ""
+		c.Workload.EngineVersion = ""
+		c.Workload.EngineImage = ""
 	})
 	// B: current lease-contract/1.2 with the signed downtime term.
 	fB := seedSettleFixture(t, ctx, pool, base+"b", start)
@@ -1382,6 +1386,8 @@ func TestInt_SettleCancelV11ContractChargesDownFirstHour(t *testing.T) {
 	updateFixtureContract(t, ctx, pool, f, func(c *contract.Contract) {
 		c.SpecVersion = contract.SpecVersionV11
 		c.Pricing.Billing.Downtime = ""
+		c.Workload.EngineVersion = ""
+		c.Workload.EngineImage = ""
 	})
 	// First completed hour has a platform down sample.
 	insertSlaSample(t, ctx, pool, f.leaseID, start.Add(30*time.Minute), "platform", false)

@@ -49,6 +49,7 @@ func TestSec_SI12_ContractHashAndSignatureUseJCS(t *testing.T) {
 		ApprovedAt:    time.Date(2026, 12, 18, 10, 0, 0, 0, loc),
 		Workload: contract.Workload{
 			Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm", RecipeID: "rc-12",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 300000, CtxOut: 32768, BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
 		},
 		Term: contract.TermInput{
@@ -177,6 +178,7 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 		ApprovedAt:    time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC),
 		Workload: contract.Workload{
 			Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm", RecipeID: "rc-12",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 300000, CtxOut: 32768, BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
 		},
 		Term: contract.TermInput{
@@ -231,11 +233,13 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 		t.Fatalf("1.2 VerifyContract: %v", err)
 	}
 
-	// A stored 1.1 contract (pre-v1.2, no downtime field) still validates and
-	// verifies under dual-version acceptance.
+	// A stored 1.1 contract (pre-v1.2, no downtime field, no workload engine
+	// terms) still validates and verifies under dual-version acceptance.
 	c11 := c12
 	c11.SpecVersion = "lease-contract/1.1"
 	c11.Pricing.Billing.Downtime = ""
+	c11.Workload.EngineVersion = ""
+	c11.Workload.EngineImage = ""
 	if err := c11.Validate(); err != nil {
 		t.Fatalf("stored 1.1 Validate: %v", err)
 	}
@@ -254,6 +258,9 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 	}
 	if bytes.Contains(raw11, []byte(`"downtime"`)) {
 		t.Fatalf("1.1 body emits the 1.2 downtime field: %s", raw11)
+	}
+	if bytes.Contains(raw11, []byte(`"engine_version"`)) || bytes.Contains(raw11, []byte(`"engine_image"`)) {
+		t.Fatalf("1.1 body emits the 1.2 workload engine fields: %s", raw11)
 	}
 
 	// Cross-version tamper: the 1.1 signatures must not verify against the
@@ -275,10 +282,16 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 	// 1.2 without its required term, with a different value, 1.1 carrying the
 	// 1.2 term, or any other version must all be rejected by Validate.
 	for name, mutate := range map[string]func(*contract.Contract){
-		"1.2 missing downtime": func(c *contract.Contract) { c.Pricing.Billing.Downtime = "" },
-		"1.2 unknown downtime": func(c *contract.Contract) { c.Pricing.Billing.Downtime = "billed" },
-		"1.1 with downtime":    func(c *contract.Contract) { c.SpecVersion = "lease-contract/1.1" },
-		"unknown version":      func(c *contract.Contract) { c.SpecVersion = "lease-contract/0.9" },
+		"1.2 missing downtime":       func(c *contract.Contract) { c.Pricing.Billing.Downtime = "" },
+		"1.2 unknown downtime":       func(c *contract.Contract) { c.Pricing.Billing.Downtime = "billed" },
+		"1.1 with downtime":          func(c *contract.Contract) { c.SpecVersion = "lease-contract/1.1" },
+		"unknown version":            func(c *contract.Contract) { c.SpecVersion = "lease-contract/0.9" },
+		"1.2 missing engine version": func(c *contract.Contract) { c.Workload.EngineVersion = "" },
+		"1.2 missing engine image":   func(c *contract.Contract) { c.Workload.EngineImage = "" },
+		"1.1 with engine terms": func(c *contract.Contract) {
+			c.SpecVersion = "lease-contract/1.1"
+			c.Pricing.Billing.Downtime = ""
+		},
 	} {
 		bad := c12
 		mutate(&bad)

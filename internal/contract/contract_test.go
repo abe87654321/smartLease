@@ -67,13 +67,15 @@ func exampleInput(t *testing.T) BuildInput {
 		PolicyHash:    testPolicyHash(),
 		ApprovedAt:    time.Date(2026, 12, 15, 21, 2, 11, 0, loc),
 		Workload: Workload{
-			Model:       "DeepSeek-V4.1-Flash",
-			Quant:       "fp8",
-			Engine:      "vllm",
-			RecipeID:    "rc-12",
-			CtxIn:       300000,
-			CtxOut:      32768,
-			BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
+			Model:         "DeepSeek-V4.1-Flash",
+			Quant:         "fp8",
+			Engine:        "vllm",
+			RecipeID:      "rc-12",
+			EngineImage:   "vllm/vllm-openai",
+			EngineVersion: "0.11.0",
+			CtxIn:         300000,
+			CtxOut:        32768,
+			BenchmarkID:   "bm-2026-12-dgxspark-dsv41f-fp8",
 		},
 		Term: TermInput{
 			Start:      time.Date(2026, 12, 18, 0, 0, 0, 0, loc),
@@ -221,9 +223,10 @@ func TestBuildMatchesDesignSchema(t *testing.T) {
 	}
 
 	workload := mustObject(t, root["workload"])
-	assertKeys(t, "workload", workload, "model", "quant", "engine", "recipe_id", "ctx_in", "ctx_out", "benchmark_id")
+	assertKeys(t, "workload", workload, "model", "quant", "engine", "recipe_id", "engine_image", "engine_version", "ctx_in", "ctx_out", "benchmark_id")
 	if workload["model"] != "DeepSeek-V4.1-Flash" || workload["quant"] != "fp8" ||
 		workload["engine"] != "vllm" || workload["recipe_id"] != "rc-12" ||
+		workload["engine_image"] != "vllm/vllm-openai" || workload["engine_version"] != "0.11.0" ||
 		workload["benchmark_id"] != "bm-2026-12-dgxspark-dsv41f-fp8" {
 		t.Fatalf("workload = %v", workload)
 	}
@@ -452,6 +455,8 @@ func TestBuildRejectsInvalidInputs(t *testing.T) {
 		{"missing quant", func(in *BuildInput) { in.Workload.Quant = "" }},
 		{"missing engine", func(in *BuildInput) { in.Workload.Engine = "" }},
 		{"missing recipe", func(in *BuildInput) { in.Workload.RecipeID = "" }},
+		{"missing engine image", func(in *BuildInput) { in.Workload.EngineImage = "" }},
+		{"missing engine version", func(in *BuildInput) { in.Workload.EngineVersion = "" }},
 		{"missing benchmark", func(in *BuildInput) { in.Workload.BenchmarkID = "" }},
 		{"zero ctx in", func(in *BuildInput) { in.Workload.CtxIn = 0 }},
 		{"zero ctx out", func(in *BuildInput) { in.Workload.CtxOut = 0 }},
@@ -513,6 +518,12 @@ func TestValidateRejectsTamperedBody(t *testing.T) {
 		{"1.2 missing downtime", func(c *Contract) { c.Pricing.Billing.Downtime = "" }},
 		{"1.2 unknown downtime", func(c *Contract) { c.Pricing.Billing.Downtime = "billed" }},
 		{"1.1 with downtime term", func(c *Contract) { c.SpecVersion = SpecVersionV11 }},
+		{"1.2 missing engine version", func(c *Contract) { c.Workload.EngineVersion = "" }},
+		{"1.2 missing engine image", func(c *Contract) { c.Workload.EngineImage = "" }},
+		{"1.1 with engine terms", func(c *Contract) {
+			c.SpecVersion = SpecVersionV11
+			c.Pricing.Billing.Downtime = ""
+		}},
 		{"bad region", func(c *Contract) { c.Region = "BAD" }},
 		{"bad currency", func(c *Contract) { c.Currency = "usd" }},
 		{"bad policy hash", func(c *Contract) { c.Authorization.PolicyHash = badHash }},
@@ -620,11 +631,14 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 	}
 
 	// A stored 1.1 body is exactly the 1.2 body without the 1.2 terms: no
-	// "downtime" key at all, and spec_version 1.1. This pins the canonical
-	// bytes (and therefore the hash) of 1.1 contracts built before v1.2.
+	// "downtime" key, no workload engine_image/engine_version keys, and
+	// spec_version 1.1. This pins the canonical bytes (and therefore the
+	// hash) of 1.1 contracts built before v1.2.
 	c11 := c12
 	c11.SpecVersion = SpecVersionV11
 	c11.Pricing.Billing.Downtime = ""
+	c11.Workload.EngineVersion = ""
+	c11.Workload.EngineImage = ""
 	if err := c11.Validate(); err != nil {
 		t.Fatalf("1.1 Validate: %v", err)
 	}
@@ -635,11 +649,15 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 	if bytes.Contains(raw11, []byte(`"downtime"`)) {
 		t.Fatalf("1.1 body must not emit the 1.2 downtime field: %s", raw11)
 	}
+	if bytes.Contains(raw11, []byte(`"engine_version"`)) || bytes.Contains(raw11, []byte(`"engine_image"`)) {
+		t.Fatalf("1.1 body must not emit the 1.2 workload engine fields: %s", raw11)
+	}
 	raw12, err := json.Marshal(c12)
 	if err != nil {
 		t.Fatal(err)
 	}
 	want11 := bytes.Replace(raw12, []byte(`,"downtime":"not_billed"`), nil, 1)
+	want11 = bytes.Replace(want11, []byte(`,"engine_image":"vllm/vllm-openai","engine_version":"0.11.0"`), nil, 1)
 	want11 = bytes.Replace(want11, []byte(`"spec_version":"lease-contract/1.2"`), []byte(`"spec_version":"lease-contract/1.1"`), 1)
 	if !bytes.Equal(raw11, want11) {
 		t.Fatalf("1.1 body changed shape vs pre-v1.2 1.1 body:\n got  %s\n want %s", raw11, want11)
@@ -729,6 +747,24 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 	v11WithTerm.Pricing.Billing.Downtime = "not_billed"
 	if err := v11WithTerm.Validate(); !errors.Is(err, ErrInvalidContract) {
 		t.Fatalf("1.1 with downtime Validate = %v, want ErrInvalidContract", err)
+	}
+
+	// The same dual-version rule covers the C-4 engine terms: a signed 1.2
+	// body with a stripped engine_version fails verification, a 1.2 body
+	// without it fails Validate, and a 1.1 body carrying the engine terms is
+	// rejected.
+	strippedEngine := c12
+	strippedEngine.Workload.EngineVersion = ""
+	if err := VerifyContract(strippedEngine, lesseePub, platform.pub); err == nil {
+		t.Fatal("1.2 signatures verified against a body with stripped engine_version")
+	}
+	if err := strippedEngine.Validate(); err == nil {
+		t.Fatal("1.2 body with empty engine_version passed Validate")
+	}
+	v11WithEngine := c11
+	v11WithEngine.Workload.EngineVersion = "0.11.0"
+	if err := v11WithEngine.Validate(); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("1.1 with engine_version Validate = %v, want ErrInvalidContract", err)
 	}
 }
 

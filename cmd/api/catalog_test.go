@@ -230,6 +230,11 @@ func TestCatalogRecipesEndpoint(t *testing.T) {
 		rc12.MemRequiredGb == nil || *rc12.MemRequiredGb != 110 {
 		t.Errorf("rc-12 = %+v", *rc12)
 	}
+	// B0-05 (C-4): recipes expose their pinned engine image and version.
+	if rc12.EngineImage == nil || *rc12.EngineImage != "vllm/vllm-openai" ||
+		rc12.EngineVersion == nil || *rc12.EngineVersion != "0.11.0" {
+		t.Errorf("rc-12 engine pin = image %v version %v, want vllm/vllm-openai/0.11.0", rc12.EngineImage, rc12.EngineVersion)
+	}
 
 	status, body = catalogGet(t, h, "/v1/catalog/recipes?region=us-west")
 	if status != http.StatusOK {
@@ -269,6 +274,11 @@ func TestCatalogBenchmarksEndpoint(t *testing.T) {
 		seen[b.BenchmarkId] = true
 		if b.DecodeTokS <= 0 || b.TtftMs <= 0 || b.CtxIn <= 0 || b.MeasuredAt.IsZero() {
 			t.Errorf("benchmark %+v has missing performance fields", b)
+		}
+		// B0-05 (C-4): benchmarks expose their pinned engine version and
+		// measurement method.
+		if b.EngineVersion == nil || *b.EngineVersion != "0.11.0" || b.Method == nil || *b.Method != "vllm-bench-serving" {
+			t.Errorf("benchmark %s engine pin = version %v method %v, want 0.11.0/vllm-bench-serving", b.BenchmarkId, b.EngineVersion, b.Method)
 		}
 		if b.BenchmarkId == "bm-2026-12-dgxspark-dsv41f-fp8" {
 			found = true

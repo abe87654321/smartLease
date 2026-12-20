@@ -31,9 +31,9 @@ const (
 	// and verification accept them unchanged (DESIGN.md §4.1).
 	SpecVersionV11 = "lease-contract/1.1"
 	// SpecVersion is the current LeaseContract schema version (DESIGN.md §4.1).
-	// lease-contract/1.2 adds the signed pricing.billing.downtime term (C-5);
-	// workload engine terms (C-4) and pricing.retention (C-1) land in 1.2
-	// builds in later v1.2 tasks.
+	// lease-contract/1.2 adds the signed pricing.billing.downtime term (C-5)
+	// and the workload engine pin (workload.engine_image + engine_version,
+	// C-4); pricing.retention (C-1) lands in 1.2 builds in a later v1.2 task.
 	SpecVersion = "lease-contract/1.2"
 	// DowntimeNotBilled is the v1.2 (C-5) signed billing term: a completed
 	// hour marked down by the platform probe is not billed.
@@ -285,14 +285,19 @@ type Network struct {
 }
 
 // Workload is the deployed model recipe and benchmark citation.
+// EngineImage and EngineVersion are the lease-contract/1.2 (C-4) signed terms
+// (DESIGN.md §4.1); the omitempty tags keep stored 1.1 bodies byte-identical
+// to pre-v1.2 output.
 type Workload struct {
-	Model       string `json:"model"`
-	Quant       string `json:"quant"`
-	Engine      string `json:"engine"`
-	RecipeID    string `json:"recipe_id"`
-	CtxIn       int    `json:"ctx_in"`
-	CtxOut      int    `json:"ctx_out"`
-	BenchmarkID string `json:"benchmark_id"`
+	Model         string `json:"model"`
+	Quant         string `json:"quant"`
+	Engine        string `json:"engine"`
+	RecipeID      string `json:"recipe_id"`
+	EngineImage   string `json:"engine_image,omitempty"`
+	EngineVersion string `json:"engine_version,omitempty"`
+	CtxIn         int    `json:"ctx_in"`
+	CtxOut        int    `json:"ctx_out"`
+	BenchmarkID   string `json:"benchmark_id"`
 }
 
 // Term is the lease period and renewal snapshot.
@@ -677,16 +682,26 @@ func (c Contract) Validate() error {
 	}
 	// Dual spec-version acceptance (DESIGN.md §4.1): stored 1.1 bodies keep
 	// their signed meaning (no 1.2 terms), 1.2 bodies must carry the signed
-	// downtime term. Both versions hash/verify with the same JCS algorithm.
+	// downtime term and the workload engine pin. Both versions hash/verify
+	// with the same JCS algorithm.
 	switch c.SpecVersion {
 	case SpecVersionV11:
 		if c.Pricing.Billing.Downtime != "" {
 			return fmt.Errorf("%w: spec_version %q must not set pricing.billing.downtime", ErrInvalidContract, SpecVersionV11)
 		}
+		if c.Workload.EngineVersion != "" || c.Workload.EngineImage != "" {
+			return fmt.Errorf("%w: spec_version %q must not set workload.engine_version or workload.engine_image", ErrInvalidContract, SpecVersionV11)
+		}
 	case SpecVersion:
 		if c.Pricing.Billing.Downtime != DowntimeNotBilled {
 			return fmt.Errorf("%w: spec_version %q requires pricing.billing.downtime %q, got %q",
 				ErrInvalidContract, SpecVersion, DowntimeNotBilled, c.Pricing.Billing.Downtime)
+		}
+		if strings.TrimSpace(c.Workload.EngineVersion) == "" {
+			return fmt.Errorf("%w: spec_version %q requires workload.engine_version", ErrInvalidContract, SpecVersion)
+		}
+		if strings.TrimSpace(c.Workload.EngineImage) == "" {
+			return fmt.Errorf("%w: spec_version %q requires workload.engine_image", ErrInvalidContract, SpecVersion)
 		}
 	default:
 		return fmt.Errorf("%w: unsupported spec_version %q (want %s or %s)",

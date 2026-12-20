@@ -358,16 +358,22 @@ func TestTensorParallelFitCheck(t *testing.T) {
 	}
 	cat, err := NewCatalog(regions, nodeCat, SeedModels(), []Recipe{
 		{RecipeID: "rc-150", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 100000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(100), KVPerTokenGB: decimal.RequireFromString("0.0005"), MemRequiredGB: decimal.NewFromInt(150)},
 		{RecipeID: "rc-800", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 500000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(750), KVPerTokenGB: decimal.RequireFromString("0.0001"), MemRequiredGB: decimal.NewFromInt(800)},
 		{RecipeID: "rc-48", Model: "Qwen3-32B", Quant: "fp8", Engine: "vllm",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 40000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(40), KVPerTokenGB: decimal.RequireFromString("0.0002"), MemRequiredGB: decimal.NewFromInt(48)},
 		{RecipeID: "rc-300", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 400000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(100), KVPerTokenGB: decimal.RequireFromString("0.0005"), MemRequiredGB: decimal.NewFromInt(300)},
 		{RecipeID: "rc-3072", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 72000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(3000), KVPerTokenGB: decimal.RequireFromString("0.001"), MemRequiredGB: decimal.NewFromInt(3072)},
 		{RecipeID: "rc-3168", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 168000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(3000), KVPerTokenGB: decimal.RequireFromString("0.001"), MemRequiredGB: decimal.NewFromInt(3168)},
 	}, nil, nil, nil, nil)
 	if err != nil {
@@ -528,11 +534,14 @@ func TestFitRemediationExcludesUnfittedAlternatives(t *testing.T) {
 	}
 	cat, err := NewCatalog(regions, nodeCat, SeedModels(), []Recipe{
 		{RecipeID: "rc-44", Model: "Qwen3-32B", Quant: "fp8", Engine: "vllm",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 40000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(40), KVPerTokenGB: decimal.RequireFromString("0.0001"), MemRequiredGB: decimal.NewFromInt(44)},
 	}, []Benchmark{
 		{ID: "bm-a10g-qwen-rc44", NodeClass: "a10g-3x16g", RecipeID: "rc-44", CtxIn: 40000,
+			EngineVersion: "0.11.0", Method: "vllm-bench-serving",
 			DecodeTokS: decimal.NewFromInt(50), TtftMs: decimal.NewFromInt(900), MeasuredAt: quoteNow},
 		{ID: "bm-gaudi2-qwen-rc44", NodeClass: "gaudi2-8x96g", RecipeID: "rc-44", CtxIn: 40000,
+			EngineVersion: "0.11.0", Method: "vllm-bench-serving",
 			DecodeTokS: decimal.NewFromInt(40), TtftMs: decimal.NewFromInt(1200), MeasuredAt: quoteNow},
 	}, nil, nil, nil)
 	if err != nil {

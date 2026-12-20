@@ -43,6 +43,7 @@ func outageContract(t *testing.T, walletID, agentID, contractID, nodeClass strin
 		ApprovedAt:    start,
 		Workload: contract.Workload{
 			Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm", RecipeID: "rc-12",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 			CtxIn: 300000, CtxOut: 32768, BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
 		},
 		Term: contract.TermInput{

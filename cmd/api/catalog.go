@@ -146,11 +146,15 @@ func (s *apiServer) ListCatalogRecipes(w http.ResponseWriter, _ *http.Request, p
 		ctxIn := r.CtxIn
 		ctxOut := r.CtxOut
 		mem := decimalFloat32(r.MemRequiredGB)
+		engineImage := r.EngineImage
+		engineVersion := r.EngineVersion
 		out = append(out, api.Recipe{
 			RecipeId:      r.RecipeID,
 			Model:         r.Model,
 			Quant:         r.Quant,
 			Engine:        r.Engine,
+			EngineImage:   &engineImage,
+			EngineVersion: &engineVersion,
 			CtxIn:         &ctxIn,
 			CtxOut:        &ctxOut,
 			MemRequiredGb: &mem,
@@ -164,14 +168,18 @@ func (s *apiServer) ListCatalogBenchmarks(w http.ResponseWriter, _ *http.Request
 	benchmarks := s.catalog.Benchmarks()
 	out := make([]api.Benchmark, 0, len(benchmarks))
 	for _, b := range benchmarks {
+		engineVersion := b.EngineVersion
+		method := b.Method
 		out = append(out, api.Benchmark{
-			BenchmarkId: b.ID,
-			NodeClass:   b.NodeClass,
-			RecipeId:    b.RecipeID,
-			CtxIn:       b.CtxIn,
-			DecodeTokS:  decimalFloat32(b.DecodeTokS),
-			TtftMs:      decimalFloat32(b.TtftMs),
-			MeasuredAt:  b.MeasuredAt,
+			BenchmarkId:   b.ID,
+			NodeClass:     b.NodeClass,
+			RecipeId:      b.RecipeID,
+			EngineVersion: &engineVersion,
+			Method:        &method,
+			CtxIn:         b.CtxIn,
+			DecodeTokS:    decimalFloat32(b.DecodeTokS),
+			TtftMs:        decimalFloat32(b.TtftMs),
+			MeasuredAt:    b.MeasuredAt,
 		})
 	}
 	writeJSON(w, http.StatusOK, api.CatalogBenchmarksResponse{SpecVersion: api.N11, Benchmarks: out})

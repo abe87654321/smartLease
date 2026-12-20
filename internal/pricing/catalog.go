@@ -61,12 +61,16 @@ func (m Model) Validate() error {
 
 // Recipe is a deployment recipe: model + quant + engine + parameters. Memory
 // usage is modelled as fixed weights plus KV cache proportional to ctx_in;
-// MemRequiredGB is the sum at the recipe's rated CtxIn.
+// MemRequiredGB is the sum at the recipe's rated CtxIn. Engine is the engine
+// family (e.g. "vllm"); EngineImage and EngineVersion pin the exact engine
+// the recipe deploys with (DESIGN.md §0.1 C-4).
 type Recipe struct {
 	RecipeID      string
 	Model         string
 	Quant         string
 	Engine        string
+	EngineImage   string
+	EngineVersion string
 	CtxIn         int
 	CtxOut        int
 	WeightsGB     decimal.Decimal
@@ -82,6 +86,9 @@ func (r Recipe) Validate() error {
 	}
 	if r.Model == "" || r.Quant == "" || r.Engine == "" {
 		return fmt.Errorf("%w: %q requires model, quant and engine", ErrInvalidRecipe, r.RecipeID)
+	}
+	if r.EngineImage == "" || r.EngineVersion == "" {
+		return fmt.Errorf("%w: %q requires engine_image and engine_version (C-4)", ErrInvalidRecipe, r.RecipeID)
 	}
 	if r.CtxIn <= 0 || r.CtxOut <= 0 {
 		return fmt.Errorf("%w: %q context must be positive", ErrInvalidRecipe, r.RecipeID)
@@ -106,14 +113,19 @@ func (r Recipe) RequiredMemoryAt(ctxIn int) decimal.Decimal {
 
 // Benchmark is a measured performance result for a node class, recipe and
 // context length. Every performance figure a quote reports must cite one.
+// EngineVersion and Method pin how the measurement was produced; a benchmark
+// must be measured with its recipe's engine version (DESIGN.md §0.1 C-4,
+// §4.5).
 type Benchmark struct {
-	ID         string
-	NodeClass  string
-	RecipeID   string
-	CtxIn      int
-	DecodeTokS decimal.Decimal
-	TtftMs     decimal.Decimal
-	MeasuredAt time.Time
+	ID            string
+	NodeClass     string
+	RecipeID      string
+	CtxIn         int
+	EngineVersion string
+	Method        string
+	DecodeTokS    decimal.Decimal
+	TtftMs        decimal.Decimal
+	MeasuredAt    time.Time
 }
 
 // Validate checks the benchmark fields independent of catalog references.
@@ -126,6 +138,9 @@ func (b Benchmark) Validate() error {
 	}
 	if b.CtxIn <= 0 {
 		return fmt.Errorf("%w: %q ctx_in must be positive", ErrInvalidBenchmark, b.ID)
+	}
+	if b.EngineVersion == "" || b.Method == "" {
+		return fmt.Errorf("%w: %q requires engine_version and method (C-4)", ErrInvalidBenchmark, b.ID)
 	}
 	if !b.DecodeTokS.IsPositive() || !b.TtftMs.IsPositive() {
 		return fmt.Errorf("%w: %q performance figures must be positive", ErrInvalidBenchmark, b.ID)
@@ -231,6 +246,8 @@ func SeedRecipes() []Recipe {
 			Model:         "DeepSeek-V4.1-Flash",
 			Quant:         "fp8",
 			Engine:        "vllm",
+			EngineImage:   "vllm/vllm-openai",
+			EngineVersion: "0.11.0",
 			CtxIn:         300000,
 			CtxOut:        32768,
 			WeightsGB:     decimal.NewFromInt(50),
@@ -242,6 +259,8 @@ func SeedRecipes() []Recipe {
 			Model:         "DeepSeek-V4.1-Flash",
 			Quant:         "int4",
 			Engine:        "vllm",
+			EngineImage:   "vllm/vllm-openai",
+			EngineVersion: "0.11.0",
 			CtxIn:         300000,
 			CtxOut:        32768,
 			WeightsGB:     decimal.NewFromInt(35),
@@ -253,6 +272,8 @@ func SeedRecipes() []Recipe {
 			Model:         "Qwen3-32B",
 			Quant:         "fp8",
 			Engine:        "vllm",
+			EngineImage:   "vllm/vllm-openai",
+			EngineVersion: "0.11.0",
 			CtxIn:         32768,
 			CtxOut:        8192,
 			WeightsGB:     decimal.NewFromInt(36),
@@ -268,40 +289,48 @@ func SeedBenchmarks() []Benchmark {
 	measuredAt := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
 	return []Benchmark{
 		{
-			ID:         "bm-2026-12-dgxspark-dsv41f-fp8",
-			NodeClass:  "dgx-spark-128g",
-			RecipeID:   "rc-12",
-			CtxIn:      300000,
-			DecodeTokS: decimal.NewFromInt(52),
-			TtftMs:     decimal.NewFromInt(1500),
-			MeasuredAt: measuredAt,
+			ID:            "bm-2026-12-dgxspark-dsv41f-fp8",
+			NodeClass:     "dgx-spark-128g",
+			RecipeID:      "rc-12",
+			CtxIn:         300000,
+			EngineVersion: "0.11.0",
+			Method:        "vllm-bench-serving",
+			DecodeTokS:    decimal.NewFromInt(52),
+			TtftMs:        decimal.NewFromInt(1500),
+			MeasuredAt:    measuredAt,
 		},
 		{
-			ID:         "bm-2026-12-dgxspark-dsv41f-int4",
-			NodeClass:  "dgx-spark-128g",
-			RecipeID:   "rc-13",
-			CtxIn:      300000,
-			DecodeTokS: decimal.NewFromInt(61),
-			TtftMs:     decimal.NewFromInt(1350),
-			MeasuredAt: measuredAt,
+			ID:            "bm-2026-12-dgxspark-dsv41f-int4",
+			NodeClass:     "dgx-spark-128g",
+			RecipeID:      "rc-13",
+			CtxIn:         300000,
+			EngineVersion: "0.11.0",
+			Method:        "vllm-bench-serving",
+			DecodeTokS:    decimal.NewFromInt(61),
+			TtftMs:        decimal.NewFromInt(1350),
+			MeasuredAt:    measuredAt,
 		},
 		{
-			ID:         "bm-2026-12-dgxspark-qwen3-32b-fp8",
-			NodeClass:  "dgx-spark-128g",
-			RecipeID:   "rc-20",
-			CtxIn:      32768,
-			DecodeTokS: decimal.NewFromInt(78),
-			TtftMs:     decimal.NewFromInt(600),
-			MeasuredAt: measuredAt,
+			ID:            "bm-2026-12-dgxspark-qwen3-32b-fp8",
+			NodeClass:     "dgx-spark-128g",
+			RecipeID:      "rc-20",
+			CtxIn:         32768,
+			EngineVersion: "0.11.0",
+			Method:        "vllm-bench-serving",
+			DecodeTokS:    decimal.NewFromInt(78),
+			TtftMs:        decimal.NewFromInt(600),
+			MeasuredAt:    measuredAt,
 		},
 		{
-			ID:         "bm-2026-12-l40s-qwen3-32b-fp8",
-			NodeClass:  "l40s-48g",
-			RecipeID:   "rc-20",
-			CtxIn:      32768,
-			DecodeTokS: decimal.NewFromInt(64),
-			TtftMs:     decimal.NewFromInt(700),
-			MeasuredAt: measuredAt,
+			ID:            "bm-2026-12-l40s-qwen3-32b-fp8",
+			NodeClass:     "l40s-48g",
+			RecipeID:      "rc-20",
+			CtxIn:         32768,
+			EngineVersion: "0.11.0",
+			Method:        "vllm-bench-serving",
+			DecodeTokS:    decimal.NewFromInt(64),
+			TtftMs:        decimal.NewFromInt(700),
+			MeasuredAt:    measuredAt,
 		},
 	}
 }
@@ -462,6 +491,9 @@ func NewCatalog(regions *region.Registry, nodeCatalog *nodes.Catalog, models []M
 		}
 		if b.CtxIn != recipe.CtxIn {
 			return nil, fmt.Errorf("%w: benchmark %q ctx_in %d does not match recipe %q ctx_in %d", ErrInvalidBenchmark, b.ID, b.CtxIn, recipe.RecipeID, recipe.CtxIn)
+		}
+		if b.EngineVersion != recipe.EngineVersion {
+			return nil, fmt.Errorf("%w: benchmark %q engine_version %q does not match recipe %q engine_version %q", ErrInvalidBenchmark, b.ID, b.EngineVersion, recipe.RecipeID, recipe.EngineVersion)
 		}
 		key := b.NodeClass + "\x00" + b.RecipeID + "\x00" + fmt.Sprint(b.CtxIn)
 		if _, dup := benchKey[key]; dup {

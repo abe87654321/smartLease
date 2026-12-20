@@ -41,6 +41,14 @@ func TestDefaultCatalogSeed(t *testing.T) {
 	if recipes[0].RecipeID != "rc-12" || !recipes[0].MemRequiredGB.Equal(decimal.NewFromInt(110)) {
 		t.Errorf("rc-12 = %+v", recipes[0])
 	}
+	// B0-05 (C-4): every recipe pins its engine image and version; the
+	// engine field stays the engine family.
+	for _, r := range recipes {
+		if r.EngineImage != "vllm/vllm-openai" || r.EngineVersion != "0.11.0" || r.Engine != "vllm" {
+			t.Errorf("recipe %s engine pin = image %q version %q family %q, want vllm/vllm-openai/0.11.0/vllm",
+				r.RecipeID, r.EngineImage, r.EngineVersion, r.Engine)
+		}
+	}
 
 	benchmarks := cat.Benchmarks()
 	if len(benchmarks) != 4 {
@@ -70,6 +78,18 @@ func TestDefaultCatalogSeed(t *testing.T) {
 		}
 		if b.MeasuredAt.IsZero() || b.MeasuredAt.Location() != time.UTC {
 			t.Errorf("benchmark %s measured_at = %v, want UTC", b.ID, b.MeasuredAt)
+		}
+		// B0-05 (C-4): every benchmark pins the recipe's engine version and
+		// its measurement method (DESIGN.md §4.5).
+		if b.EngineVersion == "" || b.Method == "" {
+			t.Errorf("benchmark %s missing engine_version or method: %+v", b.ID, b)
+		}
+		if b.EngineVersion != recipe.EngineVersion {
+			t.Errorf("benchmark %s engine_version %q does not match recipe %q engine_version %q",
+				b.ID, b.EngineVersion, recipe.RecipeID, recipe.EngineVersion)
+		}
+		if b.EngineVersion != "0.11.0" || b.Method != "vllm-bench-serving" {
+			t.Errorf("benchmark %s engine pin = %q/%q, want 0.11.0/vllm-bench-serving", b.ID, b.EngineVersion, b.Method)
 		}
 	}
 	// Every seeded recipe must have a measured benchmark: no unmeasured claims.
@@ -193,12 +213,14 @@ func TestNewCatalogValidation(t *testing.T) {
 	validModel := Model{Model: "m1", DisplayName: "Model One", ContextIn: 1000, ContextOut: 100}
 	validRecipe := Recipe{
 		RecipeID: "rc-1", Model: "m1", Quant: "fp8", Engine: "vllm",
+		EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
 		CtxIn: 1000, CtxOut: 100,
 		WeightsGB: decimal.NewFromInt(8), KVPerTokenGB: decimal.RequireFromString("0.002"),
 		MemRequiredGB: decimal.NewFromInt(10),
 	}
 	validBench := Benchmark{
 		ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000,
+		EngineVersion: "0.11.0", Method: "vllm-bench-serving",
 		DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100),
 		MeasuredAt: time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC),
 	}
@@ -222,17 +244,27 @@ func TestNewCatalogValidation(t *testing.T) {
 		{
 			name:    "recipe unknown model",
 			models:  []Model{validModel},
-			recipes: []Recipe{{RecipeID: "rc-1", Model: "missing", Quant: "fp8", Engine: "vllm", CtxIn: 1000, CtxOut: 100, MemRequiredGB: decimal.NewFromInt(10)}},
+			recipes: []Recipe{{RecipeID: "rc-1", Model: "missing", Quant: "fp8", Engine: "vllm", EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0", CtxIn: 1000, CtxOut: 100, MemRequiredGB: decimal.NewFromInt(10)}},
 		},
 		{
 			name:    "recipe non-positive memory",
 			models:  []Model{validModel},
-			recipes: []Recipe{{RecipeID: "rc-1", Model: "m1", Quant: "fp8", Engine: "vllm", CtxIn: 1000, CtxOut: 100, MemRequiredGB: decimal.Zero}},
+			recipes: []Recipe{{RecipeID: "rc-1", Model: "m1", Quant: "fp8", Engine: "vllm", EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0", CtxIn: 1000, CtxOut: 100, MemRequiredGB: decimal.Zero}},
 		},
 		{
 			name:    "recipe missing engine",
 			models:  []Model{validModel},
 			recipes: []Recipe{{RecipeID: "rc-1", Model: "m1", Quant: "fp8", CtxIn: 1000, CtxOut: 100, MemRequiredGB: decimal.NewFromInt(10)}},
+		},
+		{
+			name:    "recipe missing engine image",
+			models:  []Model{validModel},
+			recipes: []Recipe{{RecipeID: "rc-1", Model: "m1", Quant: "fp8", Engine: "vllm", EngineVersion: "0.11.0", CtxIn: 1000, CtxOut: 100, MemRequiredGB: decimal.NewFromInt(10)}},
+		},
+		{
+			name:    "recipe missing engine version",
+			models:  []Model{validModel},
+			recipes: []Recipe{{RecipeID: "rc-1", Model: "m1", Quant: "fp8", Engine: "vllm", EngineImage: "vllm/vllm-openai", CtxIn: 1000, CtxOut: 100, MemRequiredGB: decimal.NewFromInt(10)}},
 		},
 		{
 			name:    "duplicate recipe",
@@ -243,13 +275,13 @@ func TestNewCatalogValidation(t *testing.T) {
 			name:       "benchmark unknown node class",
 			models:     []Model{validModel},
 			recipes:    []Recipe{validRecipe},
-			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "missing", RecipeID: "rc-1", CtxIn: 1000, DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
+			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "missing", RecipeID: "rc-1", CtxIn: 1000, EngineVersion: "0.11.0", Method: "vllm-bench-serving", DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
 		},
 		{
 			name:       "benchmark unknown recipe",
 			models:     []Model{validModel},
 			recipes:    []Recipe{validRecipe},
-			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "missing", CtxIn: 1000, DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
+			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "missing", CtxIn: 1000, EngineVersion: "0.11.0", Method: "vllm-bench-serving", DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
 		},
 		{
 			name:       "benchmark duplicate id",
@@ -261,19 +293,37 @@ func TestNewCatalogValidation(t *testing.T) {
 			name:       "benchmark ctx mismatch",
 			models:     []Model{validModel},
 			recipes:    []Recipe{validRecipe},
-			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 999, DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
+			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 999, EngineVersion: "0.11.0", Method: "vllm-bench-serving", DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
+		},
+		{
+			name:       "benchmark missing method",
+			models:     []Model{validModel},
+			recipes:    []Recipe{validRecipe},
+			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000, EngineVersion: "0.11.0", DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
+		},
+		{
+			name:       "benchmark missing engine version",
+			models:     []Model{validModel},
+			recipes:    []Recipe{validRecipe},
+			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000, Method: "vllm-bench-serving", DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
+		},
+		{
+			name:       "benchmark engine version mismatch",
+			models:     []Model{validModel},
+			recipes:    []Recipe{validRecipe},
+			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000, EngineVersion: "0.10.0", Method: "vllm-bench-serving", DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
 		},
 		{
 			name:       "benchmark non-positive decode",
 			models:     []Model{validModel},
 			recipes:    []Recipe{validRecipe},
-			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000, DecodeTokS: decimal.Zero, TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
+			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000, EngineVersion: "0.11.0", Method: "vllm-bench-serving", DecodeTokS: decimal.Zero, TtftMs: decimal.NewFromInt(100), MeasuredAt: validBench.MeasuredAt}},
 		},
 		{
 			name:       "benchmark missing measured_at",
 			models:     []Model{validModel},
 			recipes:    []Recipe{validRecipe},
-			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000, DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100)}},
+			benchmarks: []Benchmark{{ID: "bm-1", NodeClass: "dgx-spark-128g", RecipeID: "rc-1", CtxIn: 1000, EngineVersion: "0.11.0", Method: "vllm-bench-serving", DecodeTokS: decimal.NewFromInt(10), TtftMs: decimal.NewFromInt(100)}},
 		},
 		{
 			name:   "usage unknown region",
