@@ -183,9 +183,15 @@ func seedPoolDeploymentAndSessions(t *testing.T, ctx context.Context, pool *pgxp
 // signatures and ledger_seq set when signed) plus — unless omitQuotas — a
 // plan_quotas row with the given lifetime (validUntil / refundedAt nil =
 // not set). The pool key paths check the contract row and the plan_quotas
-// row (not the contract body), so a minimal valid body JSON suffices.
+// row (not the contract body), so a minimal valid body JSON suffices. A
+// plan_quotas row exists only for a SIGNED plan (the sign tx creates it
+// atomically with the signatures — 0023 makes valid_until NOT NULL, so an
+// unsigned seed must pass omitQuotas=true).
 func seedPlanContract(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id, walletID, agentID string, signed bool, validUntil, refundedAt *time.Time, now time.Time, omitQuotas bool) {
 	t.Helper()
+	if !signed && !omitQuotas {
+		t.Fatal("seedPlanContract: an unsigned plan has no plan_quotas row (omitQuotas must be true)")
+	}
 	var sigBytes []byte
 	var ledgerSeq any
 	if signed {
@@ -739,9 +745,11 @@ func TestInt_PoolKeysErrorBranches(t *testing.T) {
 	}
 
 	// Unsigned plan (draft): create rejected as not signed; list stays
-	// readable (empty) — the same semantics as a draft flow contract.
+	// readable (empty) — the same semantics as a draft flow contract. No
+	// plan_quotas row: the sign tx creates it atomically with the
+	// signatures, so a draft never has one.
 	planDraftID := "ct_plandraft_" + suffix
-	seedPlanContract(t, ctx, pool, planDraftID, f.walletID, f.agentID, false, nil, nil, now, false)
+	seedPlanContract(t, ctx, pool, planDraftID, f.walletID, f.agentID, false, nil, nil, now, true)
 	if _, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
 		ContractID: planDraftID, AgentID: f.agentID, WalletID: f.walletID,
 	}); !errors.Is(err, endpointkeys.ErrPoolContractUnsigned) {
@@ -774,6 +782,34 @@ func TestInt_PoolKeysErrorBranches(t *testing.T) {
 		ContractID: expID, AgentID: f.agentID, WalletID: f.walletID,
 	}); !errors.Is(err, endpointkeys.ErrPoolContractNotServiceable) {
 		t.Fatalf("expired plan CreatePoolKey err = %v, want ErrPoolContractNotServiceable", err)
+	}
+	// Cross-agent on the EXPIRED plan: the generic not-found is identical to
+	// an unknown contract — the ownership check runs before the
+	// serviceability guard, so a foreign caller cannot distinguish "expired"
+	// from "does not exist" (no serviceability oracle).
+	for name, attempt := range map[string]func() error{
+		"create": func() error {
+			_, e := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+				ContractID: expID, AgentID: other.agentID, WalletID: other.walletID,
+			})
+			return e
+		},
+		"list": func() error {
+			_, e := svc.ListPoolKeys(ctx, endpointkeys.ListPoolKeysInput{
+				ContractID: expID, AgentID: other.agentID, WalletID: other.walletID,
+			})
+			return e
+		},
+		"revoke": func() error {
+			_, e := svc.RevokePoolKey(ctx, endpointkeys.RevokePoolKeyInput{
+				ContractID: expID, KeyID: expKey.KeyID, AgentID: other.agentID, WalletID: other.walletID,
+			})
+			return e
+		},
+	} {
+		if err := attempt(); !errors.Is(err, endpointkeys.ErrPoolContractNotFound) {
+			t.Fatalf("foreign expired plan %s err = %v, want ErrPoolContractNotFound (no serviceability oracle)", name, err)
+		}
 	}
 	// Revoke and list keep working after expiry.
 	if _, err := svc.RevokePoolKey(ctx, endpointkeys.RevokePoolKeyInput{

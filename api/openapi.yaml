@@ -1328,8 +1328,9 @@ paths:
         plaintext api_key is returned only in this response; only its SHA-256
         hash and last-4 are stored, and persisted idempotency responses
         redact api_key. Requires a signed (both signatures + ledger anchor)
-        flow contract; cross-agent and unknown contracts return 404 (no
-        existence oracle).
+        flow or plan token contract (plan must be serviceable — not
+        expired/refunded, else 409 INVALID_STATE_TRANSITION); cross-agent
+        and unknown contracts return 404 (no existence oracle).
       parameters:
         - name: id
           in: path
