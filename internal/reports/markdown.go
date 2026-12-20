@@ -135,6 +135,15 @@ func fmtMoney(v any) string {
 	return fmtAny(v)
 }
 
+// costPer1KV renders the cost_per_1k_tokens figure: the typed amount, or an
+// explicit n/a basis note when the window (or lease) has no output tokens.
+func costPer1KV(v any) string {
+	if a, ok := v.(money.Amount); ok {
+		return a.String()
+	}
+	return "n/a (no output tokens)"
+}
+
 func sortedMapKeys(m map[string]any) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -153,6 +162,7 @@ func summarySections(data map[string]any) []mdSection {
 		fmt.Sprintf("- Active leases: %s (expiring: %s)", fmtAny(data["active_leases"]), fmtAny(data["expiring_leases"])),
 		fmt.Sprintf("- Month-to-date net: %s (rental %s + usage %s - credits %s - refunds %s)",
 			fmtMoney(mtd["net"]), fmtMoney(mtd["rental"]), fmtMoney(mtd["usage"]), fmtMoney(mtd["credits"]), fmtMoney(mtd["refunds"])),
+		fmt.Sprintf("- Cost per 1k output tokens: %s", costPer1KV(data["cost_per_1k_tokens"])),
 		fmt.Sprintf("- SLA uptime: %s (target %s, samples %s, breaches %s, degraded %s)",
 			fmtAny(sla["uptime"]), fmtAny(sla["uptime_target"]), fmtAny(sla["samples"]),
 			fmtAny(sla["breached_leases"]), fmtAny(sla["degraded_leases"])),
@@ -349,12 +359,13 @@ func performanceSections(data map[string]any) []mdSection {
 				id, fmtAny(m["model"]), fmtAny(m["benchmark_id"]),
 				fmtAny(m["decode_tok_per_s"]), fmtAny(m["ttft_ms"]),
 				fmtAny(m["tokens_in"]), fmtAny(m["tokens_out"]), fmtAny(m["tokens_cache"]), fmtAny(m["batches"]),
+				costPer1KV(m["cost_per_1k_tokens"]),
 				fmtAny(m["probe_samples"]), fmtAny(m["probe_errors"]), fmtAny(m["probe_rtt_ms_p95"]),
 			})
 		}
 		leaseBody = mdTable([]string{
 			"Lease", "Model", "Benchmark", "Decode tok/s", "TTFT ms",
-			"Input", "Output", "Cache read", "Batches",
+			"Input", "Output", "Cache read", "Batches", "Cost /1k out tokens",
 			"Probe samples", "Probe errors", "Probe RTT p95 ms",
 		}, rows)
 	}

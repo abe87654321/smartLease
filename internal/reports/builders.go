@@ -144,6 +144,12 @@ func (f *figureRecorder) str(path, v, ref string) string {
 	return v
 }
 
+// nil records the source_ref of a figure that is null in data (for example a
+// rate with no denominator), so the null keeps its basis note traceable.
+func (f *figureRecorder) nil(path, ref string) {
+	f.refs[path] = ref
+}
+
 func windowMap(w window) map[string]any {
 	return map[string]any{
 		"from":     w.From.In(w.Loc).Format(time.RFC3339),
@@ -184,6 +190,26 @@ func amountOf(currency string, d decimal.Decimal) (money.Amount, error) {
 		return money.Amount{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
 	return a, nil
+}
+
+// costPer1KTokens computes cost per 1k output tokens:
+// net / (tokensOut / 1000) with exact decimals, rounded half-up to 6 decimal
+// places (DESIGN.md §6.1, C-3). No binary floats are involved. It returns
+// ok=false without error when tokensOut is zero so callers emit a null figure
+// with a "no_tokens" basis note instead of dividing by zero.
+func costPer1KTokens(currency string, net decimal.Decimal, tokensOut int64) (money.Amount, bool, error) {
+	if tokensOut < 0 {
+		return money.Amount{}, false, fmt.Errorf("%w: tokens_out must not be negative", ErrInvalidInput)
+	}
+	if tokensOut == 0 {
+		return money.Amount{}, false, nil
+	}
+	rate := net.Div(decimal.NewFromInt(tokensOut).Div(decimal.NewFromInt(1000))).Round(6)
+	a, err := amountOf(currency, rate)
+	if err != nil {
+		return money.Amount{}, false, err
+	}
+	return a, true, nil
 }
 
 func leaseMap(d reportData) map[string]leaseInfo {
@@ -248,6 +274,12 @@ func (kt kindTotals) amount(kind string) decimal.Decimal {
 
 func (kt kindTotals) net() decimal.Decimal {
 	return kt.amount("rental_hour").Add(kt.amount("usage")).Sub(kt.amount("credit")).Sub(kt.amount("refund"))
+}
+
+// costBasisNet is the cost basis for cost_per_1k_tokens (DESIGN.md §6.1 C-3):
+// rental + usage - credits. Refunds are excluded by the formula.
+func (kt kindTotals) costBasisNet() decimal.Decimal {
+	return kt.amount("rental_hour").Add(kt.amount("usage")).Sub(kt.amount("credit"))
 }
 
 func (kt kindTotals) kindRef(region, kind string, w window) string {
@@ -523,10 +555,32 @@ func BuildSummary(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, e
 	}
 
 	netRef := kt.netRef(meta.Region, w)
+
+	// cost_per_1k_tokens (DESIGN.md §6.1 C-3): (rental + usage - credits)
+	// per 1k output tokens, refunds excluded; null + no_tokens basis note
+	// when the window has no output tokens.
+	var totalTokensOut int64
+	for _, row := range d.usageByLease {
+		totalTokensOut += row.TokensOut
+	}
+	costPer1K, costPer1KOK, err := costPer1KTokens(meta.Currency, kt.costBasisNet(), totalTokensOut)
+	if err != nil {
+		return Report{}, err
+	}
+	var costPer1KValue any
+	if costPer1KOK {
+		costPer1KValue = f.money("cost_per_1k_tokens", costPer1K,
+			netRef+" + "+metricRef("usage.tokens_out", w.From, w.To))
+	} else {
+		costPer1KValue = nil
+		f.nil("cost_per_1k_tokens", metricRef("no_tokens", w.From, w.To))
+	}
+
 	data := map[string]any{
-		"window":          windowMap(w),
-		"active_leases":   f.num("active_leases", active, metricRef("leases", w.From, w.To)),
-		"expiring_leases": f.num("expiring_leases", expiring, metricRef("leases.expiring", w.From, w.To)),
+		"window":             windowMap(w),
+		"active_leases":      f.num("active_leases", active, metricRef("leases", w.From, w.To)),
+		"expiring_leases":    f.num("expiring_leases", expiring, metricRef("leases.expiring", w.From, w.To)),
+		"cost_per_1k_tokens": costPer1KValue,
 		"month_to_date": map[string]any{
 			"rental":  f.money("month_to_date/rental", rentalAmt, kt.kindRef(meta.Region, "rental_hour", w)),
 			"usage":   f.money("month_to_date/usage", usageAmt, kt.kindRef(meta.Region, "usage", w)),
@@ -905,6 +959,26 @@ func BuildPerformance(meta buildMeta, d reportData, cat *pricing.Catalog) (Repor
 	for _, row := range d.usageByLease {
 		usageByLease[row.LeaseID] = row
 	}
+	// Per-lease charge kinds for the cost_per_1k_tokens basis
+	// (rental + usage - credits, refunds excluded).
+	perLeaseKinds := map[string]map[string]leaseChargeAgg{}
+	perLeaseMinMax := map[string][2]int64{}
+	for _, row := range d.chargeByLease {
+		if perLeaseKinds[row.LeaseID] == nil {
+			perLeaseKinds[row.LeaseID] = map[string]leaseChargeAgg{}
+		}
+		perLeaseKinds[row.LeaseID][row.Kind] = row
+		mm := perLeaseMinMax[row.LeaseID]
+		if row.MinSeq > 0 {
+			if mm[0] == 0 || row.MinSeq < mm[0] {
+				mm[0] = row.MinSeq
+			}
+			if row.MaxSeq > mm[1] {
+				mm[1] = row.MaxSeq
+			}
+			perLeaseMinMax[row.LeaseID] = mm
+		}
+	}
 	included := map[string]bool{}
 	for _, l := range d.leases {
 		if activeishState(l.State) {
@@ -971,6 +1045,30 @@ func BuildPerformance(meta buildMeta, d reportData, cat *pricing.Catalog) (Repor
 		entry["tokens_out"] = f.num("leases/"+id+"/tokens_out", u.TokensOut, usageRef)
 		entry["tokens_cache"] = f.num("leases/"+id+"/tokens_cache", u.TokensCache, usageRef)
 		entry["batches"] = f.num("leases/"+id+"/batches", u.Batches, usageRef)
+		// cost_per_1k_tokens for this lease's window (DESIGN.md §6.1 C-3).
+		kinds := perLeaseKinds[id]
+		kindAmount := func(kind string) decimal.Decimal {
+			if row, ok := kinds[kind]; ok {
+				return row.Amount
+			}
+			return decimal.Zero
+		}
+		lNet := kindAmount("rental_hour").Add(kindAmount("usage")).Sub(kindAmount("credit"))
+		lNetRef := metricRef("charges.net", w.From, w.To)
+		if mm := perLeaseMinMax[id]; mm[0] > 0 {
+			lNetRef = ledgerRef(meta.Region, mm[0], mm[1])
+		}
+		lTokensOutRef := metricLeaseRef("usage.tokens_out", id, w.From, w.To)
+		lCost, lCostOK, err := costPer1KTokens(meta.Currency, lNet, u.TokensOut)
+		if err != nil {
+			return Report{}, err
+		}
+		if lCostOK {
+			entry["cost_per_1k_tokens"] = f.money("leases/"+id+"/cost_per_1k_tokens", lCost, lNetRef+" + "+lTokensOutRef)
+		} else {
+			entry["cost_per_1k_tokens"] = nil
+			f.nil("leases/"+id+"/cost_per_1k_tokens", metricLeaseRef("no_tokens", id, w.From, w.To))
+		}
 		entry["probe_samples"] = f.num("leases/"+id+"/probe_samples", stats.samples, probeRef)
 		entry["probe_errors"] = f.num("leases/"+id+"/probe_errors", stats.errors, probeRef)
 		p95 := percentile95(stats.rtts)

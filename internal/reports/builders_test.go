@@ -455,6 +455,177 @@ func TestBuildersEmptyWallet(t *testing.T) {
 	}
 }
 
+func TestCostPer1KTokensSummaryAndPerformance(t *testing.T) {
+	cat := pricing.DefaultCatalog()
+	meta := fixtureMeta(t)
+
+	// C-3 brief fixture: rental 100 + usage 40 - credits 20 = 120 CNY cost
+	// basis (refunds excluded) over 40,000 output tokens = 3.00 CNY per 1k.
+	mkData := func(tokensOut int64) reportData {
+		return reportData{
+			leases: []leaseInfo{
+				{ID: "ls_1", State: "active", SLAStatus: "ok", Model: "DeepSeek-V4.1-Flash"},
+			},
+			chargeTotals: []chargeAgg{
+				{Kind: "rental_hour", Amount: dec("100.00"), Count: 1, MinSeq: 1, MaxSeq: 1},
+				{Kind: "usage", Amount: dec("40.00"), Count: 1, MinSeq: 2, MaxSeq: 2},
+				{Kind: "credit", Amount: dec("20.00"), Count: 1, MinSeq: 3, MaxSeq: 3},
+				{Kind: "refund", Amount: dec("5.00"), Count: 1, MinSeq: 4, MaxSeq: 4},
+			},
+			chargeByLease: []leaseChargeAgg{
+				{LeaseID: "ls_1", Kind: "rental_hour", Amount: dec("100.00"), Count: 1, MinSeq: 1, MaxSeq: 1},
+				{LeaseID: "ls_1", Kind: "usage", Amount: dec("40.00"), Count: 1, MinSeq: 2, MaxSeq: 2},
+				{LeaseID: "ls_1", Kind: "credit", Amount: dec("20.00"), Count: 1, MinSeq: 3, MaxSeq: 3},
+				{LeaseID: "ls_1", Kind: "refund", Amount: dec("5.00"), Count: 1, MinSeq: 4, MaxSeq: 4},
+			},
+			usageByLease: []usageLeaseAgg{
+				{LeaseID: "ls_1", Model: "DeepSeek-V4.1-Flash", TokensIn: 1000, TokensOut: tokensOut, Batches: 1},
+			},
+		}
+	}
+
+	t.Run("output tokens", func(t *testing.T) {
+		d := mkData(40000)
+		s, err := BuildSummary(meta, d, cat)
+		if err != nil {
+			t.Fatalf("BuildSummary: %v", err)
+		}
+		// (100 + 40 - 20) / 40 = 3.00; the 5.00 refund stays out of the
+		// basis (115/40 = 2.875 would prove refunds leaked in).
+		assertMoney(t, s.Data, "cost_per_1k_tokens", "3.00", "CNY")
+		ref := s.SourceRefs["cost_per_1k_tokens"]
+		if strings.TrimSpace(ref) == "" || !strings.Contains(ref, "ledger:cn-gd") || !strings.Contains(ref, "usage.tokens_out") {
+			t.Errorf("source_refs[cost_per_1k_tokens] = %q, want combined net cost + tokens-out refs", ref)
+		}
+
+		p, err := BuildPerformance(meta, d, cat)
+		if err != nil {
+			t.Fatalf("BuildPerformance: %v", err)
+		}
+		assertMoney(t, p.Data, "leases/ls_1/cost_per_1k_tokens", "3.00", "CNY")
+		pref := p.SourceRefs["leases/ls_1/cost_per_1k_tokens"]
+		if strings.TrimSpace(pref) == "" || !strings.Contains(pref, "ledger:cn-gd") || !strings.Contains(pref, "usage.tokens_out") {
+			t.Errorf("source_refs[leases/ls_1/cost_per_1k_tokens] = %q, want combined net cost + tokens-out refs", pref)
+		}
+
+		md, err := RenderMarkdown(s)
+		if err != nil {
+			t.Fatalf("RenderMarkdown(summary): %v", err)
+		}
+		if !strings.Contains(string(md), "Cost per 1k output tokens: 3.00 CNY") {
+			t.Errorf("summary markdown missing cost-per-1k line:\n%s", md)
+		}
+		pmd, err := RenderMarkdown(p)
+		if err != nil {
+			t.Fatalf("RenderMarkdown(performance): %v", err)
+		}
+		if !strings.Contains(string(pmd), "3.00 CNY") {
+			t.Errorf("performance markdown missing cost-per-1k value:\n%s", pmd)
+		}
+	})
+
+	t.Run("zero output tokens", func(t *testing.T) {
+		d := mkData(0)
+		s, err := BuildSummary(meta, d, cat)
+		if err != nil {
+			t.Fatalf("BuildSummary: %v", err)
+		}
+		if v, ok := lookup(s.Data, "cost_per_1k_tokens"); !ok || v != nil {
+			t.Fatalf("cost_per_1k_tokens = %v (ok=%v), want key present with nil", v, ok)
+		}
+		if ref := s.SourceRefs["cost_per_1k_tokens"]; strings.TrimSpace(ref) == "" || !strings.Contains(ref, "no_tokens") {
+			t.Errorf("source_refs[cost_per_1k_tokens] = %q, want no_tokens basis note", ref)
+		}
+		md, err := RenderMarkdown(s)
+		if err != nil {
+			t.Fatalf("RenderMarkdown(summary): %v", err)
+		}
+		if !strings.Contains(string(md), "Cost per 1k output tokens: n/a (no output tokens)") {
+			t.Errorf("summary markdown missing zero-token basis line:\n%s", md)
+		}
+
+		p, err := BuildPerformance(meta, d, cat)
+		if err != nil {
+			t.Fatalf("BuildPerformance: %v", err)
+		}
+		if v, ok := lookup(p.Data, "leases/ls_1/cost_per_1k_tokens"); !ok || v != nil {
+			t.Fatalf("leases/ls_1/cost_per_1k_tokens = %v (ok=%v), want nil", v, ok)
+		}
+		if ref := p.SourceRefs["leases/ls_1/cost_per_1k_tokens"]; strings.TrimSpace(ref) == "" || !strings.Contains(ref, "no_tokens") {
+			t.Errorf("source_refs[leases/ls_1/cost_per_1k_tokens] = %q, want no_tokens basis note", ref)
+		}
+	})
+
+	t.Run("negative net", func(t *testing.T) {
+		d := mkData(2000)
+		for i := range d.chargeTotals {
+			switch d.chargeTotals[i].Kind {
+			case "rental_hour":
+				d.chargeTotals[i].Amount = dec("10.00")
+			case "usage":
+				d.chargeTotals[i].Amount = dec("5.00")
+			case "credit":
+				d.chargeTotals[i].Amount = dec("30.00")
+			}
+		}
+		for i := range d.chargeByLease {
+			switch d.chargeByLease[i].Kind {
+			case "rental_hour":
+				d.chargeByLease[i].Amount = dec("10.00")
+			case "usage":
+				d.chargeByLease[i].Amount = dec("5.00")
+			case "credit":
+				d.chargeByLease[i].Amount = dec("30.00")
+			}
+		}
+		s, err := BuildSummary(meta, d, cat)
+		if err != nil {
+			t.Fatalf("BuildSummary: %v", err)
+		}
+		// (10 + 5 - 30) / 2 = -7.50, exact decimal.
+		assertMoney(t, s.Data, "cost_per_1k_tokens", "-7.50", "CNY")
+		p, err := BuildPerformance(meta, d, cat)
+		if err != nil {
+			t.Fatalf("BuildPerformance: %v", err)
+		}
+		assertMoney(t, p.Data, "leases/ls_1/cost_per_1k_tokens", "-7.50", "CNY")
+	})
+}
+
+func TestCostPer1KTokensHelper(t *testing.T) {
+	cases := []struct {
+		name      string
+		net       decimal.Decimal
+		tokensOut int64
+		want      string
+		wantOK    bool
+	}{
+		{"exact", dec("120"), 40000, "3.00", true},
+		{"repeating rounds to six places", dec("100"), 3000, "33.333333", true},
+		{"single output token", dec("1"), 1, "1000.00", true},
+		{"negative net", dec("-15"), 2000, "-7.50", true},
+		{"zero net", dec("0"), 5000, "0.00", true},
+		{"zero tokens", dec("120"), 0, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok, err := costPer1KTokens("CNY", tc.net, tc.tokensOut)
+			if err != nil {
+				t.Fatalf("costPer1KTokens: %v", err)
+			}
+			if ok != tc.wantOK {
+				t.Fatalf("costPer1KTokens ok = %v, want %v", ok, tc.wantOK)
+			}
+			if ok && got.ValueString() != tc.want {
+				t.Errorf("costPer1KTokens = %s %s, want %s", got.ValueString(), got.Currency(), tc.want)
+			}
+		})
+	}
+	if _, _, err := costPer1KTokens("CNY", dec("1"), -1); err == nil {
+		t.Error("negative tokens_out must return an error")
+	}
+}
+
 // --- assertion helpers ---
 
 func lookup(data map[string]any, path string) (any, bool) {

@@ -1449,7 +1449,7 @@ paths:
       tags: [reports]
       operationId: getReportSummary
       summary: Summary report
-      description: Active leases, month-to-date cost, performance, SLA, anomalies and suggestions.
+      description: Active leases, month-to-date cost, cost_per_1k_tokens ((rental + usage - credits) per 1k output tokens, exact decimal rounded to 6 places, null with a no_tokens basis note when the window has no output tokens), performance, SLA, anomalies and suggestions.
       parameters:
         - $ref: '#/components/parameters/FormatQuery'
       responses:
@@ -1537,7 +1537,7 @@ paths:
       tags: [reports]
       operationId: getReportPerformance
       summary: Performance report
-      description: Latency, throughput and errors by lease, model and period.
+      description: Latency, throughput and errors by lease, model and period, with per-lease cost_per_1k_tokens ((rental + usage - credits) per 1k output tokens, exact decimal rounded to 6 places, null with a no_tokens basis note when the lease has no output tokens).
       parameters:
         - $ref: '#/components/parameters/FromQuery'
         - $ref: '#/components/parameters/ToQuery'
@@ -3412,7 +3412,7 @@ components:
         data:
           type: object
           additionalProperties: true
-          description: Report-type specific payload in the wallet currency and local timezone.
+          description: Report-type specific payload in the wallet currency and local timezone. The summary report includes cost_per_1k_tokens and the performance report includes per-lease cost_per_1k_tokens, each a typed {amount, currency} value (exact decimal rounded to 6 places) or null with a no_tokens basis note.
         source_refs:
           type: object
           additionalProperties:

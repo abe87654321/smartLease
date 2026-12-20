@@ -9,6 +9,7 @@
 
 - Active leases: 2 (expiring: 1)
 - Month-to-date net: 597.00 CNY (rental 453.00 CNY + usage 159.00 CNY - credits 10.00 CNY - refunds 5.00 CNY)
+- Cost per 1k output tokens: 547.272727 CNY
 - SLA uptime: 0.9333 (target 0.99, samples 15, breaches 2, degraded 0)
 - Anomalies: 5
 
