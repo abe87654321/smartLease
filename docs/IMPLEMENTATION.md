@@ -371,6 +371,67 @@ CREATE INDEX token_sessions_deployment_expires_idx ON token_sessions (deployment
 
 Indexes: add for every foreign key and for `leases(state, period_end)`, `events(wallet_id, id)`, `charges(lease_id, window_start)`, plus (0022) `contracts(wallet_id, kind)`, `contracts(kind)`, `charges_contract_id_window_start_idx (contract_id, window_start)`, `endpoint_keys_contract_id_idx (contract_id)`, `usage_batches (contract_id, ingested_at)`. The 0022 down migration reverses cleanly (drop new tables/columns/indexes/checks; re-add NOT NULL only after data absent, guarded as existing migrations do).
 
+v1.2 Tier 2b (migration `0023_plans.sql`, B2-02) — prepaid plans: quota counters, purchase, expiry/refund, throughput-guarantee measurement and credits:
+
+```sql
+-- plan quotas: one row per signed plan contract (created in the sign tx, B2-04)
+CREATE TABLE plan_quotas (
+  contract_id text PRIMARY KEY REFERENCES contracts,   -- kind = 'plan' enforced by the service
+  tokens_in_total bigint NOT NULL CHECK (tokens_in_total >= 0),
+  tokens_out_total bigint NOT NULL CHECK (tokens_out_total >= 0),
+  tokens_cache_total bigint NOT NULL CHECK (tokens_cache_total >= 0),
+  tokens_in_remaining bigint NOT NULL CHECK (tokens_in_remaining >= 0),
+  tokens_out_remaining bigint NOT NULL CHECK (tokens_out_remaining >= 0),
+  tokens_cache_remaining bigint NOT NULL CHECK (tokens_cache_remaining >= 0),
+  valid_until timestamptz NOT NULL,                     -- purchased_at + valid_days
+  max_concurrency int NOT NULL CHECK (max_concurrency > 0),
+  max_context int NOT NULL CHECK (max_context > 0),
+  overflow_policy text NOT NULL CHECK (overflow_policy IN ('flow','hard_stop')),
+  price numeric(20,6) NOT NULL CHECK (price >= 0),
+  currency char(3) NOT NULL,
+  purchased_at timestamptz NOT NULL,
+  throttled boolean NOT NULL DEFAULT false,             -- hard_stop quota exhaustion (gateway 429)
+  refunded_at timestamptz,
+  refund_amount numeric(20,6) CHECK (refund_amount IS NULL OR refund_amount >= 0),
+  guarantee_window_minutes int NOT NULL DEFAULT 60,
+  guarantee_min_decode_tok_s numeric,                   -- from the pinned benchmark (NULL = no guarantee)
+  guarantee_max_ttft_ms numeric,
+  CHECK (tokens_in_remaining <= tokens_in_total),
+  CHECK (tokens_out_remaining <= tokens_out_total),
+  CHECK (tokens_cache_remaining <= tokens_cache_total)
+);
+CREATE INDEX plan_quotas_valid_until_idx ON plan_quotas (valid_until) WHERE refunded_at IS NULL;
+CREATE INDEX plan_quotas_throttled_idx ON plan_quotas (throttled) WHERE refunded_at IS NULL;
+
+-- throughput-guarantee measurement (B2-07): per-usage-batch values measured at the node gateway
+ALTER TABLE usage_batches
+  ADD COLUMN duration_ms bigint CHECK (duration_ms IS NULL OR duration_ms >= 0),
+  ADD COLUMN ttft_ms numeric CHECK (ttft_ms IS NULL OR ttft_ms >= 0);
+
+-- charges: plan purchase kind (counts toward the monthly cap; credits/refunds stay excluded)
+ALTER TABLE charges DROP CONSTRAINT charges_kind_check;
+ALTER TABLE charges ADD CONSTRAINT charges_kind_check
+  CHECK (kind IN ('rental_hour','usage','credit','refund','plan_purchase'));
+
+-- guarantee credits: one row per (contract, window) — PK dedupe, max one credit per window
+CREATE TABLE plan_guarantee_credits (
+  contract_id text NOT NULL REFERENCES contracts,
+  window_start timestamptz NOT NULL,
+  window_end timestamptz NOT NULL,
+  observed_decode_tok_s numeric,
+  observed_ttft_ms numeric,
+  tokens_out bigint NOT NULL CHECK (tokens_out >= 0),
+  tier_percent numeric,
+  credit_amount numeric(20,6) NOT NULL CHECK (credit_amount >= 0),
+  currency char(3) NOT NULL,
+  ledger_seq bigint NOT NULL,
+  created_at timestamptz NOT NULL,
+  PRIMARY KEY (contract_id, window_start, window_end)
+);
+```
+
+The 0023 down migration reverses cleanly (drop `plan_guarantee_credits` + `plan_quotas` + the two indexes, drop `usage_batches.duration_ms`/`ttft_ms`, restore the 0005 `charges_kind_check` after no `plan_purchase` rows exist — guarded `DO` block, same pattern as 0022). (0023) indexes: `plan_quotas(valid_until) WHERE refunded_at IS NULL`, `plan_quotas(throttled) WHERE refunded_at IS NULL`; `plan_guarantee_credits` is scanned through its PK.
+
 ---
 
 ## 6. Key algorithms
@@ -541,6 +602,140 @@ Pool nodes are **dedicated platform nodes**: a node with a current lease assignm
 - **No per-contract daily usage throttle in B1** (monthly cap + wallet bound exposure; a per-contract daily cap is a later decision). Lease usage billing is unchanged; flow usage consumes the same monthly cap as lease charges and vice versa.
 - Reports (B1): summary/cost/usage include flow usage charges + tokens (wallet-scoped, typed Money, `source_refs`); anomalies/performance may exclude flow rows in B1 (documented in DECISIONS).
 
+### 6.13 Plan contract create + purchase at Sign (v1.2 Tier 2, B2)
+
+```
+POST /v1/token-contracts {kind:"plan", region, recipe_id, model?, quota_in, quota_out, quota_cache,
+                          valid_days, max_concurrency, max_context, overflow_policy, benchmark_id?}   (Idempotency-Key)
+  tx:
+    load agent (active), wallet (FOR UPDATE), region; wallet region == contract region
+    latest approved policy exists (policy currency == wallet currency)
+    recipe exists and model matches; benchmark exists (perf claim + guarantee floors need it)
+    plan term validation (exact, fail closed):
+      quota in/out > 0, cache ≥ 0 (each ≤ 10^12); valid_days ≥ 1 and ≤ 365
+      max_concurrency ≥ 1 and ≤ 1024; max_context ≥ 1 and ≤ workload ctx_in
+      overflow_policy ∈ {flow, hard_stop}
+    price = pricing.Catalog.PlanPrice(region, model, recipe, quotaIn, quotaOut, quotaCache):
+      = quota_in/1M × per_1m_in + quota_out/1M × per_1m_out + quota_cache/1M × per_1m_cache
+        (exact decimals, wallet currency, from the catalog usage price — SERVER-COMPUTED;
+         the client never sets the price; no discount in B2; unknown/invalid price → error)
+    throughput_guarantee = benchmark fields of benchmark_id (default: workload.benchmark_id):
+      min_decode_tok_s, max_ttft_ms (both > 0 when present), window_minutes default 60 (1..1440),
+      credit_tiers = the standard tier set (server-populated, signed into the body)
+    build TokenContract (token-contract/1.0, kind plan) via internal/tokencontract;
+      body_hash = sha256(JCS(body without signatures))
+    insert contracts row (kind='plan', lease_id NULL, wallet_id, agent_id, region_id, body, body_hash)
+    event token_contract.created + audit
+  return 201 {contract_id, contract_hash, state:"draft", plan:{price, valid_days, quota, guarantee}}
+  (NO wallet debit at create — the purchase happens at Sign)
+
+POST /v1/token-contracts/{id}/sign {lessee_sig}     (kind plan branch; the flow branch is unchanged)
+  tx:
+    lock contract row FOR UPDATE; verify agent ownership + active, state draft, kind plan
+    verify lessee sig over the 32-byte body hash with agent pubkey (else CONTRACT_SIGNATURE_INVALID)
+    wallet FOR UPDATE                       (lock order contract → wallet → agent, as B1-08(1))
+    caps for the purchase (caps.Check machinery, amount = price, NO hold):
+      price > policy.spend_per_lease_max                                    → OVER_PER_LEASE_CAP
+      mtd (charges kinds rental_hour/usage/plan_purchase + open holds) + price
+          > policy.spend_per_month_max                                      → OVER_MONTHLY_CAP
+      wallet.balance < price                                                → INSUFFICIENT_BALANCE
+      (B2: hard errors, FAIL CLOSED — no pending_confirmation / agent approval flow;
+       caps are never silently exceeded; sign idempotency via the contract row lock:
+       one winner, no double purchase)
+    balance -= price
+    insert charges (kind='plan_purchase', lease_id NULL, contract_id, window_start = now)
+    ledger.Append(region, 'billing.plan_purchase', {contract_id, price, currency, quota, valid_days, overflow_policy})
+    insert plan_quotas (totals/remaining from the plan terms, valid_until = now + valid_days,
+                        max_concurrency, max_context, overflow_policy, price, currency,
+                        purchased_at = now, guarantee fields from the signed throughput_guarantee)
+    lessor_sig = platform Signer signs the body hash
+    update contract signatures + ledger_seq (same guarded update as B1)
+    events plan.signed + token_contract.signed + audit (ledger_seq)
+  return 200 {contract_id, state:"signed", plan:{price, purchased_at, valid_until, quota totals, guarantee}}
+
+Pool keys + sessions for plans (endpoint_keys scope_kind='plan' — already accepted by the 0022 scope CHECK;
+same show-once/hash/overlap/revoke rules as B1):
+  CreateSession (kind plan branch, in the B1 session transaction):
+    same pre-checks as flow (pool key lookup + JCS-reverified contract, agent active, ownership, no oracle)
+    contract signed AND plan_quotas row exists AND refunded_at IS NULL AND valid_until > now
+      (expired/refunded plan → reject; the gateway also filters expired/refunded plans out of desired state)
+    max_concurrency: inside the session tx, lock the plan_quotas row FOR UPDATE (after the contract lock)
+      and count non-revoked, non-expired token_sessions of the contract;
+      count ≥ max_concurrency → NO_CAPACITY (409)
+      (lock order: contract → plan_quotas → endpoint_keys → token_sessions — no wallet lock;
+       the B1 revocation path locks contract → endpoint_keys and never locks plan_quotas, so no cycle)
+    max_context: create-time validation only (request-level context capping reuses the workload ctx fields)
+    create token_sessions row + event token_session.created + audit (as B1)
+  Node desired state: PoolKeyBinding gains Throttled bool (from plan_quotas.throttled); the gateway answers
+    429 CAP_REACHED for plan sessions with Throttled=true BEFORE upstream/metering (no usage batch; sticky
+    until the plan is settled — there is no top-up in B2).
+```
+
+### 6.14 Plan usage billing: quota drawdown, overflow, expiry refund, guarantee credits (v1.2 Tier 2, B2)
+
+- **Quota drawdown in the ingest tx** (`ingestPlanUsageBatch`, one transaction; lock order usage_batch (`FOR UPDATE SKIP LOCKED`, caller tick) → contract FOR UPDATE (kind plan pinned) → plan_quotas FOR UPDATE → wallet FOR UPDATE → agent — the contract-first prefix shared by every plan path: the flow/lease wallet-first paths never lock plan contracts, so there is no cross-kind lock cycle; Postgres deadlock detection remains the backstop, as B1-08(1)):
+  - verify the stored contract exactly as the flow path (JCS body hash constant-time + `Validate` + both signatures + platform signer fail-closed; pinned `usage.price_ref` valid); session check as flow (expired/revoked sessions still billed — B1-06(5)).
+  - draw down the quota buckets: per bucket (in/out/cache) `consumed = min(batch_tokens, remaining)`, `overflow = batch_tokens − consumed`; write the new remaining values to `plan_quotas` in the SAME tx as the charge/ledger (atomic — a crash never loses quota or double-charges).
+  - no overflow in any bucket → **no wallet charge** (prepaid): no `charges` row, no ledger entry, `absorbed 0`, batch marked ingested; the usage is still visible in reports through the `usage_batches` rows.
+  - overflow, `overflow_policy = 'flow'` → `priced = ComputeUsageCharge(overflow tokens at usage.price_ref)` (exact decimals); `charged = min(priced, monthly headroom, wallet available)` where monthly headroom counts kinds `rental_hour`/`usage`/`plan_purchase` (credits/refunds excluded — AUDIT-M2); `absorbed = priced − charged` (the ≤ 60 s rule; wallet never negative); on charged > 0: debit the balance, insert `charges(kind='usage', lease_id NULL, contract_id)`, append ledger `billing.usage` (ref = contract), audit; mark batch ingested.
+  - overflow, `overflow_policy = 'hard_stop'` → the overflow is **absorbed, not charged**; when `tokens_in_remaining + tokens_out_remaining + tokens_cache_remaining == 0` set `plan_quotas.throttled = true` and emit `plan.quota_exhausted` (first exhaustion only) + `plan.throttled` (deduped, same pattern as cap events) + audit; the desired-state push (`PoolKeyBinding.Throttled`) makes the gateway answer 429 `CAP_REACHED` to the plan's sessions before upstream/metering; the flag does not clear in B2 (no top-up; the expiry settlement resets it as part of settling the plan).
+  - monthly cap: `GetCapsMonthlyCharges` picks up plan spend automatically through the `plan_purchase` kind + plan `usage` charges (owner XOR ⇒ no double count); `cap.warning`/`cap.reached` fire from the same shared `agent:<id>:month:<ym>` scope as lease/flow.
+
+- **Expiry + pro-rata refund** (worker `plan.expire`, `PLAN_EXPIRE_INTERVAL` default 5 min, advisory lock `worker:plan.expire`; settles plans within 24 h of `valid_until`):
+  ```
+  select plan_quotas where valid_until <= now and refunded_at IS NULL for update skip locked
+  per plan, one tx (contract FOR UPDATE → plan_quotas FOR UPDATE → wallet FOR UPDATE):
+    re-verify the signed contract (kind plan, JCS hash, both signatures, platform signer) — fail closed, leave unsettled
+    weights = per-1M usage prices of the contract's usage.price_ref (in/out/cache), exact decimals
+    remaining_weighted = in_rem/1M×per_1m_in + out_rem/1M×per_1m_out + cache_rem/1M×per_1m_cache
+    total_weighted     = in_total/1M×per_1m_in + out_total/1M×per_1m_out + cache_total/1M×per_1m_cache
+    refund = round(price × remaining_weighted / total_weighted, half-away-from-zero, currency minor units)
+             (0 when nothing remains; capped ≤ price)
+    wallet FOR UPDATE: balance += refund
+    if refund > 0: insert charges(kind='refund', lease_id NULL, contract_id, window)
+                   + ledger.Append(region, 'billing.plan_refund', {contract_id, refund, currency, remaining quota})
+    update plan_quotas: refunded_at = now, refund_amount = refund, throttled = false
+    revoke the plan's pool keys + non-revoked/unexpired sessions in the SAME tx
+      (endpoint_keys.revoked_at; token_sessions.revoked_at + token_session.revoked events, reason plan_expired)
+    events plan.expired + plan.refunded + audit (ledger_seq when refund > 0)
+  idempotent: the refunded_at guard means a rerun lists nothing — no double refund.
+  A fully used plan refunds 0.00 but is still settled (refunded_at/refund_amount set, keys + sessions revoked,
+  plan.expired + plan.refunded emitted). Refunds never count against caps (charges kind 'refund').
+  ```
+
+- **Throughput guarantee credits** (worker `plan.guarantee`, `PLAN_GUARANTEE_INTERVAL` default 5 min, advisory lock `worker:plan.guarantee`):
+  ```
+  for active signed plans (plan_quotas: valid_until > now, refunded_at IS NULL,
+                           guarantee_min_decode_tok_s/guarantee_max_ttft_ms set)
+  per completed aligned window (window_minutes = plan_quotas.guarantee_window_minutes, default 60;
+    window_end = floor(now / W) × W, window_start = window_end − W; walk back from the most recent
+    completed window):
+    skip if a plan_guarantee_credits row exists for (contract_id, window_start, window_end)   -- PK dedupe
+    aggregate the contract's usage_batches in [window_start, window_end):
+      tokens_out total; duration samples = batches with tokens_out > 0 AND duration_ms > 0;
+      ttft samples = batches with ttft_ms > 0
+    only if tokens_out >= 100_000 (active-traffic threshold — no credit for idle/low-traffic windows):
+      observed_decode_tok_s = tokens_out / (sum(duration_ms) / 1000)        -- exact decimals
+      observed_ttft_ms      = p95(ttft samples)                            -- nearest-rank
+      shortfall_pct = max(0, (1 − observed_decode / guarantee_min_decode_tok_s) × 100)
+      ttft_ratio    = observed_ttft / guarantee_max_ttft_ms
+      tier = max of the applicable tiers, capped at 50:
+        shortfall_pct > 0 → 10;  ≥ 10 → 25;  ≥ 20 → 50
+        ttft_ratio    > 1.1 → 25;  > 1.25 → 50
+      if tier > 0, one tx (contract FOR UPDATE → plan_quotas FOR UPDATE → wallet FOR UPDATE):
+        window_fee = price × window_minutes / (valid_days × 1440) rounded to minor units
+        credit     = window_fee × tier / 100 rounded to minor units
+        balance += credit
+        insert charges(kind='credit', lease_id NULL, contract_id, window)
+        ledger.Append(region, 'plan.guarantee_credit', {contract_id, window_start, window_end,
+                                                        observed_decode_tok_s, observed_ttft_ms, tier, credit})
+        insert plan_guarantee_credits row (PK (contract_id, window_start, window_end) dedupes reruns)
+        event plan.guarantee_credit + audit (ledger_seq)
+    no breach, or no/low traffic → no credit, no row (a rerun of the same window re-evaluates — still no
+    credit; a credited window writes its row atomically with the wallet credit, so it can never double).
+  Guarantee credits, like credits/refunds, never count against the agent's caps (charges kind 'credit').
+  ```
+
 ---
 
 ## 7. Security invariants (tested in `tests/security`)
@@ -578,6 +773,7 @@ Pool nodes are **dedicated platform nodes**: a node with a current lease assignm
 | SI-29 | Pool key routes (create/list/revoke) sit behind the full signature + idempotency stack; the create route is show-once (plaintext redacted from persisted idempotency responses); pool key queries are scope-pinned (`scope_kind IN ('flow','plan')` + `contract_id`) so lease keys are invisible and vice versa; revoking a pool key cascade-revokes its non-revoked, unexpired token sessions in the same transaction | `si29_poolkeys_test.go`: `TestSec_SI29_PoolKeyRoutesSecurityStack` (`POST /v1/token-contracts/{id}/keys` + `DELETE /{id}/keys/{key_id}`: unsigned → 401, signed without `Idempotency-Key` → 400, exact replay without re-execution, key reuse on different path/body → 409; `GET /{id}/keys` signed-only, no key required), `TestSec_SI29_PoolKeySpecSecurity` (all three operations non-public, inherit bearerAuth + agentSignature, writes declare the required `Idempotency-Key` header), `TestSec_SI29_PoolKeyShowOnceRedaction` (live auth + idempotency middleware: first response shows the plaintext once, replay and the persisted record carry only `[REDACTED]`, handler runs once; `endpointkeys.RedactResponse` covers the pool create path, leaves the list path and the lease create path unchanged; `cmd/api/server.go` must keep wiring the hook), `TestSec_SI29_PoolKeyScopePinning` (static SQL guard: insert is scope 'flow' with explicit NULL lease_id, `scope_kind IN ('flow','plan')` in all five pool key queries, hash lookup requires not-revoked + not-expired + signed flow/plan contract, session cascade only `revoked_at IS NULL AND expires_at > now`, lease endpoint key queries stay lease-scoped with no `contract_id`) |
 | SI-30 | `POST /v1/token/sessions` sits behind the full signature + idempotency stack and is not public; the `qls_` session key is shown once (DB stores SHA-256 hash + last4 only, node desired state carries hashes only, persisted idempotency responses redact `session_key`); session creation is serialized with pool key revocation — the session transaction re-verifies the contract and the pool key row under `FOR UPDATE` locks (contracts before endpoint_keys, the revocation path's lock order) so no new session resolves once the key is revoked/expired (DESIGN §3.5) | `si30_token_sessions_test.go`: `TestSec_SI30_TokenSessionRouteSecurityStack` (unsigned → 401, signed without `Idempotency-Key` → 400, exact replay without re-execution, key reuse on a different body → 409), `TestSec_SI30_TokenSessionSpecSecurity` (operation non-public, inherits bearerAuth + agentSignature, declares the required `Idempotency-Key` header, 201 is `TokenSessionResponse`, 503 declared for `NO_CAPACITY`), `TestSec_SI30_TokenSessionShowOnceRedaction` (live auth + idempotency middleware with the production composition: first response shows the plaintext once, replay and the persisted record carry only `[REDACTED]` and no `qls_` material, handler runs once; `tokenflow.RedactSessionResponse` redacts only the session path; `cmd/api/server.go` must keep wiring both `endpointkeys.RedactResponse` and `tokenflow.RedactSessionResponse`), `TestSec_SI30_TokenSessionSQLPinning` (static SQL guard: `InsertTokenSession` columns are hash + last4 only with no plaintext column, `LockTokenContractForSession`/`LockPoolKeyForSession` take the contracts and endpoint_keys rows `FOR UPDATE` in the revocation path's lock order with the key lock pinned to pool scope + contract binding + not-revoked + not-expired, `ListActiveTokenSessionsForDeployment` selects the hash exclusively and never `last4`); CI integration `session_int_test.go`: `TestInt_TokenSessionRevocationRace` (revoke racing session creation: every created row cascade-revoked or the creation rejected under lock — never a live session for a revoked key), `TestInt_TokenSessionConcurrentUniqueHashes` (concurrent creation: one row per creation, unique ids/hashes, one created event each) |
 | SI-31 | Flow contract usage billing (B1-08): a pool usage batch is charged only after the stored signed contract is fully re-verified (JCS body hash in constant time + lessee signature against the agent's stored pubkey + lessor signature against the platform key, reconstructed per the `tokenflow.Get` pattern; missing platform signer fails closed); no hold is opened, the ingest transaction locks the wallet before the contract and agent (wallet-first prefix, like the lease paths) and charges `min(priced, monthly headroom, available balance)` so the wallet never goes negative; the monthly spend cap is the UNION of lease charges and flow contract charges (`rental_hour` + `usage` only — credits/refunds never consume cap headroom, AUDIT-M2; region + currency filtered per branch); flow charges are ledger appends (`billing.usage`, ref = contract) and exactly-one-owner charge rows; report reads of flow charges/tokens are wallet-scoped through `contracts.wallet_id` | `si31_flow_billing_test.go`: `TestSec_SI31_FlowCapUnionSQL` (static guard: `GetCapsMonthlyCharges` joins `leases` and `contracts` branches, each with `kind IN ('rental_hour', 'usage')` + `region_id` + `currency` filters; no credit/refund kind present), `TestSec_SI31_FlowIngestLockOrderAndNoHold` (`GetWalletByIDForUpdate` before `GetTokenContractForUpdate` before the agent lock; `flowChargeSplit` + `ChargeWalletBalance` + `MarkUsageBatchIngested` present; no `Reserve`/`InsertHold` in the flow branch), `TestSec_SI31_FlowContractVerification` (constant-time hash comparison, both `tokencontract.VerifyLessee` and `VerifyLessor` called, the nil-signer check precedes lessor verification, the unsigned-row rejection precedes both), `TestSec_SI31_FlowLedgerAppendOnly` (`ledger.Append` with kind `billing.usage` ref'd to the contract; charge row kind `usage` carrying `contract_id`; no `UPDATE`/`DELETE` on `ledger_entries` anywhere in the billing package; `InsertCharge` keeps the nullable `contract_id` for the 0022 owner XOR), `TestSec_SI31_FlowDispatchAndSessionScope` (`ListPendingUsageBatches` selects `contract_id, session_id` with no lease-only filter; `ingestUsageBatch` dispatches contract batches to the flow branch; `GetTokenSessionByContractAndID` scoped to `contract_id` + `id`), `TestSec_SI31_FlowReportWalletScoping` (all three flow report queries join `contracts` and filter `ct.wallet_id` + currency), `TestSec_SI31_WorkerPlatformSignerWiring` (`cmd/worker` reads `PLATFORM_SIGNING_KEY_FILE`, builds `contract.NewFileSigner`, passes it into `billing.Config.PlatformSigner`); CI integration `flow_usage_int_test.go`: `TestInt_FlowUsageIngestChargesExactWithoutHold` (exact-decimal charge, zero holds, charge/ledger/audit shapes, idempotent replay), `TestInt_FlowUsageMonthlyCapSharedWithLease` (both directions of the shared cap + `caps.Check` over-cap + event dedupe + lease throttle), `TestInt_FlowUsageInsufficientWalletAbsorbs` (wallet floored at zero, no debt), `TestInt_FlowUsageFailsClosedWithoutMoney` (unsigned / tampered / wrong-price-ref / nil-signer: no money movement, batch stays pending), `TestInt_FlowUsageSessionValidation` (foreign session fails closed; valid/revoked/expired sessions still billed) |
+| SI-32 | Plan money invariants (B2): the purchase is atomic — wallet debit + `plan_purchase` charge + `plan_quotas` row + ledger `billing.plan_purchase` + signatures in ONE sign tx under the contract→wallet locks (no hold anywhere on the plan path; concurrent sign one winner, no double purchase); quota drawdown, overflow charge and ledger are in the SAME ingest tx under the contract→plan_quotas→wallet→agent lock order, and **tokens within the quota are never charged** (no double charge); overflow is exact-decimal and bounded (`charged = min(priced, monthly headroom, wallet available)`) so the wallet never goes negative and the absorbed residual is bounded (≤ 60 s metering rule); the monthly cap counts `plan_purchase` + plan overflow `usage` and excludes `credit`/`refund`; hard_stop never silently overruns — `throttled` only at zero remaining, 429 `CAP_REACHED` fail-closed before upstream/metering, flag sticky until settlement; expiry refund is the exact pro-rata once within 24 h (idempotent worker, `refunded_at` guard, 0 when fully used, capped ≤ price, pool keys/sessions revoked in the same tx); guarantee credits are PK-deduped per (contract, window), exact-decimal, wallet + `credit` charge + ledger `plan.guarantee_credit` + event in one locked tx, require ≥ 100k tokens_out in the window, and never count against caps | `si32_plans_test.go`: static pins (sign tx: `ChargeWalletBalance` + `InsertCharge` kind `plan_purchase` + `InsertPlanQuotas` + `ledger.Append('billing.plan_purchase')` + signature update present in one tx, no `Reserve`/`InsertHold` on the plan path; ingest lock order contract→plan_quotas→wallet→agent with the quota remaining update in the same tx as the charge; no charge row on the no-overflow branch; hard_stop sets `throttled` only at zero remaining; `GetCapsMonthlyCharges` includes the `plan_purchase` kind and excludes `credit`/`refund`) + CI integration (`internal/billing/plan_int_test.go`): purchase (exact debit, caps edges, over-cap/insufficient → zero writes, concurrent sign one winner, no double purchase), drawdown (no-overflow no-charge, overflow exact + absorbed, hard_stop throttle + gateway 429 with no usage batch, idempotent batch replay), expiry refund (partial/full/zero exact, idempotent rerun, key/session revocation, refund excluded from caps), guarantee credit (exact math/p95/tiers, below-threshold no credit, PK dedupe rerun no double, wallet/ledger/event shapes) |
 
 ---
 
@@ -690,6 +886,25 @@ B1 decisions (owner-confirmed 2026-12-20): **R** = session resolution (hard rule
 
 **B1 status (2026-12-20, B1-10):** B1-01…B1-10 done — `9170e8d`/`9bc70d4` (B1-01), `c961c64`/`016652c` (B1-02), `d2a41f0`/`7c769c6` (B1-03), `8e42769` (B1-04), `003fb25` (B1-05), `a3552bb`/`d870b3f`/`e6b4814` (B1-06), `49b402d`/`35e30d7` (B1-07), `ca9cf8a`/`f9f8f71`/`eb27bdb` (B1-08), `bd307d8` (B1-09), and the B1-10 commit. Local gates green (`make gen` no-op, vet/staticcheck/govulncheck clean, unit 40/40, security 55/55 `TestSec_*`, all test binaries compile — see the PROGRESS "v1.2 Tier 2 (B1) verification status" bullet); `make test-int` is the CI gate for the B1 `TestInt_*` suites in §10 (no Docker locally). B1-10 also closed two safe review lows (butler `SignTokenContract` fixed fail-closed error messages + `TestCLITokenSignFailClosed`; `tokenflow.Get` ledger-anchor `ref_id`/`kind` check) and assessed the remaining deferred lows (no-gap analysis for the `Sign` agent_key_fp recheck; Docker-only tests deferred for pool-lookup negative branches — `docs/DECISIONS.md` B1-10 row). Deferred items + B2/B3/B4 handoff notes: `docs/DECISIONS.md` (B1-10 row); §12.1 pool-cert CA/domain, per-contract daily cap and plan throughput terms remain owner/B2+ items.
 
+### B2 — v1.2 Tier 2b: prepaid plans, quota drawdown, expiry refunds, throughput guarantee (target 2 weeks; per `docs/superpowers/plans/2026-12-20-v1.2-b2-plans.md`)
+
+B2 lifts the B1 rejection of `kind: "plan"` and ships the full plan lifecycle: signed quota terms (`quota{in,out,cache}`, `valid_days`, `max_concurrency`, `max_context`, server-computed `price`, `overflow_policy: flow | hard_stop`, `throughput_guarantee`), **purchase at Sign** (wallet debit in the sign transaction — no hold; over cap/balance fails closed with an error, no agent approval flow in B2), **quota drawdown in the usage ingest transaction** (no double charge; overflow priced at the contract's flow price, bounded by monthly cap + wallet; hard-stop throttles via the gateway), **expiry pro-rata refund within 24 h** (`plan.expire` worker), and **decision A's concrete throughput guarantee (owner-confirmed form: benchmark floor + rolling measurement credits)**: the gateway measures per-request `duration_ms`/`ttft_ms`, the worker `plan.guarantee` aggregates completed rolling windows (default 60 min) with ≥ 100k output tokens and credits wallet tiers (10/25/50 %, capped at 50 %) at the window's pro-rata plan fee (DESIGN §4.1; IMPLEMENTATION §6.13/§6.14). All changes are additive: B1 flow contracts, lease contracts/usage/billing/reports/caps and gateway behaviour are unchanged for `lease_id`/`flow` rows; plan rows are isolated by `kind`. Every task touching `internal/billing`, `internal/tokenflow`, `internal/tokencontract`, `nodeagent/gateway` or `api/openapi.yaml` gets a `security-reviewer` PASS before done.
+
+| ID | Task | Main files | Acceptance |
+|---|---|---|---|
+| B2-01 | Sync DESIGN/IMPLEMENTATION to v1.2 Tier 2b (prepaid plans) + record decision A concrete terms + B2 rulings | `docs/DESIGN.md`, `docs/IMPLEMENTATION.md`, `docs/DECISIONS.md`, `docs/PROGRESS.md` | DESIGN carries the plan body fields + purchase-at-sign lifecycle, quota drawdown/overflow/hard-stop rules, expiry refund formula, guarantee measurement/credit rules, new `plan.*` events, additive plan-state API + CLI plan flags (§8.7); IMPLEMENTATION §5 (0023 DDL), §6.13/§6.14 algorithms, §7 (SI-32), §9 (this table), §10 (B2 suites) updated; DECISIONS decision A concrete terms + B2 rulings recorded |
+| B2-02 | Migration 0023 plan schema + pricing measurement fields | `db/migrations/0023_plans.sql`, `tests/migrations_test.go` | `plan_quotas` per §5 (totals/remaining ≥ 0 + `remaining ≤ total` CHECKs, `valid_until`, `max_concurrency`/`max_context` > 0, `overflow_policy IN ('flow','hard_stop')`, price/currency, `throttled`, `refunded_at`/`refund_amount`, guarantee fields) + `usage_batches.duration_ms`/`ttft_ms` (nullable, ≥ 0) + `charges.kind` gains `plan_purchase` + `plan_guarantee_credits` (PK (contract_id, window_start, window_end)); constraint smoke (bad overflow_policy/kind, negative tokens, remaining > total rejected); up/down/up/down clean |
+| B2-03 | `internal/tokencontract` plan contract support | `internal/tokencontract/*`, tests, `tests/security/si27_tokencontract_test.go` | lift the B1 plan rejection: `token-contract/1.0` kind plan body with `plan.{quota{in,out,cache}, valid_days, max_concurrency, max_context, price{amount,currency}, overflow_policy, throughput_guarantee{benchmark_id, min_decode_tok_s, max_ttft_ms, window_minutes, credit_tiers}}`; `pricing.usage.price_ref` still present (overflow flow price); Validate exact rules (quota ≥ 0 with in/out > 0, price ≥ 0 and equal to the exact quota × per-1M sum, valid_days ≥ 1, max_concurrency/max_context ≥ 1 with max_context ≤ ctx_in, overflow enum, guarantee floors non-negative/positive from the benchmark, credit_tiers = the standard sorted set, currency = region, spec version); flow behaviour unchanged; cross-spec non-replay remains; SI-27 extended (plan build/validate/tamper/kind guards) |
+| B2-04 | Plan creation, purchase at sign, caps + pool keys/sessions | `internal/tokenflow/{service.go,plans.go,plans_test.go}`, `db/queries/tokenflow.sql` (+gen), `cmd/api/tokenflow.go` + tests, `api/openapi.yaml` (+gen), `internal/pricing` plan price helper, DECISIONS/PROGRESS | `pricing.Catalog.PlanPrice(region, model, recipe, quotaIn/Out/Cache)` exact-decimal quota × per-1M sum (cache at `per_1m_cache`), usage-price validation; `CreatePlan` (agent/wallet/policy/region/recipe/model/benchmark/quota bounds/max_context/overflow enum; draft contract kind plan + event `token_contract.created`; **no wallet debit**); `Sign` plan branch (lessee sig + hash; wallet FOR UPDATE; caps re-check for the purchase — `OVER_PER_LEASE_CAP`/`OVER_MONTHLY_CAP`/`INSUFFICIENT_BALANCE` fail closed, no confirmation in B2; debit + `charges` kind `plan_purchase` + ledger `billing.plan_purchase` + `plan_quotas` row (valid_until = now + valid_days, guarantee fields) + lessor sig + events `plan.signed`/`token_contract.signed`, all atomic; concurrent sign one winner, no double purchase); pool keys `scope_kind='plan'`; sessions admit signed, unexpired, unrefunded plans + `max_concurrency` under the contract→plan_quotas→endpoint_keys→token_sessions lock order (`NO_CAPACITY` at/over); expired/refunded plan rejects sessions; desired-state `PoolKeyBinding.Throttled` → gateway 429 `CAP_REACHED` before upstream/metering; API: `POST /v1/token-contracts` accepts kind plan (price server-computed, not client-set), `GET` plan state additive (quota remaining/valid_until/throttled/refunded_at/refund_amount/guarantee); additive OpenAPI |
+| B2-05 | Plan usage drawdown, overflow flow, hard-stop throttle | `internal/billing/usage_service.go`, `db/queries/{usage,caps,tokenflow}.sql`, `internal/billing/plan_usage_int_test.go`, `internal/tokenflow/...`, gateway/desired state, tests, SI test | ingest plan batch branch (lock order contract→plan_quotas→wallet→agent; stored-contract re-verification incl. platform-signer fail-closed): consume in/out/cache up to remaining per bucket in the SAME tx; no overflow → no charge (prepaid), batch ingested, absorbed 0; overflow + `flow` → exact `ComputeUsageCharge` at `usage.price_ref`, `charged = min(priced, monthly headroom, wallet available)`, absorbed rest, `charges` kind `usage` + ledger `billing.usage`; overflow + `hard_stop` → absorbed, `throttled = true` at zero remaining, events `plan.quota_exhausted`/`plan.throttled` (deduped), desired-state throttle → gateway 429 (residual bounded ≤ 60 s; no clear in B2); monthly cap counts `plan_purchase` + plan overflow (credits/refunds excluded), shared `cap.*` events; reports include plan usage/charges additive; SI-32 (plan quota tx/wallet lock/no double charge/throttle fail-closed) |
+| B2-06 | Expiry pro-rata refund worker | `cmd/worker/main.go`, `internal/billing/plan_expiry.go` (+ service methods), `db/queries/{tokenflow,wallet,ledger}.sql`, tests, DECISIONS/PROGRESS | worker `plan.expire` (`PLAN_EXPIRE_INTERVAL` default 5 min, advisory lock `worker:plan.expire`): select `valid_until <= now AND refunded_at IS NULL` FOR UPDATE SKIP LOCKED; `refund = price × remaining_weighted / total_weighted` (weights = per-1M component prices, exact decimals, rounded half-away-from-zero to currency minor units; 0 if remaining 0; capped ≤ price); tx: wallet credit + `charges` kind `refund` + ledger `billing.plan_refund` + `plan_quotas` refunded_at/refund_amount/throttled=false + revoke plan pool keys/sessions in the same tx (`token_session.revoked` reason `plan_expired`) + events `plan.expired`/`plan.refunded` + audit; idempotent rerun (no double refund); int tests: partial/full/zero exact refund, expired no-traffic full refund, rerun no double, worker lock skip, refund excluded from monthly cap |
+| B2-07 | Throughput measurement + rolling guarantee credits | `nodeagent/gateway/gateway.go` + tests, `internal/nodes/usage.go`/queries, `internal/billing/plan_guarantee.go` + worker job `plan.guarantee` (+ env interval, advisory lock), `db/queries/tokenflow.sql`, tests, SI/DECISIONS/PROGRESS | gateway measures per metered request `duration_ms` (start→completion) + `ttft_ms` (streaming: first content chunk; non-streaming: response completion) into additive `usage_batches` columns (non-negative bounds; lease/flow paths unchanged, fields optional); worker `plan.guarantee` (default 5 min, lock `worker:plan.guarantee`): completed aligned windows (default 60 min) for active signed plans with guarantee; only windows with ≥ 100k tokens_out (no credit for no/low traffic); `observed_decode_tok_s = tokens_out / (Σ duration_ms/1000)` exact, `observed_ttft_ms` = p95 (nearest-rank); tiers: decode shortfall any → 10 %, ≥ 10 % → 25 %, ≥ 20 % → 50 %; TTFT ratio > 1.1× → 25 %, > 1.25× → 50 %; max of tiers capped at 50 %; `credit = tier % × price × window_minutes / (valid_days × 1440)` rounded to minor units; tx: wallet credit + `charges` kind `credit` + ledger `plan.guarantee_credit` + `plan_guarantee_credits` row (PK dedupe — max one credit per window) + event `plan.guarantee_credit` + audit; idempotent rerun; credits excluded from caps; unit exact math/p95/tiers + int (measurement rows → credit → wallet/ledger/event/dedupe; below threshold no credit; rerun no double) |
+| B2-08 | API plan state/reports + worker wiring | `cmd/api/tokenflow.go` plan GET state, reports additive plan rows, `cmd/worker/main.go` jobs wiring/env, tests | `GET /v1/token-contracts/{id}` for plan includes additive plan state (quota remaining, `valid_until`, `throttled`, `refunded_at`, `refund_amount`, `guarantee`); cross-agent 404, no secrets; OpenAPI additive + gen; handler tests. Reports summary/cost/usage include `plan_purchase` charges, plan overflow usage, expiry refunds + guarantee credits (wallet-scoped, typed Money, `source_refs` additive; lease/flow shapes unchanged). Worker env `PLAN_EXPIRE_INTERVAL`/`PLAN_GUARANTEE_INTERVAL` + advisory locks + redacted logging; config tests |
+| B2-09 | CLI plan support | `internal/butler/token.go` + tests, maybe `cmd/butler`, docs §10.3 | `butler token contract create` gains `--kind plan --quota-in/--quota-out/--quota-cache --valid-days --max-concurrency --max-context --overflow-policy flow\|hard_stop [--benchmark-id]` (local validation exit 2; signed POST; server-computed price shown in the draft); `token contract sign` uses the local hash/verify (unchanged path); `token contract get` shows plan state/quota; pool key/session commands work unchanged for plan; tests: signed fake for plan create/sign/get, validation, no secret leaks |
+| B2-10 | Verification, security review, docs & handoff | `docs/PROGRESS.md`, `docs/DECISIONS.md`, `docs/IMPLEMENTATION.md` | `make gen` + lint + unit + `tests/security` + repo compile green locally; CI-gated int/migration list recorded (0023, plan lifecycle/purchase, quota drawdown/overflow/throttle, expiry refund, guarantee measurement/credits, reports, CLI); `security-reviewer` PASS on the full B2 diff; B2 rulings + B3/B4 handoff notes (plan top-up/renewal, owner price setting, discounts/coupons, guarantee threshold refinements) recorded |
+
+**B2 status (2026-12-20, B2-01):** B2-01 done — DESIGN/IMPLEMENTATION synced to Tier 2b (decision A concrete form: benchmark floor + rolling measurement credits, owner-confirmed); B2-02…B2-10 pending per the table above.
+
 ### Launch gate (humans, not the build agent)
 External security review + pen test; regional compliance checklist (DESIGN §9.4); production frps fleet; real payment rails.
 
@@ -699,11 +914,12 @@ External security review + pen test; regional compliance checklist (DESIGN §9.4
 
 - **Unit**: pure logic (money, canonjson, caps math, renewal evaluator, TOU pricing) — fast, no I/O.
 - **Integration (`TestInt_*`)**: Postgres via testcontainers; every query and transaction path.
-- **Security (`TestSec_*`)**: SI-1…SI-31 (table in §7 is the authoritative inventory, one row per invariant with its test file); run in CI on every PR; failures block merge.
+- **Security (`TestSec_*`)**: SI-1…SI-32 (table in §7 is the authoritative inventory, one row per invariant with its test file); run in CI on every PR; failures block merge.
 - **E2E (`tests/e2e`)**: docker-compose stack with fake node (and a real tiny CPU model behind gateway for A1-12/13); simulated clock (`internal/clock` interface — never call `time.Now()` directly outside it).
 - **Property tests**: caps and renewal (random policies, costs, concurrency).
 - **v1.2 Tier 1 (B0) suites**: TP-aware fit (multi-card / mixed / non-power-of-two classes fail closed when no power-of-two TP degree fits); downtime billing (down hour not charged, no-sample hour billed normally, reruns idempotent, SLA credit on charged rental only); `suspended` lifecycle (counts toward caps, no auto-renew, gateway 503 with no usage batch, retention-rate billing, auto-release settles hold + revokes keys + terminates exactly once, cancel-while-suspended, suspend/resume optimistic concurrency).
 - **v1.2 Tier 2 (B1) suites**: token contract JCS/signature tamper + no-rental/no-hold guard (`token-contract/1.0`, SI-12 style, 1.1/1.2 lease suites stay green); pool keys show-once/hashed/rotation/revoke (SI-9 style; `scope_kind`/`contract_id` in event payloads; lease keys unaffected; cross-agent 404 no oracle); session resolution (TTL default 1 h + 60..86400 bounds, deployment admission by region/recipe/model, `NO_CAPACITY`, idempotent replay redacts `session_key` and creates one session, unknown/revoked/expired/cross-agent pool key rejected without oracle); gateway pool mode (`qls_` session key accepted, `qlk_` pool key 401, expired session 401 gateway-side, SNI isolation, usage batch carries `contract_id`/`session_id`, no usage on 401, lease gateway unchanged); flow billing (exact decimals, no hold, wallet never negative, monthly cap includes lease + flow with credits/refunds excluded, overage absorbed, idempotent batch replay, fail-closed on tampered contract/price ref/region/model); migration 0022 up/down constraint smoke (exactly-one-owner CHECKs, bad `scope_kind`/`kind` rejected, `pool_deployments`/`token_sessions` shape). All B1 `TestInt_*` suites above are the CI gate (`make test-int` — testcontainers Postgres; not runnable locally without Docker): local unit/security/lint/compile gates are green as of B1-10 (PROGRESS "v1.2 Tier 2 (B1) verification status" bullet carries the full CI-gated test list).
+- **v1.2 Tier 2b (B2) suites**: plan contract JCS/signature tamper + plan-term validation (`token-contract/1.0` kind plan: exact `plan` term set, quota/price/overflow/guarantee rules, price = exact quota × per-1M sum; flow pins and cross-spec non-replay unchanged — SI-27 extension); plan purchase at sign (exact wallet debit + `plan_purchase` charge + `plan_quotas` row + ledger `billing.plan_purchase` + signatures in one tx; caps edges — over-cap/insufficient → zero writes, fail closed, no confirmation; concurrent sign one winner, no double purchase; no hold anywhere on the plan path); quota drawdown (no-overflow no-charge, overflow exact-decimal + absorbed bounded by monthly headroom + wallet, hard_stop throttle fail-closed + gateway 429 with no usage batch, no double charge, idempotent batch replay); expiry refund (partial/full/zero exact pro-rata, idempotent worker rerun, pool key/session revocation in the same tx, refund excluded from caps, within-24 h window); throughput guarantee (gateway `duration_ms`/`ttft_ms` streaming/non-streaming measurement, exact p95 + tier math, ≥ 100k active-traffic gate, PK dedupe per contract/window, wallet + ledger + event atomic, no low-traffic/no-breach credit, idempotent rerun); migration 0023 up/down constraint smoke (`plan_quotas`/`plan_guarantee_credits` shape, bad `overflow_policy`/`kind`, `remaining ≤ total`). All B2 `TestInt_*` suites are the CI gate (`make test-int`); local unit/security/lint/compile gates are recorded per task in PROGRESS.
 - **Golden files**: md reports, contract JSON, approval page HTML.
 
 ## 11. Definition of done (per task)

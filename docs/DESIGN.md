@@ -57,7 +57,7 @@ Tier 2 adds two new contract kinds next to the lease — `flow` (pay per token, 
 | Routing (decision R) | fixed per-lease endpoint URL | **Session resolution (owner-confirmed):** the client calls `POST /v1/token/sessions` with the pool key; the platform picks a node and returns a per-session node URL + short-lived `qls_` session key. Traffic stays SNI-passthrough to the node gateway — **hard rule 11 preserved** (the platform never terminates prompt TLS); plain OpenAI clients use a thin shim (butler / MCP / SDK) instead of a single `base_url` (§2.3, §3.5) |
 | Pool nodes | platform nodes serve leases | **Platform pool deployments**: dedicated platform nodes (a node with a lease assignment never serves a pool deployment) pinned to a recipe/model from the catalog serve pool sessions (§4.1) |
 | Flow billing | prepay hold for rental; usage charged daily | **No hold on flow**: usage is charged directly against wallet balance at the contract's pinned `usage_prices` ref (`per_1M_tokens`); the agent's **monthly spend cap includes lease + flow usage** (credits/refunds excluded); overage above cap/balance is absorbed by the platform (same ≤ 60 s metering rule as lease usage); **no per-contract daily throttle in B1** — the monthly cap + wallet bound exposure (§4.3, §5.5) |
-| Plans (B2) | — | `plan` draws down a quota counter first (same transaction as the usage charge), then overflows to the flow price or 429; unused quota refunded pro-rata within 24 h at expiry; **decision A (owner-confirmed): plans guarantee throughput as well as money in v1.2** — the concrete throughput terms (benchmark-backed) are defined in B2 (§4.1) |
+| Plans (B2) | — | `plan` = prepaid quota: server-computed price (exact sum of quota × per-1M catalog usage prices, no discount in B2), **purchased at Sign** (wallet debit + caps in the sign transaction, no hold); usage **draws down the in/out/cache quota counters first** (same transaction as the usage charge, no double charge), then overflows at the contract's flow `usage.price_ref` or 429 (`overflow_policy: flow \| hard_stop`); unused quota refunded pro-rata within 24 h at expiry (`price × remaining_weighted / total_weighted`, weights = per-1M component prices); **decision A (owner-confirmed, concrete form): plans guarantee throughput as well as money in v1.2 — benchmark floor + rolling measurement credits**: floors pinned from a `benchmark_id`, per-request `duration_ms`/`ttft_ms` measured at the gateway, wallet credit tiers (10/25/50 %, capped) on completed rolling windows (default 60 min) with ≥ 100k output tokens (§4.1) |
 | Routing (decision D2) | — | strategy routing (`cheapest` / `best_value` / `strongest`) is **session-sticky by default** (decision D2, owner-confirmed; per-request ranking opt-in); B1 routes deterministically (admission by the contract's region + recipe/model, then first active pool deployment) until B4 adds strategy ranking (§8.6) |
 | Lessor supply (B3) | platform-only supply | lessor identity = existing `users` + a `lessor` role, not a new principal (decision L, owner-confirmed, applies from B3); pricing: the **platform sets the price and the owner gets a share** (decision C, owner-confirmed, applies from B3; owner-set pricing later); sale calendar, drain, reputation, retirement, revenue ledger — B3 (§9.3) |
 | Events | lease/endpoint/… catalog | new events `token_contract.created / token_contract.signed`, `token_session.created / token_session.revoked`; `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` payloads gain additive `contract_id` + `scope_kind` for pool keys (§6.3) |
@@ -341,10 +341,75 @@ Key points:
 }
 ```
 
+The same spec carries `kind: "plan"` (B2) with an added signed `plan` term (all other keys as above; `price` shows the signed server-computed value):
+
+```json
+{
+  "contract_id": "ct-7e19",
+  "spec_version": "token-contract/1.0",
+  "kind": "plan",
+  "region": "cn-gd",
+  "currency": "CNY",
+  "parties": {
+    "wallet": "w_8a3f",
+    "agent": "ag_c3d2",
+    "agent_key_fp": "ed25519:ab12…",
+    "platform": "ql"
+  },
+  "authorization": {
+    "policy_ref": "pol-ag_c3d2",
+    "policy_version": 3,
+    "policy_hash": "sha256:…",
+    "approved_by": "human_token (passkey) 2026-12-20T14:00:00+08:00"
+  },
+  "workload": {
+    "model": "DeepSeek-V4.1-Flash",
+    "quant": "fp8", "engine": "vllm", "recipe_id": "rc-12",
+    "engine_image": "vllm/vllm-openai", "engine_version": "0.11.0",
+    "ctx_in": 300000, "ctx_out": 32768,
+    "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8"
+  },
+  "pricing": {
+    "usage": { "enabled": true, "price_ref": "usage-cn-gd-2026-12", "unit": "per_1M_tokens" }
+  },
+  "plan": {
+    "quota": { "in": 200000000, "out": 10000000, "cache": 40000000 },
+    "valid_days": 30,
+    "max_concurrency": 4,
+    "max_context": 32768,
+    "price": { "amount": "130.00", "currency": "CNY" },
+    "overflow_policy": "flow",
+    "throughput_guarantee": {
+      "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8",
+      "min_decode_tok_s": 45,
+      "max_ttft_ms": 1800,
+      "window_minutes": 60,
+      "credit_tiers": [
+        { "metric": "decode_shortfall_pct", "threshold": 0, "credit_pct": 10 },
+        { "metric": "decode_shortfall_pct", "threshold": 10, "credit_pct": 25 },
+        { "metric": "decode_shortfall_pct", "threshold": 20, "credit_pct": 50 },
+        { "metric": "ttft_ratio", "threshold": 1.1, "credit_pct": 25 },
+        { "metric": "ttft_ratio", "threshold": 1.25, "credit_pct": 50 }
+      ]
+    }
+  },
+  "signatures": {
+    "lessee_agent": { "alg": "ed25519", "sig": "…", "ts": "…" },
+    "lessor":       { "alg": "ed25519", "sig": "…", "ts": "…" },
+    "ledger": { "hash": "sha256:…", "seq": 517 }
+  }
+}
+```
+
 Token-contract key points:
 - **Same trust layer**: JCS-canonical body (signatures excluded), Ed25519 lessee/lessor signatures over the 32-byte body hash, appended to the region ledger; `authorization` links the agent's signature to a human-approved policy version exactly as for leases.
-- **Flow (B1)**: pay per token — **no rental, no hold, no term**. `pricing.usage` pins a versioned `usage_prices` ref (`unit: per_1M_tokens`). The workload (model, recipe, engine image + version, context) and region are signed in, so a session can never drift to another model/region/price. B1 implements `flow` only: a `token-contract/1.0` body with `kind: "plan"` is rejected until B2.
-- **Plan (B2)**: adds a signed quota term (recipe, region, in/out/cache tokens, valid days, max concurrency, max context, price, `overflow_policy: flow | hard_stop`); the quota counter draws down in the same transaction as the usage charge, then overflows to the flow price or 429. Unused quota is refunded pro-rata within 24 h at expiry. **Decision A (owner-confirmed 2026-12-20): plans guarantee throughput as well as money in v1.2** — the concrete throughput terms (benchmark-backed) are defined in B2.
+- **Flow (B1)**: pay per token — **no rental, no hold, no term**. `pricing.usage` pins a versioned `usage_prices` ref (`unit: per_1M_tokens`). The workload (model, recipe, engine image + version, context) and region are signed in, so a session can never drift to another model/region/price. B1 implemented `flow` only (a `token-contract/1.0` body with `kind: "plan"` was rejected at that stage; B2 lifts the rejection with the full `plan` term below).
+- **Plan (B2)**: a `token-contract/1.0` body with `kind: "plan"` adds the signed `plan` term: `quota: {in, out, cache}` (token counts, ≥ 0 each, in/out > 0), `valid_days` (≥ 1), `max_concurrency` (≥ 1), `max_context` (≥ 1, ≤ the workload's `ctx_in`), `price: {amount, currency}` typed Money — **computed by the server** as the exact sum `quota_in/1M × per_1m_in + quota_out/1M × per_1m_out + quota_cache/1M × per_1m_cache` from the contract's `usage.price_ref` (the client can never set the price; it is signed in, so tampering fails verification), no discount in B2, `overflow_policy: "flow" | "hard_stop"`, and `throughput_guarantee: {benchmark_id, min_decode_tok_s, max_ttft_ms, window_minutes (default 60), credit_tiers}` with the floors copied from the pinned benchmark (the same benchmark cited by `workload.benchmark_id`, so the floor never exceeds quoted performance — §4.5). `pricing.usage.price_ref` stays in the body: it is the price at which **overflow** tokens are charged under `overflow_policy: "flow"`.
+  - **Purchase at Sign, no hold**: `draft ──sign──▶ signed` atomically with the wallet locked — the policy caps are re-checked for the purchase (the price counts against `spend_per_lease_max` and the agent's monthly spend cap, which includes plan purchases), the wallet is debited by `price`, a `plan_purchase` charge + ledger `billing.plan_purchase` are written, the `plan_quotas` row is inserted (totals = quota, `valid_until = sign time + valid_days`, guarantee fields from the signed term) and the contract signatures + ledger anchor are attached (events `plan.signed` + `token_contract.signed`). Over cap or insufficient balance **fails closed with an error** (`OVER_PER_LEASE_CAP` / `OVER_MONTHLY_CAP` / `INSUFFICIENT_BALANCE`) — no `pending_confirmation` in B2; caps are never silently exceeded (§5.2).
+  - **Quota drawdown**: every metered usage batch of the plan is ingested in the **same transaction** — the in/out/cache counters are drawn down up to the remaining per bucket, and **tokens within the quota are never charged** (prepaid; no double charge). Overflow under `flow` is priced at `usage.price_ref` with exact decimals and charged `min(priced, monthly headroom, wallet available)` (overage above cap/balance absorbed, same ≤ 60 s rule; the wallet never goes negative). Overflow under `hard_stop` is **absorbed, not charged**; when the total remaining quota reaches zero the plan is marked `throttled` (events `plan.quota_exhausted` / `plan.throttled`, deduped) and the gateway serves `429 { code: "CAP_REACHED" }` to the plan's sessions from the pushed desired state, before upstream and metering; the throttle does not clear in B2 (no top-up — the plan ends at expiry, which settles it).
+  - **Expiry + pro-rata refund**: the worker `plan.expire` settles each plan within 24 h of `valid_until`: `refund = price × remaining_weighted / total_weighted`, where the weights are the per-1M usage prices per bucket (in/out/cache) from the contract's `usage.price_ref` — exact decimals, rounded half-away-from-zero to currency minor units, 0 when nothing remains, capped at `price`. The refund is credited to the wallet balance with a `refund` charge row + ledger `billing.plan_refund`; the plan gets `refunded_at` / `refund_amount`; the plan's pool keys and live sessions are revoked in the same transaction (events `plan.expired`, `plan.refunded`, `token_session.revoked` reason `plan_expired`). Idempotent — no double refund; a fully used plan refunds 0.00 but is still settled.
+  - **Throughput guarantee (decision A, B2 concrete form — benchmark floor + rolling measurement credits)**: the node gateway measures, per metered request, `duration_ms` (upstream start → completion) and `ttft_ms` (streaming: time to first content chunk; non-streaming: response completion) into additive `usage_batches` columns. The worker `plan.guarantee` evaluates **completed aligned rolling windows** (`window_minutes`, default 60) of active signed plans, and **only when the window produced ≥ 100k output tokens** (active-traffic threshold — no credit for idle or low-traffic windows): `observed_decode_tok_s = total tokens_out ÷ (Σ duration_ms / 1000)` (exact decimals, over the window's metered batches) and `observed_ttft_ms` = p95 (nearest-rank) of the window's ttft samples. Breach tiers — the max of the applicable tiers, capped at 50 %: decode shortfall `(1 − observed ÷ min_decode_tok_s) × 100`: any breach → 10 %, ≥ 10 % → 25 %, ≥ 20 % → 50 %; TTFT ratio `observed ÷ max_ttft_ms`: > 1.1× → 25 %, > 1.25× → 50 %. Credit = tier % × `price × window_minutes ÷ (valid_days × 1440)` (the window's pro-rata plan fee, rounded to currency minor units), credited to the wallet balance in a locked transaction with a `credit` charge row, ledger `plan.guarantee_credit`, one `plan_guarantee_credits` row per (contract, window) — primary-key dedupe, **at most one credit per window** — and event `plan.guarantee_credit`. Guarantee credits, like credits/refunds, never count against the agent's caps; a healthy or low-traffic window earns no credit.
+  - **Sessions / limits**: a signed plan serves sessions like a flow contract (B1) once signed, but session creation enforces `max_concurrency` (count of the plan's active unexpired sessions in the session transaction — `NO_CAPACITY` at/over) and the plan's lifetime: an expired or refunded plan rejects new sessions, and its pool keys/sessions are revoked at settlement. `max_context` is a signed per-request context bound (create-time validation; request-level capping reuses the workload ctx fields).
 - **Pool nodes**: a signed flow contract serves sessions on **platform pool deployments** — dedicated platform nodes (a node with a lease assignment never serves a pool deployment, and vice versa) pinned to the contract's recipe/model/region. Pool-node certificate issuance for the per-deployment SNI domain is the open §12.1 CA/domain decision.
 
 ### 4.2 Lease state machine
@@ -369,7 +434,7 @@ suspended ──lessee cancels──▶ terminating
 
 Every transition = one ledger record + one event (§6.3).
 
-**Flow/plan contract lifecycle (v1.2 Tier 2):** token contracts have no node state machine. `draft ──agent signs (lessee_sig) + platform signs (lessor)──▶ signed`; every transition = one ledger record + one event (`token_contract.created`, `token_contract.signed`). A `signed` flow contract serves sessions on demand (`POST /v1/token/sessions` → `token_session.created`); there is no `provisioning`/`active`/`suspended` lease state, no hold and no renewal. B1 flow contracts have no expiry term: revoking a contract's pool key ends session resolution for that key — all of its non-revoked, unexpired sessions are revoked in the same transaction (`token_session.revoked`, `revoked_at` set), while live `qls_` session keys otherwise die at their TTL (≤ 24 h); the gateway fails closed on expired **or** revoked sessions (enforced gateway-side even if control-plane push lags). `plan` (B2) adds an expiry term with pro-rata quota refund.
+**Flow/plan contract lifecycle (v1.2 Tier 2):** token contracts have no node state machine. `draft ──agent signs (lessee_sig) + platform signs (lessor)──▶ signed`; every transition = one ledger record + one event (`token_contract.created`, `token_contract.signed`). A `signed` flow contract serves sessions on demand (`POST /v1/token/sessions` → `token_session.created`); there is no `provisioning`/`active`/`suspended` lease state, no hold and no renewal. B1 flow contracts have no expiry term: revoking a contract's pool key ends session resolution for that key — all of its non-revoked, unexpired sessions are revoked in the same transaction (`token_session.revoked`, `revoked_at` set), while live `qls_` session keys otherwise die at their TTL (≤ 24 h); the gateway fails closed on expired **or** revoked sessions (enforced gateway-side even if control-plane push lags). `plan` (B2) adds an expiry term with pro-rata quota refund: a signed plan **purchases its quota at Sign** (wallet debit in the sign transaction — no hold, §4.1) and then serves sessions until `valid_until`; at expiry the `plan.expire` worker settles the plan within 24 h — pro-rata refund of the unused weighted quota credited to the wallet (formula in §4.1), pool keys and live sessions revoked in the same transaction, events `plan.expired` + `plan.refunded`; a `hard_stop` plan whose total remaining quota reaches zero is marked `throttled` (gateway `429 CAP_REACHED`, event `plan.throttled`) until the plan is settled. An expired or refunded plan rejects new sessions, and its keys/sessions stop resolving (gateway fails closed on expired or revoked sessions as for flow).
 
 ### 4.3 Billing model (replaces `commit_amount`)
 
@@ -382,6 +447,7 @@ Every transition = one ledger record + one event (§6.3).
 - **Usage (tokens)** is metered separately and charged daily against the wallet, never against the hold.
 - **SLA credits** are issued as wallet credit in the lease's currency, **computed on the rental actually charged** — a down hour that was not billed cannot also earn a credit (no double compensation).
 - **Flow usage (v1.2 Tier 2, B1)**: flow-contract usage is metered per usage batch (`contract_id` + `session_id`, no `lease_id`) and charged daily against the **wallet balance** at the contract's pinned `usage_prices` ref — **no hold** (a flow contract never opens one) and the wallet never goes negative. The agent's **monthly spend cap includes lease + flow usage** (credits/refunds excluded, as for AUDIT-M2); overage above the cap or the available balance is **absorbed by the platform** (same rule as lease usage, ≤ 60 s metering window). There is **no per-contract daily usage throttle in B1** — the monthly cap + wallet balance bound exposure; a per-contract daily cap (analogue of `usage_per_lease_per_day_max`) is a later product decision.
+- **Plans (v1.2 Tier 2, B2)**: the plan purchase is a **direct wallet debit at Sign** (no hold) — the `plan_purchase` charge counts toward the agent's monthly spend cap like usage does. Tokens **within the quota are never charged** (prepaid); only overflow is priced (at the contract's `usage.price_ref`, exact decimals, charged `min(priced, monthly headroom, wallet available)`, overage absorbed under the ≤ 60 s rule). Expiry refunds and throughput-guarantee credits are wallet **credits** (`refund` / `credit` charge kinds) — they never count against caps and are always ledger-backed (`billing.plan_refund`, `plan.guarantee_credit`).
 
 ### 4.4 Local SLA factors
 
@@ -445,7 +511,7 @@ Every transition = one ledger record + one event (§6.3).
 | renew | ✅ if §5.4 conditions pass and within caps; else `pending_confirmation` |
 | deploy / cancel | ✅ | cancel always allowed (it only reduces spend) |
 | rotate / revoke endpoint keys | ✅ | — |
-| create/sign token contract, create pool keys (v1.2 Tier 2, B1: flow) | ✅ | a flow contract opens **no hold**, so nothing is spent at creation time — spend happens at usage time and is bounded then by wallet balance + the monthly spend cap (§4.3) |
+| create/sign token contract, create pool keys (v1.2 Tier 2) | ✅ flow · ✅ plan **only within caps** | a flow contract opens **no hold**, so nothing is spent at creation time — spend happens at usage time and is bounded then by wallet balance + the monthly spend cap (§4.3). A **plan** purchases its quota **at Sign** (wallet debit in the sign transaction, no hold, §4.1): agent-alone only if `price ≤ spend_per_lease_max`, month-to-date + price ≤ `spend_per_month_max` and balance ≥ price — over cap or balance the sign **fails closed with an error in B2** (`OVER_PER_LEASE_CAP` / `OVER_MONTHLY_CAP` / `INSUFFICIENT_BALANCE`, no `pending_confirmation` — caps are never silently exceeded; an over-cap plan confirmation flow is a later product decision) |
 | top-up | ❌ by default | if `topup.enabled`: ≤ `max_topup` autonomous |
 | change policy / raise caps / revoke agents | ❌ | always human_token |
 
@@ -493,6 +559,7 @@ Every renewal (auto or approved) emits `lease.renewed` with the amount held, so 
 - At 80% of any cap (`usage_per_lease_per_day_max` or monthly) → `cap.warning`.
 - At 100% → endpoint returns `429 { code: "CAP_REACHED" }` until the next day/month or until the user raises the cap (human_token). `cap.reached` event.
 - Caps never silently overrun; overage between meter ticks (≤ 60 s) is absorbed by the platform, not charged.
+- **Plans (v1.2 Tier 2, B2):** the plan purchase (`plan_purchase`) and overflow usage count toward the agent's **monthly spend cap** — `cap.warning` / `cap.reached` fire from the same monthly accounting (credits/refunds/guarantee credits excluded). A `hard_stop` plan whose total remaining quota reaches zero is served `429 { code: "CAP_REACHED" }` from its own `plan_quotas.throttled` flag (gateway, before upstream and metering, event `plan.throttled`) — independent of, and in addition to, the cap throttle; the flag clears only at plan settlement (B2 has no top-up).
 
 ---
 
@@ -516,6 +583,8 @@ All reports in the wallet's currency and local timezone; ETags for cheap polling
 
 **Flow contract usage (v1.2 Tier 2, B1):** `reports/summary` (month-to-date cost, `cost_per_1k_tokens`), `reports/usage` (tokens) and `reports/cost` include flow-contract usage charges and tokens for the wallet — exact decimals, typed Money, `source_refs` as for lease rows; flow rows are keyed by `contract_id` (no lease id) and never mix currencies (region isolation). Existing lease rows and report keys are unchanged; `reports/anomalies` / `reports/performance` may exclude flow usage in B1 (documented in DECISIONS).
 
+**Plan contracts (v1.2 Tier 2, B2):** `reports/summary` (month-to-date cost includes `plan_purchase` + overflow usage; net includes expiry refunds and guarantee credits), `reports/usage` (plan tokens — quota-covered **and** overflow — count toward the token totals and the `cost_per_1k_tokens` denominator) and `reports/cost` (plan purchases, overflow charges, expiry refunds, guarantee credits) include plan rows for the wallet — additive `by_contract` entries keyed by `contract_id` (typed Money, `source_refs`; `plan_purchase` in the cost bucket, `refund`/`credit` rows in the refund/credit buckets). `by_lease`, time-of-use and the performance/SLA/anomaly reports are unchanged in B2 (pool usage has no lease-level SLA/performance semantics yet — B4 revisits, as for flow).
+
 ### 6.2 Delivery
 
 1. **`butler watch`** — server-sent events stream (primary; works behind NAT, no public URL needed).
@@ -531,6 +600,12 @@ All reports in the wallet's currency and local timezone; ETags for cheap polling
 | `deploy.stage` | scheduling → pulling → healthcheck → ready |
 | `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` | key lifecycle — payloads never carry the key secret (plaintext exists only in the creating `POST …/keys` response; payloads carry `key_id` + last 4); v1.2 Tier 2 pool-key payloads gain additive `contract_id` + `scope_kind` |
 | `token_contract.created / token_contract.signed` | flow/plan token contract lifecycle (v1.2 Tier 2) |
+| `plan.signed` | plan contract signed **and** quota purchased (wallet debit + `plan_purchase` charge + `plan_quotas` row in the sign transaction; no hold) |
+| `plan.quota_exhausted` | plan's total remaining quota reached zero (emitted once per exhaustion) |
+| `plan.throttled` | hard_stop plan marked throttled — the gateway serves `429 CAP_REACHED` to the plan's sessions from the pushed desired state (deduped like cap events) |
+| `plan.expired` | plan `valid_until` reached — the `plan.expire` worker settled the plan |
+| `plan.refunded` | pro-rata refund of the unused weighted quota credited to the wallet (formula §4.1; a zero-amount settlement still emits it) |
+| `plan.guarantee_credit` | throughput-guarantee window below the benchmark floor with active traffic (≥ 100k tokens_out) — wallet credit + ledger `plan.guarantee_credit` + one `plan_guarantee_credits` row (max one per contract/window) |
 | `token_session.created / token_session.revoked` | pool session lifecycle (v1.2 Tier 2): `created` on session resolution; `revoked` when the owning pool key is revoked (same transaction — `token_sessions.revoked_at` set; payload `contract_id`/`session_id`/`pool_key_id`/`reason`). TTL expiry is **not** an event — sessions die naturally and the gateway enforces `expires_at` |
 | `sla_breach / sla_recovered` | SLA flag changes + credit applied |
 | `maintenance.scheduled` | ≥ 72h notice |
@@ -644,6 +719,31 @@ session expires → agent calls token session again (the platform may pick a dif
 key revoke / contract revoked → no new sessions; live session keys die at their TTL
 ```
 
+### 8.7 Plan — prepaid quota (v1.2 Tier 2, B2)
+
+```
+user: "buy me 200M in / 10M out tokens for DSV4.1-Flash in cn-gd, 30 days, overflow pay-as-you-go"
+agent → butler token contract create --kind plan --region cn-gd --recipe rc-12 --model DeepSeek-V4.1-Flash \
+        --quota-in 200000000 --quota-out 10000000 --quota-cache 40000000 --valid-days 30 \
+        --max-concurrency 4 --max-context 32768 --overflow-policy flow
+      → 201 draft token-contract/1.0 (price server-computed from the catalog usage prices — e.g. 130.00 CNY;
+        no wallet debit yet)
+agent → butler token contract sign ct-7e19   (agent signs the contract hash; platform signs lessor)
+      → plan.signed: wallet −130.00, plan_purchase charge, ledger billing.plan_purchase,
+        plan_quotas row (valid_until = now + 30d, guarantee floors from the pinned benchmark),
+        token_contract.signed
+agent → butler token key create ct-7e19      → { api_key: "qlk_cn-gd_…" (shown once), scope_kind: "plan" }
+agent → butler token session --pool-key qlk_cn-gd_…
+      → { node_url, session_key (shown once), model, expires_at }   (max_concurrency enforced at session time)
+      → requests draw down the in/out/cache quota (never charged within quota); overflow (flow) bills
+        at the pinned usage price; a hard_stop plan 429s (CAP_REACHED) once the quota is exhausted
+agent → butler token contract get ct-7e19
+      → plan state: quota remaining, valid_until, throttled, guarantee (and refunded_at/refund_amount after expiry)
+T+30d: plan.expire worker → unused quota refunded pro-rata within 24h (plan.expired + plan.refunded),
+        plan's pool keys/sessions revoked in the same transaction
+        below-floor windows with ≥100k tokens_out earn guarantee credits (plan.guarantee_credit)
+```
+
 ---
 
 ## 9. Trust & Security
@@ -708,7 +808,7 @@ These are open items, not legal conclusions.
 | lease | `POST /leases` `GET /leases` `GET /leases/{id}` `GET /leases/{id}/contract` `POST /leases/{id}/renew` `POST /leases/{id}/suspend` `POST /leases/{id}/resume` `POST /leases/{id}/cancel` `POST /leases/{id}/migrate` |
 | deploy | `POST /leases/{id}/deploy` `GET /leases/{id}/deploy` (streaming) |
 | endpoint | `GET /leases/{id}/endpoint` `POST /leases/{id}/endpoint/keys` `DELETE /leases/{id}/endpoint/keys/{key_id}` |
-| token flow (v1.2 Tier 2) | `POST /v1/token-contracts` `POST /v1/token-contracts/{id}/sign` `GET /v1/token-contracts/{id}` `POST /v1/token-contracts/{id}/keys` `GET /v1/token-contracts/{id}/keys` `DELETE /v1/token-contracts/{id}/keys/{key_id}` `POST /v1/token/sessions` — writes take `Idempotency-Key`; `POST /v1/token/sessions` returns a show-once `qls_` session key (redacted in idempotency replays) |
+| token flow (v1.2 Tier 2) | `POST /v1/token-contracts` (kind `flow` \| `plan`; plan requests carry `quota`/`valid_days`/`max_concurrency`/`max_context`/`overflow_policy` — the `price` is server-computed and signed in, never client-set) `POST /v1/token-contracts/{id}/sign` (plan: **purchase at sign** — wallet debit + caps re-check, no hold; over cap/balance fails closed with an error in B2) `GET /v1/token-contracts/{id}` (plan: additive plan state — quota remaining, `valid_until`, `throttled`, `refunded_at`, `refund_amount`, `guarantee`) `POST /v1/token-contracts/{id}/keys` `GET /v1/token-contracts/{id}/keys` `DELETE /v1/token-contracts/{id}/keys/{key_id}` `POST /v1/token/sessions` (plan: `max_concurrency` enforced in the session transaction; expired/refunded plan rejects) — writes take `Idempotency-Key`; `POST /v1/token/sessions` returns a show-once `qls_` session key (redacted in idempotency replays) |
 | wallet | `GET /wallet` `POST /wallet/topup` `GET /wallet/transactions` |
 | reports | §6.1 |
 | events | `GET /events?after=` `GET /events/stream` (SSE) `POST /events/subscriptions` `GET /events/subscriptions` |
@@ -734,7 +834,7 @@ butler lease create|list|get|contract|renew|cancel|migrate
 butler deploy run|status
 butler endpoint show
 butler endpoint key create|rotate|revoke
-butler token contract create|sign|get
+butler token contract create|sign|get    # create: --kind flow|plan (default flow); plan adds --quota-in/--quota-out/--quota-cache --valid-days --max-concurrency --max-context --overflow-policy flow|hard_stop [--benchmark-id]; price is server-computed (shown in the draft, signed at sign — purchase happens at sign, no hold); get shows plan state (quota remaining, valid_until, throttled, guarantee, refunded_at/refund_amount)
 butler token key create|list|revoke
 butler token session --pool-key qlk_... [--format json|md]    # POST /v1/token/sessions; prints node_url + session_key (once) + model + expires_at; --format md prints an OpenAI-compatible base_url/key example
 butler wallet get|topup|tx
