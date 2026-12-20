@@ -2,9 +2,12 @@
 // machine-readable TokenContract defined in DESIGN.md §4.1 under the signed
 // spec token-contract/1.0. Flow token contracts pay per token: the body has
 // no term, no node, no SLA and no data terms, and no rental and no prepay
-// hold (unlike lease-contract/1.x). Hashes and signatures cover the RFC 8785
-// (JCS) canonical body without the signatures object — the same trust layer
-// as lease contracts (IMPLEMENTATION.md §5/§6.11).
+// hold (unlike lease-contract/1.x). Plan token contracts are prepaid quotas:
+// the same body plus the signed plan term (quota, valid days, limits,
+// server-computed price, overflow policy, throughput guarantee). Hashes and
+// signatures cover the RFC 8785 (JCS) canonical body without the signatures
+// object — the same trust layer as lease contracts (IMPLEMENTATION.md
+// §5/§6.11).
 package tokencontract
 
 import (
@@ -31,11 +34,36 @@ const (
 	SpecVersion = "token-contract/1.0"
 	// KindFlow is a pay-per-token contract: no rental, no hold, no term (B1).
 	KindFlow = "flow"
-	// KindPlan is a prepaid-quota contract. B1 rejects kind plan: the signed
-	// quota terms land in B2 (DESIGN.md §4.1).
+	// KindPlan is a prepaid-quota contract carrying the signed plan term
+	// (B2, DESIGN.md §4.1).
 	KindPlan = "plan"
 	// UsageUnit is the signed token usage pricing unit (DESIGN.md §4.1).
 	UsageUnit = "per_1M_tokens"
+	// OverflowFlow and OverflowHardStop are the signed plan overflow
+	// policies (DESIGN.md §4.1): overflow tokens are charged at the pinned
+	// usage price, or absorbed with the plan throttled at zero remaining.
+	OverflowFlow     = "flow"
+	OverflowHardStop = "hard_stop"
+	// DefaultGuaranteeWindowMinutes is the throughput guarantee window the
+	// builder signs in when the plan term leaves it unset (DESIGN.md §4.1,
+	// IMPLEMENTATION.md §6.13).
+	DefaultGuaranteeWindowMinutes = 60
+	// Guarantee metric names in the signed credit tiers (DESIGN.md §4.1,
+	// decision A).
+	MetricDecodeShortfallPct = "decode_shortfall_pct"
+	MetricTTFTRatio          = "ttft_ratio"
+)
+
+const (
+	// maxQuotaTokens bounds one signed quota bucket (IMPLEMENTATION.md §6.13).
+	maxQuotaTokens int64 = 1_000_000_000_000 // 10^12
+	// maxValidDays bounds plan.valid_days (IMPLEMENTATION.md §6.13).
+	maxValidDays = 365
+	// maxPlanConcurrency bounds plan.max_concurrency (IMPLEMENTATION.md §6.13).
+	maxPlanConcurrency = 1024
+	// Signed guarantee window bounds (IMPLEMENTATION.md §6.13).
+	minGuaranteeWindowMinutes = 1
+	maxGuaranteeWindowMinutes = 1440
 )
 
 var (
@@ -56,7 +84,9 @@ var (
 )
 
 // TokenContract is the token contract JSON body from DESIGN.md §4.1. A token
-// contract has no term, node, SLA or data terms and no rental or prepay hold.
+// contract has no term, node, SLA or data terms and no rental or prepay
+// hold. The plan term is present for kind plan only: a flow body carries no
+// "plan" key and a plan body must carry the full signed term.
 type TokenContract struct {
 	ContractID    string        `json:"contract_id"`
 	SpecVersion   string        `json:"spec_version"`
@@ -67,6 +97,7 @@ type TokenContract struct {
 	Authorization Authorization `json:"authorization"`
 	Workload      Workload      `json:"workload"`
 	Pricing       Pricing       `json:"pricing"`
+	Plan          *Plan         `json:"plan,omitempty"`
 	Signatures    *Signatures   `json:"signatures,omitempty"`
 }
 
@@ -122,9 +153,64 @@ type Signatures struct {
 	Ledger      *contract.LedgerSignature `json:"ledger,omitempty"`
 }
 
+// Quota is the signed prepaid token quota per bucket (DESIGN.md §4.1).
+type Quota struct {
+	In    int64 `json:"in"`
+	Out   int64 `json:"out"`
+	Cache int64 `json:"cache"`
+}
+
+// CreditTier is one signed throughput-guarantee breach tier: when the
+// measured metric reaches Threshold, CreditPct of the window's pro-rata plan
+// fee is credited (DESIGN.md §4.1, decision A).
+type CreditTier struct {
+	Metric    string           `json:"metric"`
+	Threshold contract.Decimal `json:"threshold"`
+	CreditPct int              `json:"credit_pct"`
+}
+
+// StandardCreditTiers is the exact decision-A tier set signed into every plan
+// — server-populated, never client-set: decode shortfall any → 10 %, ≥ 10 %
+// → 25 %, ≥ 20 % → 50 %; TTFT ratio > 1.1× → 25 %, > 1.25× → 50 % (DESIGN.md
+// §4.1; IMPLEMENTATION.md §6.13/§6.14). Validate rejects any other set.
+var StandardCreditTiers = []CreditTier{
+	{Metric: MetricDecodeShortfallPct, Threshold: contract.MustDecimal("0"), CreditPct: 10},
+	{Metric: MetricDecodeShortfallPct, Threshold: contract.MustDecimal("10"), CreditPct: 25},
+	{Metric: MetricDecodeShortfallPct, Threshold: contract.MustDecimal("20"), CreditPct: 50},
+	{Metric: MetricTTFTRatio, Threshold: contract.MustDecimal("1.1"), CreditPct: 25},
+	{Metric: MetricTTFTRatio, Threshold: contract.MustDecimal("1.25"), CreditPct: 50},
+}
+
+// ThroughputGuarantee is the signed decision-A throughput guarantee (B2):
+// floors copied from the pinned benchmark — the same one cited by
+// workload.benchmark_id, so the floor never exceeds quoted performance
+// (DESIGN.md §4.1/§4.5) — plus the standard breach credit tiers.
+type ThroughputGuarantee struct {
+	BenchmarkID   string           `json:"benchmark_id"`
+	MinDecodeTokS contract.Decimal `json:"min_decode_tok_s"`
+	MaxTTFTMs     contract.Decimal `json:"max_ttft_ms"`
+	WindowMinutes int              `json:"window_minutes"`
+	CreditTiers   []CreditTier     `json:"credit_tiers"`
+}
+
+// Plan is the signed plan term of a kind-plan token contract (DESIGN.md
+// §4.1, B2): a prepaid quota at a server-computed price, with overflow
+// policy and throughput guarantee. The body's pricing.usage.price_ref stays
+// pinned: it is the price at which overflow tokens are charged under
+// overflow_policy flow.
+type Plan struct {
+	Quota               Quota               `json:"quota"`
+	ValidDays           int                 `json:"valid_days"`
+	MaxConcurrency      int                 `json:"max_concurrency"`
+	MaxContext          int                 `json:"max_context"`
+	Price               money.Amount        `json:"price"`
+	OverflowPolicy      string              `json:"overflow_policy"`
+	ThroughputGuarantee ThroughputGuarantee `json:"throughput_guarantee"`
+}
+
 // BuildInput is the server-side data needed to build a TokenContract body.
-// B1 builds flow contracts only: pricing.usage is always enabled with the
-// given versioned price reference, and the body carries no rental or hold.
+// pricing.usage is always enabled with the given versioned price reference,
+// and the body carries no rental or hold.
 type BuildInput struct {
 	ContractID    string
 	Region        string
@@ -134,12 +220,48 @@ type BuildInput struct {
 	UsagePriceRef string
 }
 
-// Build validates the server-side inputs and constructs a TokenContract body
-// matching DESIGN.md §4.1. The region must be registered and the currency is
-// derived from it (hard rule 10). The returned contract is unsigned
-// (Signatures nil); its hash is sha256(JCS(body without signatures)). B1
-// allows flow only, so the built kind is always KindFlow.
+// PlanBuildInput is the server-side data needed to build a kind-plan
+// TokenContract body (B2, DESIGN.md §4.1). BuildInput carries the common
+// fields; Plan must be the complete signed plan term: the price is the
+// server-computed exact quota × per-1M sum for the pinned usage.price_ref
+// (the client can never set it — tampering fails verification), and the
+// throughput guarantee carries the floors copied from the workload's pinned
+// benchmark with the standard credit tiers (StandardCreditTiers). A zero
+// ThroughputGuarantee.WindowMinutes is replaced with the default (60) before
+// signing; a nil or non-standard CreditTiers set is rejected.
+type PlanBuildInput struct {
+	BuildInput
+	Plan Plan
+}
+
+// Build validates the server-side inputs and constructs an unsigned kind-flow
+// TokenContract body matching DESIGN.md §4.1. The region must be registered
+// and the currency is derived from it (hard rule 10). The returned contract
+// is unsigned (Signatures nil); its hash is sha256(JCS(body without
+// signatures)). The flow body carries no plan term.
 func Build(in BuildInput) (TokenContract, error) {
+	return buildWithKind(in, KindFlow, nil)
+}
+
+// BuildPlan validates the server-side inputs and constructs an unsigned
+// kind-plan TokenContract body matching DESIGN.md §4.1. The region must be
+// registered and the currency is derived from it (hard rule 10); the plan
+// term must satisfy the same exact rules as Validate (positive in/out quota,
+// non-negative cache, quota/valid_days/max_concurrency bounds, max_context
+// <= workload ctx_in, non-negative price in the region currency, overflow
+// enum, benchmark-matched positive guarantee floors, window bounds and the
+// standard credit tiers). The returned contract is unsigned; its hash is
+// sha256(JCS(body without signatures)) over the full body, plan term
+// included.
+func BuildPlan(in PlanBuildInput) (TokenContract, error) {
+	plan := in.Plan
+	if plan.ThroughputGuarantee.WindowMinutes == 0 {
+		plan.ThroughputGuarantee.WindowMinutes = DefaultGuaranteeWindowMinutes
+	}
+	return buildWithKind(in.BuildInput, KindPlan, &plan)
+}
+
+func buildWithKind(in BuildInput, kind string, plan *Plan) (TokenContract, error) {
 	reg, err := region.DefaultRegistry().Get(in.Region)
 	if err != nil {
 		return TokenContract{}, fmt.Errorf("%w: region: %v", ErrInvalidContract, err)
@@ -147,7 +269,7 @@ func Build(in BuildInput) (TokenContract, error) {
 	c := TokenContract{
 		ContractID:    in.ContractID,
 		SpecVersion:   SpecVersion,
-		Kind:          KindFlow,
+		Kind:          kind,
 		Region:        reg.ID,
 		Currency:      string(reg.Currency),
 		Parties:       in.Parties,
@@ -160,6 +282,7 @@ func Build(in BuildInput) (TokenContract, error) {
 				Unit:     UsageUnit,
 			},
 		},
+		Plan: plan,
 	}
 	if err := c.Validate(); err != nil {
 		return TokenContract{}, err
@@ -177,14 +300,23 @@ func (c TokenContract) Validate() error {
 	if c.SpecVersion != SpecVersion {
 		return fmt.Errorf("%w: unsupported spec_version %q (want %s)", ErrInvalidContract, c.SpecVersion, SpecVersion)
 	}
-	// B1 implements flow only: a token-contract/1.0 body with kind plan is
-	// rejected until B2 lands the signed quota terms (DESIGN.md §4.1).
+	// Kind guards (DESIGN.md §4.1, B2 lifts the B1 plan rejection): a flow
+	// body carries no plan term, and a plan body requires the full signed
+	// plan term.
 	switch c.Kind {
 	case KindFlow:
+		if c.Plan != nil {
+			return fmt.Errorf("%w: kind %q must not carry a plan term", ErrInvalidContract, KindFlow)
+		}
 	case KindPlan:
-		return fmt.Errorf("%w: kind %q is not yet available in B1 (plan lands in B2)", ErrInvalidContract, KindPlan)
+		if c.Plan == nil {
+			return fmt.Errorf("%w: kind %q requires the signed plan term", ErrInvalidContract, KindPlan)
+		}
+		if err := validatePlan(c, c.Plan); err != nil {
+			return err
+		}
 	default:
-		return fmt.Errorf("%w: unknown kind %q (want %s)", ErrInvalidContract, c.Kind, KindFlow)
+		return fmt.Errorf("%w: unknown kind %q (want %s or %s)", ErrInvalidContract, c.Kind, KindFlow, KindPlan)
 	}
 	if !regionIDPattern.MatchString(c.Region) {
 		return fmt.Errorf("%w: bad region %q", ErrInvalidContract, c.Region)
@@ -275,6 +407,99 @@ func (c TokenContract) Validate() error {
 		}
 	}
 	return nil
+}
+
+// validatePlan checks the signed plan term's exact rules (DESIGN.md §4.1,
+// IMPLEMENTATION.md §6.13). The price is the server-computed exact quota ×
+// per-1M sum for the pinned usage.price_ref, computed by the builder (B2-04
+// pricing.Catalog.PlanPrice) from the catalog: this package has no catalog
+// access, so Validate enforces the body-side rules (non-negative, region
+// currency); after signing, any price change fails the JCS hash and both
+// signatures.
+func validatePlan(c TokenContract, p *Plan) error {
+	q := p.Quota
+	if q.In <= 0 {
+		return fmt.Errorf("%w: plan.quota.in must be positive", ErrInvalidContract)
+	}
+	if q.Out <= 0 {
+		return fmt.Errorf("%w: plan.quota.out must be positive", ErrInvalidContract)
+	}
+	if q.Cache < 0 {
+		return fmt.Errorf("%w: plan.quota.cache must be non-negative", ErrInvalidContract)
+	}
+	for _, bq := range []struct {
+		name string
+		v    int64
+	}{{name: "in", v: q.In}, {name: "out", v: q.Out}, {name: "cache", v: q.Cache}} {
+		if bq.v > maxQuotaTokens {
+			return fmt.Errorf("%w: plan.quota.%s must be <= 10^12", ErrInvalidContract, bq.name)
+		}
+	}
+	if p.ValidDays < 1 || p.ValidDays > maxValidDays {
+		return fmt.Errorf("%w: plan.valid_days must be 1..%d", ErrInvalidContract, maxValidDays)
+	}
+	if p.MaxConcurrency < 1 || p.MaxConcurrency > maxPlanConcurrency {
+		return fmt.Errorf("%w: plan.max_concurrency must be 1..%d", ErrInvalidContract, maxPlanConcurrency)
+	}
+	if p.MaxContext < 1 || p.MaxContext > c.Workload.CtxIn {
+		return fmt.Errorf("%w: plan.max_context must be 1..workload ctx_in (%d)", ErrInvalidContract, c.Workload.CtxIn)
+	}
+	// price: typed Money (exact decimal + ISO 4217), signed in; hard rule 10
+	// — the currency must match the registered region's currency.
+	if !p.Price.Valid() {
+		return fmt.Errorf("%w: plan.price must be a valid typed amount {amount, currency}", ErrInvalidContract)
+	}
+	if p.Price.IsNegative() {
+		return fmt.Errorf("%w: plan.price must be non-negative", ErrInvalidContract)
+	}
+	if string(p.Price.Currency()) != c.Currency {
+		return fmt.Errorf("%w: plan.price currency %q does not match region %q (%s)", ErrInvalidContract, p.Price.Currency(), c.Region, c.Currency)
+	}
+	switch p.OverflowPolicy {
+	case OverflowFlow, OverflowHardStop:
+	default:
+		return fmt.Errorf("%w: plan.overflow_policy must be %q or %q", ErrInvalidContract, OverflowFlow, OverflowHardStop)
+	}
+	return validateThroughputGuarantee(c, p.ThroughputGuarantee)
+}
+
+// validateThroughputGuarantee checks the signed decision-A guarantee: the
+// floors come from the same benchmark cited by workload.benchmark_id (so the
+// floor never exceeds quoted performance, DESIGN.md §4.5), the floors are
+// positive exact decimals, the window is bounded, and the credit tiers are
+// exactly the standard set.
+func validateThroughputGuarantee(c TokenContract, g ThroughputGuarantee) error {
+	if strings.TrimSpace(g.BenchmarkID) == "" {
+		return fmt.Errorf("%w: plan.throughput_guarantee.benchmark_id is required", ErrInvalidContract)
+	}
+	if g.BenchmarkID != c.Workload.BenchmarkID {
+		return fmt.Errorf("%w: plan.throughput_guarantee.benchmark_id %q must equal workload.benchmark_id %q", ErrInvalidContract, g.BenchmarkID, c.Workload.BenchmarkID)
+	}
+	if !g.MinDecodeTokS.Decimal().IsPositive() {
+		return fmt.Errorf("%w: plan.throughput_guarantee.min_decode_tok_s must be positive", ErrInvalidContract)
+	}
+	if !g.MaxTTFTMs.Decimal().IsPositive() {
+		return fmt.Errorf("%w: plan.throughput_guarantee.max_ttft_ms must be positive", ErrInvalidContract)
+	}
+	if g.WindowMinutes < minGuaranteeWindowMinutes || g.WindowMinutes > maxGuaranteeWindowMinutes {
+		return fmt.Errorf("%w: plan.throughput_guarantee.window_minutes must be %d..%d", ErrInvalidContract, minGuaranteeWindowMinutes, maxGuaranteeWindowMinutes)
+	}
+	if !creditTiersEqual(g.CreditTiers, StandardCreditTiers) {
+		return fmt.Errorf("%w: plan.throughput_guarantee.credit_tiers must be the standard %d-tier set (DESIGN.md §4.1)", ErrInvalidContract, len(StandardCreditTiers))
+	}
+	return nil
+}
+
+func creditTiersEqual(a, b []CreditTier) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range b {
+		if a[i].Metric != b[i].Metric || a[i].CreditPct != b[i].CreditPct || !a[i].Threshold.Equal(b[i].Threshold) {
+			return false
+		}
+	}
+	return true
 }
 
 func signatureShapeError(sig contract.Signature) error {
