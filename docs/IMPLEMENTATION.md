@@ -1,8 +1,8 @@
 # Implementation Design — Agent-Native Compute Lease Platform
 
-> Companion to `docs/DESIGN.md` (v1.1). DESIGN.md says **what** the system does; this document says **how to build it**: stack, repository layout, components, data model, algorithms, security invariants, and an ordered task list with acceptance tests.
+> Companion to `docs/DESIGN.md` (v1.2). DESIGN.md says **what** the system does; this document says **how to build it**: stack, repository layout, components, data model, algorithms, security invariants, and an ordered task list with acceptance tests.
 > Audience: the opencode build agent and human reviewers.
-> Version 1.0 · 2026-12-16
+> Version 1.1 · 2026-12-19
 
 ---
 
@@ -143,7 +143,7 @@ Runs periodic jobs with Postgres advisory locks (one active instance per job):
 | `billing.hourly` | 5 min | close completed hours: compute time-of-use charge per active lease, write ledger entries |
 | `usage.ingest` | 60 s | read metering batches from node agents, charge usage, evaluate usage caps |
 | `renewal.evaluate` | 5 min | leases with expiry ≤ notice window: run §6.4 evaluator |
-| `lease.timers` | 60 s | grace expiry, provisioning timeouts, key overlap expiry |
+| `lease.timers` | 60 s | grace expiry, provisioning timeouts, key overlap expiry, suspended-lease auto-release (v1.2) |
 | `events.webhooks` | continuous | deliver outbox to webhook subscribers with retries |
 | `sla.probe` | 60 s | in-region probes of every active endpoint; update `sla_status` |
 | `sla.settle` | at period end | compute uptime, apply credits |
@@ -245,14 +245,25 @@ CREATE TABLE nodes (
   node_class text NOT NULL, location_class text NOT NULL, trust text NOT NULL CHECK (trust IN ('platform','community')),
   cert_fp text NOT NULL, status text NOT NULL, last_heartbeat timestamptz
 );
-CREATE TABLE benchmarks (id text PRIMARY KEY, node_class text, recipe_id text, ctx_in int, decode_tok_s numeric, ttft_ms numeric, measured_at timestamptz);
-CREATE TABLE recipes (id text PRIMARY KEY, model text, quant text, engine text, params jsonb, mem_required_gb numeric);
+CREATE TABLE benchmarks (id text PRIMARY KEY, node_class text, recipe_id text, engine_version text NOT NULL, method text NOT NULL, ctx_in int, decode_tok_s numeric, ttft_ms numeric, measured_at timestamptz);
+CREATE TABLE recipes (id text PRIMARY KEY, model text, quant text, engine text, engine_image text, engine_version text, params jsonb, mem_required_gb numeric);
+CREATE TABLE node_accelerators (           -- v1.2 C-2: structured accelerator inventory per node class
+  node_class text NOT NULL,
+  model text NOT NULL,
+  count int NOT NULL CHECK (count > 0),
+  vram_gb_per_card int NOT NULL CHECK (vram_gb_per_card > 0),
+  power_w int NOT NULL DEFAULT 0 CHECK (power_w >= 0),
+  interconnect text NOT NULL,
+  PRIMARY KEY (node_class, model)
+);
 CREATE TABLE leases (
   id text PRIMARY KEY, wallet_id text NOT NULL REFERENCES wallets, agent_id text NOT NULL REFERENCES agents,
   region_id text NOT NULL, node_id text REFERENCES nodes, contract_id text,
-  state text NOT NULL CHECK (state IN ('draft','signed','provisioning','active','expiring','terminating','terminated','failed')),
+  state text NOT NULL CHECK (state IN ('draft','signed','provisioning','active','expiring','suspended','terminating','terminated','failed')),
   sla_status text NOT NULL DEFAULT 'ok' CHECK (sla_status IN ('ok','degraded','breached')),
   period_start timestamptz, period_end timestamptz,
+  suspended_at timestamptz,              -- v1.2 C-1: set on suspend, cleared on resume
+  suspend_release_at timestamptz,        -- v1.2 C-1: suspended_at + pricing.retention.release_after_hours
   version int NOT NULL DEFAULT 0       -- optimistic concurrency for state transitions
 );
 CREATE TABLE contracts (
@@ -380,7 +391,7 @@ fail if wallet.balance < hold   → INSUFFICIENT_BALANCE (not a confirmation)
 ```
 
 ### 6.6 Billing
-- `billing.hourly`: for each active lease and each completed local hour not yet charged: `charge = list_rate_per_day / 24 × tou.hours[local_hour]`; insert into `charges` (unique key makes reruns safe); capture from the hold. Minimum billable hour on cancel: if < 1 hour used, charge 1 hour.
+- `billing.hourly`: for each `active`/`expiring`/`suspended` lease and each completed local hour not yet charged: skip hours with a platform down sample (v1.2 C-5, `downtime: "not_billed"`); a `suspended` lease bills `contract.pricing.retention.rate_per_day / 24` (no TOU multiplier) as `rental_hour`; otherwise `charge = list_rate_per_day / 24 × tou.hours[local_hour]`; insert into `charges` (unique key makes reruns safe); capture from the hold. Minimum billable hour on cancel: if < 1 hour used, charge 1 hour (a down-only hour does not bill).
 - Period end: release `hold − captured` to balance; ledger entry.
 - Usage: from `usage_batches` (idempotent by `(node_id, batch_id)`), price by `usage_prices`, charge wallet balance directly; update usage-cap counters; at ≥ 80% emit `cap.warning`; at ≥ 100% set lease throttle flag → nodeagent gateway returns 429 `CAP_REACHED`.
 
@@ -436,7 +447,7 @@ Every state change writes to `events` in the same transaction (outbox). SSE `/v1
 
 ## 8. Error codes (initial set, `internal/apierr/codes.go`)
 
-`UNAUTHENTICATED` `INVALID_SIGNATURE` `REPLAYED_REQUEST` `CLOCK_SKEW` `TOKEN_EXPIRED` `AGENT_FROZEN` `AGENT_REVOKED` `FORBIDDEN_SCOPE` `HUMAN_APPROVAL_REQUIRED` `CONFIRMATION_EXPIRED` `CONFIRMATION_MISMATCH` `IDEMPOTENCY_KEY_REQUIRED` `IDEMPOTENCY_KEY_REUSED` `INSUFFICIENT_BALANCE` `OVER_PER_LEASE_CAP` `OVER_MONTHLY_CAP` `MAX_CONCURRENT_LEASES` `CAP_REACHED` `REGION_MISMATCH` `REGION_DISABLED` `WORKLOAD_DOES_NOT_FIT` `NO_CAPACITY` `INVALID_STATE_TRANSITION` `CONTRACT_SIGNATURE_INVALID` `DRAFT_EXPIRED` `WEBHOOK_URL_REJECTED` `RATE_LIMITED` `INTERNAL`
+`UNAUTHENTICATED` `INVALID_SIGNATURE` `REPLAYED_REQUEST` `CLOCK_SKEW` `TOKEN_EXPIRED` `AGENT_FROZEN` `AGENT_REVOKED` `FORBIDDEN_SCOPE` `HUMAN_APPROVAL_REQUIRED` `CONFIRMATION_EXPIRED` `CONFIRMATION_MISMATCH` `IDEMPOTENCY_KEY_REQUIRED` `IDEMPOTENCY_KEY_REUSED` `INSUFFICIENT_BALANCE` `OVER_PER_LEASE_CAP` `OVER_MONTHLY_CAP` `MAX_CONCURRENT_LEASES` `CAP_REACHED` `LEASE_SUSPENDED` `REGION_MISMATCH` `REGION_DISABLED` `WORKLOAD_DOES_NOT_FIT` `NO_CAPACITY` `INVALID_STATE_TRANSITION` `CONTRACT_SIGNATURE_INVALID` `DRAFT_EXPIRED` `WEBHOOK_URL_REJECTED` `RATE_LIMITED` `INTERNAL`
 
 Over-cap conditions return `202 pending_confirmation`, not an error, when a confirmation can resolve them.
 
@@ -509,6 +520,21 @@ Status is tracked in `docs/PROGRESS.md`. Do tasks in order unless marked paralle
 | A3-02 | `reports/ask`: LLM with read-only tool access to this wallet's report endpoints; answers marked generated/untrusted with `source_ref` | row-isolation test: cannot see other wallet's data even with crafted question; SI-19 |
 | A3-03 | opencode / Claude Code config examples in `docs/integrations/` | manual check |
 
+### B0 — v1.2 Tier 1: harden the lease product (target 2 weeks; per `docs/smartLease design v1.2 proposal.md`)
+
+All B0 changes are additive: no `/v1` response shapes change, contract 1.1 documents keep their signed meaning, `contract.Verify` accepts 1.1 and 1.2. Every task touching `internal/billing`, `internal/endpointkeys`, `internal/contract` or `api/openapi.yaml` gets a `security-reviewer` PASS before done.
+
+| ID | Task | Main files | Acceptance |
+|---|---|---|---|
+| B0-01 | Sync DESIGN/IMPLEMENTATION to v1.2 Tier 1 | `docs/DESIGN.md`, `docs/IMPLEMENTATION.md`, `docs/DECISIONS.md`, `docs/PROGRESS.md` | DESIGN v1.2 carries C-1..C-5 + decisions T/S in §4.1/§4.2/§4.3/§4.5/§6.1/§10.1; IMPLEMENTATION §5/§9/§10 updated; decisions recorded |
+| B0-02 | C-2 structured accelerator inventory + TP-aware fit check | `db/migrations/0019_node_accelerators.sql`, `internal/nodes`, `internal/pricing`, `cmd/api`, `api/openapi.yaml` | `GET /catalog/machines` exposes `accelerators`; fit = smallest `tp ∈ {1,2,4,8,16,32}` with `tp ≤ count` and `required/tp ≤ vram_gb_per_card`; mixed / non-power-of-two classes fail closed (`WORKLOAD_DOES_NOT_FIT`) |
+| B0-03 | C-5 do not bill platform-down hours + contract 1.2 | `internal/contract`, `internal/billing`, `db/queries/billing.sql`, `tests/security` | new builds are `lease-contract/1.2` + `billing.downtime: "not_billed"`; stored 1.1 fixtures still validate/verify; an hour with a platform down sample is not charged, no-sample hours bill normally, reruns idempotent; SLA credit base = charged rental only |
+| B0-04 | C-3 `cost_per_1k_tokens` in summary + performance reports | `internal/reports`, `api/openapi.yaml` | `(rental + usage − credits) ÷ (tokens_out / 1000)` exact decimal rounded half-up to 6 places; zero `tokens_out` → `null` + basis note; negative net exact; `source_refs` registered |
+| B0-05 | C-4 recipe engine image/version + benchmark pinning | `db/migrations/0020_recipe_engine_metadata.sql`, `internal/pricing`, `internal/contract`, `cmd/api`, `api/openapi.yaml` | recipes carry `engine_image`/`engine_version`; every benchmark pins the recipe's `engine_version` + non-empty `method` (mismatch rejects catalog build); contracts record `workload.engine_version`; 1.1 fixtures without the fields still validate |
+| B0-06 | C-1a `suspended` state, retention terms, suspend/resume API | `db/migrations/0021_lease_suspended.sql`, `internal/lease`, `internal/contract`, `internal/pricing`, `cmd/api`, `api/openapi.yaml` | edges `active→suspended` (`lease.suspended`), `suspended→active` (`lease.resumed`), `suspended→terminating`, `suspended→terminated`; contract `pricing.retention` (list rate × 0.20, `release_after_hours` 48); signed `POST /leases/{id}/suspend` + `/resume` with `Idempotency-Key`; invalid edges rejected |
+| B0-07 | C-1b suspended billing, caps/renewal, gateway 503, nodeagent, auto-release | `internal/billing`, `internal/caps`, `internal/lease`, `internal/nodes`, `internal/endpointkeys`, `nodeagent`, `cmd/nodeagent`, `api/openapi.yaml` | suspended hours bill `retention.rate_per_day / 24` as `rental_hour`; suspended counts toward `max_concurrent_leases`; suspended never auto-renews; gateway 503 `LEASE_SUSPENDED` (no usage batch); nodeagent stops runtime keeping weights; auto-release settles the hold, revokes keys and terminates exactly once |
+| B0-08 | Final verification, docs, B1 handoff | `docs/PROGRESS.md`, `docs/DECISIONS.md`, `docs/IMPLEMENTATION.md` | `make gen lint test test-sec` green locally (integration/e2e CI-gated); `security-reviewer` PASS on the full B0 diff; open v1.2 decisions (R, A, C, D2, L) recorded in DECISIONS |
+
 ### Launch gate (humans, not the build agent)
 External security review + pen test; regional compliance checklist (DESIGN §9.4); production frps fleet; real payment rails.
 
@@ -521,6 +547,7 @@ External security review + pen test; regional compliance checklist (DESIGN §9.4
 - **Security (`TestSec_*`)**: SI-1…SI-20; run in CI on every PR; failures block merge.
 - **E2E (`tests/e2e`)**: docker-compose stack with fake node (and a real tiny CPU model behind gateway for A1-12/13); simulated clock (`internal/clock` interface — never call `time.Now()` directly outside it).
 - **Property tests**: caps and renewal (random policies, costs, concurrency).
+- **v1.2 Tier 1 (B0) suites**: TP-aware fit (multi-card / mixed / non-power-of-two classes fail closed when no power-of-two TP degree fits); downtime billing (down hour not charged, no-sample hour billed normally, reruns idempotent, SLA credit on charged rental only); `suspended` lifecycle (counts toward caps, no auto-renew, gateway 503 with no usage batch, retention-rate billing, auto-release settles hold + revokes keys + terminates exactly once, cancel-while-suspended, suspend/resume optimistic concurrency).
 - **Golden files**: md reports, contract JSON, approval page HTML.
 
 ## 11. Definition of done (per task)

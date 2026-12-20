@@ -1,9 +1,9 @@
-# Agent-Native Compute Lease API Design — v1.1
+# Agent-Native Compute Lease API Design — v1.2
 
 > Core thesis: **Bring Your Own Agent (BYOA).** The user's home agent (Claude Code / Codex / Devin / OpenClaw / opencode / pi / hermes / workbuddy…) **is** the front end. The website is demoted from "experience entrance" to a **headless service + trustworthy contract ledger + reporting surface**.
 > What we build is four things: **an MCP server, a CLI, a machine-readable lease contract, and a reporting + trust layer.**
 > Design priority order: **security > correctness of money > agent experience > everything else.**
-> Version v1.1 · 2026-12-16 · Supersedes v1.0 · Prereading: "Compute Butler — Conversational Design", "qlsoulmate Feature Inventory"
+> Version v1.2 · 2026-12-19 · Supersedes v1.1 · Prereading: "Compute Butler — Conversational Design", "qlsoulmate Feature Inventory"
 
 ---
 
@@ -31,6 +31,20 @@
 | 18 | Events delivery | webhooks primary | `butler watch` (SSE) + polling primary; webhooks optional (§6.2) |
 | 19 | Jargon | `gongfa_id` | Renamed `recipe_id` (deployment recipe: model + quant + engine + params) |
 | 20 | Hardware claims | unverified throughput | Quotes must cite a measured `benchmark_id`; v1 = whole-node tenancy (§4.5) |
+
+### 0.1 Changes from v1.1 (v1.2 — Tier 1: harden the lease product)
+
+All v1.2 Tier 1 changes are additive: every v1.1 hard rule, the A0–A3 code and the `/v1` response shapes are unchanged. The contract spec advances to `lease-contract/1.2`; existing 1.1 contracts keep their signed meaning and `contract.Verify` accepts both versions.
+
+| # | Area | v1.1 | v1.2 decision |
+|---|---|---|---|
+| C-1 | Lease state machine | no suspended state | New `suspended` state: `active → suspended → active` (events `lease.suspended` / `lease.resumed`), auto-release `suspended → terminated` after the signed `pricing.retention.release_after_hours` (default 48h), lessee cancel while suspended → `terminating` (§4.2) |
+| C-2 | Accelerator inventory / fit | single `MemoryGB` number per node class | Structured accelerators per node class (`model`, `count`, `vram_gb_per_card`, `power_w`, `interconnect`); the fit check sizes per-card memory by tensor-parallel degree and fails closed when no TP degree fits (§4.5) |
+| C-3 | Cost per token | no cost-per-token metric | `cost_per_1k_tokens` = (rental + usage − credits) ÷ (tokens_out / 1000), added to `reports/summary` and per-lease `reports/performance` (§6.1) |
+| C-4 | Recipe engine | engine family name only | Recipes are image + version (`engine_image`, `engine_version`); every benchmark pins the recipe's engine version and measurement `method`; contracts record `workload.engine_version` (§4.1) |
+| C-5 | Downtime billing | charge the hour, then SLA-credit it | a completed hour marked down by the platform probe is not billed (`pricing.billing.downtime: "not_billed"`); SLA credits apply to the smaller charged-rental base, never both (§4.3) |
+| T | Tenancy granularity | whole node per lease (implicit) | whole-node tenancy kept (decision T); a single-card passthrough VM is allowed as its own node class with its own node certificate — per-card sales with VM-level isolation, no tenancy change (§4.5) |
+| S | Pricing while suspended | unspecified | suspended retention rate = 20% of the daily list rate, auto-release after 48 hours (decision S); the signed `pricing.retention` term is authoritative (§4.1, §4.3) |
 
 ---
 
@@ -171,7 +185,7 @@ Every rental mints a **LeaseContract JSON**, signed by both parties and appended
 ```json
 {
   "contract_id": "ct-0199",
-  "spec_version": "lease-contract/1.1",
+  "spec_version": "lease-contract/1.2",
   "region": "cn-gd",
   "currency": "CNY",
   "parties": {
@@ -193,6 +207,7 @@ Every rental mints a **LeaseContract JSON**, signed by both parties and appended
   "workload": {
     "model": "DeepSeek-V4.1-Flash",
     "quant": "fp8", "engine": "vllm", "recipe_id": "rc-12",
+    "engine_image": "vllm/vllm-openai", "engine_version": "0.11.0",
     "ctx_in": 300000, "ctx_out": 32768,
     "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8"
   },
@@ -212,7 +227,8 @@ Every rental mints a **LeaseContract JSON**, signed by both parties and appended
   "pricing": {
     "rental": { "rate_per_day_list": 69, "time_of_use": { "enabled": true, "schedule_ref": "tou-cn-gd-2026" } },
     "usage": { "enabled": true, "price_ref": "usage-cn-gd-2026-12", "unit": "per_1M_tokens" },
-    "billing": { "prepay_hold": 69, "proration": "per_hour", "min_billable_hours": 1 }
+    "billing": { "prepay_hold": 69, "proration": "per_hour", "min_billable_hours": 1, "downtime": "not_billed" },
+    "retention": { "rate_per_day": 13.80, "release_after_hours": 48 }
   },
   "sla": {
     "uptime_target": 0.99,
@@ -245,6 +261,7 @@ Key points:
 - **`authorization` links every agent signature to a human-approved policy version.** The user terms of service state that approving a policy authorizes the bound agent to sign contracts within it. This makes the signed contract usable as evidence.
 - **Pricing references versioned schedules** (`schedule_ref`, `price_ref`); price changes never rewrite historical contracts.
 - **`data_residency` is a signed term**, not marketing copy.
+- **`lease-contract/1.2` (v1.2)** adds signed terms: `pricing.billing.downtime` (C-5), `workload.engine_version` + `engine_image` (C-4) and `pricing.retention` (C-1). Existing 1.1 contracts keep their signed meaning; validation and verification accept both versions, and a 1.2 body is rejected without its new terms.
 
 ### 4.2 Lease state machine
 
@@ -257,7 +274,12 @@ active ──expiry & renewal needs approval──▶ expiring (pending_confirma
 active ──expiry, renewal off/denied──▶ expiring (24h grace, event) ──▶ terminated
 active ──lessee cancels──▶ terminating ──▶ terminated (pro-rata refund)
 active ──site outage > 60 min──▶ active (migration offered; event lease.migration_offered)
+active ──suspend──▶ suspended ──resume──▶ active (events lease.suspended / lease.resumed)
+suspended ──48h release (release_after_hours)──▶ terminated (auto-release: hold settled, endpoint keys revoked)
+suspended ──lessee cancels──▶ terminating
 ```
+
+**While `suspended` (v1.2, C-1):** the node agent stops the inference runtime but keeps the weights (fast resume); the endpoint returns 503 `LEASE_SUSPENDED`; each completed hour bills at the signed `pricing.retention` rate (§4.3); the lease still counts against `max_concurrent_leases`; automatic renewal is skipped while suspended; cancel while suspended settles through the normal cancel path.
 
 **SLA is not a state.** Each lease carries `sla_status: ok | degraded | breached` (per current period). Changes emit `sla_breach` / `sla_recovered` events; credits are applied automatically. The lease keeps running.
 
@@ -267,10 +289,12 @@ Every transition = one ledger record + one event (§6.3).
 
 - **`prepay_hold`**: amount reserved from the wallet at signing = list rate × period (upper bound of time-of-use price). Not yet charged.
 - **Actual charge**: computed per hour using the time-of-use schedule; minimum **1 billable hour**.
+- **Downtime not billed (v1.2, C-5)**: a completed hour in which a platform probe marked the lease down is **not charged** — no `rental_hour` line, no ledger entry. Hours with no platform samples are billed normally. Signed as `pricing.billing.downtime: "not_billed"`.
+- **Suspended hours (v1.2, C-1)**: while the lease is `suspended`, each completed hour bills at `pricing.retention.rate_per_day / 24`, recorded as a `rental_hour` charge with no time-of-use multiplier. The retention rate is a signed contract term (default per decision S: 20% of the daily list rate; auto-release after 48h).
 - **At period end**: actual charge captured from the hold; remainder released.
-- **On cancel**: hours used (min 1) charged; remainder released within 24h.
+- **On cancel**: hours used (min 1) charged; remainder released within 24h. A down-only hour counts as not used for the minimum-hour rule.
 - **Usage (tokens)** is metered separately and charged daily against the wallet, never against the hold.
-- **SLA credits** are issued as wallet credit in the lease's currency.
+- **SLA credits** are issued as wallet credit in the lease's currency, **computed on the rental actually charged** — a down hour that was not billed cannot also earn a credit (no double compensation).
 
 ### 4.4 Local SLA factors
 
@@ -286,9 +310,10 @@ Every transition = one ledger record + one event (§6.3).
 
 ### 4.5 Hardware honesty
 
-- **Tenancy v1: whole node per lease.** No sharing a DGX Spark between tenants until GPU-level isolation is proven.
-- **Quotes cite benchmarks.** Every performance figure in a quote (decode tok/s, TTFT, max context) references a `benchmark_id`: measured on that node class, recipe, quant and context length. No benchmark → no performance claim in the quote.
-- **Fit check before signing.** The quote engine verifies weights + KV cache for the requested `ctx_in` fit in node memory (128 GB unified on DGX Spark); otherwise it returns `WORKLOAD_DOES_NOT_FIT` with a smaller context or a different node class as remediation.
+- **Tenancy: whole node per lease (decision T).** No sharing a node between tenants until GPU-level isolation is proven. A **single-card passthrough VM is its own node class** with its own node certificate — this is how per-card sales are offered (VM-level isolation) without changing tenancy.
+- **Structured accelerators (v1.2, C-2).** Every node class declares its accelerators: `model`, `count`, `vram_gb_per_card`, `power_w`, `interconnect` (an 8 × 96 GB Gaudi 2 box over RoCE is not "768 GB unified"). `Σ count × vram_gb_per_card` must equal the class's total `MemoryGB`.
+- **TP-aware fit check before signing (v1.2, C-2).** The quote engine sizes weights + KV cache for the requested `ctx_in` per card across tensor-parallel degrees `tp ∈ {1, 2, 4, 8, 16, 32}` with `tp ≤ count`, and picks the smallest `tp` with `required / tp ≤ vram_gb_per_card`; otherwise it returns `WORKLOAD_DOES_NOT_FIT` with a smaller context or a different node class as remediation. Mixed or non-power-of-two card classes are never fitted on summed VRAM alone — they fail closed when no TP degree fits.
+- **Quotes cite pinned benchmarks (v1.2, C-4).** Every performance figure in a quote (decode tok/s, TTFT, max context) references a `benchmark_id`: measured on that node class, recipe, quant and context length, pinned to the recipe's engine image + version (`engine_version`) and measurement `method`. A benchmark whose `engine_version` differs from its recipe's is rejected at catalog build. No benchmark → no performance claim in the quote.
 
 ---
 
@@ -389,15 +414,17 @@ Every renewal (auto or approved) emits `lease.renewed` with the amount held, so 
 
 | Endpoint | Content |
 |---|---|
-| `GET /v1/reports/summary` | active leases, month-to-date cost (rental + usage − credits), performance, SLA, anomalies, suggestions |
+| `GET /v1/reports/summary` | active leases, month-to-date cost (rental + usage − credits), `cost_per_1k_tokens`, performance, SLA, anomalies, suggestions |
 | `GET /v1/reports/usage?from=&to=` | token usage (in/out/cache-read, time-of-use split) |
 | `GET /v1/reports/cost?from=&to=` | rental, usage, credits, refunds; baseline comparison vs. official API prices (baseline source + date cited) |
-| `GET /v1/reports/performance` | latency / throughput / errors by lease, model, period |
+| `GET /v1/reports/performance` | latency / throughput / errors by lease, model, period; per-lease `cost_per_1k_tokens` |
 | `GET /v1/reports/sla` | uptime, latency vs. target, platform vs. client probes, breaches, credits |
 | `GET /v1/reports/anomalies` | duplicate charges, failed approvals, performance drops, unusual key usage |
 | `POST /v1/reports/ask { "q": "…" }` | in-house LLM queries **only this wallet's rows**; answer marked `"generated": true, "untrusted": true`, each figure with `source_ref` |
 
 All reports in the wallet's currency and local timezone; ETags for cheap polling.
+
+**`cost_per_1k_tokens` (v1.2, C-3):** `(rental + usage − credits) ÷ (tokens_out / 1000)`, computed with exact decimals (never floats), rounded half-up to 6 decimal places, in the wallet's currency; present in `reports/summary` (month-to-date) and per lease in `reports/performance`; `null` with a basis note when `tokens_out` is zero; refunds excluded.
 
 ### 6.2 Delivery
 
@@ -409,7 +436,7 @@ All reports in the wallet's currency and local timezone; ETags for cheap polling
 
 | Event | Trigger |
 |---|---|
-| `lease.created / signed / provisioning / ready / expiring / renewed / terminated` | state transitions |
+| `lease.created / signed / provisioning / ready / expiring / renewed / suspended / resumed / terminated` | state transitions |
 | `lease.migration_offered` | site outage > 60 min |
 | `deploy.stage` | scheduling → pulling → healthcheck → ready |
 | `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` | key lifecycle (`issued` carries the secret once, to the subscribing agent only) |
@@ -566,7 +593,7 @@ These are open items, not legal conclusions.
 | confirmations | `GET /confirmations/{id}` · `POST /confirmations/{id}/approve` (human_token) |
 | catalog | `GET /catalog/models` `GET /catalog/machines?region=` `GET /catalog/recipes` `GET /catalog/benchmarks` `GET /token-market/catalog` |
 | quote | `POST /quotes/deploy` `POST /quotes/lease` |
-| lease | `POST /leases` `GET /leases` `GET /leases/{id}` `GET /leases/{id}/contract` `POST /leases/{id}/renew` `POST /leases/{id}/cancel` `POST /leases/{id}/migrate` |
+| lease | `POST /leases` `GET /leases` `GET /leases/{id}` `GET /leases/{id}/contract` `POST /leases/{id}/renew` `POST /leases/{id}/suspend` `POST /leases/{id}/resume` `POST /leases/{id}/cancel` `POST /leases/{id}/migrate` |
 | deploy | `POST /leases/{id}/deploy` `GET /leases/{id}/deploy` (streaming) |
 | endpoint | `GET /leases/{id}/endpoint` `POST /leases/{id}/endpoint/keys` `DELETE /leases/{id}/endpoint/keys/{key_id}` |
 | wallet | `GET /wallet` `POST /wallet/topup` `GET /wallet/transactions` |
