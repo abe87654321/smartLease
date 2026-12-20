@@ -65,6 +65,13 @@ func (b *secNodeBackend) ReportDeployStage(_ context.Context, nodeID, leaseID, s
 	return nodes.DeployStageResult{LeaseID: leaseID, Stage: stage, State: "provisioning", Version: 2}, nil
 }
 
+func (b *secNodeBackend) ReportPoolHealthcheck(_ context.Context, nodeID, deploymentID string, _ bool) (nodes.PoolHealthcheckResult, error) {
+	b.calls++
+	b.lastNode = nodeID
+	b.lastLease = deploymentID
+	return nodes.PoolHealthcheckResult{SpecVersion: nodes.SpecVersion, DeploymentID: deploymentID, State: nodes.PoolStatusActive}, nil
+}
+
 func (b *secNodeBackend) ReportUsageBatch(_ context.Context, nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error) {
 	b.calls++
 	b.lastNode = nodeID
@@ -232,6 +239,35 @@ func TestSec_NodeControlChannelRequiresVerifiedCertAndCertIdentity(t *testing.T)
 	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/usage-batches", usageBody, known, true))
 	if rec.Code != http.StatusOK || backend.lastNode != "nd_known" || backend.lastLease != "ls_1" {
 		t.Fatalf("usage-batches valid cert status=%d node=%q lease=%q", rec.Code, backend.lastNode, backend.lastLease)
+	}
+
+	// pool-healthcheck (v1.2 B1-06) shares the same mTLS, strict-JSON and
+	// cert-identity rules: no cert is 401 without a backend call, a
+	// body-supplied node_id is rejected 400, and the cert identity is used.
+	beforePool := backend.calls
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"deployment_id":"pd_1","passed":true}`), nil, false))
+	if rec.Code != http.StatusUnauthorized || backend.calls != beforePool {
+		t.Fatalf("pool-healthcheck without cert status=%d calls=%d, want 401/no backend call", rec.Code, backend.calls)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"deployment_id":"pd_1","node_id":"nd_other","passed":true}`), known, true))
+	if rec.Code != http.StatusBadRequest || backend.calls != beforePool {
+		t.Fatalf("pool-healthcheck body node_id status=%d calls=%d, want 400/no backend call", rec.Code, backend.calls)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"passed":true}`), known, true))
+	if rec.Code != http.StatusBadRequest || backend.calls != beforePool {
+		t.Fatalf("pool-healthcheck missing deployment status=%d calls=%d, want 400/no backend call", rec.Code, backend.calls)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"deployment_id":"pd_1","passed":true}`), known, true))
+	if rec.Code != http.StatusOK || backend.lastNode != "nd_known" || backend.lastLease != "pd_1" {
+		t.Fatalf("pool-healthcheck valid cert status=%d node=%q dep=%q", rec.Code, backend.lastNode, backend.lastLease)
 	}
 
 	// The control handler does not expose agent /v1 routes.

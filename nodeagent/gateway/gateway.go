@@ -38,6 +38,10 @@ const (
 	// endpointKeyPrefix is the required prefix for inference endpoint keys
 	// (IMPLEMENTATION.md §6.8).
 	endpointKeyPrefix = "qlk_"
+	// sessionKeyPrefix is the required prefix for pool session keys
+	// (v1.2 Tier 2, IMPLEMENTATION.md §6.11). Only session keys authorize
+	// pool deployments at the node; pool keys (qlk_) are rejected 401.
+	sessionKeyPrefix = "qls_"
 	// usageEmitTimeout bounds detached usage-batch emission.
 	usageEmitTimeout = 5 * time.Second
 	// maxRequestBodyBytes caps proxied inference request bodies.
@@ -55,11 +59,15 @@ const (
 )
 
 // UsageBatch is one metered usage batch in the shape of the usage_batches
-// table (IMPLEMENTATION.md §5).
+// table (IMPLEMENTATION.md §5). Exactly one owner is set: lease batches
+// carry LeaseID; pool batches carry ContractID + SessionID with LeaseID
+// empty (0022 enforces the same XOR in the database).
 type UsageBatch struct {
 	NodeID      string    `json:"node_id"`
 	BatchID     string    `json:"batch_id"`
-	LeaseID     string    `json:"lease_id"`
+	LeaseID     string    `json:"lease_id,omitempty"`
+	ContractID  string    `json:"contract_id,omitempty"`
+	SessionID   string    `json:"session_id,omitempty"`
 	TokensIn    int64     `json:"tokens_in"`
 	TokensOut   int64     `json:"tokens_out"`
 	TokensCache int64     `json:"tokens_cache"`
@@ -118,6 +126,41 @@ type leaseState struct {
 	domain string
 }
 
+// PoolBinding is one session-key binding pushed to the gateway for a pool
+// deployment (v1.2 Tier 2). KeyHash is the 32-byte SHA-256 of the `qls_`
+// session key; hashes only — the plaintext key never crosses this boundary
+// (it exists in exactly one API response).
+type PoolBinding struct {
+	KeyHash    []byte
+	ContractID string
+	SessionID  string
+	ExpiresAt  time.Time
+}
+
+// poolBinding is the stored form of a PoolBinding.
+type poolBinding struct {
+	hash       []byte
+	contractID string
+	sessionID  string
+	expiresAt  time.Time
+}
+
+// poolState is the per-deployment gateway state for one pool deployment:
+// the shared loopback upstream, the SNI domain and the active session-key
+// bindings. Unlike lease state there is no control-plane throttling or
+// suspension concept for pool; meteringFailed is the only sticky fail-closed
+// flag (a metered response without valid non-zero usage 429s the deployment
+// until RemovePoolDeployment or a rebind).
+type poolState struct {
+	upstream *url.URL
+	domain   string
+	bindings []*poolBinding
+	// meteringFailed is sticky fail-closed metering (audit H2 symmetry).
+	meteringFailed bool
+	// inflight counts concurrent upstream requests for this deployment.
+	inflight int
+}
+
 // Gateway is the node-local TLS inference gateway.
 type Gateway struct {
 	nodeID          string
@@ -133,6 +176,7 @@ type Gateway struct {
 
 	mu     sync.RWMutex
 	leases map[string]*leaseState
+	pools  map[string]*poolState
 
 	batchCounter uint64
 }
@@ -209,6 +253,7 @@ func New(cfg Config) (*Gateway, error) {
 		maxResponseBody: maxResp,
 		maxInflight:     maxInflight,
 		leases:          make(map[string]*leaseState),
+		pools:           make(map[string]*poolState),
 	}, nil
 }
 
@@ -448,6 +493,22 @@ func (g *Gateway) leaseDomain(leaseID string) string {
 	return ""
 }
 
+func (g *Gateway) poolDomain(deploymentID string) string {
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	if state, ok := g.pools[deploymentID]; ok {
+		return state.domain
+	}
+	return ""
+}
+
+func (g *Gateway) domainFor(auth authScope) string {
+	if auth.kind == "pool" {
+		return g.poolDomain(auth.deployment)
+	}
+	return g.leaseDomain(auth.leaseID)
+}
+
 func normalizeTLSName(name string) string {
 	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(name)), ".")
 }
@@ -477,33 +538,172 @@ func (g *Gateway) RemoveLease(leaseID string) {
 	delete(g.leases, leaseID)
 }
 
-// authorize checks the bearer key against every active hash using
-// constant-time comparisons and returns the owning lease, its upstream,
-// throttle and suspension state.
-func (g *Gateway) authorize(token string) (leaseID string, upstream *url.URL, ok bool, throttled, suspended bool) {
-	if !strings.HasPrefix(token, endpointKeyPrefix) {
-		return "", nil, false, false, false
+// SetPoolDeployment binds deploymentID to its loopback upstream, SNI domain
+// and session-key hash set (v1.2 Tier 2 pool mode). Rebinding an existing
+// deployment resets its bindings and metering-failed flag but preserves the
+// in-flight count of live requests.
+func (g *Gateway) SetPoolDeployment(deploymentID, upstreamURL, domain string, bindings []PoolBinding) error {
+	if strings.TrimSpace(deploymentID) == "" {
+		return errors.New("gateway: deployment_id is required")
+	}
+	upstream, err := parseLoopbackURL(upstreamURL)
+	if err != nil {
+		return err
+	}
+	normalized := ""
+	if strings.TrimSpace(domain) != "" {
+		normalized = normalizeTLSName(domain)
+		if !validSNIDomain(normalized) {
+			return errors.New("gateway: invalid pool domain")
+		}
+	}
+	copied := make([]*poolBinding, 0, len(bindings))
+	seen := make(map[string]struct{}, len(bindings))
+	for _, b := range bindings {
+		if len(b.KeyHash) != sha256.Size {
+			return fmt.Errorf("gateway: session key hash for deployment %q must be %d bytes", deploymentID, sha256.Size)
+		}
+		key := hex.EncodeToString(b.KeyHash)
+		if _, dup := seen[key]; dup {
+			return fmt.Errorf("gateway: duplicate session key hash for deployment %q", deploymentID)
+		}
+		seen[key] = struct{}{}
+		copied = append(copied, &poolBinding{
+			hash:       append([]byte(nil), b.KeyHash...),
+			contractID: b.ContractID,
+			sessionID:  b.SessionID,
+			expiresAt:  b.ExpiresAt,
+		})
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state, ok := g.pools[deploymentID]
+	if !ok {
+		state = &poolState{}
+		g.pools[deploymentID] = state
+	}
+	state.upstream = upstream
+	state.domain = normalized
+	state.bindings = copied
+	state.meteringFailed = false
+	return nil
+}
+
+// RemovePoolDeployment drops all session-key bindings, upstream binding and
+// metering state for deploymentID.
+func (g *Gateway) RemovePoolDeployment(deploymentID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	delete(g.pools, deploymentID)
+}
+
+func (g *Gateway) acquirePoolSlot(deploymentID string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state, ok := g.pools[deploymentID]
+	if !ok {
+		return false
+	}
+	if state.inflight >= g.maxInflight {
+		return false
+	}
+	state.inflight++
+	return true
+}
+
+func (g *Gateway) releasePoolSlot(deploymentID string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if state, ok := g.pools[deploymentID]; ok && state.inflight > 0 {
+		state.inflight--
+	}
+}
+
+// authScope is the outcome of gateway authorization for one bearer token.
+// Exactly one of the lease or pool fields is populated; a pool scope never
+// carries lease throttle/suspension state and vice versa.
+type authScope struct {
+	kind       string // "lease" or "pool"
+	leaseID    string
+	deployment string
+	upstream   *url.URL
+	// Lease scope.
+	throttled bool
+	suspended bool
+	// Pool scope.
+	meteringFailed bool
+	contractID     string
+	sessionID      string
+}
+
+// authorize checks the bearer token with constant-time comparisons against
+// the scope selected by its prefix: `qlk_` keys match lease endpoint-key
+// hashes only, `qls_` session keys match pool session-key hashes only (an
+// expired session fails closed 401 at its expires_at even if control-plane
+// push lags). Any other prefix, or a hash that matches no active entry, is
+// rejected.
+func (g *Gateway) authorize(token string) (authScope, bool) {
+	var empty authScope
+	if !strings.HasPrefix(token, endpointKeyPrefix) && !strings.HasPrefix(token, sessionKeyPrefix) {
+		return empty, false
 	}
 	sum := sha256.Sum256([]byte(token))
+	now := g.now()
 	g.mu.RLock()
 	defer g.mu.RUnlock()
-	var matchedLease string
-	var matchedState *leaseState
+	if strings.HasPrefix(token, endpointKeyPrefix) {
+		var matchedLease string
+		var matchedState *leaseState
+		matched := 0
+		for lease, state := range g.leases {
+			for _, h := range state.hashes {
+				if subtle.ConstantTimeCompare(sum[:], h) == 1 && matched == 0 {
+					matched = 1
+					matchedLease = lease
+					matchedState = state
+				}
+			}
+		}
+		if matched == 0 || matchedState == nil || matchedState.upstream == nil {
+			return empty, false
+		}
+		return authScope{
+			kind:      "lease",
+			leaseID:   matchedLease,
+			upstream:  matchedState.upstream,
+			throttled: matchedState.throttled || matchedState.meteringFailed,
+			suspended: matchedState.suspended,
+		}, true
+	}
+	var matchedDep string
+	var matchedState *poolState
+	var matchedBinding *poolBinding
 	matched := 0
-	for lease, state := range g.leases {
-		for _, h := range state.hashes {
-			if subtle.ConstantTimeCompare(sum[:], h) == 1 && matched == 0 {
+	for dep, state := range g.pools {
+		for _, b := range state.bindings {
+			if subtle.ConstantTimeCompare(sum[:], b.hash) == 1 && matched == 0 {
 				matched = 1
-				matchedLease = lease
+				matchedDep = dep
 				matchedState = state
+				matchedBinding = b
 			}
 		}
 	}
-	if matched == 0 || matchedState == nil || matchedState.upstream == nil {
-		return "", nil, false, false, false
+	if matched == 0 || matchedState == nil || matchedBinding == nil || matchedState.upstream == nil {
+		return empty, false
 	}
-	return matchedLease, matchedState.upstream, true,
-		matchedState.throttled || matchedState.meteringFailed, matchedState.suspended
+	if !now.Before(matchedBinding.expiresAt) {
+		// Expired session key: fail closed at expires_at gateway-side.
+		return empty, false
+	}
+	return authScope{
+		kind:           "pool",
+		deployment:     matchedDep,
+		upstream:       matchedState.upstream,
+		meteringFailed: matchedState.meteringFailed,
+		contractID:     matchedBinding.contractID,
+		sessionID:      matchedBinding.sessionID,
+	}, true
 }
 
 // Listen binds the configured loopback address and wraps it in TLS with the
@@ -558,12 +758,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
 		return
 	}
-	leaseID, upstream, keyOK, throttled, suspended := g.authorize(token)
+	auth, keyOK := g.authorize(token)
 	if !keyOK {
 		writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
 		return
 	}
-	if expectedDomain := g.leaseDomain(leaseID); expectedDomain != "" {
+	if expectedDomain := g.domainFor(auth); expectedDomain != "" {
 		sni := ""
 		if r.TLS != nil {
 			sni = normalizeTLSName(r.TLS.ServerName)
@@ -573,16 +773,27 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if suspended {
-		// v1.2 C-1: a suspended lease serves nothing — no throttle check,
-		// no slot acquisition, no upstream call, no usage batch. Suspension
-		// wins over throttling.
-		writeGatewayError(w, apierr.New(apierr.CodeLeaseSuspended, "lease is suspended"))
-		return
-	}
-	if throttled {
-		writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage cap reached for this lease"))
-		return
+	if auth.kind == "pool" {
+		// Pool mode: no control-plane throttling or suspension (lease
+		// concepts), but the sticky fail-closed metering flag still applies —
+		// no unmetered tokens flow until the deployment is re-bound or
+		// removed.
+		if auth.meteringFailed {
+			writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage metering failed for this pool deployment"))
+			return
+		}
+	} else {
+		if auth.suspended {
+			// v1.2 C-1: a suspended lease serves nothing — no throttle check,
+			// no slot acquisition, no upstream call, no usage batch.
+			// Suspension wins over throttling.
+			writeGatewayError(w, apierr.New(apierr.CodeLeaseSuspended, "lease is suspended"))
+			return
+		}
+		if auth.throttled {
+			writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage cap reached for this lease"))
+			return
+		}
 	}
 	if !allowedInferencePath(r.URL.Path) {
 		e := apierr.New(apierr.CodeInternal, "path is not allowed on the inference endpoint")
@@ -602,12 +813,21 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, e)
 		return
 	}
-	if !g.acquireLeaseSlot(leaseID) {
-		writeGatewayError(w, apierr.New(apierr.CodeRateLimited, "too many concurrent inference requests for this lease",
-			"retry after an in-flight request completes"))
-		return
+	if auth.kind == "pool" {
+		if !g.acquirePoolSlot(auth.deployment) {
+			writeGatewayError(w, apierr.New(apierr.CodeRateLimited, "too many concurrent inference requests for this pool deployment",
+				"retry after an in-flight request completes"))
+			return
+		}
+		defer g.releasePoolSlot(auth.deployment)
+	} else {
+		if !g.acquireLeaseSlot(auth.leaseID) {
+			writeGatewayError(w, apierr.New(apierr.CodeRateLimited, "too many concurrent inference requests for this lease",
+				"retry after an in-flight request completes"))
+			return
+		}
+		defer g.releaseLeaseSlot(auth.leaseID)
 	}
-	defer g.releaseLeaseSlot(leaseID)
 
 	reqBody, err := readLimitedBody(r.Body, g.maxRequestBody)
 	if err != nil {
@@ -622,8 +842,8 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	target := *upstream
-	target.Path = strings.TrimRight(upstream.Path, "/") + r.URL.Path
+	target := *auth.upstream
+	target.Path = strings.TrimRight(auth.upstream.Path, "/") + r.URL.Path
 	target.RawQuery = r.URL.RawQuery
 	// Detach from the client request context so a client disconnect mid-stream
 	// does not drop the final usage chunk (audit H2); a bounded timeout still
@@ -651,7 +871,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	if isEventStream(resp) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		g.proxyStream(w, r, resp, leaseID, start)
+		g.proxyStream(w, r, resp, auth, start)
 		return
 	}
 
@@ -672,13 +892,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// review follow-up): a 2xx inference response without valid
 			// non-zero usage must not be delivered unmetered.
 			if !hasUsage || tokensIn+tokensOut+tokensCache <= 0 {
-				g.flagMeteringFailure(leaseID)
+				g.flagMeteringFailure(auth)
 				writeBadGateway(w, "upstream usage missing or invalid")
 				return
 			}
 		}
 		if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
-			if err := g.emitUsage(r, leaseID, tokensIn, tokensOut, tokensCache, start, end); err != nil {
+			if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, start, end); err != nil {
 				writeBadGateway(w, "usage metering failed")
 				return
 			}
@@ -692,9 +912,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // proxyStream passes an SSE inference response through incrementally,
 // flushing every chunk, and meters tokens from the final usage chunk. When a
-// stream ends without a usage chunk (or the size cap is exceeded) the lease is
-// throttled fail-closed so unmetered tokens cannot continue.
-func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http.Response, leaseID string, start time.Time) {
+// stream ends without a usage chunk (or the size cap is exceeded) the scope
+// (lease or pool deployment) is flagged fail-closed so unmetered tokens
+// cannot continue.
+func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http.Response, auth authScope, start time.Time) {
 	copyResponseHeaders(w.Header(), resp.Header, -1)
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
@@ -738,37 +959,49 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 		end = start
 	}
 	if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
-		if err := g.emitUsage(r, leaseID, tokensIn, tokensOut, tokensCache, start, end); err != nil {
-			g.flagMeteringFailure(leaseID)
+		if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, start, end); err != nil {
+			g.flagMeteringFailure(auth)
 		}
 		return
 	}
 	// A 2xx streamed response with no usage chunk (or an all-zero usage
 	// claim) means the upstream did not honour stream_options.include_usage.
-	// Fail closed with a sticky flag: only lease removal/rebinding clears it.
-	g.flagMeteringFailure(leaseID)
+	// Fail closed with a sticky flag: only removal/rebinding of the scope
+	// clears it.
+	g.flagMeteringFailure(auth)
 }
 
-func (g *Gateway) flagMeteringFailure(leaseID string) {
+func (g *Gateway) flagMeteringFailure(auth authScope) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	state, ok := g.leases[leaseID]
-	if !ok {
+	if auth.kind == "pool" {
+		if state, ok := g.pools[auth.deployment]; ok {
+			state.meteringFailed = true
+		}
 		return
 	}
-	state.meteringFailed = true
+	if state, ok := g.leases[auth.leaseID]; ok {
+		state.meteringFailed = true
+	}
 }
 
-func (g *Gateway) emitUsage(r *http.Request, leaseID string, tokensIn, tokensOut, tokensCache int64, start, end time.Time) error {
+func (g *Gateway) emitUsage(r *http.Request, auth authScope, tokensIn, tokensOut, tokensCache int64, start, end time.Time) error {
 	batch := UsageBatch{
 		NodeID:      g.nodeID,
 		BatchID:     g.newBatchID(start),
-		LeaseID:     leaseID,
 		TokensIn:    tokensIn,
 		TokensOut:   tokensOut,
 		TokensCache: tokensCache,
 		WindowStart: start,
 		WindowEnd:   end,
+	}
+	if auth.kind == "pool" {
+		// Pool batches carry the contract + session (LeaseID stays empty);
+		// lease batches carry the lease id.
+		batch.ContractID = auth.contractID
+		batch.SessionID = auth.sessionID
+	} else {
+		batch.LeaseID = auth.leaseID
 	}
 	// Metering must not be lost because the client disconnected after the
 	// upstream consumed tokens.

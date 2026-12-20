@@ -23,6 +23,7 @@ type ControlBackend interface {
 	DesiredState(ctx context.Context, nodeID string) (NodeState, error)
 	ReportHealthcheck(ctx context.Context, nodeID, leaseID string, passed bool) (HealthcheckResult, error)
 	ReportDeployStage(ctx context.Context, nodeID, leaseID, stage string) (DeployStageResult, error)
+	ReportPoolHealthcheck(ctx context.Context, nodeID, deploymentID string, passed bool) (PoolHealthcheckResult, error)
 	ReportUsageBatch(ctx context.Context, nodeID string, batch UsageBatchInput) (UsageBatchResult, error)
 }
 
@@ -184,6 +185,40 @@ func NewControlHandler(backend ControlBackend) (http.Handler, error) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeControlJSON(w, http.StatusOK, res)
 	})
+	mux.HandleFunc("POST /node/v1/pool-healthcheck", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeControlError(w, badControlRequest("invalid request body"))
+			return
+		}
+		var req struct {
+			DeploymentID string `json:"deployment_id"`
+			Passed       bool   `json:"passed"`
+		}
+		if err := decodeControlJSON(raw, &req); err != nil {
+			writeControlError(w, badControlRequest("invalid JSON request body"))
+			return
+		}
+		req.DeploymentID = strings.TrimSpace(req.DeploymentID)
+		if req.DeploymentID == "" {
+			writeControlError(w, badControlRequest("deployment_id is required"))
+			return
+		}
+		res, err := backend.ReportPoolHealthcheck(r.Context(), node.ID, req.DeploymentID, req.Passed)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		res.SpecVersion = SpecVersion
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusOK, res)
+	})
 	return requireNodeCert(backend, mux), nil
 }
 
@@ -236,8 +271,9 @@ func mapControlError(err error) apierr.Error {
 	switch {
 	case errors.Is(err, ErrNodeNotFound), errors.Is(err, ErrNodeDisabled):
 		return apierr.New(apierr.CodeUnauthenticated, "node certificate not recognized")
-	case errors.Is(err, ErrAssignmentNotFound), errors.Is(err, ErrNodeNotAssigned):
-		e := apierr.New(apierr.CodeInternal, "lease assignment not found")
+	case errors.Is(err, ErrAssignmentNotFound), errors.Is(err, ErrNodeNotAssigned),
+		errors.Is(err, ErrPoolNotFound), errors.Is(err, ErrPoolNotAssigned):
+		e := apierr.New(apierr.CodeInternal, "node assignment not found")
 		e.HTTP = http.StatusNotFound
 		return e
 	case errors.Is(err, ErrInvalidStateTransition):

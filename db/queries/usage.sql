@@ -1,10 +1,13 @@
 -- Usage metering ingest, charging and usage-cap queries.
 
 -- name: InsertUsageBatch :execrows
+-- Exactly-one owner (0022 CHECK): lease batches carry lease_id with NULL
+-- contract_id/session_id; pool (contract) batches carry contract_id (+
+-- session_id) with NULL lease_id.
 INSERT INTO usage_batches (
-    node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+    node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
 )
 ON CONFLICT (node_id, batch_id) DO NOTHING;
 

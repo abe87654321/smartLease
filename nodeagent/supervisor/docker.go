@@ -111,9 +111,9 @@ func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 		return Instance{}, err
 	}
 	r.mu.Lock()
-	if existing, ok := r.containers[spec.LeaseID]; ok {
+	if existing, ok := r.containers[spec.ScopeKey()]; ok {
 		if !existing.stopped {
-			inst := Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}
+			inst := Instance{LeaseID: spec.ScopeKey(), Endpoint: existing.endpoint}
 			r.mu.Unlock()
 			return inst, nil
 		}
@@ -123,7 +123,7 @@ func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 		if _, err := r.runner.Run(ctx, r.binary, "start", name); err != nil {
 			return Instance{}, fmt.Errorf("docker start: %w", err)
 		}
-		return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, nil
+		return Instance{LeaseID: spec.ScopeKey(), Endpoint: endpoint}, nil
 	}
 	r.mu.Unlock()
 
@@ -143,7 +143,7 @@ func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 	if err != nil {
 		return Instance{}, err
 	}
-	name := containerName(spec.LeaseID)
+	name := containerName(spec.ScopeKey())
 	args := dockerRunArgs(name, r.image, spec, port)
 	if _, err := r.runner.Run(ctx, r.binary, args...); err != nil {
 		return Instance{}, fmt.Errorf("docker run: %w", err)
@@ -151,11 +151,11 @@ func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 	endpoint := "http://127.0.0.1:" + strconv.Itoa(port)
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.containers[spec.LeaseID]; ok {
-		return Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}, nil
+	if existing, ok := r.containers[spec.ScopeKey()]; ok {
+		return Instance{LeaseID: spec.ScopeKey(), Endpoint: existing.endpoint}, nil
 	}
-	r.containers[spec.LeaseID] = &dockerContainer{name: name, endpoint: endpoint}
-	return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, nil
+	r.containers[spec.ScopeKey()] = &dockerContainer{name: name, endpoint: endpoint}
+	return Instance{LeaseID: spec.ScopeKey(), Endpoint: endpoint}, nil
 }
 
 // recoverContainer looks up spec's container on the docker daemon and
@@ -167,7 +167,7 @@ func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 // 3, N3). Unknown container states fail closed too: a half-dead container
 // is surfaced as an error rather than raced by docker start/run.
 func (r *DockerRuntime) recoverContainer(ctx context.Context, spec Spec) (Instance, bool, error) {
-	name := containerName(spec.LeaseID)
+	name := containerName(spec.ScopeKey())
 	out, err := r.runner.Run(ctx, r.binary, "inspect", "--format", "{{.State.Status}}", name)
 	if err != nil {
 		if !isNoSuchObject(string(out)) {
@@ -198,12 +198,12 @@ func (r *DockerRuntime) recoverContainer(ctx context.Context, spec Spec) (Instan
 	endpoint := "http://127.0.0.1:" + port
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if existing, ok := r.containers[spec.LeaseID]; ok {
+	if existing, ok := r.containers[spec.ScopeKey()]; ok {
 		existing.stopped = false
-		return Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}, true, nil
+		return Instance{LeaseID: spec.ScopeKey(), Endpoint: existing.endpoint}, true, nil
 	}
-	r.containers[spec.LeaseID] = &dockerContainer{name: name, endpoint: endpoint}
-	return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, true, nil
+	r.containers[spec.ScopeKey()] = &dockerContainer{name: name, endpoint: endpoint}
+	return Instance{LeaseID: spec.ScopeKey(), Endpoint: endpoint}, true, nil
 }
 
 // publishedPort reads the host port the container's 8000/tcp binding maps to.
@@ -272,11 +272,11 @@ func (r *DockerRuntime) Stop(ctx context.Context, instance Instance) error {
 // so StartRuntime can resume it without a fresh pull (v1.2 C-1). Stopping an
 // unknown or already-stopped instance is a no-op.
 func (r *DockerRuntime) StopRuntime(ctx context.Context, spec Spec, instance Instance) error {
-	if spec.LeaseID != instance.LeaseID {
-		return fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.LeaseID, instance.LeaseID)
+	if spec.ScopeKey() != instance.LeaseID {
+		return fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.ScopeKey(), instance.LeaseID)
 	}
 	r.mu.Lock()
-	c, ok := r.containers[spec.LeaseID]
+	c, ok := r.containers[spec.ScopeKey()]
 	shouldStop := ok && !c.stopped
 	if shouldStop {
 		c.stopped = true
@@ -297,14 +297,14 @@ func (r *DockerRuntime) StopRuntime(ctx context.Context, spec Spec, instance Ins
 // instance without extra commands; a lease with no entry (never deployed or
 // force-removed) is an error.
 func (r *DockerRuntime) StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error) {
-	if spec.LeaseID != instance.LeaseID {
-		return Instance{}, fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.LeaseID, instance.LeaseID)
+	if spec.ScopeKey() != instance.LeaseID {
+		return Instance{}, fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.ScopeKey(), instance.LeaseID)
 	}
 	r.mu.Lock()
-	_, ok := r.containers[spec.LeaseID]
+	_, ok := r.containers[spec.ScopeKey()]
 	r.mu.Unlock()
 	if !ok {
-		return Instance{}, fmt.Errorf("%w: no docker runtime state for lease %q", ErrInvalidSpec, spec.LeaseID)
+		return Instance{}, fmt.Errorf("%w: no docker runtime state for lease %q", ErrInvalidSpec, spec.ScopeKey())
 	}
 	inst, err := r.Start(ctx, spec)
 	if err != nil {
@@ -346,7 +346,7 @@ func dockerRunArgs(name, image string, spec Spec, port int) []string {
 	return []string{
 		"run", "-d",
 		"--name", name,
-		"--label", "compute-lease.lease_id=" + spec.LeaseID,
+		"--label", "compute-lease.lease_id=" + spec.ScopeKey(),
 		"--label", "compute-lease.recipe_id=" + spec.RecipeID,
 		"--label", "compute-lease.contract_id=" + spec.ContractID,
 		"-p", "127.0.0.1:" + strconv.Itoa(port) + ":8000",

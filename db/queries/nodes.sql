@@ -81,6 +81,83 @@ WHERE lease_id = $1
   AND (expires_at IS NULL OR expires_at > $2::timestamptz)
 ORDER BY created_at ASC, id ASC;
 
+-- name: InsertPoolDeployment :exec
+-- One deployment per node (node_id UNIQUE, 0022). Creation always starts in
+-- 'provisioning'; the node agent's pool-healthcheck pass moves it to
+-- 'active' (B1-06).
+INSERT INTO pool_deployments (
+    id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, 'provisioning', $7, $7
+);
+
+-- name: GetPoolDeploymentByID :one
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE id = $1;
+
+-- name: GetPoolDeploymentByIDForUpdate :one
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE id = $1
+FOR UPDATE;
+
+-- name: GetAnyPoolDeploymentByNode :one
+-- Creation-time conflict check: ANY row for the node (provisioning, active or
+-- disabled) means the node already has a pool deployment. A dedicated pool
+-- node is never re-created while a row exists (B1-02: node_id UNIQUE).
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE node_id = $1;
+
+-- name: GetPoolDeploymentByNode :one
+-- Desired-state lookup: only live deployments (provisioning/active) are
+-- served to the node agent; a disabled deployment means "deploy nothing".
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE node_id = $1
+  AND status IN ('provisioning', 'active');
+
+-- name: SetPoolDeploymentStatus :execrows
+-- Guarded transition used by the pool-healthcheck pass (provisioning ->
+-- active) and fail (provisioning -> disabled).
+UPDATE pool_deployments
+SET status = $3,
+    updated_at = $4
+WHERE id = $1
+  AND status = $2;
+
+-- name: ListActivePoolDeployments :many
+-- Session router (B1-07): deterministic admission by region with optional
+-- recipe/model filters, first active deployment wins (ORDER BY id ASC). B4
+-- replaces this with the strategy router; decision D2 makes routing
+-- session-sticky by construction.
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE status = 'active'
+  AND region_id = sqlc.arg(region_id)::text
+  AND (sqlc.narg(recipe_id)::text IS NULL OR recipe_id = sqlc.narg(recipe_id)::text)
+  AND (sqlc.narg(model)::text IS NULL OR model = sqlc.narg(model)::text)
+ORDER BY id ASC;
+
+-- name: GetTokenSessionByID :one
+-- Usage-batch ownership check: a contract batch's session must exist.
+SELECT id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at, revoked_at
+FROM token_sessions
+WHERE id = $1;
+
+-- name: ListActiveTokenSessionsForDeployment :many
+-- Desired-state session bindings (B1-06/§6.11): only active (unrevoked,
+-- unexpired) sessions of the deployment. Hashes only — the plaintext
+-- session key exists in exactly one API response (0022 stores
+-- session_key_hash bytea only).
+SELECT id, contract_id, deployment_id, session_key_hash, expires_at
+FROM token_sessions
+WHERE deployment_id = $1
+  AND revoked_at IS NULL
+  AND expires_at > $2::timestamptz
+ORDER BY expires_at ASC, id ASC;
+
 -- name: GetAssignmentForNode :one
 SELECT l.id::text AS lease_id,
        COALESCE(l.contract_id, '')::text AS contract_id,

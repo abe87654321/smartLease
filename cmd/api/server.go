@@ -135,7 +135,10 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.tokenService = tokenSvc
-	nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: norm.Now})
+	nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
+		Now:            norm.Now,
+		RecipeResolver: pricingRecipeResolver{cat: catalog},
+	})
 	if err != nil {
 		return nil, err
 	}

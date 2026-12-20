@@ -47,7 +47,7 @@ func (r *DevCPURuntime) Pull(_ context.Context, spec Spec) error {
 	return spec.Validate()
 }
 
-// Start launches the loopback-only tiny model server for spec.LeaseID. It is
+// Start launches the loopback-only tiny model server for spec.ScopeKey(). It is
 // idempotent per lease. A lease entry stopped by StopRuntime is restarted
 // (fresh listener/endpoint) from the stored spec, keeping the deployment.
 func (r *DevCPURuntime) Start(ctx context.Context, spec Spec) (Instance, error) {
@@ -55,9 +55,9 @@ func (r *DevCPURuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 		return Instance{}, err
 	}
 	r.mu.Lock()
-	if existing, ok := r.servers[spec.LeaseID]; ok {
+	if existing, ok := r.servers[spec.ScopeKey()]; ok {
 		if !existing.stopped {
-			inst := Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}
+			inst := Instance{LeaseID: spec.ScopeKey(), Endpoint: existing.endpoint}
 			r.mu.Unlock()
 			return inst, nil
 		}
@@ -82,7 +82,7 @@ func (r *DevCPURuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 		r.mu.Unlock()
 
 		go func() { _ = srv.Serve(ln) }()
-		return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, nil
+		return Instance{LeaseID: spec.ScopeKey(), Endpoint: endpoint}, nil
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -98,11 +98,11 @@ func (r *DevCPURuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 		IdleTimeout:       60 * time.Second,
 	}
 	ds := &devServer{server: srv, listener: ln, endpoint: endpoint, spec: spec}
-	r.servers[spec.LeaseID] = ds
+	r.servers[spec.ScopeKey()] = ds
 	r.mu.Unlock()
 
 	go func() { _ = srv.Serve(ln) }()
-	return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, nil
+	return Instance{LeaseID: spec.ScopeKey(), Endpoint: endpoint}, nil
 }
 
 // Healthcheck GETs /health on the instance endpoint.
@@ -148,11 +148,11 @@ func (r *DevCPURuntime) Stop(ctx context.Context, instance Instance) error {
 // entry (stored spec) so StartRuntime can resume it (v1.2 C-1). Stopping an
 // unknown or already-stopped instance is a no-op.
 func (r *DevCPURuntime) StopRuntime(ctx context.Context, spec Spec, instance Instance) error {
-	if spec.LeaseID != instance.LeaseID {
-		return fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.LeaseID, instance.LeaseID)
+	if spec.ScopeKey() != instance.LeaseID {
+		return fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.ScopeKey(), instance.LeaseID)
 	}
 	r.mu.Lock()
-	ds, ok := r.servers[spec.LeaseID]
+	ds, ok := r.servers[spec.ScopeKey()]
 	shouldStop := ok && !ds.stopped
 	if shouldStop {
 		ds.stopped = true
@@ -176,17 +176,17 @@ func (r *DevCPURuntime) StopRuntime(ctx context.Context, spec Spec, instance Ins
 // restarting; a lease with no entry (never deployed or fully wiped) is an
 // error.
 func (r *DevCPURuntime) StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error) {
-	if spec.LeaseID != instance.LeaseID {
-		return Instance{}, fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.LeaseID, instance.LeaseID)
+	if spec.ScopeKey() != instance.LeaseID {
+		return Instance{}, fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.ScopeKey(), instance.LeaseID)
 	}
 	r.mu.Lock()
-	ds, ok := r.servers[spec.LeaseID]
+	ds, ok := r.servers[spec.ScopeKey()]
 	if !ok {
 		r.mu.Unlock()
-		return Instance{}, fmt.Errorf("%w: no dev-cpu runtime state for lease %q", ErrInvalidSpec, spec.LeaseID)
+		return Instance{}, fmt.Errorf("%w: no dev-cpu runtime state for lease %q", ErrInvalidSpec, spec.ScopeKey())
 	}
 	if !ds.stopped {
-		inst := Instance{LeaseID: spec.LeaseID, Endpoint: ds.endpoint}
+		inst := Instance{LeaseID: spec.ScopeKey(), Endpoint: ds.endpoint}
 		r.mu.Unlock()
 		return inst, nil
 	}
@@ -210,7 +210,7 @@ func (r *DevCPURuntime) StartRuntime(ctx context.Context, spec Spec, instance In
 	r.mu.Unlock()
 
 	go func() { _ = srv.Serve(ln) }()
-	inst := Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}
+	inst := Instance{LeaseID: spec.ScopeKey(), Endpoint: endpoint}
 	if err := r.Healthcheck(ctx, inst); err != nil {
 		return Instance{}, fmt.Errorf("dev-cpu: resume healthcheck: %w", err)
 	}
@@ -231,7 +231,7 @@ func devCPUHandler(spec Spec) http.Handler {
 			LeaseID  string `json:"lease_id"`
 		}{
 			Status: "ok", Model: spec.Model, RecipeID: spec.RecipeID, Engine: spec.Engine,
-			Quant: spec.Quant, CtxIn: spec.CtxIn, CtxOut: spec.CtxOut, LeaseID: spec.LeaseID,
+			Quant: spec.Quant, CtxIn: spec.CtxIn, CtxOut: spec.CtxOut, LeaseID: spec.ScopeKey(),
 		})
 	})
 	mux.HandleFunc("GET /v1/models", func(w http.ResponseWriter, _ *http.Request) {
@@ -290,7 +290,7 @@ func devCPUHandler(spec Spec) http.Handler {
 				TotalTokens      int `json:"total_tokens"`
 			} `json:"usage"`
 		}{
-			ID:     "chatcmpl-dev-" + spec.LeaseID,
+			ID:     "chatcmpl-dev-" + spec.ScopeKey(),
 			Object: "chat.completion",
 			Model:  spec.Model,
 			Choices: []struct {

@@ -22,6 +22,7 @@ import (
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/nodes"
+	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 )
 
@@ -93,7 +94,14 @@ func run(logger *slog.Logger) error {
 		if cfg.NodeControlTLSConfig == nil {
 			return errors.New("node control channel requires NODE_CONTROL_TLS_CERT_FILE, NODE_CONTROL_TLS_KEY_FILE and NODE_CONTROL_CLIENT_CA_FILE")
 		}
-		nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: cfg.Now})
+		pricingCatalog, err := pricing.NewDefaultCatalog()
+		if err != nil {
+			return err
+		}
+		nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
+			Now:            cfg.Now,
+			RecipeResolver: pricingRecipeResolver{cat: pricingCatalog},
+		})
 		if err != nil {
 			return err
 		}

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ql/compute-lease/internal/nodes"
+	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/nodeagent/gateway"
 	"github.com/ql/compute-lease/nodeagent/supervisor"
 	"github.com/ql/compute-lease/nodeagent/tunnel"
@@ -50,6 +51,8 @@ func (s controlUsageSink) EmitUsageBatch(ctx context.Context, batch gateway.Usag
 	_, err := s.control.ReportUsageBatch(ctx, nodes.UsageBatchInput{
 		BatchID:     batch.BatchID,
 		LeaseID:     batch.LeaseID,
+		ContractID:  batch.ContractID,
+		SessionID:   batch.SessionID,
 		TokensIn:    batch.TokensIn,
 		TokensOut:   batch.TokensOut,
 		TokensCache: batch.TokensCache,
@@ -57,6 +60,46 @@ func (s controlUsageSink) EmitUsageBatch(ctx context.Context, batch gateway.Usag
 		WindowEnd:   batch.WindowEnd,
 	})
 	return err
+}
+
+// poolDeploymentSpec maps the control-plane pool assignment to a supervisor
+// deployment spec scoped by the deployment id (no lease/contract fields).
+// Recipe deploy fields (quant/engine/ctx) are resolved from the pricing
+// catalog: the nodes package cannot import pricing (pricing imports nodes),
+// so the node agent keeps the resolution local.
+func poolDeploymentSpec(p nodes.PoolAssignment) (supervisor.Spec, error) {
+	recipe, err := pricing.DefaultCatalog().Recipe(p.RecipeID)
+	if err != nil {
+		return supervisor.Spec{}, fmt.Errorf("nodeagent: resolve pool recipe %s: %w", p.RecipeID, err)
+	}
+	return supervisor.Spec{
+		PoolDeploymentID: p.DeploymentID,
+		NodeID:           p.NodeID,
+		Region:           p.Region,
+		RecipeID:         p.RecipeID,
+		Model:            recipe.Model,
+		Quant:            recipe.Quant,
+		Engine:           recipe.Engine,
+		CtxIn:            recipe.CtxIn,
+		CtxOut:           recipe.CtxOut,
+	}, nil
+}
+
+func decodeSessionKeyHashes(keys []nodes.PoolKeyBinding) ([]gateway.PoolBinding, error) {
+	out := make([]gateway.PoolBinding, 0, len(keys))
+	for _, k := range keys {
+		decoded, err := hex.DecodeString(strings.TrimSpace(k.KeyHashHex))
+		if err != nil || len(decoded) != 32 {
+			return nil, errors.New("nodeagent: invalid session key hash in desired state")
+		}
+		out = append(out, gateway.PoolBinding{
+			KeyHash:    decoded,
+			ContractID: k.ContractID,
+			SessionID:  k.SessionID,
+			ExpiresAt:  k.ExpiresAt,
+		})
+	}
+	return out, nil
 }
 
 func decodeEndpointKeyHashes(raw []string) ([][]byte, error) {
@@ -244,6 +287,45 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 		return setTunnelLease("", "")
 	}
 
+	// Pool deployment state (v1.2 Tier 2): a node serves a lease XOR a pool
+	// deployment. activePool mirrors activeLease; the tunnel carries at most
+	// one proxy (the node is dedicated) whose SNI domain is derived from the
+	// scope id — a lease id or a pool deployment id — via tunnel.LeaseDomain.
+	var activePool string
+	cleanupPool := func(deploymentID string) {
+		if deploymentID == "" {
+			return
+		}
+		gw.RemovePoolDeployment(deploymentID)
+		certStore.RemoveLease(deploymentID)
+		delete(loadedCerts, deploymentID)
+		delete(runtimeStopped, deploymentID)
+		if inst, ok := instances[deploymentID]; ok {
+			delete(instances, deploymentID)
+			stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(context.Background()), 5*time.Second)
+			_ = sup.Stop(stopCtx, inst)
+			stopCancel()
+		}
+	}
+	releasePool := func() error {
+		if activePool != "" {
+			cleanupPool(activePool)
+			activePool = ""
+		}
+		return setTunnelLease("", "")
+	}
+	configurePool := func(p nodes.PoolAssignment, upstreamURL string) error {
+		bindings, err := decodeSessionKeyHashes(p.SessionKeys)
+		if err != nil {
+			return err
+		}
+		domain, err := tunnel.LeaseDomain(p.DeploymentID, p.Region, cfg.EndpointDomain)
+		if err != nil {
+			return err
+		}
+		return gw.SetPoolDeployment(p.DeploymentID, upstreamURL, domain, bindings)
+	}
+
 	control.SetDeployer(func(ctx context.Context, a nodes.Assignment) error {
 		if err := ensureCert(a.LeaseID, a.Region); err != nil {
 			return err
@@ -263,11 +345,93 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 		return setTunnelLease(a.LeaseID, a.Region)
 	})
 
+	// The pool deployer callback exclusively owns pool provisioning (same as
+	// the lease deployer): FakeNode.Step invokes it when the desired state
+	// carries a provisioning pool deployment, then posts the pool-healthcheck.
+	control.SetPoolDeployer(func(ctx context.Context, p nodes.PoolAssignment) error {
+		if err := ensureCert(p.DeploymentID, p.Region); err != nil {
+			return err
+		}
+		spec, err := poolDeploymentSpec(p)
+		if err != nil {
+			return err
+		}
+		inst, err := sup.Deploy(ctx, spec)
+		if err != nil {
+			return err
+		}
+		instances[p.DeploymentID] = inst
+		if err := configurePool(p, inst.Endpoint); err != nil {
+			return err
+		}
+		if activePool != "" && activePool != p.DeploymentID {
+			cleanupPool(activePool)
+		}
+		activePool = p.DeploymentID
+		return setTunnelLease(p.DeploymentID, p.Region)
+	})
+
+	// handlePoolStep reconciles the node against its pool deployment (nil
+	// means "no pool deployment": tear down any pool state).
+	handlePoolStep := func(p *nodes.PoolAssignment) error {
+		if p == nil || p.State == nodes.PoolStatusDisabled {
+			return releasePool()
+		}
+		if activePool != "" && activePool != p.DeploymentID {
+			cleanupPool(activePool)
+			activePool = ""
+		}
+		if err := ensureCert(p.DeploymentID, p.Region); err != nil {
+			return err
+		}
+		if inst, ok := instances[p.DeploymentID]; ok {
+			// Instance is up: refresh the gateway session-key bindings — they
+			// rotate with every desired-state poll (sessions are created,
+			// expire and get revoked over the deployment's lifetime) — and
+			// keep the tunnel bound.
+			if err := configurePool(*p, inst.Endpoint); err != nil {
+				return err
+			}
+		} else if p.State == nodes.PoolStatusActive {
+			// v1.2 B1-06: after a nodeagent process restart the in-memory
+			// instance map is empty, but the control plane still owns the
+			// deployment as active. Re-run provisioning: deploy the runtime
+			// (the docker runtime reconciles the leftover stopped container
+			// instead of colliding on its name) and bind the gateway.
+			spec, err := poolDeploymentSpec(*p)
+			if err != nil {
+				return err
+			}
+			inst, err := sup.Deploy(runCtx, spec)
+			if err != nil {
+				return err
+			}
+			instances[p.DeploymentID] = inst
+			if err := configurePool(*p, inst.Endpoint); err != nil {
+				return err
+			}
+		} else {
+			// Provisioning with no local instance: the pool deployer callback
+			// (FakeNode.Step) exclusively owns provisioning, mirroring the
+			// lease path. Stay inert; its pool-healthcheck report converges
+			// the deployment to active and the next step takes the active
+			// branch.
+			return nil
+		}
+		activePool = p.DeploymentID
+		return setTunnelLease(p.DeploymentID, p.Region)
+	}
+
 	onStep := func(step nodes.FakeNodeStep) error {
 		leaseID, leaseState := "", ""
 		if step.State.Assignment != nil {
 			leaseID = step.State.Assignment.LeaseID
 			leaseState = step.State.Assignment.State
+		}
+		poolID, poolState := "", ""
+		if step.State.Pool != nil {
+			poolID = step.State.Pool.DeploymentID
+			poolState = step.State.Pool.State
 		}
 		cfg.Logger.Info("nodeagent heartbeat",
 			"mode", "real",
@@ -275,90 +439,109 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			"status", step.State.Status,
 			"lease_id", leaseID,
 			"lease_state", leaseState,
+			"pool_id", poolID,
+			"pool_state", poolState,
 			"reported_healthcheck", step.ReportedHealthcheck,
+			"reported_pool_healthcheck", step.ReportedPoolHealthcheck,
 			"gateway_port", gwPort)
 		a := step.State.Assignment
-		if a == nil || a.State == "terminated" || a.State == "failed" {
-			return releaseLease()
-		}
-		if err := ensureCert(a.LeaseID, a.Region); err != nil {
-			return err
-		}
-		if activeLease != "" && activeLease != a.LeaseID {
-			cleanupExpired(activeLease)
-			activeLease = ""
-		}
-		if inst, ok := instances[a.LeaseID]; ok {
-			// v1.2 C-1: a suspended assignment stops the runtime in place
-			// (weights kept for fast resume); the tunnel and gateway stay
-			// bound so the endpoint answers 503 LEASE_SUSPENDED. A resumed
-			// assignment restarts the stopped runtime and healthchecks it.
-			if a.Suspended && !runtimeStopped[a.LeaseID] {
-				if err := sup.StopRuntime(runCtx, assignmentSpec(*a), inst); err != nil {
+		if a != nil {
+			// A live lease assignment takes exclusive ownership of the node;
+			// tear down any pool state (should not happen: dedicated nodes).
+			if activePool != "" {
+				cleanupPool(activePool)
+				activePool = ""
+			}
+			if a.State == "terminated" || a.State == "failed" {
+				return releaseLease()
+			}
+			if err := ensureCert(a.LeaseID, a.Region); err != nil {
+				return err
+			}
+			if activeLease != "" && activeLease != a.LeaseID {
+				cleanupExpired(activeLease)
+				activeLease = ""
+			}
+			if inst, ok := instances[a.LeaseID]; ok {
+				// v1.2 C-1: a suspended assignment stops the runtime in place
+				// (weights kept for fast resume); the tunnel and gateway stay
+				// bound so the endpoint answers 503 LEASE_SUSPENDED. A resumed
+				// assignment restarts the stopped runtime and healthchecks it.
+				if a.Suspended && !runtimeStopped[a.LeaseID] {
+					if err := sup.StopRuntime(runCtx, assignmentSpec(*a), inst); err != nil {
+						return err
+					}
+					runtimeStopped[a.LeaseID] = true
+				}
+				if !a.Suspended && runtimeStopped[a.LeaseID] {
+					restarted, err := sup.StartRuntime(runCtx, assignmentSpec(*a), inst)
+					if err != nil {
+						return err
+					}
+					inst = restarted
+					instances[a.LeaseID] = inst
+					delete(runtimeStopped, a.LeaseID)
+				}
+				if err := configureGateway(*a, inst.Endpoint); err != nil {
 					return err
 				}
-				runtimeStopped[a.LeaseID] = true
-			}
-			if !a.Suspended && runtimeStopped[a.LeaseID] {
-				restarted, err := sup.StartRuntime(runCtx, assignmentSpec(*a), inst)
+			} else if a.Suspended {
+				// v1.2 B0-07: after a nodeagent restart the in-memory instance
+				// map is empty, but the control plane still owns the assignment.
+				// A suspended lease needs no local runtime, so bind the gateway
+				// (key hashes, SNI domain, 503 flag) against the default upstream
+				// — requests answer 503 LEASE_SUSPENDED instead of 401 from an
+				// unknown key. The runtime stays stopped until the assignment
+				// resumes; a later resume in THIS process restarts the stopped
+				// runtime in place, and a resume after a process restart re-runs
+				// provisioning in the active branch below.
+				if err := configureGateway(*a, cfg.GatewayUpstreamURL); err != nil {
+					return err
+				}
+			} else if a.State == "active" {
+				// v1.2 B0-07 fix round 2: the lease is active but there is no
+				// local instance — e.g. it resumed after a nodeagent process
+				// restart during suspension. The control plane reports it active
+				// (not provisioning), so its deployer callback never fires and
+				// the gateway would otherwise keep the stale 503 flag forever.
+				// Re-run provisioning: deploy the runtime (the docker runtime
+				// reconciles the leftover stopped container instead of colliding
+				// on its name) and bind the gateway un-suspended.
+				inst, err := sup.Deploy(runCtx, assignmentSpec(*a))
 				if err != nil {
 					return err
 				}
-				inst = restarted
 				instances[a.LeaseID] = inst
-				delete(runtimeStopped, a.LeaseID)
+				if err := configureGateway(*a, inst.Endpoint); err != nil {
+					return err
+				}
+			} else {
+				// v1.2 B0-07 fix round 3 (N1): expiring or terminating with no
+				// local instance (e.g. after a process restart). The control
+				// plane accepts deploy.stage reports ONLY for provisioning/
+				// active leases (internal/nodes registry ReportDeployStage), so
+				// re-provisioning here would be rejected with
+				// INVALID_STATE_TRANSITION and the heartbeat loop — which exits
+				// on the first error — would crash-loop the whole node offline.
+				// Stay inert instead: no deploy, no stage reports, no exit, no
+				// gateway change (the endpoint keeps its last state, 503 for a
+				// lease suspended at restart). The lease winds down through the
+				// control plane; its terminal state (terminated/failed) reaches
+				// releaseLease above, and the deployer callback exclusively owns
+				// provisioning.
+				return nil
 			}
-			if err := configureGateway(*a, inst.Endpoint); err != nil {
-				return err
-			}
-		} else if a.Suspended {
-			// v1.2 B0-07: after a nodeagent restart the in-memory instance
-			// map is empty, but the control plane still owns the assignment.
-			// A suspended lease needs no local runtime, so bind the gateway
-			// (key hashes, SNI domain, 503 flag) against the default upstream
-			// — requests answer 503 LEASE_SUSPENDED instead of 401 from an
-			// unknown key. The runtime stays stopped until the assignment
-			// resumes; a later resume in THIS process restarts the stopped
-			// runtime in place, and a resume after a process restart re-runs
-			// provisioning in the active branch below.
-			if err := configureGateway(*a, cfg.GatewayUpstreamURL); err != nil {
-				return err
-			}
-		} else if a.State == "active" {
-			// v1.2 B0-07 fix round 2: the lease is active but there is no
-			// local instance — e.g. it resumed after a nodeagent process
-			// restart during suspension. The control plane reports it active
-			// (not provisioning), so its deployer callback never fires and
-			// the gateway would otherwise keep the stale 503 flag forever.
-			// Re-run provisioning: deploy the runtime (the docker runtime
-			// reconciles the leftover stopped container instead of colliding
-			// on its name) and bind the gateway un-suspended.
-			inst, err := sup.Deploy(runCtx, assignmentSpec(*a))
-			if err != nil {
-				return err
-			}
-			instances[a.LeaseID] = inst
-			if err := configureGateway(*a, inst.Endpoint); err != nil {
-				return err
-			}
-		} else {
-			// v1.2 B0-07 fix round 3 (N1): expiring or terminating with no
-			// local instance (e.g. after a process restart). The control
-			// plane accepts deploy.stage reports ONLY for provisioning/
-			// active leases (internal/nodes registry ReportDeployStage), so
-			// re-provisioning here would be rejected with
-			// INVALID_STATE_TRANSITION and the heartbeat loop — which exits
-			// on the first error — would crash-loop the whole node offline.
-			// Stay inert instead: no deploy, no stage reports, no exit, no
-			// gateway change (the endpoint keeps its last state, 503 for a
-			// lease suspended at restart). The lease winds down through the
-			// control plane; its terminal state (terminated/failed) reaches
-			// releaseLease above, and the deployer callback exclusively owns
-			// provisioning.
-			return nil
+			activeLease = a.LeaseID
+			return setTunnelLease(a.LeaseID, a.Region)
 		}
-		activeLease = a.LeaseID
-		return setTunnelLease(a.LeaseID, a.Region)
+		// No lease assignment: release lease state and reconcile the pool
+		// deployment (nil pool tears down pool state; the node is dedicated).
+		if activeLease != "" {
+			if err := releaseLease(); err != nil {
+				return err
+			}
+		}
+		return handlePoolStep(step.State.Pool)
 	}
 
 	cfg.Logger.Info("nodeagent started",

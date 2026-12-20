@@ -181,11 +181,15 @@ type Assignment struct {
 }
 
 // NodeState is the desired-state response returned to a node agent.
+// Assignment (lease) and Pool (platform pool deployment) are mutually
+// exclusive: a dedicated pool node never carries a lease assignment and
+// vice versa.
 type NodeState struct {
-	SpecVersion string      `json:"spec_version"`
-	NodeID      string      `json:"node_id"`
-	Status      string      `json:"status"`
-	Assignment  *Assignment `json:"assignment,omitempty"`
+	SpecVersion string          `json:"spec_version"`
+	NodeID      string          `json:"node_id"`
+	Status      string          `json:"status"`
+	Assignment  *Assignment     `json:"assignment,omitempty"`
+	Pool        *PoolAssignment `json:"pool,omitempty"`
 }
 
 // HealthcheckResult reports the outcome of a node healthcheck report.
@@ -223,6 +227,11 @@ func ValidDeployStage(stage string) bool {
 // Config configures the node registry service. Zero Now uses time.Now.
 type Config struct {
 	Now func() time.Time
+	// RecipeResolver resolves recipe ids to catalog specs for pool
+	// deployment validation (DESIGN.md §4.1: pool deployments are pinned to
+	// a recipe/model from the catalog). Required for CreatePoolDeployment;
+	// wired to internal/pricing by the composition root.
+	RecipeResolver RecipeResolver
 }
 
 // TxBeginner starts a database transaction (satisfied by *pgxpool.Pool).
@@ -235,6 +244,7 @@ type Service struct {
 	db      TxBeginner
 	catalog *Catalog
 	regions *region.Registry
+	recipes RecipeResolver
 	now     func() time.Time
 }
 
@@ -253,6 +263,7 @@ func NewService(beginner TxBeginner, catalog *Catalog, cfg Config) (*Service, er
 		db:      beginner,
 		catalog: catalog,
 		regions: region.DefaultRegistry(),
+		recipes: cfg.RecipeResolver,
 		now:     cfg.Now,
 	}, nil
 }
@@ -375,14 +386,28 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 	if err != nil && !errors.Is(err, ErrAssignmentNotFound) {
 		return NodeState{}, err
 	}
+	var poolAssignment *PoolAssignment
+	if assignment == nil {
+		// A node without a lease assignment may serve a pool deployment
+		// (dedicated pool nodes are mutually exclusive with leases).
+		poolAssignment, err = loadPoolAssignment(ctx, s, q, node, now)
+		if err != nil && !errors.Is(err, ErrPoolNotFound) {
+			return NodeState{}, err
+		}
+	}
 	if node.Status == NodeStatusOffline {
-		// A node that recovers while still holding an assignment must restore
-		// the assignment status (active/assigned), never become schedulable as
-		// "available" while a lease is still attached.
+		// A node that recovers while still holding an assignment or pool
+		// deployment must restore its status (active/assigned), never become
+		// schedulable as "available" while work is still attached.
 		target := NodeStatusAvailable
 		if assignment != nil {
 			target = NodeStatusActive
 			if assignment.State == "provisioning" {
+				target = NodeStatusAssigned
+			}
+		} else if poolAssignment != nil {
+			target = NodeStatusActive
+			if poolAssignment.State == PoolStatusProvisioning {
 				target = NodeStatusAssigned
 			}
 		}
@@ -403,6 +428,14 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 		}
 		return NodeState{
 			SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Assignment: assignment,
+		}, nil
+	}
+	if poolAssignment != nil {
+		if err := tx.Commit(ctx); err != nil {
+			return NodeState{}, err
+		}
+		return NodeState{
+			SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Pool: poolAssignment,
 		}, nil
 	}
 
@@ -515,7 +548,7 @@ func (s *Service) Heartbeat(ctx context.Context, nodeID string, wait time.Durati
 		return NodeState{}, fmt.Errorf("%w: wait must be between 0 and %s", ErrInvalidNode, MaxHeartbeatWait)
 	}
 	state, err := s.heartbeatOnce(ctx, nodeID, s.now().UTC())
-	if err != nil || state.Assignment != nil || wait == 0 {
+	if err != nil || state.Assignment != nil || state.Pool != nil || wait == 0 {
 		return state, err
 	}
 	deadline := time.Now().Add(wait)
@@ -527,7 +560,7 @@ func (s *Service) Heartbeat(ctx context.Context, nodeID string, wait time.Durati
 			return NodeState{}, ctx.Err()
 		case <-ticker.C:
 			state, err = s.heartbeatOnce(ctx, nodeID, s.now().UTC())
-			if err != nil || state.Assignment != nil {
+			if err != nil || state.Assignment != nil || state.Pool != nil {
 				return state, err
 			}
 			if !time.Now().Before(deadline) {
@@ -537,12 +570,14 @@ func (s *Service) Heartbeat(ctx context.Context, nodeID string, wait time.Durati
 	}
 }
 
-// DesiredState returns the node's current status and lease assignment without
-// mutating state.
+// DesiredState returns the node's current status and lease assignment (or
+// pool deployment, which is mutually exclusive with a lease assignment)
+// without mutating state.
 func (s *Service) DesiredState(ctx context.Context, nodeID string) (NodeState, error) {
 	if strings.TrimSpace(nodeID) == "" {
 		return NodeState{}, fmt.Errorf("%w: node_id is required", ErrInvalidNode)
 	}
+	now := s.now().UTC()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return NodeState{}, err
@@ -560,11 +595,18 @@ func (s *Service) DesiredState(ctx context.Context, nodeID string) (NodeState, e
 	if node.Status == NodeStatusDisabled {
 		return NodeState{}, ErrNodeDisabled
 	}
-	assignment, err := loadAssignment(ctx, q, node.ID, s.now().UTC())
+	assignment, err := loadAssignment(ctx, q, node.ID, now)
 	if err != nil && !errors.Is(err, ErrAssignmentNotFound) {
 		return NodeState{}, err
 	}
-	return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Assignment: assignment}, nil
+	var poolAssignment *PoolAssignment
+	if assignment == nil {
+		poolAssignment, err = loadPoolAssignment(ctx, s, q, node, now)
+		if err != nil && !errors.Is(err, ErrPoolNotFound) {
+			return NodeState{}, err
+		}
+	}
+	return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Assignment: assignment, Pool: poolAssignment}, nil
 }
 
 // ReportHealthcheck applies a node's healthcheck result: pass transitions the

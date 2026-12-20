@@ -168,9 +168,9 @@ func (q *Queries) InsertEventIfAbsent(ctx context.Context, arg InsertEventIfAbse
 const insertUsageBatch = `-- name: InsertUsageBatch :execrows
 
 INSERT INTO usage_batches (
-    node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+    node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
 )
 ON CONFLICT (node_id, batch_id) DO NOTHING
 `
@@ -179,6 +179,8 @@ type InsertUsageBatchParams struct {
 	NodeID      string
 	BatchID     string
 	LeaseID     pgtype.Text
+	ContractID  pgtype.Text
+	SessionID   pgtype.Text
 	TokensIn    pgtype.Int8
 	TokensOut   pgtype.Int8
 	TokensCache pgtype.Int8
@@ -187,11 +189,16 @@ type InsertUsageBatchParams struct {
 }
 
 // Usage metering ingest, charging and usage-cap queries.
+// Exactly-one owner (0022 CHECK): lease batches carry lease_id with NULL
+// contract_id/session_id; pool (contract) batches carry contract_id (+
+// session_id) with NULL lease_id.
 func (q *Queries) InsertUsageBatch(ctx context.Context, arg InsertUsageBatchParams) (int64, error) {
 	result, err := q.db.Exec(ctx, insertUsageBatch,
 		arg.NodeID,
 		arg.BatchID,
 		arg.LeaseID,
+		arg.ContractID,
+		arg.SessionID,
 		arg.TokensIn,
 		arg.TokensOut,
 		arg.TokensCache,

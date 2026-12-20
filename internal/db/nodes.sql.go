@@ -112,6 +112,32 @@ func (q *Queries) FindSignedLeaseForNodeForUpdate(ctx context.Context, arg FindS
 	return i, err
 }
 
+const getAnyPoolDeploymentByNode = `-- name: GetAnyPoolDeploymentByNode :one
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE node_id = $1
+`
+
+// Creation-time conflict check: ANY row for the node (provisioning, active or
+// disabled) means the node already has a pool deployment. A dedicated pool
+// node is never re-created while a row exists (B1-02: node_id UNIQUE).
+func (q *Queries) GetAnyPoolDeploymentByNode(ctx context.Context, nodeID string) (PoolDeployment, error) {
+	row := q.db.QueryRow(ctx, getAnyPoolDeploymentByNode, nodeID)
+	var i PoolDeployment
+	err := row.Scan(
+		&i.ID,
+		&i.NodeID,
+		&i.RegionID,
+		&i.NodeClass,
+		&i.RecipeID,
+		&i.Model,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getAssignmentForNode = `-- name: GetAssignmentForNode :one
 SELECT l.id::text AS lease_id,
        COALESCE(l.contract_id, '')::text AS contract_id,
@@ -250,6 +276,104 @@ func (q *Queries) GetNodeByIDForUpdate(ctx context.Context, id string) (Node, er
 	return i, err
 }
 
+const getPoolDeploymentByID = `-- name: GetPoolDeploymentByID :one
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE id = $1
+`
+
+func (q *Queries) GetPoolDeploymentByID(ctx context.Context, id string) (PoolDeployment, error) {
+	row := q.db.QueryRow(ctx, getPoolDeploymentByID, id)
+	var i PoolDeployment
+	err := row.Scan(
+		&i.ID,
+		&i.NodeID,
+		&i.RegionID,
+		&i.NodeClass,
+		&i.RecipeID,
+		&i.Model,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getPoolDeploymentByIDForUpdate = `-- name: GetPoolDeploymentByIDForUpdate :one
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetPoolDeploymentByIDForUpdate(ctx context.Context, id string) (PoolDeployment, error) {
+	row := q.db.QueryRow(ctx, getPoolDeploymentByIDForUpdate, id)
+	var i PoolDeployment
+	err := row.Scan(
+		&i.ID,
+		&i.NodeID,
+		&i.RegionID,
+		&i.NodeClass,
+		&i.RecipeID,
+		&i.Model,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getPoolDeploymentByNode = `-- name: GetPoolDeploymentByNode :one
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE node_id = $1
+  AND status IN ('provisioning', 'active')
+`
+
+// Desired-state lookup: only live deployments (provisioning/active) are
+// served to the node agent; a disabled deployment means "deploy nothing".
+func (q *Queries) GetPoolDeploymentByNode(ctx context.Context, nodeID string) (PoolDeployment, error) {
+	row := q.db.QueryRow(ctx, getPoolDeploymentByNode, nodeID)
+	var i PoolDeployment
+	err := row.Scan(
+		&i.ID,
+		&i.NodeID,
+		&i.RegionID,
+		&i.NodeClass,
+		&i.RecipeID,
+		&i.Model,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getTokenSessionByID = `-- name: GetTokenSessionByID :one
+SELECT id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at, revoked_at
+FROM token_sessions
+WHERE id = $1
+`
+
+// Usage-batch ownership check: a contract batch's session must exist.
+func (q *Queries) GetTokenSessionByID(ctx context.Context, id string) (TokenSession, error) {
+	row := q.db.QueryRow(ctx, getTokenSessionByID, id)
+	var i TokenSession
+	err := row.Scan(
+		&i.ID,
+		&i.ContractID,
+		&i.PoolKeyID,
+		&i.DeploymentID,
+		&i.SessionKeyHash,
+		&i.Last4,
+		&i.RegionID,
+		&i.CreatedAt,
+		&i.ExpiresAt,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
 const hasDeployStageEvent = `-- name: HasDeployStageEvent :one
 SELECT EXISTS (
     SELECT 1 FROM events
@@ -302,6 +426,40 @@ func (q *Queries) InsertNode(ctx context.Context, arg InsertNodeParams) error {
 	return err
 }
 
+const insertPoolDeployment = `-- name: InsertPoolDeployment :exec
+INSERT INTO pool_deployments (
+    id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, 'provisioning', $7, $7
+)
+`
+
+type InsertPoolDeploymentParams struct {
+	ID        string
+	NodeID    string
+	RegionID  string
+	NodeClass string
+	RecipeID  string
+	Model     string
+	CreatedAt pgtype.Timestamptz
+}
+
+// One deployment per node (node_id UNIQUE, 0022). Creation always starts in
+// 'provisioning'; the node agent's pool-healthcheck pass moves it to
+// 'active' (B1-06).
+func (q *Queries) InsertPoolDeployment(ctx context.Context, arg InsertPoolDeploymentParams) error {
+	_, err := q.db.Exec(ctx, insertPoolDeployment,
+		arg.ID,
+		arg.NodeID,
+		arg.RegionID,
+		arg.NodeClass,
+		arg.RecipeID,
+		arg.Model,
+		arg.CreatedAt,
+	)
+	return err
+}
+
 const listActiveEndpointKeyHashesForLease = `-- name: ListActiveEndpointKeyHashesForLease :many
 SELECT key_hash
 FROM endpoint_keys
@@ -329,6 +487,108 @@ func (q *Queries) ListActiveEndpointKeyHashesForLease(ctx context.Context, arg L
 			return nil, err
 		}
 		items = append(items, key_hash)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActivePoolDeployments = `-- name: ListActivePoolDeployments :many
+SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
+FROM pool_deployments
+WHERE status = 'active'
+  AND region_id = $1::text
+  AND ($2::text IS NULL OR recipe_id = $2::text)
+  AND ($3::text IS NULL OR model = $3::text)
+ORDER BY id ASC
+`
+
+type ListActivePoolDeploymentsParams struct {
+	RegionID string
+	RecipeID pgtype.Text
+	Model    pgtype.Text
+}
+
+// Session router (B1-07): deterministic admission by region with optional
+// recipe/model filters, first active deployment wins (ORDER BY id ASC). B4
+// replaces this with the strategy router; decision D2 makes routing
+// session-sticky by construction.
+func (q *Queries) ListActivePoolDeployments(ctx context.Context, arg ListActivePoolDeploymentsParams) ([]PoolDeployment, error) {
+	rows, err := q.db.Query(ctx, listActivePoolDeployments, arg.RegionID, arg.RecipeID, arg.Model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []PoolDeployment{}
+	for rows.Next() {
+		var i PoolDeployment
+		if err := rows.Scan(
+			&i.ID,
+			&i.NodeID,
+			&i.RegionID,
+			&i.NodeClass,
+			&i.RecipeID,
+			&i.Model,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listActiveTokenSessionsForDeployment = `-- name: ListActiveTokenSessionsForDeployment :many
+SELECT id, contract_id, deployment_id, session_key_hash, expires_at
+FROM token_sessions
+WHERE deployment_id = $1
+  AND revoked_at IS NULL
+  AND expires_at > $2::timestamptz
+ORDER BY expires_at ASC, id ASC
+`
+
+type ListActiveTokenSessionsForDeploymentParams struct {
+	DeploymentID string
+	Column2      pgtype.Timestamptz
+}
+
+type ListActiveTokenSessionsForDeploymentRow struct {
+	ID             string
+	ContractID     string
+	DeploymentID   string
+	SessionKeyHash []byte
+	ExpiresAt      pgtype.Timestamptz
+}
+
+// Desired-state session bindings (B1-06/§6.11): only active (unrevoked,
+// unexpired) sessions of the deployment. Hashes only — the plaintext
+// session key exists in exactly one API response (0022 stores
+// session_key_hash bytea only).
+func (q *Queries) ListActiveTokenSessionsForDeployment(ctx context.Context, arg ListActiveTokenSessionsForDeploymentParams) ([]ListActiveTokenSessionsForDeploymentRow, error) {
+	rows, err := q.db.Query(ctx, listActiveTokenSessionsForDeployment, arg.DeploymentID, arg.Column2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveTokenSessionsForDeploymentRow{}
+	for rows.Next() {
+		var i ListActiveTokenSessionsForDeploymentRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ContractID,
+			&i.DeploymentID,
+			&i.SessionKeyHash,
+			&i.ExpiresAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -375,6 +635,36 @@ type SetNodeStatusParams struct {
 
 func (q *Queries) SetNodeStatus(ctx context.Context, arg SetNodeStatusParams) (int64, error) {
 	result, err := q.db.Exec(ctx, setNodeStatus, arg.ID, arg.Status, arg.Status_2)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const setPoolDeploymentStatus = `-- name: SetPoolDeploymentStatus :execrows
+UPDATE pool_deployments
+SET status = $3,
+    updated_at = $4
+WHERE id = $1
+  AND status = $2
+`
+
+type SetPoolDeploymentStatusParams struct {
+	ID        string
+	Status    string
+	Status_2  string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// Guarded transition used by the pool-healthcheck pass (provisioning ->
+// active) and fail (provisioning -> disabled).
+func (q *Queries) SetPoolDeploymentStatus(ctx context.Context, arg SetPoolDeploymentStatusParams) (int64, error) {
+	result, err := q.db.Exec(ctx, setPoolDeploymentStatus,
+		arg.ID,
+		arg.Status,
+		arg.Status_2,
+		arg.UpdatedAt,
+	)
 	if err != nil {
 		return 0, err
 	}

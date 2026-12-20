@@ -228,6 +228,27 @@ type realControl struct {
 	// reject.
 	stageCalls int
 	heartbeats int
+
+	// Pool mode (v1.2 B1-06): when poolMode is set the heartbeat serves a
+	// pool deployment instead of a lease assignment.
+	poolMode       bool
+	poolState      string   // "provisioning", "active", "disabled"
+	poolHashes     []string // session-key hashes pushed in desired state
+	poolContractID string
+	poolSessionID  string
+	poolReports    int
+}
+
+func (c *realControl) poolAssignmentLocked(state string) *nodes.PoolAssignment {
+	return &nodes.PoolAssignment{
+		DeploymentID: "pd_REAL1", NodeID: "nd_real", Region: "cn-gd", Currency: "CNY",
+		NodeClass: "dgx-spark-128g", NodeTrust: "platform",
+		RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", State: state,
+		SessionKeys: []nodes.PoolKeyBinding{{
+			KeyHashHex: c.poolHashes[0], ContractID: c.poolContractID,
+			SessionID: c.poolSessionID, ExpiresAt: time.Now().Add(time.Hour),
+		}},
+	}
 }
 
 func (c *realControl) handler() http.Handler {
@@ -237,6 +258,31 @@ func (c *realControl) handler() http.Handler {
 		_ = json.NewEncoder(w).Encode(v)
 	}
 	mux.HandleFunc("POST /node/v1/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
+		if c.poolMode {
+			c.mu.Lock()
+			state := c.poolState
+			c.heartbeats++
+			c.mu.Unlock()
+			if state == "" {
+				state = "provisioning"
+			}
+			if state == "disabled" {
+				// Disabled/absent: the node is released; no pool desired state.
+				write(w, nodes.NodeState{SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: nodes.NodeStatusAvailable})
+				return
+			}
+			c.mu.Lock()
+			assign := c.poolAssignmentLocked(state)
+			c.mu.Unlock()
+			status := nodes.NodeStatusAssigned
+			if state == "active" {
+				status = nodes.NodeStatusActive
+			}
+			write(w, nodes.NodeState{
+				SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: status, Pool: assign,
+			})
+			return
+		}
 		c.mu.Lock()
 		deployed := c.leasesHandler != nil || c.stateOverride != ""
 		state, suspended := "provisioning", false
@@ -325,7 +371,48 @@ func (c *realControl) handler() http.Handler {
 		}
 		write(w, nodes.HealthcheckResult{SpecVersion: nodes.SpecVersion, LeaseID: req.LeaseID, State: "failed", Version: 1})
 	})
+	mux.HandleFunc("POST /node/v1/pool-healthcheck", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			DeploymentID string `json:"deployment_id"`
+			Passed       bool   `json:"passed"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		c.mu.Lock()
+		c.poolReports++
+		if req.Passed {
+			c.poolState = "active"
+		} else {
+			c.poolState = "disabled"
+		}
+		c.mu.Unlock()
+		state := "active"
+		if !req.Passed {
+			state = "disabled"
+		}
+		write(w, nodes.PoolHealthcheckResult{SpecVersion: nodes.SpecVersion, DeploymentID: req.DeploymentID, State: state})
+	})
 	mux.HandleFunc("GET /node/v1/desired-state", func(w http.ResponseWriter, _ *http.Request) {
+		if c.poolMode {
+			c.mu.Lock()
+			state := c.poolState
+			c.mu.Unlock()
+			if state == "" {
+				state = "provisioning"
+			}
+			if state == "disabled" {
+				write(w, nodes.NodeState{SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: nodes.NodeStatusAvailable})
+				return
+			}
+			c.mu.Lock()
+			assign := c.poolAssignmentLocked(state)
+			c.mu.Unlock()
+			status := nodes.NodeStatusAssigned
+			if state == "active" {
+				status = nodes.NodeStatusActive
+			}
+			write(w, nodes.NodeState{SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: status, Pool: assign})
+			return
+		}
 		c.mu.Lock()
 		assign := c.assignmentLocked("active")
 		c.leasesHandler = assign
@@ -572,6 +659,214 @@ func TestRealNodeAgentWiresGatewayTunnelAndUsageSink(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("resumed runtime not serving: status=%d body=%s err=%v", status, body, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestRealNodeAgentPoolDeployGatewayAndUsageSink (v1.2 B1-06): the real
+// nodeagent reconciles a pool deployment — deploys the recipe through the
+// supervisor (scope = deployment id), binds the gateway to the session-key
+// hash + SNI domain, tunnels the pool endpoint, and forwards usage batches
+// with contract_id/session_id. A qlk_ endpoint key is rejected 401 (pool
+// scope accepts session keys only). When the control plane disables the
+// deployment the node tears the pool down (gateway 401, tunnel unbound).
+func TestRealNodeAgentPoolDeployGatewayAndUsageSink(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	pki := newRealTestPKI(t, dir)
+	const sessionKey = "qls_cn-gd_REAL_POOL_TEST_KEY_0123456789"
+	sum := sha256.Sum256([]byte(sessionKey))
+	control := &realControl{
+		poolMode: true, poolState: "provisioning",
+		poolHashes:     []string{hex.EncodeToString(sum[:])},
+		poolContractID: "ct_pool_real", poolSessionID: "ss_pool_real",
+		batches: make(chan nodes.UsageBatchInput, 4),
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: control.handler(), TLSConfig: pki.serverTLS}
+	tlsLn := tls.NewListener(ln, pki.serverTLS)
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	// Pre-place the per-deployment certificate (scoped by the deployment id,
+	// same filesystem seam as lease certificates).
+	leaseCA, err := tunnel.NewDevCA(time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := leaseCA.IssueLeaseCert("pd_REAL1", "cn-gd", tunnel.DefaultEndpointDomain)
+	if err != nil {
+		t.Fatalf("issue pool cert: %v", err)
+	}
+	certDir := filepath.Join(dir, "lease-certs")
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "pd-real1.crt"), certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "pd-real1.key"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(dir, "frpc.token")
+	if err := os.WriteFile(tokenFile, []byte("test-frpc-token-0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frpcConfig := filepath.Join(dir, "frpc.json")
+	launcher := &fakeLauncher{}
+	cfg := Config{
+		APIURL: "https://" + ln.Addr().String(), CertFile: pki.clientCertFile, KeyFile: pki.clientKeyFile,
+		CAFile: pki.caFile, ServerName: "localhost", HeartbeatInterval: 50 * time.Millisecond,
+		Runtime: "dev-cpu", Mode: "real", NodeID: "nd_real", GatewayAddr: "127.0.0.1:0",
+		GatewayUpstreamURL: defaultGatewayUpstream, EndpointDomain: tunnel.DefaultEndpointDomain,
+		LeaseCertDir: certDir, TunnelConfigPath: frpcConfig, TunnelTokenFile: tokenFile,
+		TunnelServerAddr: "frps.dev.test", TunnelServerPort: 7000, TunnelTrustedCA: pki.caFile,
+		TunnelServerName: "frps.dev.test", FRPCBinary: "frpc", Now: time.Now, Logger: testLogger(),
+		tunnelLauncher: launcher,
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- runNode(runCtx, cfg) }()
+	defer func() {
+		runCancel()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			t.Error("real nodeagent did not stop")
+		}
+	}()
+
+	// Wait for the tunnel to launch frpc for the pool proxy and assert the
+	// pool endpoint domain derives from the deployment id.
+	deadline := time.Now().Add(10 * time.Second)
+	for len(launcher.calls()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatalf("frpc was never launched for the pool proxy: calls=%v", launcher.calls())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	// Let the launch calls settle, then read the config once (Windows rejects
+	// rename over an open file while the supervisor may rewrite it).
+	firstCall := time.Now()
+	for len(launcher.calls()) < 2 && time.Since(firstCall) < 500*time.Millisecond {
+		time.Sleep(20 * time.Millisecond)
+	}
+	raw, rerr := os.ReadFile(frpcConfig)
+	if rerr != nil {
+		t.Fatalf("read frpc config: %v", rerr)
+	}
+	var doc struct {
+		Proxies []struct {
+			CustomDomains []string `json:"customDomains"`
+			LocalIP       string   `json:"localIP"`
+			LocalPort     int      `json:"localPort"`
+		} `json:"proxies"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Proxies) != 1 {
+		t.Fatalf("frpc config missing pool proxy: %s err=%v", raw, err)
+	}
+	localPort := doc.Proxies[0].LocalPort
+	proxyDomain := doc.Proxies[0].CustomDomains[0]
+	if doc.Proxies[0].LocalIP != "127.0.0.1" {
+		t.Fatalf("frpc proxy localIP = %q", doc.Proxies[0].LocalIP)
+	}
+	if proxyDomain != "pd-real1.cn-gd.ep.ql.example" {
+		t.Fatalf("pool proxy domain = %q, want pd-real1.cn-gd.ep.ql.example", proxyDomain)
+	}
+
+	// The gateway accepts the qls_ session key (with the pool SNI domain) and
+	// the usage batch carries the contract/session owner.
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		RootCAs: leaseCA.CertPool(), ServerName: proxyDomain, MinVersion: tls.VersionTLS12,
+	}}}
+	gatewayURL := fmt.Sprintf("https://127.0.0.1:%d/v1/chat/completions", localPort)
+	call := func(token string) (int, []byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL,
+			strings.NewReader(`{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"hello pool"}]}`))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, body, nil
+	}
+	var status int
+	var body []byte
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		var cerr error
+		status, body, cerr = call(sessionKey)
+		if cerr == nil && status == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pool gateway request did not succeed: status=%d body=%s err=%v", status, body, cerr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !strings.Contains(string(body), "dev-cpu ok") || !strings.Contains(string(body), `"usage"`) {
+		t.Fatalf("pool gateway response = %s", body)
+	}
+	select {
+	case batch := <-control.batches:
+		if batch.LeaseID != "" || batch.ContractID != "ct_pool_real" || batch.SessionID != "ss_pool_real" || batch.BatchID == "" {
+			t.Fatalf("pool usage batch = %+v", batch)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("pool usage batch did not reach control channel")
+	}
+
+	// A qlk_ endpoint key never authorizes the pool deployment: 401.
+	status, body, err = call("qlk_cn-gd_REAL_POOL_ENDPOINT_KEY_0123456789")
+	if err != nil || status != http.StatusUnauthorized || !strings.Contains(string(body), "UNAUTHENTICATED") {
+		t.Fatalf("qlk_ key on pool: status=%d body=%s err=%v, want 401", status, body, err)
+	}
+
+	// Disable the deployment: the node tears the pool down (gateway 401 from
+	// an unknown key, tunnel proxy unbound).
+	control.mu.Lock()
+	control.poolState = "disabled"
+	control.mu.Unlock()
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		status, _, err = call(sessionKey)
+		if err == nil && status == http.StatusUnauthorized {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("pool teardown not applied: status=%d err=%v", status, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// The tunnel supervisor removes the proxy when the lease binding clears.
+	deadline = time.Now().Add(10 * time.Second)
+	for {
+		raw, rerr := os.ReadFile(frpcConfig)
+		if rerr == nil {
+			var cleared struct {
+				Proxies []struct {
+					CustomDomains []string `json:"customDomains"`
+				} `json:"proxies"`
+			}
+			if json.Unmarshal(raw, &cleared) == nil && len(cleared.Proxies) == 0 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("frpc proxy not unbound after teardown: %s", raw)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

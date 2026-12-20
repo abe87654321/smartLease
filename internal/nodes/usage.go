@@ -23,11 +23,16 @@ const (
 var usageBatchIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
 // UsageBatchInput is one metered usage batch pushed by a node gateway
-// (IMPLEMENTATION.md §4.5, §6.6). NodeID is never taken from the body; it is
-// derived from the authenticated client certificate by the control channel.
+// (IMPLEMENTATION.md §4.5, §6.6, §6.11). NodeID is never taken from the body;
+// it is derived from the authenticated client certificate by the control
+// channel. Exactly one owner is required: a lease batch carries LeaseID, a
+// pool (contract) batch carries ContractID + SessionID with LeaseID empty
+// (0022 enforces the same XOR in the database).
 type UsageBatchInput struct {
 	BatchID     string    `json:"batch_id"`
-	LeaseID     string    `json:"lease_id"`
+	LeaseID     string    `json:"lease_id,omitempty"`
+	ContractID  string    `json:"contract_id,omitempty"`
+	SessionID   string    `json:"session_id,omitempty"`
 	TokensIn    int64     `json:"tokens_in"`
 	TokensOut   int64     `json:"tokens_out"`
 	TokensCache int64     `json:"tokens_cache"`
@@ -40,8 +45,25 @@ func (in UsageBatchInput) Validate() error {
 	if !usageBatchIDPattern.MatchString(in.BatchID) {
 		return fmt.Errorf("%w: bad batch_id", ErrInvalidNode)
 	}
-	if strings.TrimSpace(in.LeaseID) == "" || len(in.LeaseID) > 128 {
-		return fmt.Errorf("%w: lease_id is required", ErrInvalidNode)
+	leaseID := strings.TrimSpace(in.LeaseID)
+	contractID := strings.TrimSpace(in.ContractID)
+	sessionID := strings.TrimSpace(in.SessionID)
+	if len(leaseID) > 128 || len(contractID) > 128 || len(sessionID) > 128 {
+		return fmt.Errorf("%w: id fields must be at most 128 characters", ErrInvalidNode)
+	}
+	switch {
+	case leaseID != "" && contractID == "":
+		if sessionID != "" {
+			return fmt.Errorf("%w: session_id is only valid for contract batches", ErrInvalidNode)
+		}
+	case leaseID == "" && contractID != "":
+		if sessionID == "" {
+			return fmt.Errorf("%w: session_id is required for contract batches", ErrInvalidNode)
+		}
+	case leaseID != "" && contractID != "":
+		return fmt.Errorf("%w: exactly one of lease_id or contract_id is required", ErrInvalidNode)
+	default:
+		return fmt.Errorf("%w: exactly one of lease_id or contract_id is required", ErrInvalidNode)
 	}
 	if in.TokensIn < 0 || in.TokensOut < 0 || in.TokensCache < 0 {
 		return fmt.Errorf("%w: token counts must not be negative", ErrInvalidNode)
@@ -63,20 +85,27 @@ func (in UsageBatchInput) Validate() error {
 // idempotent duplicate for (node_id, batch_id).
 type UsageBatchResult struct {
 	SpecVersion string `json:"spec_version"`
-	LeaseID     string `json:"lease_id"`
+	LeaseID     string `json:"lease_id,omitempty"`
+	ContractID  string `json:"contract_id,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
 	BatchID     string `json:"batch_id"`
 	Accepted    bool   `json:"accepted"`
 	Duplicate   bool   `json:"duplicate"`
 }
 
-// ReportUsageBatch stores a metered usage batch for the node's assigned lease
-// into usage_batches. Insert is idempotent on (node_id, batch_id); the worker
-// usage.ingest prices and charges pending rows.
+// ReportUsageBatch stores a metered usage batch into usage_batches. A lease
+// batch is verified against the node's assigned lease; a contract (pool)
+// batch is verified against the token session's contract and the session's
+// deployment node. Insert is idempotent on (node_id, batch_id); the worker
+// usage.ingest prices and charges pending rows (B1-08 adds the contract
+// billing branch).
 func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageBatchInput) (UsageBatchResult, error) {
 	if strings.TrimSpace(nodeID) == "" {
 		return UsageBatchResult{}, fmt.Errorf("%w: node_id is required", ErrInvalidNode)
 	}
 	in.LeaseID = strings.TrimSpace(in.LeaseID)
+	in.ContractID = strings.TrimSpace(in.ContractID)
+	in.SessionID = strings.TrimSpace(in.SessionID)
 	if err := in.Validate(); err != nil {
 		return UsageBatchResult{}, err
 	}
@@ -100,31 +129,73 @@ func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageB
 	if node.Status == NodeStatusDisabled {
 		return UsageBatchResult{}, ErrNodeDisabled
 	}
-	leaseRow, err := q.GetLeaseByID(ctx, in.LeaseID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return UsageBatchResult{}, ErrAssignmentNotFound
+
+	var leaseID, contractID, sessionID string
+	if in.LeaseID != "" {
+		leaseRow, err := q.GetLeaseByID(ctx, in.LeaseID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return UsageBatchResult{}, ErrAssignmentNotFound
+			}
+			return UsageBatchResult{}, err
 		}
-		return UsageBatchResult{}, err
+		if !leaseRow.NodeID.Valid || leaseRow.NodeID.String != node.ID {
+			return UsageBatchResult{}, ErrNodeNotAssigned
+		}
+		if leaseRow.RegionID != node.RegionID {
+			return UsageBatchResult{}, &region.RegionMismatchError{Expected: node.RegionID, Got: leaseRow.RegionID}
+		}
+		if leaseRow.PeriodStart.Valid && in.WindowStart.Before(leaseRow.PeriodStart.Time) {
+			return UsageBatchResult{}, fmt.Errorf("%w: usage window starts before the lease period", ErrInvalidNode)
+		}
+		switch leaseRow.State {
+		case "provisioning", "active", "expiring", "terminating":
+		default:
+			return UsageBatchResult{}, ErrInvalidStateTransition
+		}
+		leaseID = leaseRow.ID
+	} else {
+		// Pool (contract) batch: the session must belong to the claimed
+		// contract and the session's deployment must live on the reporting
+		// node in its region.
+		sessionRow, err := q.GetTokenSessionByID(ctx, in.SessionID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return UsageBatchResult{}, ErrAssignmentNotFound
+			}
+			return UsageBatchResult{}, err
+		}
+		if sessionRow.ContractID != in.ContractID {
+			return UsageBatchResult{}, ErrNodeNotAssigned
+		}
+		depRow, err := q.GetPoolDeploymentByID(ctx, sessionRow.DeploymentID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return UsageBatchResult{}, ErrPoolNotFound
+			}
+			return UsageBatchResult{}, err
+		}
+		if depRow.NodeID != node.ID {
+			return UsageBatchResult{}, ErrNodeNotAssigned
+		}
+		if depRow.RegionID != node.RegionID {
+			return UsageBatchResult{}, &region.RegionMismatchError{Expected: node.RegionID, Got: depRow.RegionID}
+		}
+		switch depRow.Status {
+		case PoolStatusProvisioning, PoolStatusActive:
+		default:
+			return UsageBatchResult{}, ErrInvalidStateTransition
+		}
+		contractID = sessionRow.ContractID
+		sessionID = sessionRow.ID
 	}
-	if !leaseRow.NodeID.Valid || leaseRow.NodeID.String != node.ID {
-		return UsageBatchResult{}, ErrNodeNotAssigned
-	}
-	if leaseRow.RegionID != node.RegionID {
-		return UsageBatchResult{}, &region.RegionMismatchError{Expected: node.RegionID, Got: leaseRow.RegionID}
-	}
-	if leaseRow.PeriodStart.Valid && in.WindowStart.Before(leaseRow.PeriodStart.Time) {
-		return UsageBatchResult{}, fmt.Errorf("%w: usage window starts before the lease period", ErrInvalidNode)
-	}
-	switch leaseRow.State {
-	case "provisioning", "active", "expiring", "terminating":
-	default:
-		return UsageBatchResult{}, ErrInvalidStateTransition
-	}
+
 	rows, err := q.InsertUsageBatch(ctx, db.InsertUsageBatchParams{
 		NodeID:      node.ID,
 		BatchID:     in.BatchID,
-		LeaseID:     pgtype.Text{String: leaseRow.ID, Valid: true},
+		LeaseID:     nullableText(leaseID),
+		ContractID:  nullableText(contractID),
+		SessionID:   nullableText(sessionID),
 		TokensIn:    pgtype.Int8{Int64: in.TokensIn, Valid: true},
 		TokensOut:   pgtype.Int8{Int64: in.TokensOut, Valid: true},
 		TokensCache: pgtype.Int8{Int64: in.TokensCache, Valid: true},
@@ -139,7 +210,9 @@ func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageB
 	}
 	return UsageBatchResult{
 		SpecVersion: SpecVersion,
-		LeaseID:     leaseRow.ID,
+		LeaseID:     leaseID,
+		ContractID:  contractID,
+		SessionID:   sessionID,
 		BatchID:     in.BatchID,
 		Accepted:    rows == 1,
 		Duplicate:   rows == 0,

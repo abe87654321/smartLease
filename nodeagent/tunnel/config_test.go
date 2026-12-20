@@ -48,6 +48,17 @@ func TestLeaseDomainValidation(t *testing.T) {
 		t.Fatalf("custom endpoint domain = %q, err=%v", got, err)
 	}
 
+	// v1.2 B1-06: pool deployment ids (pd_…) derive their endpoint domain the
+	// same way — the tunnel operator still routes by SNI only and the label
+	// mapping (lowercase, _ → -) is shared.
+	got, err = tunnel.LeaseDomain("pd_ABCDEF123456GHIJ7890KLMNOP12", "cn-gd", "")
+	if err != nil {
+		t.Fatalf("LeaseDomain(pool deployment): %v", err)
+	}
+	if want := "pd-abcdef123456ghij7890klmnop12.cn-gd.ep.ql.example"; got != want {
+		t.Fatalf("LeaseDomain(pool deployment) = %q, want %q", got, want)
+	}
+
 	bad := []struct {
 		name          string
 		lease, region string

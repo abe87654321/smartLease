@@ -14,6 +14,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math/big"
@@ -97,6 +98,7 @@ type fakeControlBackend struct {
 	heartbeat    func(context.Context, string, time.Duration) (nodes.NodeState, error)
 	desired      func(context.Context, string) (nodes.NodeState, error)
 	healthcheck  func(context.Context, string, string, bool) (nodes.HealthcheckResult, error)
+	poolHealth   func(context.Context, string, string, bool) (nodes.PoolHealthcheckResult, error)
 	deployStage  func(context.Context, string, string, string) (nodes.DeployStageResult, error)
 
 	lastNodeID  string
@@ -151,6 +153,17 @@ func (f *fakeControlBackend) ReportDeployStage(ctx context.Context, nodeID, leas
 		return f.deployStage(ctx, nodeID, leaseID, stage)
 	}
 	return nodes.DeployStageResult{LeaseID: leaseID, Stage: stage, State: "provisioning", Version: 2}, nil
+}
+
+func (f *fakeControlBackend) ReportPoolHealthcheck(ctx context.Context, nodeID, deploymentID string, passed bool) (nodes.PoolHealthcheckResult, error) {
+	f.lastNodeID = nodeID
+	f.lastLease = deploymentID
+	f.lastPassed = passed
+	f.healthCalls++
+	if f.poolHealth != nil {
+		return f.poolHealth(ctx, nodeID, deploymentID, passed)
+	}
+	return nodes.PoolHealthcheckResult{SpecVersion: nodes.SpecVersion, DeploymentID: deploymentID, State: nodes.PoolStatusActive}, nil
 }
 
 func (f *fakeControlBackend) ReportUsageBatch(_ context.Context, nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error) {
@@ -413,6 +426,104 @@ func TestControlEndpointsUseCertIdentity(t *testing.T) {
 	}
 }
 
+// TestControlPoolHealthcheckUsesCertIdentity verifies the B1-06
+// POST /node/v1/pool-healthcheck route: the node identity comes from the
+// client certificate (never the body), the body carries only
+// deployment_id + passed, and unknown fields are rejected.
+func TestControlPoolHealthcheckUsesCertIdentity(t *testing.T) {
+	ca := newTestCA(t)
+	known := ca.issue(t, "known-node", true)
+	var gotDeployment string
+	backend := &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp != nodes.CertFingerprint(known) {
+				return nodes.Node{}, nodes.ErrNodeNotFound
+			}
+			return nodes.Node{ID: "nd_known", CertFp: fp, Status: nodes.NodeStatusAssigned}, nil
+		},
+		poolHealth: func(_ context.Context, nodeID, deploymentID string, passed bool) (nodes.PoolHealthcheckResult, error) {
+			if nodeID != "nd_known" {
+				return nodes.PoolHealthcheckResult{}, nodes.ErrNodeNotFound
+			}
+			gotDeployment = deploymentID
+			if !passed {
+				return nodes.PoolHealthcheckResult{DeploymentID: deploymentID, State: nodes.PoolStatusDisabled}, nil
+			}
+			return nodes.PoolHealthcheckResult{SpecVersion: nodes.SpecVersion, DeploymentID: deploymentID, State: nodes.PoolStatusActive}, nil
+		},
+	}
+	h, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass: 200 with the active transition.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"deployment_id":"pd_1","passed":true}`), known, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pool-healthcheck status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotDeployment != "pd_1" {
+		t.Fatalf("backend deployment = %q, want pd_1", gotDeployment)
+	}
+	if !backend.lastPassed {
+		t.Fatal("backend passed = false, want true")
+	}
+	var res nodes.PoolHealthcheckResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode pool-healthcheck response: %v (%s)", err, rec.Body.String())
+	}
+	if res.DeploymentID != "pd_1" || res.State != nodes.PoolStatusActive || res.Idempotent {
+		t.Fatalf("pool-healthcheck response = %+v", res)
+	}
+	if res.SpecVersion != nodes.SpecVersion {
+		t.Fatalf("response spec_version = %q, want %q", res.SpecVersion, nodes.SpecVersion)
+	}
+
+	// Fail: provisioning -> disabled.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"deployment_id":"pd_1","passed":false}`), known, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pool-healthcheck(fail) status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	res = nodes.PoolHealthcheckResult{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode pool-healthcheck(fail): %v", err)
+	}
+	if res.State != nodes.PoolStatusDisabled {
+		t.Fatalf("pool-healthcheck(fail) state = %q, want %q", res.State, nodes.PoolStatusDisabled)
+	}
+
+	// Missing deployment_id: 400.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"passed":true}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("pool-healthcheck without deployment status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+
+	// Body-supplied identity is rejected (unknown field), not trusted.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"deployment_id":"pd_1","node_id":"nd_other","passed":true}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("pool-healthcheck with node_id status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+
+	// An unknown deployment is mapped to 404 (ErrPoolNotFound).
+	backend.poolHealth = func(_ context.Context, _, _ string, _ bool) (nodes.PoolHealthcheckResult, error) {
+		return nodes.PoolHealthcheckResult{}, nodes.ErrPoolNotFound
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/pool-healthcheck",
+		[]byte(`{"deployment_id":"pd_missing","passed":true}`), known, true))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("pool-healthcheck unknown deployment status=%d body=%s, want 404", rec.Code, rec.Body.String())
+	}
+}
+
 func TestControlDeployStageEndpointUsesCertIdentity(t *testing.T) {
 	ca := newTestCA(t)
 	known := ca.issue(t, "known-node", true)
@@ -552,5 +663,142 @@ func TestFakeNodeStepOverMTLS(t *testing.T) {
 	noCert := &http.Client{Transport: &http.Transport{TLSClientConfig: nodes.ClientTLSConfig(tls.Certificate{}, ca.pool, "localhost")}}
 	if _, err := noCert.Get(ts.URL + "/node/v1/desired-state"); err == nil {
 		t.Fatal("control server accepted a client without a certificate")
+	}
+}
+
+// TestFakeNodeStepPoolDeployAndHealthcheck (v1.2 B1-06) verifies the FakeNode
+// pool branch: when desired state carries a provisioning pool deployment (and
+// no lease assignment) Step runs the configured pool deployer and then
+// reports a passing pool-healthcheck, so the control plane flips the
+// deployment to active. A failing deployer reports a FAILING pool-healthcheck
+// so the control plane disables the deployment and releases the node instead
+// of stranding it in provisioning. Lease healthchecks are never attempted for
+// pool state.
+func TestFakeNodeStepPoolDeployAndHealthcheck(t *testing.T) {
+	ca := newTestCA(t)
+	_, serverPair := ca.issueKeyPair(t, "api", false)
+	clientCert, clientPair := ca.issueKeyPair(t, "fake-node", true)
+
+	provisioning := &nodes.PoolAssignment{
+		DeploymentID: "pd_fake", NodeID: "nd_fake", Region: "cn-gd", Currency: "CNY",
+		NodeClass: "dgx-spark-128g", NodeTrust: "platform",
+		RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", State: nodes.PoolStatusProvisioning,
+		SessionKeys: []nodes.PoolKeyBinding{{
+			KeyHashHex: strings.Repeat("ab", 32), ContractID: "ct_fake", SessionID: "ss_fake",
+			ExpiresAt: time.Now().Add(time.Hour),
+		}},
+	}
+	active := *provisioning
+	active.State = nodes.PoolStatusActive
+
+	var (
+		poolReports       int
+		deployCalls       int
+		deployErr         error
+		lastPool          nodes.PoolAssignment
+		lastPassed        bool
+		leaseSeen         bool
+		forceProvisioning = true
+	)
+	backend := &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp != nodes.CertFingerprint(clientCert) {
+				return nodes.Node{}, nodes.ErrNodeNotFound
+			}
+			return nodes.Node{ID: "nd_fake", CertFp: fp, Status: nodes.NodeStatusAssigned}, nil
+		},
+		heartbeat: func(_ context.Context, nodeID string, _ time.Duration) (nodes.NodeState, error) {
+			if forceProvisioning || poolReports == 0 {
+				return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusAssigned, Pool: provisioning}, nil
+			}
+			return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusActive, Pool: &active}, nil
+		},
+		desired: func(_ context.Context, nodeID string) (nodes.NodeState, error) {
+			if forceProvisioning || poolReports == 0 {
+				return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusAssigned, Pool: provisioning}, nil
+			}
+			return nodes.NodeState{SpecVersion: "1.1", NodeID: nodeID, Status: nodes.NodeStatusActive, Pool: &active}, nil
+		},
+		healthcheck: func(context.Context, string, string, bool) (nodes.HealthcheckResult, error) {
+			leaseSeen = true
+			return nodes.HealthcheckResult{}, nodes.ErrInvalidNode
+		},
+		poolHealth: func(_ context.Context, nodeID, deploymentID string, passed bool) (nodes.PoolHealthcheckResult, error) {
+			if nodeID != "nd_fake" || deploymentID != "pd_fake" {
+				return nodes.PoolHealthcheckResult{}, nodes.ErrPoolNotFound
+			}
+			poolReports++
+			lastPassed = passed
+			state := nodes.PoolStatusActive
+			if !passed {
+				state = nodes.PoolStatusDisabled
+			}
+			return nodes.PoolHealthcheckResult{SpecVersion: nodes.SpecVersion, DeploymentID: deploymentID, State: state}, nil
+		},
+	}
+	handler, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := httptest.NewUnstartedServer(handler)
+	ts.Config.ErrorLog = log.New(io.Discard, "", 0)
+	ts.TLS = nodes.ServerTLSConfig(serverPair, ca.pool)
+	ts.StartTLS()
+	defer ts.Close()
+
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: nodes.ClientTLSConfig(clientPair, ca.pool, "localhost")}}
+	fake, err := nodes.NewFakeNode(nodes.FakeNodeConfig{
+		BaseURL: ts.URL, Client: client,
+		DeployPool: func(_ context.Context, pool nodes.PoolAssignment) error {
+			deployCalls++
+			lastPool = pool
+			return deployErr
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: provisioning pool → deployer runs once, passing pool-healthcheck
+	// reported, deployment reported back as active.
+	step, err := fake.Step(context.Background())
+	if err != nil {
+		t.Fatalf("Step: %v", err)
+	}
+	if !step.ReportedPoolHealthcheck || step.ReportedHealthcheck || step.PoolHealthcheck == nil || step.PoolHealthcheck.State != nodes.PoolStatusActive {
+		t.Fatalf("first step = %+v", step)
+	}
+	if leaseSeen {
+		t.Fatal("lease healthcheck attempted for pool state")
+	}
+	if deployCalls != 1 || lastPool.DeploymentID != "pd_fake" || lastPool.State != nodes.PoolStatusProvisioning {
+		t.Fatalf("deploy calls=%d pool=%+v", deployCalls, lastPool)
+	}
+	if poolReports != 1 || !lastPassed {
+		t.Fatalf("pool reports=%d lastPassed=%v, want 1/true", poolReports, lastPassed)
+	}
+	// Deployment is active now: no deploy, no pool-healthcheck.
+	forceProvisioning = false
+	step2, err := fake.Step(context.Background())
+	if err != nil {
+		t.Fatalf("second Step: %v", err)
+	}
+	if step2.ReportedPoolHealthcheck || deployCalls != 1 || poolReports != 1 {
+		t.Fatalf("second step reported=%v deploys=%d reports=%d, want false/1/1", step2.ReportedPoolHealthcheck, deployCalls, poolReports)
+	}
+	if step2.State.Pool == nil || step2.State.Pool.State != nodes.PoolStatusActive {
+		t.Fatalf("second step state = %+v", step2.State)
+	}
+
+	// Step 3: a failing deployer reports a FAILING pool-healthcheck so the
+	// control plane disables the deployment (no stranding in provisioning).
+	deployErr = fmt.Errorf("synthetic deploy failure")
+	forceProvisioning = true
+	step3, err := fake.Step(context.Background())
+	if err == nil || !strings.Contains(err.Error(), "pool deploy failed") {
+		t.Fatalf("third step err = %v, want pool deploy failed", err)
+	}
+	if step3.ReportedPoolHealthcheck || poolReports != 2 || lastPassed {
+		t.Fatalf("third step reported=%v reports=%d lastPassed=%v, want false/2/false", step3.ReportedPoolHealthcheck, poolReports, lastPassed)
 	}
 }

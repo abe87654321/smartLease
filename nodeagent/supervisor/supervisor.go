@@ -34,39 +34,81 @@ func (s Stage) Valid() bool {
 // ErrInvalidSpec is returned for malformed deployment specs.
 var ErrInvalidSpec = errors.New("supervisor: invalid deployment spec")
 
-// Spec describes the workload a node should deploy for one lease.
+// Spec describes the workload a node should deploy for one lease or one pool
+// deployment (v1.2 Tier 2). Exactly one scope is set: a lease spec carries
+// LeaseID + ContractID + ContractHash; a pool spec carries PoolDeploymentID
+// with the lease fields empty (a node serves a lease XOR a pool deployment).
 type Spec struct {
-	LeaseID      string
-	ContractID   string
-	ContractHash string
-	NodeID       string
-	Region       string
-	RecipeID     string
-	Model        string
-	Quant        string
-	Engine       string
-	CtxIn        int
-	CtxOut       int
+	LeaseID          string
+	ContractID       string
+	ContractHash     string
+	PoolDeploymentID string
+	NodeID           string
+	Region           string
+	RecipeID         string
+	Model            string
+	Quant            string
+	Engine           string
+	CtxIn            int
+	CtxOut           int
+}
+
+// IsPool reports whether the spec scopes a pool deployment.
+func (s Spec) IsPool() bool {
+	return strings.TrimSpace(s.PoolDeploymentID) != ""
+}
+
+// ScopeKey returns the workload scope key: the lease id for lease specs, the
+// pool deployment id for pool specs. Runtimes use it as their per-workload
+// identity (Instance.LeaseID holds the scope key).
+func (s Spec) ScopeKey() string {
+	if s.IsPool() {
+		return s.PoolDeploymentID
+	}
+	return s.LeaseID
 }
 
 // Validate checks the deployment spec.
 func (s Spec) Validate() error {
-	required := []struct {
-		name  string
-		value string
-	}{
-		{"lease_id", s.LeaseID},
-		{"contract_id", s.ContractID},
-		{"contract_hash", s.ContractHash},
-		{"region", s.Region},
-		{"recipe_id", s.RecipeID},
-		{"model", s.Model},
-		{"quant", s.Quant},
-		{"engine", s.Engine},
-	}
-	for _, field := range required {
-		if strings.TrimSpace(field.value) == "" {
-			return fmt.Errorf("%w: %s is required", ErrInvalidSpec, field.name)
+	if s.IsPool() {
+		// Pool deployment: no lease/contract scope (DESIGN.md §4.1: a node
+		// with a lease assignment never serves a pool deployment and vice
+		// versa); the recipe pins the workload.
+		for _, field := range []struct {
+			name  string
+			value string
+		}{
+			{"pool_deployment_id", s.PoolDeploymentID},
+			{"region", s.Region},
+			{"recipe_id", s.RecipeID},
+			{"model", s.Model},
+			{"quant", s.Quant},
+			{"engine", s.Engine},
+		} {
+			if strings.TrimSpace(field.value) == "" {
+				return fmt.Errorf("%w: %s is required", ErrInvalidSpec, field.name)
+			}
+		}
+		if s.LeaseID != "" || s.ContractID != "" || s.ContractHash != "" {
+			return fmt.Errorf("%w: pool deployment spec must not carry lease/contract fields", ErrInvalidSpec)
+		}
+	} else {
+		for _, field := range []struct {
+			name  string
+			value string
+		}{
+			{"lease_id", s.LeaseID},
+			{"contract_id", s.ContractID},
+			{"contract_hash", s.ContractHash},
+			{"region", s.Region},
+			{"recipe_id", s.RecipeID},
+			{"model", s.Model},
+			{"quant", s.Quant},
+			{"engine", s.Engine},
+		} {
+			if strings.TrimSpace(field.value) == "" {
+				return fmt.Errorf("%w: %s is required", ErrInvalidSpec, field.name)
+			}
 		}
 	}
 	if s.CtxIn <= 0 || s.CtxOut <= 0 {
@@ -149,20 +191,31 @@ func (s *Supervisor) report(ctx context.Context, leaseID string, stage Stage) er
 	return nil
 }
 
+// reportIfLease reports a deploy stage for lease specs only. Pool deployments
+// have no control-plane stage endpoint — their deployment outcome is reported
+// through the pool-healthcheck instead — so pool specs skip stage reporting.
+func (s *Supervisor) reportIfLease(ctx context.Context, spec Spec, stage Stage) error {
+	if spec.IsPool() {
+		return nil
+	}
+	return s.report(ctx, spec.LeaseID, stage)
+}
+
 // Deploy pulls, starts and healthchecks the workload, reporting
-// scheduling -> pulling -> healthcheck -> ready. The post-start healthcheck
-// is a bounded poll (WithHealthPolling) so a cold boot can converge inside
-// one Deploy; with the New default it is a single attempt. If a stage fails,
-// the already-started runtime is stopped IN PLACE (deployment state kept for
-// the next retry) and ready is not reported.
+// scheduling -> pulling -> healthcheck -> ready for lease specs (pool specs
+// skip stage reporting — no control-plane pool stage endpoint). The post-
+// start healthcheck is a bounded poll (WithHealthPolling) so a cold boot can
+// converge inside one Deploy; with the New default it is a single attempt. If
+// a stage fails, the already-started runtime is stopped IN PLACE (deployment
+// state kept for the next retry) and ready is not reported.
 func (s *Supervisor) Deploy(ctx context.Context, spec Spec) (Instance, error) {
 	if err := spec.Validate(); err != nil {
 		return Instance{}, err
 	}
-	if err := s.report(ctx, spec.LeaseID, StageScheduling); err != nil {
+	if err := s.reportIfLease(ctx, spec, StageScheduling); err != nil {
 		return Instance{}, err
 	}
-	if err := s.report(ctx, spec.LeaseID, StagePulling); err != nil {
+	if err := s.reportIfLease(ctx, spec, StagePulling); err != nil {
 		return Instance{}, err
 	}
 	if err := s.runtime.Pull(ctx, spec); err != nil {
@@ -172,11 +225,11 @@ func (s *Supervisor) Deploy(ctx context.Context, spec Spec) (Instance, error) {
 	if err != nil {
 		return Instance{}, fmt.Errorf("supervisor: start runtime: %w", err)
 	}
-	if inst.LeaseID != spec.LeaseID || strings.TrimSpace(inst.Endpoint) == "" {
+	if inst.LeaseID != spec.ScopeKey() || strings.TrimSpace(inst.Endpoint) == "" {
 		s.stopBestEffort(ctx, spec, inst)
 		return Instance{}, fmt.Errorf("%w: runtime returned invalid instance", ErrInvalidSpec)
 	}
-	if err := s.report(ctx, spec.LeaseID, StageHealthcheck); err != nil {
+	if err := s.reportIfLease(ctx, spec, StageHealthcheck); err != nil {
 		s.stopBestEffort(ctx, spec, inst)
 		return Instance{}, err
 	}
@@ -184,7 +237,7 @@ func (s *Supervisor) Deploy(ctx context.Context, spec Spec) (Instance, error) {
 		s.stopBestEffort(ctx, spec, inst)
 		return Instance{}, fmt.Errorf("supervisor: healthcheck: %w", err)
 	}
-	if err := s.report(ctx, spec.LeaseID, StageReady); err != nil {
+	if err := s.reportIfLease(ctx, spec, StageReady); err != nil {
 		s.stopBestEffort(ctx, spec, inst)
 		return Instance{}, err
 	}

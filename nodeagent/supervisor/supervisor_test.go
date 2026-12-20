@@ -60,11 +60,11 @@ func (r *recordingRuntime) Pull(_ context.Context, spec supervisor.Spec) error {
 func (r *recordingRuntime) Start(_ context.Context, spec supervisor.Spec) (supervisor.Instance, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.calls = append(r.calls, "start:"+spec.LeaseID)
+	r.calls = append(r.calls, "start:"+spec.ScopeKey())
 	if r.startErr != nil {
 		return supervisor.Instance{}, r.startErr
 	}
-	r.instance = supervisor.Instance{LeaseID: spec.LeaseID, Endpoint: "http://127.0.0.1:18000"}
+	r.instance = supervisor.Instance{LeaseID: spec.ScopeKey(), Endpoint: "http://127.0.0.1:18000"}
 	return r.instance, nil
 }
 
@@ -316,6 +316,98 @@ func TestDeployValidatesSpecAndReporterFailure(t *testing.T) {
 	supErr, _ := supervisor.New(&recordingRuntime{}, repErr)
 	if _, err := supErr.Deploy(context.Background(), testSpec("ls_1")); err == nil {
 		t.Fatal("Deploy succeeded despite reporter failure")
+	}
+}
+
+func testPoolSpec(deploymentID string) supervisor.Spec {
+	return supervisor.Spec{
+		PoolDeploymentID: deploymentID,
+		NodeID:           "nd_1",
+		Region:           "cn-gd",
+		RecipeID:         "rc-12",
+		Model:            "DeepSeek-V4.1-Flash",
+		Quant:            "fp8",
+		Engine:           "vllm",
+		CtxIn:            100000,
+		CtxOut:           4096,
+	}
+}
+
+// TestDeployPoolSpecSkipsStageReports: a pool deployment spec deploys the
+// workload scoped by the deployment id (the runtime instance carries the
+// scope key) and reports NO control-plane stages — pool deploys have no
+// stage endpoint; the pool-healthcheck carries the outcome.
+func TestDeployPoolSpecSkipsStageReports(t *testing.T) {
+	rt := &recordingRuntime{}
+	rep := &recordingReporter{}
+	sup, err := supervisor.New(rt, rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst, err := sup.Deploy(context.Background(), testPoolSpec("pd_POOL1"))
+	if err != nil {
+		t.Fatalf("Deploy(pool): %v", err)
+	}
+	if inst.LeaseID != "pd_POOL1" || inst.Endpoint == "" {
+		t.Fatalf("pool instance = %+v, want scope key pd_POOL1", inst)
+	}
+	if len(rep.stages) != 0 {
+		t.Fatalf("pool deploy reported stages %v, want none", rep.stages)
+	}
+	wantCalls := []string{"pull:rc-12", "start:pd_POOL1", "healthcheck:pd_POOL1"}
+	if len(rt.calls) != len(wantCalls) {
+		t.Fatalf("runtime calls = %v, want %v", rt.calls, wantCalls)
+	}
+	for i := range wantCalls {
+		if rt.calls[i] != wantCalls[i] {
+			t.Fatalf("runtime calls[%d] = %q, want %q (all=%v)", i, rt.calls[i], wantCalls[i], rt.calls)
+		}
+	}
+}
+
+// TestPoolSpecValidation: pool specs must not carry lease/contract scope and
+// keep the same recipe requirements; lease specs still require lease scope.
+func TestPoolSpecValidation(t *testing.T) {
+	// Valid pool spec passes validation.
+	if err := testPoolSpec("pd_V1").Validate(); err != nil {
+		t.Fatalf("valid pool spec rejected: %v", err)
+	}
+	// Pool spec with any lease/contract field is rejected.
+	cases := map[string]func(*supervisor.Spec){
+		"lease_id":      func(s *supervisor.Spec) { s.LeaseID = "ls_1" },
+		"contract_id":   func(s *supervisor.Spec) { s.ContractID = "ct_1" },
+		"contract_hash": func(s *supervisor.Spec) { s.ContractHash = "sha256:ab" },
+		"empty region":  func(s *supervisor.Spec) { s.Region = "" },
+		"empty recipe":  func(s *supervisor.Spec) { s.RecipeID = "" },
+		"empty model":   func(s *supervisor.Spec) { s.Model = "" },
+		"empty quant":   func(s *supervisor.Spec) { s.Quant = "" },
+		"empty engine":  func(s *supervisor.Spec) { s.Engine = "" },
+		"zero ctx_in":   func(s *supervisor.Spec) { s.CtxIn = 0 },
+		"zero ctx_out":  func(s *supervisor.Spec) { s.CtxOut = 0 },
+	}
+	for name, mutate := range cases {
+		spec := testPoolSpec("pd_V1")
+		mutate(&spec)
+		if err := spec.Validate(); !errors.Is(err, supervisor.ErrInvalidSpec) {
+			t.Errorf("pool spec case %q: err = %v, want ErrInvalidSpec", name, err)
+		}
+	}
+	// A lease spec missing lease_id is still rejected (no silent pool
+	// fallback).
+	lease := testSpec("ls_1")
+	lease.LeaseID = ""
+	if err := lease.Validate(); !errors.Is(err, supervisor.ErrInvalidSpec) {
+		t.Fatalf("lease spec without lease_id: err = %v, want ErrInvalidSpec", err)
+	}
+	// And a full lease spec must not be mistaken for a pool spec.
+	if testSpec("ls_1").IsPool() {
+		t.Fatal("lease spec reported IsPool()")
+	}
+	if testPoolSpec("pd_V1").ScopeKey() != "pd_V1" {
+		t.Fatal("pool spec ScopeKey() != deployment id")
+	}
+	if testSpec("ls_1").ScopeKey() != "ls_1" {
+		t.Fatal("lease spec ScopeKey() != lease id")
 	}
 }
 
