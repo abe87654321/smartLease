@@ -504,7 +504,12 @@ Pool keys (endpoint_keys, scope_kind='flow', contract_id set; lease keys keep le
     (qlk_ prefix; rotation overlap default 1h, 0–24h; events endpoint.issued/key_rotated/key_revoked carry
      additive contract_id + scope_kind; plaintext never in DB/events/logs/idempotency replays)
   GET /v1/token-contracts/{id}/keys           — metadata only (key ids, last4, scope, timestamps)
-  DELETE /v1/token-contracts/{id}/keys/{key_id} — immediate, idempotent
+  DELETE /v1/token-contracts/{id}/keys/{key_id} — immediate, idempotent; in the SAME transaction marks all
+    non-revoked, unexpired token_sessions of that pool_key_id revoked (sets revoked_at), emits
+    token_session.revoked (payload contract_id/session_id/pool_key_id/reason) + audit. Rotation only
+    shortens old keys' expires_at (existing sessions remain valid until TTL/expiry, enforced gateway-side).
+    Key revoke/expiry prevents new sessions naturally (the session lookup matches active keys only);
+    there is no separate session-revoke endpoint in B1. TTL expiry is not an event.
 
 POST /v1/token/sessions {pool_key}   (Idempotency-Key)
   tx:
@@ -523,7 +528,7 @@ POST /v1/token/sessions {pool_key}   (Idempotency-Key)
 
 Session keys: prefix `qls_` (`internal/tokenflow.GenerateSessionKey`); TTL default 1 h (`DefaultSessionTTL`), request `ttl_seconds` bounded 60..86400. Idempotency `RedactResponse` redacts `session_key` before persistence (same pattern as endpoint keys — replays return the redacted stored response). Node desired state for a pool deployment joins active unexpired `token_sessions` → `PoolKeyBinding{KeyHashHex, ContractID, SessionID, ExpiresAt}` (hashes only; updated on every desired-state poll).
 
-Gateway pool mode (`nodeagent/gateway`): `SetPoolDeployment(deploymentID, upstreamURL, domain, bindings)` — authorizes `qls_` session keys only (pool keys `qlk_` rejected 401 at the node); expired session → 401 gateway-side at `expires_at` even if control-plane push lags; SNI domain enforced; per-scope in-flight cap; throttling/suspension (lease concepts) not applicable to pool; usage batches carry `contract_id` + `session_id` (+ `lease_id` empty). No plaintext keys in logs or desired state.
+Gateway pool mode (`nodeagent/gateway`): `SetPoolDeployment(deploymentID, upstreamURL, domain, bindings)` — authorizes `qls_` session keys only (pool keys `qlk_` rejected 401 at the node); expired/revoked session → 401 gateway-side at `expires_at`/`revoked_at` even if control-plane push lags (node desired state filters expired/revoked sessions); SNI domain enforced; per-scope in-flight cap; throttling/suspension (lease concepts) not applicable to pool; usage batches carry `contract_id` + `session_id` (+ `lease_id` empty). No plaintext keys in logs or desired state.
 
 Pool nodes are **dedicated platform nodes**: a node with a current lease assignment never serves a pool deployment (and vice versa — checked at pool-deployment creation); lease scheduling (`FreeCounts`) excludes pool nodes.
 
@@ -531,7 +536,7 @@ Pool nodes are **dedicated platform nodes**: a node with a current lease assignm
 - **No hold**: flow contracts never open holds; exposure is bounded by wallet available balance + the agent's monthly spend cap.
 - `ingestUsageBatch` branches on `batch.contract_id` non-null: lock order `usage_batch → wallet (FOR UPDATE) → contract`; verify contract row `kind='flow'`, JCS body hash + both signatures, wallet/agent/region/currency match, contract signed; usage price from the contract's pinned `usage.price_ref` (valid_from ≤ now), model/region match.
 - Compute the exact usage charge with the existing `ComputeUsageCharge` (per_1M_tokens in/out/cache, exact decimals, wallet never negative).
-- Monthly cap: `GetCapsMonthlyChargesForAgent` is extended to sum lease charges + flow charges (charges with `contract_id`, agent/region/currency, kinds `rental_hour`/`usage`; credits/refunds excluded).
+- Monthly cap: the existing sqlc query `GetCapsMonthlyCharges` is extended to sum lease charges + flow charges (charges with `contract_id`, agent/region/currency, kinds `rental_hour`/`usage`; credits/refunds excluded).
   `charge = min(priced, monthlyRemaining, walletAvailable)`; `absorbed = priced − charge`. Positive charge: debit wallet balance, insert `charges(kind='usage', lease_id NULL, contract_id)`, append ledger `billing.usage` (ref contract_id), mark batch ingested (idempotent by `(node_id, batch_id)`). Overage above cap/balance is absorbed — never charged.
 - **No per-contract daily usage throttle in B1** (monthly cap + wallet bound exposure; a per-contract daily cap is a later decision). Lease usage billing is unchanged; flow usage consumes the same monthly cap as lease charges and vice versa.
 - Reports (B1): summary/cost/usage include flow usage charges + tokens (wallet-scoped, typed Money, `source_refs`); anomalies/performance may exclude flow rows in B1 (documented in DECISIONS).
@@ -663,7 +668,7 @@ All B0 changes are additive: no `/v1` response shapes change, contract 1.1 docum
 
 ### B1 — v1.2 Tier 2a: flow contracts + pool keys + session resolution on platform nodes (target 2 weeks; per `docs/superpowers/plans/2026-12-20-v1.2-b1-flow-poolkey.md`)
 
-B1 decisions (owner-confirmed 2026-12-20): **R** = session resolution (hard rule 11 preserved — the platform never terminates prompt TLS), **D2** = session-sticky first; **A** (plans guarantee throughput as well as money — concrete terms defined in B2), **C** (platform pricing + owner share) and **L** (`users` + `lessor` role) apply from B2/B3. B1 implements `flow` only: plans/quota/expiry refunds in B2, lessors in B3, strategy routing in B4. All changes are additive: lease contracts, lease keys, lease usage billing, reports and gateway behaviour are unchanged for `lease_id` rows; stored 1.1/1.2 lease contracts keep validating/verifying. Every task touching `internal/tokencontract`, `internal/billing`, `internal/endpointkeys`, `nodeagent/gateway` or `api/openapi.yaml` gets a `security-reviewer` PASS before done.
+B1 decisions (owner-confirmed 2026-12-20): **R** = session resolution (hard rule 11 preserved — the platform never terminates prompt TLS), **D2** = session-sticky first; **A** (plans guarantee throughput as well as money) applies from B2, where the concrete throughput terms are defined; **C** (platform pricing + owner share) and **L** (`users` + `lessor` role) apply from B3. B1 implements `flow` only: plans/quota/expiry refunds in B2, lessors in B3, strategy routing in B4. All changes are additive: lease contracts, lease keys, lease usage billing, reports and gateway behaviour are unchanged for `lease_id` rows; stored 1.1/1.2 lease contracts keep validating/verifying. Every task touching `internal/tokencontract`, `internal/billing`, `internal/endpointkeys`, `nodeagent/gateway` or `api/openapi.yaml` gets a `security-reviewer` PASS before done.
 
 | ID | Task | Main files | Acceptance |
 |---|---|---|---|

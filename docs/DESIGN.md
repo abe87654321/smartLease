@@ -58,7 +58,7 @@ Tier 2 adds two new contract kinds next to the lease — `flow` (pay per token, 
 | Pool nodes | platform nodes serve leases | **Platform pool deployments**: dedicated platform nodes (a node with a lease assignment never serves a pool deployment) pinned to a recipe/model from the catalog serve pool sessions (§4.1) |
 | Flow billing | prepay hold for rental; usage charged daily | **No hold on flow**: usage is charged directly against wallet balance at the contract's pinned `usage_prices` ref (`per_1M_tokens`); the agent's **monthly spend cap includes lease + flow usage** (credits/refunds excluded); overage above cap/balance is absorbed by the platform (same ≤ 60 s metering rule as lease usage); **no per-contract daily throttle in B1** — the monthly cap + wallet bound exposure (§4.3, §5.5) |
 | Plans (B2) | — | `plan` draws down a quota counter first (same transaction as the usage charge), then overflows to the flow price or 429; unused quota refunded pro-rata within 24 h at expiry; **decision A (owner-confirmed): plans guarantee throughput as well as money in v1.2** — the concrete throughput terms (benchmark-backed) are defined in B2 (§4.1) |
-| Routing (decision D2) | — | strategy routing (`cheapest` / `best_value` / `strongest`) is **session-sticky by default** (decision D2, owner-confirmed; per-request ranking opt-in); B1 routes deterministically (admission by data class/region, then first active pool deployment) until B4 adds strategy ranking (§8.6) |
+| Routing (decision D2) | — | strategy routing (`cheapest` / `best_value` / `strongest`) is **session-sticky by default** (decision D2, owner-confirmed; per-request ranking opt-in); B1 routes deterministically (admission by the contract's region + recipe/model, then first active pool deployment) until B4 adds strategy ranking (§8.6) |
 | Lessor supply (B3) | platform-only supply | lessor identity = existing `users` + a `lessor` role, not a new principal (decision L, owner-confirmed, applies from B3); pricing: the **platform sets the price and the owner gets a share** (decision C, owner-confirmed, applies from B3; owner-set pricing later); sale calendar, drain, reputation, retirement, revenue ledger — B3 (§9.3) |
 | Events | lease/endpoint/… catalog | new events `token_contract.created / token_contract.signed`, `token_session.created / token_session.revoked`; `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` payloads gain additive `contract_id` + `scope_kind` for pool keys (§6.3) |
 | API | lease endpoint keys | new paths `POST /v1/token-contracts`, `POST /v1/token-contracts/{id}/sign`, `GET /v1/token-contracts/{id}`, `POST /v1/token-contracts/{id}/keys`, `GET /v1/token-contracts/{id}/keys`, `DELETE /v1/token-contracts/{id}/keys/{key_id}`, `POST /v1/token/sessions` (§10.1) |
@@ -201,7 +201,7 @@ Lost key → rotate. The agent writes the key into the user's secret store / `.e
 | scoped | one key = one token contract (`scope_kind: "flow"`, `contract_id` set, `lease_id` null); `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` event payloads gain additive `contract_id` + `scope_kind` for pool keys |
 | rotation / revocation | `POST /v1/token-contracts/{id}/keys` rotates (overlap window default 1 h, 0–24 h); `DELETE /v1/token-contracts/{id}/keys/{key_id}` revokes immediately; `GET /v1/token-contracts/{id}/keys` returns metadata only — **no secrets** |
 | not an inference URL | a pool key is **never accepted by a node gateway** (401 at the node) — it only authorizes `POST /v1/token/sessions`, which returns a per-session node URL + session key |
-| on contract end / key revoke | no new sessions resolve; already-issued session keys die at their TTL gateway-side (hard rule 11 preserved — the control plane never has to push a revocation to kill inference) |
+| on contract end / key revoke | revoking a pool key (`DELETE /v1/token-contracts/{id}/keys/{key_id}`) marks all non-revoked, unexpired `token_sessions` of that `pool_key_id` revoked **in the same transaction** (sets `revoked_at`, emits `token_session.revoked` + audit) so live sessions fail closed immediately; key rotation only shortens the old keys' `expires_at` — sessions issued under them remain valid until their TTL/expiry, enforced gateway-side. No new sessions resolve once a key is revoked or expired (session lookup matches active keys only). The control plane does not push revocations to kill inference — the gateway enforces `expires_at`/`revoked_at` (hard rule 11 preserved) |
 
 **Session keys (v1.2 Tier 2, per-session).** `POST /v1/token/sessions {pool_key}` returns `{session_id, contract_id, node_url, session_key, model, expires_at, session_ttl_seconds}`:
 
@@ -369,7 +369,7 @@ suspended ──lessee cancels──▶ terminating
 
 Every transition = one ledger record + one event (§6.3).
 
-**Flow/plan contract lifecycle (v1.2 Tier 2):** token contracts have no node state machine. `draft ──agent signs (lessee_sig) + platform signs (lessor)──▶ signed`; every transition = one ledger record + one event (`token_contract.created`, `token_contract.signed`). A `signed` flow contract serves sessions on demand (`POST /v1/token/sessions` → `token_session.created`); there is no `provisioning`/`active`/`suspended` lease state, no hold and no renewal. B1 flow contracts have no expiry term: revoking the contract's pool keys ends session resolution, and live `qls_` session keys die at their TTL (≤ 24 h) gateway-side. `plan` (B2) adds an expiry term with pro-rata quota refund.
+**Flow/plan contract lifecycle (v1.2 Tier 2):** token contracts have no node state machine. `draft ──agent signs (lessee_sig) + platform signs (lessor)──▶ signed`; every transition = one ledger record + one event (`token_contract.created`, `token_contract.signed`). A `signed` flow contract serves sessions on demand (`POST /v1/token/sessions` → `token_session.created`); there is no `provisioning`/`active`/`suspended` lease state, no hold and no renewal. B1 flow contracts have no expiry term: revoking a contract's pool key ends session resolution for that key — all of its non-revoked, unexpired sessions are revoked in the same transaction (`token_session.revoked`, `revoked_at` set), while live `qls_` session keys otherwise die at their TTL (≤ 24 h); the gateway fails closed on expired **or** revoked sessions (enforced gateway-side even if control-plane push lags). `plan` (B2) adds an expiry term with pro-rata quota refund.
 
 ### 4.3 Billing model (replaces `commit_amount`)
 
@@ -445,7 +445,7 @@ Every transition = one ledger record + one event (§6.3).
 | renew | ✅ if §5.4 conditions pass and within caps; else `pending_confirmation` |
 | deploy / cancel | ✅ | cancel always allowed (it only reduces spend) |
 | rotate / revoke endpoint keys | ✅ | — |
-| create/sign token contract, create pool keys (v1.2 Tier 2, B1: flow) | ✅ | a flow contract opens **no hold**, so nothing is spend at creation time — spend happens at usage time and is bounded then by wallet balance + the monthly spend cap (§4.3) |
+| create/sign token contract, create pool keys (v1.2 Tier 2, B1: flow) | ✅ | a flow contract opens **no hold**, so nothing is spent at creation time — spend happens at usage time and is bounded then by wallet balance + the monthly spend cap (§4.3) |
 | top-up | ❌ by default | if `topup.enabled`: ≤ `max_topup` autonomous |
 | change policy / raise caps / revoke agents | ❌ | always human_token |
 
@@ -531,7 +531,7 @@ All reports in the wallet's currency and local timezone; ETags for cheap polling
 | `deploy.stage` | scheduling → pulling → healthcheck → ready |
 | `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` | key lifecycle (`issued` carries the secret once, to the subscribing agent only); v1.2 Tier 2 pool-key payloads gain additive `contract_id` + `scope_kind` |
 | `token_contract.created / token_contract.signed` | flow/plan token contract lifecycle (v1.2 Tier 2) |
-| `token_session.created / token_session.revoked` | pool session lifecycle (v1.2 Tier 2) |
+| `token_session.created / token_session.revoked` | pool session lifecycle (v1.2 Tier 2): `created` on session resolution; `revoked` when the owning pool key is revoked (same transaction — `token_sessions.revoked_at` set; payload `contract_id`/`session_id`/`pool_key_id`/`reason`). TTL expiry is **not** an event — sessions die naturally and the gateway enforces `expires_at` |
 | `sla_breach / sla_recovered` | SLA flag changes + credit applied |
 | `maintenance.scheduled` | ≥ 72h notice |
 | `cap.warning / cap.reached` | spend or usage caps |

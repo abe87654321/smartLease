@@ -83,7 +83,7 @@
 | B0-08 | done (this commit) | Final verification + docs, B1 handoff: local gates green — `make gen` no-op (committed generated files match pinned oapi-codegen v2.9.0 + sqlc v1.31.1), `go vet` clean, gofmt clean in LF form (297 files flagged on this CRLF `core.autocrlf=true` checkout are pure line-ending artifacts, verified on a clean LF worktree of HEAD), staticcheck v0.8.2 clean, govulncheck v1.11.0 0 code vulnerabilities (module-level GO-2026-5932 not called), unit 38/38 (pre-existing CRLF `internal/apierr` failure fixed in B0-07 normalization stays green), security 34/34, all test binaries compile, Redocly valid; `make test-int` (Docker/Postgres) is the CI gate — see the verification-status bullet. Stale OpenAPI `LeaseContract` description fixed (1.2 current, 1.1 still accepted, all three 1.2 terms named) + `api/api.gen.go` regenerated; IMPLEMENTATION §7 now self-describes SI-21…SI-26 (existing test files/names); DESIGN §4.2/§4.3 record the 1.1-cannot-suspend ruling, `billing.released`/`suspend_release` auto-release and retention rounding; DECISIONS: rounding ratification, R/A/C/D2/L open with the owner, B0 deferred follow-ups |
 Statuses: todo · in-progress · blocked (say why) · done (commit hash)
 
-## Current status (2026-12-19)
+## Current status (2026-12-20)
 
 - **v1.2 Tier 1 (B0) started 2026-12-19:** DESIGN synced to v1.2 and IMPLEMENTATION to v1.1 (B0-01); owner decisions T (keep whole-node tenancy; single-card passthrough VM as its own node class) and S (suspended retention = 20% of daily list rate, auto-release after 48h) recorded in `docs/DECISIONS.md`; B0-02..B0-08 execute per `docs/superpowers/plans/2026-12-19-v1.2-b0-tier1.md` (proposal: `docs/smartLease design v1.2 proposal.md`).
 
