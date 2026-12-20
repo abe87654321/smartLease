@@ -20,6 +20,7 @@ import (
 
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/caps"
 	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/pricing"
@@ -33,6 +34,10 @@ type fakeTokenflowService struct {
 	createInputs []tokenflow.CreateInput
 	createResult tokenflow.CreateResult
 	createErr    error
+
+	planCreateInputs []tokenflow.PlanCreateInput
+	planCreateResult tokenflow.CreateResult
+	planCreateErr    error
 
 	signInputs []tokenflow.SignInput
 	signResult tokenflow.SignResult
@@ -50,6 +55,10 @@ type fakeTokenflowService struct {
 func (f *fakeTokenflowService) CreateFlow(_ context.Context, in tokenflow.CreateInput) (tokenflow.CreateResult, error) {
 	f.createInputs = append(f.createInputs, in)
 	return f.createResult, f.createErr
+}
+func (f *fakeTokenflowService) CreatePlan(_ context.Context, in tokenflow.PlanCreateInput) (tokenflow.CreateResult, error) {
+	f.planCreateInputs = append(f.planCreateInputs, in)
+	return f.planCreateResult, f.planCreateErr
 }
 func (f *fakeTokenflowService) Sign(_ context.Context, in tokenflow.SignInput) (tokenflow.SignResult, error) {
 	f.signInputs = append(f.signInputs, in)
@@ -178,6 +187,13 @@ func sampleTokenContract() tokencontract.TokenContract {
 		Region:      "cn-gd",
 		Currency:    "CNY",
 	}
+}
+
+func samplePlanContract() tokencontract.TokenContract {
+	c := sampleTokenContract()
+	c.ContractID = "ct_plan1"
+	c.Kind = tokencontract.KindPlan
+	return c
 }
 
 func TestCreateTokenContractEndpointDraft(t *testing.T) {
@@ -351,10 +367,11 @@ func TestTokenContractEndpointValidationAndErrors(t *testing.T) {
 	if status != http.StatusBadRequest || len(env.svc.createInputs) != 0 {
 		t.Fatalf("missing fields status=%d body=%s calls=%d", status, body, len(env.svc.createInputs))
 	}
-	// Unsupported kind -> 400 and service not called.
+	// Plan kind is supported (B2-04) but the plan term is required: a plan
+	// request without the term fields is 400 and reaches neither service.
 	status, body = env.do(t, http.MethodPost, "/v1/token-contracts", []byte(`{"kind":"plan","region":"cn-gd","recipe_id":"rc-12"}`), map[string]string{"Idempotency-Key": "ag_tokenflow:kind"})
-	if status != http.StatusBadRequest || len(env.svc.createInputs) != 0 {
-		t.Fatalf("bad kind status=%d body=%s calls=%d", status, body, len(env.svc.createInputs))
+	if status != http.StatusBadRequest || len(env.svc.createInputs) != 0 || len(env.svc.planCreateInputs) != 0 {
+		t.Fatalf("plan without term status=%d body=%s flow calls=%d plan calls=%d", status, body, len(env.svc.createInputs), len(env.svc.planCreateInputs))
 	}
 	// Unknown field -> 400.
 	unknown := []byte(`{"kind":"flow","region":"cn-gd","recipe_id":"rc-12","extra":true}`)
@@ -381,6 +398,9 @@ func TestTokenContractEndpointValidationAndErrors(t *testing.T) {
 		{"invalid quote", pricing.ErrInvalidQuote, http.StatusBadRequest, apierr.CodeInternal},
 		{"no benchmark", pricing.ErrNoBenchmark, http.StatusBadRequest, apierr.CodeInternal},
 		{"invalid input", tokenflow.ErrInvalidInput, http.StatusBadRequest, apierr.CodeInternal},
+		{"over per-lease cap", caps.ErrOverPerLeaseCap, http.StatusForbidden, apierr.CodeOverPerLeaseCap},
+		{"over monthly cap", caps.ErrOverMonthlyCap, http.StatusForbidden, apierr.CodeOverMonthlyCap},
+		{"insufficient balance", caps.ErrInsufficientBalance, http.StatusPaymentRequired, apierr.CodeInsufficientBalance},
 		{"not found", tokenflow.ErrContractNotFound, http.StatusNotFound, apierr.CodeInternal},
 		{"invalid state", tokenflow.ErrInvalidStateTransition, http.StatusConflict, apierr.CodeInvalidStateTransition},
 		{"invalid signature", tokenflow.ErrInvalidSignature, http.StatusUnprocessableEntity, apierr.CodeContractSignatureInvalid},
@@ -463,6 +483,164 @@ func TestTokenContractIdempotencyThroughHandler(t *testing.T) {
 	if len(env.svc.signInputs) != 1 {
 		t.Fatalf("sign replay re-executed: calls = %d", len(env.svc.signInputs))
 	}
+}
+
+// TestCreateTokenContractEndpointPlan pins the B2-04 plan create dispatch:
+// the full plan term is parsed and passed to CreatePlan (the price is never
+// a client field), a plan missing any term field is 400 without a service
+// call, and the draft response carries no plan_state.
+func TestCreateTokenContractEndpointPlan(t *testing.T) {
+	env := newTokenFlowTestEnv(t)
+	env.svc.planCreateResult = tokenflow.CreateResult{
+		ContractID:   "ct_plan1",
+		State:        tokenflow.StateDraft,
+		Contract:     samplePlanContract(),
+		ContractHash: "sha256:" + strings.Repeat("ab", 32),
+	}
+
+	// Full plan term -> CreatePlan with the parsed fields.
+	raw, _ := json.Marshal(map[string]any{
+		"kind": "plan", "region": "cn-gd", "recipe_id": "rc-12",
+		"quota_in": 200000000, "quota_out": 10000000, "quota_cache": 40000000,
+		"valid_days": 30, "max_concurrency": 4, "max_context": 300000,
+		"overflow_policy": "flow", "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8",
+	})
+	status, body := env.do(t, http.MethodPost, "/v1/token-contracts", raw, map[string]string{"Idempotency-Key": "ag_tokenflow:plan-1"})
+	if status != http.StatusCreated {
+		t.Fatalf("POST plan status=%d body=%s", status, body)
+	}
+	if len(env.svc.createInputs) != 0 || len(env.svc.planCreateInputs) != 1 {
+		t.Fatalf("dispatch = flow %d / plan %d, want 0 / 1", len(env.svc.createInputs), len(env.svc.planCreateInputs))
+	}
+	in := env.svc.planCreateInputs[0]
+	if in.AgentID != "ag_tokenflow" || in.WalletID != "w_tokenflow" || in.Region != "cn-gd" ||
+		in.RecipeID != "rc-12" || in.QuotaIn != 200000000 || in.QuotaOut != 10000000 ||
+		in.QuotaCache != 40000000 || in.ValidDays != 30 || in.MaxConcurrency != 4 ||
+		in.MaxContext != 300000 || in.OverflowPolicy != "flow" ||
+		in.BenchmarkID != "bm-2026-12-dgxspark-dsv41f-fp8" {
+		t.Fatalf("plan create input = %+v", in)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode response: %v body=%s", err, body)
+	}
+	if resp["kind"] != "plan" || resp["state"] != "draft" || resp["contract_id"] != "ct_plan1" {
+		t.Fatalf("response = %v", resp)
+	}
+	if _, ok := resp["plan_state"]; ok {
+		t.Fatalf("draft plan response must not carry plan_state: %v", resp)
+	}
+
+	// Each missing term field is 400 without a service call.
+	for _, missing := range []string{"quota_in", "quota_out", "quota_cache", "valid_days", "max_concurrency", "max_context", "overflow_policy"} {
+		doc := map[string]any{
+			"kind": "plan", "region": "cn-gd", "recipe_id": "rc-12",
+			"quota_in": 1000000, "quota_out": 1000000, "quota_cache": 0,
+			"valid_days": 30, "max_concurrency": 2, "max_context": 1000,
+			"overflow_policy": "hard_stop",
+		}
+		delete(doc, missing)
+		bad, _ := json.Marshal(doc)
+		status, body = env.do(t, http.MethodPost, "/v1/token-contracts", bad, map[string]string{"Idempotency-Key": "ag_tokenflow:plan-missing-" + missing})
+		if status != http.StatusBadRequest || len(env.svc.planCreateInputs) != 1 {
+			t.Fatalf("missing %s status=%d body=%s calls=%d", missing, status, body, len(env.svc.planCreateInputs))
+		}
+	}
+}
+
+// TestTokenContractPlanStateShape pins the additive plan_state field of the
+// token contract responses (B2-04): present with the purchased shape for a
+// signed kind-plan contract, absent for flow contracts and for drafts.
+func TestTokenContractPlanStateShape(t *testing.T) {
+	env := newTokenFlowTestEnv(t)
+	plan := samplePlanContract()
+	ps := &tokenflow.PlanState{
+		QuotaInTotal: 200000000, QuotaInRemaining: 199000000,
+		QuotaOutTotal: 10000000, QuotaOutRemaining: 9900000,
+		QuotaCacheTotal: 40000000, QuotaCacheRemaining: 40000000,
+		ValidUntil: env.now.AddDate(0, 0, 30), PurchasedAt: env.now,
+		Throttled: false, OverflowPolicy: "flow", MaxConcurrency: 4, MaxContext: 300000,
+		Guarantee: &tokenflow.PlanGuarantee{WindowMinutes: 60, MinDecodeTokS: "52", MaxTTFTMs: "1500"},
+	}
+
+	// Signed plan sign response carries plan_state.
+	env.svc.signResult = tokenflow.SignResult{
+		ContractID: "ct_plan1", State: tokenflow.StateSigned,
+		Contract: plan, ContractHash: "sha256:" + strings.Repeat("cd", 32),
+		LedgerSeq: 9, PlanState: ps,
+	}
+	signRaw, _ := json.Marshal(map[string]string{"lessee_sig": "c2ln"})
+	status, body := env.do(t, http.MethodPost, "/v1/token-contracts/ct_plan1/sign", signRaw, map[string]string{"Idempotency-Key": "ag_tokenflow:plan-state-sign"})
+	if status != http.StatusOK {
+		t.Fatalf("sign status=%d body=%s", status, body)
+	}
+	got := planStateFromBody(t, body)
+	if got == nil {
+		t.Fatal("signed plan sign response missing plan_state")
+	}
+	if got["quota_in_total"] != float64(200000000) || got["quota_in_remaining"] != float64(199000000) ||
+		got["quota_out_total"] != float64(10000000) || got["quota_out_remaining"] != float64(9900000) ||
+		got["quota_cache_total"] != float64(40000000) || got["quota_cache_remaining"] != float64(40000000) {
+		t.Fatalf("plan_state quota counters = %v", got)
+	}
+	if got["valid_until"] != env.now.AddDate(0, 0, 30).UTC().Format(time.RFC3339) ||
+		got["purchased_at"] != env.now.UTC().Format(time.RFC3339) ||
+		got["throttled"] != false || got["overflow_policy"] != "flow" ||
+		got["max_concurrency"] != float64(4) || got["max_context"] != float64(300000) {
+		t.Fatalf("plan_state = %v", got)
+	}
+	g, ok := got["guarantee"].(map[string]any)
+	if !ok || g["window_minutes"] != float64(60) || g["min_decode_tok_s"] != "52" || g["max_ttft_ms"] != "1500" {
+		t.Fatalf("plan_state guarantee = %v", got["guarantee"])
+	}
+	if _, ok := got["refunded_at"]; ok {
+		t.Fatalf("unrefunded plan_state must omit refunded_at: %v", got)
+	}
+	if _, ok := got["refund_amount"]; ok {
+		t.Fatalf("unrefunded plan_state must omit refund_amount: %v", got)
+	}
+
+	// Signed flow contract: no plan_state.
+	env.svc.signResult = tokenflow.SignResult{
+		ContractID: "ct_flow1", State: tokenflow.StateSigned,
+		Contract: sampleTokenContract(), ContractHash: "sha256:" + strings.Repeat("ef", 32),
+		LedgerSeq: 3,
+	}
+	status, body = env.do(t, http.MethodPost, "/v1/token-contracts/ct_flow1/sign", signRaw, map[string]string{"Idempotency-Key": "ag_tokenflow:plan-state-flow"})
+	if status != http.StatusOK || planStateFromBody(t, body) != nil {
+		t.Fatalf("flow sign must not carry plan_state status=%d body=%s", status, body)
+	}
+
+	// GET signed plan: plan_state present; GET flow: absent.
+	env.svc.getErr = nil
+	env.svc.getDetail = tokenflow.Detail{
+		ContractID: "ct_plan1", Kind: "plan", State: tokenflow.StateSigned,
+		Contract: plan, ContractHash: "sha256:" + strings.Repeat("01", 32),
+		LedgerSeq: 9, PlanState: ps,
+	}
+	status, body = env.do(t, http.MethodGet, "/v1/token-contracts/ct_plan1", nil, nil)
+	if status != http.StatusOK || planStateFromBody(t, body) == nil {
+		t.Fatalf("GET signed plan must carry plan_state status=%d body=%s", status, body)
+	}
+	env.svc.getDetail = tokenflow.Detail{
+		ContractID: "ct_flow1", Kind: "flow", State: tokenflow.StateSigned,
+		Contract: sampleTokenContract(), ContractHash: "sha256:" + strings.Repeat("02", 32),
+		LedgerSeq: 3,
+	}
+	status, body = env.do(t, http.MethodGet, "/v1/token-contracts/ct_flow1", nil, nil)
+	if status != http.StatusOK || planStateFromBody(t, body) != nil {
+		t.Fatalf("GET flow must not carry plan_state status=%d body=%s", status, body)
+	}
+}
+
+func planStateFromBody(t *testing.T, body []byte) map[string]any {
+	t.Helper()
+	var doc map[string]any
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatalf("decode response: %v body=%s", err, body)
+	}
+	ps, _ := doc["plan_state"].(map[string]any)
+	return ps
 }
 
 // TestCreateTokenSessionEndpoint pins the B1-07 session route: the 201 body is
@@ -573,6 +751,8 @@ func TestCreateTokenSessionErrorMapping(t *testing.T) {
 		{"unknown pool key", endpointkeys.ErrPoolKeyNotFound, http.StatusUnauthorized, apierr.CodeUnauthenticated},
 		{"frozen agent", endpointkeys.ErrAgentNotActive, http.StatusForbidden, apierr.CodeAgentFrozen},
 		{"plan contract kind", tokenflow.ErrSessionContractKind, http.StatusConflict, apierr.CodeInvalidStateTransition},
+		{"plan at max concurrency", tokenflow.ErrPlanConcurrentLimitExceeded, http.StatusConflict, apierr.CodeNoCapacity},
+		{"plan expired or refunded", tokenflow.ErrPlanNotServiceable, http.StatusConflict, apierr.CodeInvalidStateTransition},
 		{"no capacity", tokenflow.ErrNoCapacity, http.StatusServiceUnavailable, apierr.CodeNoCapacity},
 		{"region mismatch", &region.RegionMismatchError{Expected: "cn-gd", Got: "us-east"}, http.StatusUnprocessableEntity, apierr.CodeRegionMismatch},
 		{"currency mismatch", &money.CurrencyMismatchError{Expected: "CNY", Got: "USD"}, http.StatusUnprocessableEntity, apierr.CodeRegionMismatch},

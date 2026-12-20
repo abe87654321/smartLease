@@ -1,7 +1,9 @@
 // Session resolution (v1.2 Tier 2, B1-07; IMPLEMENTATION.md §6.11, DESIGN.md
-// §3.5/§4.2): a signed flow token contract's pool key (qlk_…) resolves to a
-// short-lived session key (qls_…) plus the per-session node URL of an active
-// pool deployment in the contract's region. The platform only ever picks the
+// §3.5/§4.1/§4.2): a signed flow or plan token contract's pool key (qlk_…)
+// resolves to a short-lived session key (qls_…) plus the per-session node
+// URL of an active pool deployment in the contract's region. Plan contracts
+// add plan admission under the plan_quotas row lock (B2-04): lifetime
+// (expired/refunded reject) and max_concurrency. The platform only ever picks the
 // node — traffic is SNI-passthrough to the node gateway (hard rule 11
 // unchanged). The plaintext session key exists in exactly one API response:
 // the database stores the SHA-256 hash + last4, node desired state carries
@@ -59,7 +61,7 @@ var (
 	// created; the API maps it to 503 NO_CAPACITY.
 	ErrNoCapacity = errors.New("tokenflow: no active pool deployment for the contract workload")
 	// ErrSessionContractKind is returned for token contract kinds that do not
-	// support token sessions in B1 (plan lands in B2).
+	// support token sessions (lease-kind ids only; flow and plan qualify).
 	ErrSessionContractKind = errors.New("tokenflow: contract kind does not support token sessions")
 	// ErrSessionNotConfigured is returned when the service is built without
 	// the pool key lookup or deployment lister (misconfiguration, fails
@@ -215,9 +217,10 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	if lookup.AgentID != in.AgentID || lookup.WalletID != in.WalletID {
 		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
 	}
-	// B1 serves flow contracts only (plan lands in B2); the lookup admits
-	// flow/plan rows, so this check stays fail-closed.
-	if lookup.Kind != tokencontract.KindFlow {
+	// Token sessions serve flow and plan contracts (B2-04); the lookup
+	// admits flow/plan rows, so this check stays fail-closed for any other
+	// kind.
+	if lookup.Kind != tokencontract.KindFlow && lookup.Kind != tokencontract.KindPlan {
 		return SessionResult{}, ErrSessionContractKind
 	}
 	contract := lookup.Contract
@@ -277,13 +280,45 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		}
 		return SessionResult{}, err
 	}
-	if ctr.Kind != tokencontract.KindFlow {
+	if ctr.Kind != tokencontract.KindFlow && ctr.Kind != tokencontract.KindPlan {
 		return SessionResult{}, ErrSessionContractKind
 	}
 	if len(ctr.LesseeSig) == 0 || len(ctr.LessorSig) == 0 || !ctr.LedgerSeq.Valid {
 		// Nothing in the platform clears a contract's signatures after
 		// signing; a mismatch under the lock is a data integrity failure.
 		return SessionResult{}, fmt.Errorf("%w: contract signed state changed under lock", endpointkeys.ErrPoolContractInvalid)
+	}
+	// Plan admission (B2-04, DESIGN.md §4.1): for plan contracts the
+	// plan_quotas row is locked FOR UPDATE BETWEEN the contracts row lock
+	// and the endpoint_keys row lock (lock order contracts -> plan_quotas
+	// -> endpoint_keys -> token_sessions) so concurrent admissions of the
+	// same plan serialize on it, and the plan's own limits apply: an
+	// expired (valid_until <= now) or refunded plan rejects new sessions,
+	// and at/over the signed max_concurrency the session is rejected with
+	// NO_CAPACITY (409 on this endpoint).
+	if ctr.Kind == tokencontract.KindPlan {
+		pq, err := q.GetPlanQuotasForUpdate(ctx, lookup.ContractID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				// The sign transaction creates the row atomically with the
+				// signatures; a signed plan without one is data corruption.
+				return SessionResult{}, fmt.Errorf("%w: signed plan has no plan_quotas row", endpointkeys.ErrPoolContractInvalid)
+			}
+			return SessionResult{}, err
+		}
+		if pq.RefundedAt.Valid || !pq.ValidUntil.Time.After(now) {
+			return SessionResult{}, ErrPlanNotServiceable
+		}
+		active, err := q.CountActiveTokenSessionsForContract(ctx, db.CountActiveTokenSessionsForContractParams{
+			ContractID: lookup.ContractID,
+			Column2:    ts(now),
+		})
+		if err != nil {
+			return SessionResult{}, err
+		}
+		if active >= int64(pq.MaxConcurrency) {
+			return SessionResult{}, ErrPlanConcurrentLimitExceeded
+		}
 	}
 	keyRow, err := q.LockPoolKeyForSession(ctx, db.LockPoolKeyForSessionParams{
 		ID:         lookup.KeyID,

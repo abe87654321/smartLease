@@ -12,6 +12,7 @@ import (
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/caps"
 	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/pricing"
@@ -22,6 +23,7 @@ import (
 
 type tokenflowService interface {
 	CreateFlow(ctx context.Context, in tokenflow.CreateInput) (tokenflow.CreateResult, error)
+	CreatePlan(ctx context.Context, in tokenflow.PlanCreateInput) (tokenflow.CreateResult, error)
 	Sign(ctx context.Context, in tokenflow.SignInput) (tokenflow.SignResult, error)
 	Get(ctx context.Context, in tokenflow.GetInput) (tokenflow.Detail, error)
 	CreateSession(ctx context.Context, in tokenflow.SessionInput) (tokenflow.SessionResult, error)
@@ -35,6 +37,9 @@ type tokenContractAPIResponse struct {
 	Contract     tokencontract.TokenContract `json:"contract"`
 	ContractHash string                      `json:"contract_hash"`
 	LedgerSeq    int64                       `json:"ledger_seq,omitempty"`
+	// PlanState is the purchased plan state (B2-04): present only for a
+	// signed kind-plan contract, absent for drafts and flow contracts.
+	PlanState *tokenflow.PlanState `json:"plan_state,omitempty"`
 }
 
 // CreateTokenContract implements POST /v1/token-contracts.
@@ -62,8 +67,9 @@ func (s *apiServer) CreateTokenContract(w http.ResponseWriter, r *http.Request, 
 		apierr.WriteError(w, badRequest("invalid JSON request body"))
 		return
 	}
-	if string(req.Kind) != "flow" {
-		apierr.WriteError(w, badRequest("kind must be \"flow\" in B1"))
+	kind := string(req.Kind)
+	if kind != "flow" && kind != "plan" {
+		apierr.WriteError(w, badRequest("kind must be \"flow\" or \"plan\""))
 		return
 	}
 	regionID := strings.TrimSpace(req.Region)
@@ -76,13 +82,47 @@ func (s *apiServer) CreateTokenContract(w http.ResponseWriter, r *http.Request, 
 		apierr.WriteError(w, badRequest("region and recipe_id are required"))
 		return
 	}
-	res, err := s.tokenflow.CreateFlow(r.Context(), tokenflow.CreateInput{
-		AgentID:  p.AgentID,
-		WalletID: p.WalletID,
-		Region:   regionID,
-		RecipeID: recipeID,
-		Model:    model,
-	})
+	var (
+		res tokenflow.CreateResult
+		err error
+	)
+	if kind == "flow" {
+		res, err = s.tokenflow.CreateFlow(r.Context(), tokenflow.CreateInput{
+			AgentID:  p.AgentID,
+			WalletID: p.WalletID,
+			Region:   regionID,
+			RecipeID: recipeID,
+			Model:    model,
+		})
+	} else {
+		// Plan (B2-04): the plan term is required; the price is never a
+		// client field — the service computes it from the catalog.
+		if req.QuotaIn == nil || req.QuotaOut == nil || req.QuotaCache == nil ||
+			req.ValidDays == nil || req.MaxConcurrency == nil || req.MaxContext == nil ||
+			req.OverflowPolicy == nil {
+			apierr.WriteError(w, badRequest("quota_in, quota_out, quota_cache, valid_days, max_concurrency, max_context and overflow_policy are required for kind=plan"))
+			return
+		}
+		benchmarkID := ""
+		if req.BenchmarkId != nil {
+			benchmarkID = strings.TrimSpace(*req.BenchmarkId)
+		}
+		res, err = s.tokenflow.CreatePlan(r.Context(), tokenflow.PlanCreateInput{
+			AgentID:        p.AgentID,
+			WalletID:       p.WalletID,
+			Region:         regionID,
+			RecipeID:       recipeID,
+			Model:          model,
+			QuotaIn:        *req.QuotaIn,
+			QuotaOut:       *req.QuotaOut,
+			QuotaCache:     *req.QuotaCache,
+			ValidDays:      *req.ValidDays,
+			MaxConcurrency: *req.MaxConcurrency,
+			MaxContext:     *req.MaxContext,
+			OverflowPolicy: string(*req.OverflowPolicy),
+			BenchmarkID:    benchmarkID,
+		})
+	}
 	if err != nil {
 		writeTokenFlowError(w, err)
 		return
@@ -152,6 +192,7 @@ func (s *apiServer) SignTokenContract(w http.ResponseWriter, r *http.Request, id
 		Contract:     res.Contract,
 		ContractHash: res.ContractHash,
 		LedgerSeq:    res.LedgerSeq,
+		PlanState:    res.PlanState,
 	})
 }
 
@@ -193,6 +234,7 @@ func (s *apiServer) GetTokenContract(w http.ResponseWriter, r *http.Request, id 
 		Contract:     res.Contract,
 		ContractHash: res.ContractHash,
 		LedgerSeq:    res.LedgerSeq,
+		PlanState:    res.PlanState,
 	})
 }
 
@@ -271,9 +313,12 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 
 // writeTokenFlowSessionError maps session resolution service errors to API
 // errors. Unknown, revoked, expired and foreign pool keys collapse into one
-// 401 (no existence oracle); no active deployment is 503 NO_CAPACITY; an
-// admission invariant violation (a deployment admitted from another region)
-// is a contract integrity failure, 500.
+// 401 (no existence oracle); no active deployment is 503 NO_CAPACITY; a plan
+// at/over its signed max_concurrency is 409 NO_CAPACITY (B2-01 ruling 6: a
+// concurrency conflict the client can retry, unlike missing capacity); an
+// expired/refunded plan is 409 INVALID_STATE_TRANSITION; an admission
+// invariant violation (a deployment admitted from another region) is a
+// contract integrity failure, 500.
 func writeTokenFlowSessionError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, tokenflow.ErrInvalidInput):
@@ -284,6 +329,12 @@ func writeTokenFlowSessionError(w http.ResponseWriter, err error) {
 		apierr.WriteError(w, apierr.New(apierr.CodeAgentFrozen, "agent is not active"))
 	case errors.Is(err, tokenflow.ErrSessionContractKind):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "token contract kind does not support token sessions"))
+	case errors.Is(err, tokenflow.ErrPlanConcurrentLimitExceeded):
+		e := apierr.New(apierr.CodeNoCapacity, "plan max_concurrency reached; no session created", "wait for a session to expire or revoke one and retry")
+		e.HTTP = http.StatusConflict
+		apierr.Write(w, e)
+	case errors.Is(err, tokenflow.ErrPlanNotServiceable):
+		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "plan is expired or refunded; no new sessions"))
 	case errors.Is(err, tokenflow.ErrNoCapacity):
 		apierr.WriteError(w, apierr.New(apierr.CodeNoCapacity, "no active pool deployment for the contract workload", "retry later or raise the workload to the platform"))
 	case errors.Is(err, region.ErrRegionMismatch), errors.Is(err, money.ErrCurrencyMismatch):
@@ -310,6 +361,12 @@ func writeTokenFlowError(w http.ResponseWriter, err error) {
 		errors.Is(err, pricing.ErrNoBenchmark),
 		errors.Is(err, tokenflow.ErrInvalidInput):
 		apierr.WriteError(w, badRequest(err.Error()))
+	case errors.Is(err, caps.ErrOverPerLeaseCap):
+		apierr.WriteError(w, apierr.New(apierr.CodeOverPerLeaseCap, "plan purchase exceeds the per-lease spend cap", "reduce the plan quotas or request a higher cap via a new human-approved policy"))
+	case errors.Is(err, caps.ErrOverMonthlyCap):
+		apierr.WriteError(w, apierr.New(apierr.CodeOverMonthlyCap, "plan purchase would exceed the monthly spend cap", "reduce the plan quotas or wait for the billing month to reset"))
+	case errors.Is(err, caps.ErrInsufficientBalance):
+		apierr.WriteError(w, apierr.New(apierr.CodeInsufficientBalance, "insufficient wallet balance for the plan purchase", "top up the wallet and retry"))
 	case errors.Is(err, tokenflow.ErrContractNotFound):
 		e := apierr.New(apierr.CodeInternal, "token contract not found")
 		e.HTTP = http.StatusNotFound

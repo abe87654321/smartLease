@@ -28,7 +28,6 @@ import (
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
-	"github.com/ql/compute-lease/internal/ledger"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
@@ -155,13 +154,16 @@ type SignInput struct {
 	LesseeSig  string
 }
 
-// SignResult is the signed flow token contract and its ledger anchor.
+// SignResult is the signed token contract and its ledger anchor.
 type SignResult struct {
 	ContractID   string
 	State        string
 	Contract     tokencontract.TokenContract
 	ContractHash string
 	LedgerSeq    int64
+	// PlanState is the purchased plan state, set for kind-plan contracts
+	// (B2-04); nil for flow.
+	PlanState *PlanState
 }
 
 // GetInput is the input to Service.Get.
@@ -179,6 +181,10 @@ type Detail struct {
 	Contract     tokencontract.TokenContract
 	ContractHash string
 	LedgerSeq    int64
+	// PlanState is the signed plan's purchased state (plan_quotas row,
+	// B2-04): quota counters, lifetime and guarantee fields. Nil for draft
+	// plans and for flow contracts.
+	PlanState *PlanState
 }
 
 func ts(t time.Time) pgtype.Timestamptz {
@@ -518,10 +524,13 @@ func loadOwnedTokenContract(ctx context.Context, q *db.Queries, contractID, agen
 }
 
 // Sign verifies the agent's lessee signature over the stored contract hash,
-// signs as lessor through the platform key, appends token_contract.signed to
-// the region ledger and records both signatures and the ledger anchor on the
-// contract row — atomically. No hold is opened: flow contracts never reserve
-// wallet balance (DESIGN.md §4.2/§6.11).
+// signs as lessor through the platform key, appends the signed event to the
+// region ledger and records both signatures and the ledger anchor on the
+// contract row — atomically. Kind flow: no hold, no wallet movement (pay per
+// token, DESIGN.md §4.2/§6.11). Kind plan (B2-04): the purchase happens in
+// this same transaction — cap re-check, wallet debit, plan_purchase charge,
+// billing.plan_purchase ledger anchor and the plan_quotas row (DESIGN.md
+// §4.1), with events plan.signed + token_contract.signed.
 func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 	in.ContractID = strings.TrimSpace(in.ContractID)
 	in.AgentID = strings.TrimSpace(in.AgentID)
@@ -608,91 +617,10 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 	if err := tokencontract.VerifyLessee(c, ed25519.PublicKey(agent.Pubkey)); err != nil {
 		return SignResult{}, ErrInvalidSignature
 	}
-	if err := tokencontract.SignAsLessor(ctx, &c, s.signer, now); err != nil {
-		return SignResult{}, fmt.Errorf("tokenflow: platform sign: %w", err)
+	if row.Kind == tokencontract.KindPlan {
+		return s.signPlanPurchase(ctx, tx, q, row, c, recomputedHash, contractHashStr, walletRow, agent, now)
 	}
-	ledgerBody, err := json.Marshal(struct {
-		ContractID   string `json:"contract_id"`
-		ContractHash string `json:"contract_hash"`
-		Kind         string `json:"kind"`
-		Region       string `json:"region"`
-	}{ContractID: row.ID, ContractHash: contractHashStr, Kind: row.Kind, Region: row.RegionID})
-	if err != nil {
-		return SignResult{}, err
-	}
-	entry, err := ledger.Append(ctx, tx, ledger.AppendInput{
-		RegionID:  row.RegionID,
-		Kind:      EventSigned,
-		RefID:     row.ID,
-		Body:      ledgerBody,
-		CreatedAt: now,
-	})
-	if err != nil {
-		return SignResult{}, err
-	}
-	if err := tokencontract.AttachLedger(&c, entry.Hash, entry.Seq); err != nil {
-		return SignResult{}, fmt.Errorf("%w: %v", ErrContractInvalid, err)
-	}
-	lesseeRaw, err := base64.RawURLEncoding.DecodeString(c.Signatures.LesseeAgent.Sig)
-	if err != nil {
-		return SignResult{}, ErrInvalidSignature
-	}
-	lessorRaw, err := base64.RawURLEncoding.DecodeString(c.Signatures.Lessor.Sig)
-	if err != nil {
-		return SignResult{}, fmt.Errorf("%w: platform signature encoding", ErrContractInvalid)
-	}
-	rows, err := q.UpdateTokenContractSigned(ctx, db.UpdateTokenContractSignedParams{
-		ID:        row.ID,
-		LesseeSig: lesseeRaw,
-		LessorSig: lessorRaw,
-		LedgerSeq: pgtype.Int8{Int64: entry.Seq, Valid: true},
-	})
-	if err != nil {
-		return SignResult{}, err
-	}
-	if rows != 1 {
-		return SignResult{}, ErrInvalidStateTransition
-	}
-	eventPayload, err := json.Marshal(struct {
-		ContractID   string `json:"contract_id"`
-		ContractHash string `json:"contract_hash"`
-		Kind         string `json:"kind"`
-		Region       string `json:"region"`
-		LedgerSeq    int64  `json:"ledger_seq"`
-	}{ContractID: row.ID, ContractHash: contractHashStr, Kind: row.Kind, Region: row.RegionID, LedgerSeq: entry.Seq})
-	if err != nil {
-		return SignResult{}, err
-	}
-	if err := q.InsertEvent(ctx, db.InsertEventParams{
-		WalletID:  agent.WalletID,
-		AgentID:   nullableText(agent.ID),
-		Type:      EventSigned,
-		Payload:   eventPayload,
-		CreatedAt: ts(now),
-	}); err != nil {
-		return SignResult{}, err
-	}
-	if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
-		AgentID:      nullableText(agent.ID),
-		UserID:       nullableText(agent.UserID),
-		Action:       EventSigned,
-		ParamsDigest: recomputedHash[:],
-		Result:       nullableText(StateSigned),
-		LedgerSeq:    pgtype.Int8{Int64: entry.Seq, Valid: true},
-		CreatedAt:    ts(now),
-	}); err != nil {
-		return SignResult{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return SignResult{}, err
-	}
-	return SignResult{
-		ContractID:   row.ID,
-		State:        StateSigned,
-		Contract:     c,
-		ContractHash: contractHashStr,
-		LedgerSeq:    entry.Seq,
-	}, nil
+	return s.signFlow(ctx, tx, q, row, c, recomputedHash, contractHashStr, agent, now)
 }
 
 // Get returns one token contract scoped to the calling agent and wallet,
@@ -737,7 +665,14 @@ func (s *Service) Get(ctx context.Context, in GetInput) (Detail, error) {
 		// (B1-10 closes the B1-04 deferred low): a ledger_seq pointing at a
 		// different ref_id or kind is data corruption; fail closed. The
 		// happy path is pinned by TestInt_TokenFlowCreateSignGetLifecycle.
-		if entry.RefID != row.ID || entry.Kind != EventSigned {
+		// A signed PLAN contract anchors the purchase entry
+		// (billing.plan_purchase) instead of token_contract.signed — its
+		// outbox carries both events (B2-04, DESIGN.md §4.1).
+		wantKind := EventSigned
+		if row.Kind == tokencontract.KindPlan {
+			wantKind = LedgerPlanPurchase
+		}
+		if entry.RefID != row.ID || entry.Kind != wantKind {
 			return Detail{}, fmt.Errorf("%w: ledger anchor ref_id/kind mismatch", ErrContractInvalid)
 		}
 		tsStr := entry.CreatedAt.Time.UTC().Format(time.RFC3339)
@@ -760,6 +695,22 @@ func (s *Service) Get(ctx context.Context, in GetInput) (Detail, error) {
 		state = StateSigned
 		ledgerSeq = entry.Seq
 	}
+	var planState *PlanState
+	if state == StateSigned && row.Kind == tokencontract.KindPlan {
+		// The sign transaction creates the plan_quotas row atomically with
+		// the signatures; a signed plan without it is data corruption.
+		pq, err := q.GetPlanQuotas(ctx, row.ID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return Detail{}, fmt.Errorf("%w: signed plan has no plan_quotas row", ErrContractInvalid)
+			}
+			return Detail{}, err
+		}
+		planState, err = planStateFromRow(pq)
+		if err != nil {
+			return Detail{}, fmt.Errorf("%w: %v", ErrContractInvalid, err)
+		}
+	}
 	return Detail{
 		ContractID:   row.ID,
 		Kind:         row.Kind,
@@ -767,5 +718,6 @@ func (s *Service) Get(ctx context.Context, in GetInput) (Detail, error) {
 		Contract:     c,
 		ContractHash: contractHashStr,
 		LedgerSeq:    ledgerSeq,
+		PlanState:    planState,
 	}, nil
 }

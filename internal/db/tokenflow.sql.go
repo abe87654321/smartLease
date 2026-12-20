@@ -11,6 +11,165 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countActiveTokenSessionsForContract = `-- name: CountActiveTokenSessionsForContract :one
+SELECT count(*)::bigint AS count
+FROM token_sessions
+WHERE contract_id = $1
+  AND revoked_at IS NULL
+  AND expires_at > $2::timestamptz
+`
+
+type CountActiveTokenSessionsForContractParams struct {
+	ContractID string
+	Column2    pgtype.Timestamptz
+}
+
+// Plan max_concurrency (B2-04): the count of the contract's non-revoked,
+// unexpired token sessions, read under the plan_quotas row lock held by the
+// caller. At/over the signed max_concurrency the new session is rejected
+// with NO_CAPACITY (DESIGN.md §4.1).
+func (q *Queries) CountActiveTokenSessionsForContract(ctx context.Context, arg CountActiveTokenSessionsForContractParams) (int64, error) {
+	row := q.db.QueryRow(ctx, countActiveTokenSessionsForContract, arg.ContractID, arg.Column2)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
+const getPlanQuotas = `-- name: GetPlanQuotas :one
+SELECT contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
+       tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
+       valid_until, max_concurrency, max_context, overflow_policy, price::text AS price, currency,
+       purchased_at, throttled, refunded_at, refund_amount::text AS refund_amount,
+       guarantee_window_minutes, guarantee_min_decode_tok_s::text AS guarantee_min_decode_tok_s,
+       guarantee_max_ttft_ms::text AS guarantee_max_ttft_ms
+FROM plan_quotas
+WHERE contract_id = $1
+`
+
+type GetPlanQuotasRow struct {
+	ContractID             string
+	TokensInTotal          int64
+	TokensOutTotal         int64
+	TokensCacheTotal       int64
+	TokensInRemaining      int64
+	TokensOutRemaining     int64
+	TokensCacheRemaining   int64
+	ValidUntil             pgtype.Timestamptz
+	MaxConcurrency         int32
+	MaxContext             int32
+	OverflowPolicy         string
+	Price                  string
+	Currency               string
+	PurchasedAt            pgtype.Timestamptz
+	Throttled              bool
+	RefundedAt             pgtype.Timestamptz
+	RefundAmount           string
+	GuaranteeWindowMinutes int32
+	GuaranteeMinDecodeTokS string
+	GuaranteeMaxTtftMs     string
+}
+
+// Plan state read for GET /v1/token-contracts/{id} (B2-04): the signed plan's
+// quota counters, lifetime and guarantee fields. No row is a data-integrity
+// failure for a SIGNED plan (the sign tx creates the row atomically); the
+// caller treats it as such. Money/decimal columns come back as exact decimal
+// text (SI-1: no float conversions).
+func (q *Queries) GetPlanQuotas(ctx context.Context, contractID string) (GetPlanQuotasRow, error) {
+	row := q.db.QueryRow(ctx, getPlanQuotas, contractID)
+	var i GetPlanQuotasRow
+	err := row.Scan(
+		&i.ContractID,
+		&i.TokensInTotal,
+		&i.TokensOutTotal,
+		&i.TokensCacheTotal,
+		&i.TokensInRemaining,
+		&i.TokensOutRemaining,
+		&i.TokensCacheRemaining,
+		&i.ValidUntil,
+		&i.MaxConcurrency,
+		&i.MaxContext,
+		&i.OverflowPolicy,
+		&i.Price,
+		&i.Currency,
+		&i.PurchasedAt,
+		&i.Throttled,
+		&i.RefundedAt,
+		&i.RefundAmount,
+		&i.GuaranteeWindowMinutes,
+		&i.GuaranteeMinDecodeTokS,
+		&i.GuaranteeMaxTtftMs,
+	)
+	return i, err
+}
+
+const getPlanQuotasForUpdate = `-- name: GetPlanQuotasForUpdate :one
+SELECT contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
+       tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
+       valid_until, max_concurrency, max_context, overflow_policy, price::text AS price, currency,
+       purchased_at, throttled, refunded_at, refund_amount::text AS refund_amount,
+       guarantee_window_minutes, guarantee_min_decode_tok_s::text AS guarantee_min_decode_tok_s,
+       guarantee_max_ttft_ms::text AS guarantee_max_ttft_ms
+FROM plan_quotas
+WHERE contract_id = $1
+FOR UPDATE
+`
+
+type GetPlanQuotasForUpdateRow struct {
+	ContractID             string
+	TokensInTotal          int64
+	TokensOutTotal         int64
+	TokensCacheTotal       int64
+	TokensInRemaining      int64
+	TokensOutRemaining     int64
+	TokensCacheRemaining   int64
+	ValidUntil             pgtype.Timestamptz
+	MaxConcurrency         int32
+	MaxContext             int32
+	OverflowPolicy         string
+	Price                  string
+	Currency               string
+	PurchasedAt            pgtype.Timestamptz
+	Throttled              bool
+	RefundedAt             pgtype.Timestamptz
+	RefundAmount           string
+	GuaranteeWindowMinutes int32
+	GuaranteeMinDecodeTokS string
+	GuaranteeMaxTtftMs     string
+}
+
+// Session admission for plan contracts (B2-04, IMPLEMENTATION.md §6.13): the
+// plan_quotas row is locked FOR UPDATE between the contracts row lock and the
+// endpoint_keys row lock (lock order contracts -> plan_quotas ->
+// endpoint_keys -> token_sessions) so concurrent session admissions of the
+// same plan serialize on this row. Decimal columns come back as exact text.
+func (q *Queries) GetPlanQuotasForUpdate(ctx context.Context, contractID string) (GetPlanQuotasForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getPlanQuotasForUpdate, contractID)
+	var i GetPlanQuotasForUpdateRow
+	err := row.Scan(
+		&i.ContractID,
+		&i.TokensInTotal,
+		&i.TokensOutTotal,
+		&i.TokensCacheTotal,
+		&i.TokensInRemaining,
+		&i.TokensOutRemaining,
+		&i.TokensCacheRemaining,
+		&i.ValidUntil,
+		&i.MaxConcurrency,
+		&i.MaxContext,
+		&i.OverflowPolicy,
+		&i.Price,
+		&i.Currency,
+		&i.PurchasedAt,
+		&i.Throttled,
+		&i.RefundedAt,
+		&i.RefundAmount,
+		&i.GuaranteeWindowMinutes,
+		&i.GuaranteeMinDecodeTokS,
+		&i.GuaranteeMaxTtftMs,
+	)
+	return i, err
+}
+
 const getTokenContract = `-- name: GetTokenContract :one
 SELECT id, kind, lease_id, wallet_id, agent_id, region_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq
 FROM contracts
@@ -163,6 +322,102 @@ func (q *Queries) InsertFlowContract(ctx context.Context, arg InsertFlowContract
 		arg.RegionID,
 		arg.Body,
 		arg.BodyHash,
+	)
+	return err
+}
+
+const insertPlanContract = `-- name: InsertPlanContract :exec
+INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+VALUES ($1, NULL, 'plan', $2, $3, $4, $5::text::jsonb, $6)
+`
+
+type InsertPlanContractParams struct {
+	ID       string
+	WalletID string
+	AgentID  string
+	RegionID string
+	Body     string
+	BodyHash []byte
+}
+
+// B2-04: kind-plan token contracts (prepaid quota). Same owner invariants as
+// the flow insert: the kind literal is explicit and lease_id is NULL, so the
+// 0022 XOR CHECK keeps plan rows invisible to lease queries and vice versa.
+func (q *Queries) InsertPlanContract(ctx context.Context, arg InsertPlanContractParams) error {
+	_, err := q.db.Exec(ctx, insertPlanContract,
+		arg.ID,
+		arg.WalletID,
+		arg.AgentID,
+		arg.RegionID,
+		arg.Body,
+		arg.BodyHash,
+	)
+	return err
+}
+
+const insertPlanQuotas = `-- name: InsertPlanQuotas :exec
+INSERT INTO plan_quotas (
+    contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
+    tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
+    valid_until, max_concurrency, max_context, overflow_policy, price, currency,
+    purchased_at, guarantee_window_minutes, guarantee_min_decode_tok_s, guarantee_max_ttft_ms
+) VALUES (
+    $1, $2, $3, $4,
+    $5, $6, $7,
+    $8, $9, $10, $11,
+    $12::text::numeric, $13, $14,
+    $15, $16::text::numeric, $17::text::numeric
+)
+`
+
+type InsertPlanQuotasParams struct {
+	ContractID             string
+	TokensInTotal          int64
+	TokensOutTotal         int64
+	TokensCacheTotal       int64
+	TokensInRemaining      int64
+	TokensOutRemaining     int64
+	TokensCacheRemaining   int64
+	ValidUntil             pgtype.Timestamptz
+	MaxConcurrency         int32
+	MaxContext             int32
+	OverflowPolicy         string
+	Price                  string
+	Currency               string
+	PurchasedAt            pgtype.Timestamptz
+	GuaranteeWindowMinutes int32
+	GuaranteeMinDecodeTokS string
+	GuaranteeMaxTtftMs     string
+}
+
+// B2-04 purchase at Sign: one plan_quotas row per signed plan contract,
+// written in the sign transaction with the wallet debit, the plan_purchase
+// charge and the ledger append (IMPLEMENTATION.md §6.13). totals start equal
+// to remaining (nothing drawn down); valid_until = sign time + valid_days;
+// the guarantee fields come from the signed throughput_guarantee term.
+// throttled starts false (hard_stop exhaustion is B2-05) and refunded_*
+// stay NULL until the plan.expire worker settles the plan (B2-06).
+// price and the guarantee floors are exact decimal strings (SI-1: money is
+// never a float) cast to the numeric columns.
+func (q *Queries) InsertPlanQuotas(ctx context.Context, arg InsertPlanQuotasParams) error {
+	_, err := q.db.Exec(ctx, insertPlanQuotas,
+		arg.ContractID,
+		arg.TokensInTotal,
+		arg.TokensOutTotal,
+		arg.TokensCacheTotal,
+		arg.TokensInRemaining,
+		arg.TokensOutRemaining,
+		arg.TokensCacheRemaining,
+		arg.ValidUntil,
+		arg.MaxConcurrency,
+		arg.MaxContext,
+		arg.OverflowPolicy,
+		arg.Price,
+		arg.Currency,
+		arg.PurchasedAt,
+		arg.GuaranteeWindowMinutes,
+		arg.GuaranteeMinDecodeTokS,
+		arg.GuaranteeMaxTtftMs,
 	)
 	return err
 }

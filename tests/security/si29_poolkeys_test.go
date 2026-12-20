@@ -335,9 +335,10 @@ func TestSec_SI29_PoolKeyShowOnceRedaction(t *testing.T) {
 }
 
 // TestSec_SI29_PoolKeyScopePinning pins the SQL-level scope isolation: pool
-// key queries touch only flow/plan rows bound by contract_id, the insert is
-// flow-only with a NULL lease_id, lease key queries stay lease-scoped, and
-// the session cascade only revokes non-revoked, unexpired sessions.
+// key queries touch only flow/plan rows bound by contract_id, the insert
+// scope is a parameter pinned to the contract's kind by the caller with a
+// NULL lease_id, lease key queries stay lease-scoped, and the session
+// cascade only revokes non-revoked, unexpired sessions.
 func TestSec_SI29_PoolKeyScopePinning(t *testing.T) {
 	read := func(name string) string {
 		t.Helper()
@@ -350,11 +351,28 @@ func TestSec_SI29_PoolKeyScopePinning(t *testing.T) {
 	pool := read("poolkeys.sql")
 	lease := read("endpointkeys.sql")
 
-	// The pool key insert is flow-only with an explicit NULL lease_id and a
-	// literal scope so the 0022 ownership CHECK cannot be bypassed.
+	// The pool key insert takes the scope as a parameter (the Go caller pins
+	// it to the locked contract's kind, 'flow' or 'plan', B2-04) and an
+	// explicit NULL lease_id so the 0022 ownership CHECK cannot be bypassed.
 	insert := pool[strings.Index(pool, "name: InsertPoolKey"):]
-	if !strings.Contains(insert, "VALUES ($1, NULL, $2, 'flow', $3, $4, $5, $6, $7)") {
-		t.Error("InsertPoolKey must insert scope 'flow' with NULL lease_id and the given contract_id")
+	if i := strings.Index(insert, "name: "); i > 0 {
+		insert = insert[:i]
+	}
+	stmtStart := strings.Index(insert, "INSERT INTO")
+	if stmtStart < 0 {
+		t.Fatal("InsertPoolKey statement not found")
+	}
+	stmt := insert[stmtStart:]
+	if j := strings.Index(stmt, ";"); j >= 0 {
+		stmt = stmt[:j+1]
+	}
+	if !strings.Contains(stmt, "VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8)") {
+		t.Error("InsertPoolKey must insert the scope as a parameter with NULL lease_id and the given contract_id")
+	}
+	for _, lit := range []string{"'flow'", "'plan'"} {
+		if strings.Contains(stmt, lit) {
+			t.Errorf("InsertPoolKey scope must never be a SQL literal (found %s)", lit)
+		}
 	}
 	// Every pool key read/update is pinned to the pool scopes + contract_id.
 	for _, fragment := range []string{

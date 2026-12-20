@@ -1,11 +1,12 @@
 package endpointkeys
 
 // Pool keys (B1-05, IMPLEMENTATION.md §6.11): contract-scoped endpoint keys
-// on signed flow token contracts (scope_kind 'flow', contract_id set, no
-// lease). They follow the same show-once / hashed / rotation / revocation
-// rules as lease endpoint keys, with additive contract_id + scope_kind in
-// the event payloads. Revoking a pool key cascades in the same transaction
-// to the non-revoked, unexpired token sessions of the key (B1-01).
+// on signed flow or plan token contracts (scope_kind 'flow'/'plan' = the
+// contract's kind, contract_id set, no lease). They follow the same
+// show-once / hashed / rotation / revocation rules as lease endpoint keys,
+// with additive contract_id + scope_kind in the event payloads. Revoking a
+// pool key cascades in the same transaction to the non-revoked, unexpired
+// token sessions of the key (B1-01).
 
 import (
 	"context"
@@ -36,7 +37,7 @@ var (
 	// signatures and the ledger anchor (draft).
 	ErrPoolContractUnsigned = errors.New("endpointkeys: pool key contract is not signed")
 	// ErrPoolContractKind is returned for token contract kinds that do not
-	// support pool keys in B1 (plan lands in B2).
+	// support pool keys (lease-kind ids only; flow and plan both qualify).
 	ErrPoolContractKind = errors.New("endpointkeys: contract kind does not support pool keys")
 	// ErrPoolContractInvalid is returned when stored contract data is
 	// inconsistent (server integrity failure, fails closed).
@@ -223,10 +224,10 @@ func poolAgentContextFrom(row any) (poolAgentContext, bool) {
 }
 
 // loadPoolContractContext loads the token contract row the caller owns and
-// its agent context, enforcing the pool key preconditions: kind flow (B1),
-// ownership, agent active, and region/currency consistency (hard rule 10).
-// Unknown ids, foreign ownership and lease-kind ids all fail with
-// ErrPoolContractNotFound (no existence oracle).
+// its agent context, enforcing the pool key preconditions: kind flow or plan
+// (B1: flow only, B2-04: plan), ownership, agent active, and region/currency
+// consistency (hard rule 10). Unknown ids, foreign ownership and lease-kind
+// ids all fail with ErrPoolContractNotFound (no existence oracle).
 func (s *Service) loadPoolContractContext(ctx context.Context, q *db.Queries, contractID, agentID, walletID string, forUpdate bool) (poolContractRef, poolAgentContext, error) {
 	var contract any
 	var err error
@@ -248,7 +249,7 @@ func (s *Service) loadPoolContractContext(ctx context.Context, q *db.Queries, co
 	if ref.WalletID != walletID || ref.AgentID != agentID {
 		return poolContractRef{}, poolAgentContext{}, ErrPoolContractNotFound
 	}
-	if ref.Kind != tokencontract.KindFlow {
+	if ref.Kind != tokencontract.KindFlow && ref.Kind != tokencontract.KindPlan {
 		return poolContractRef{}, poolAgentContext{}, ErrPoolContractKind
 	}
 	var agentRow any
@@ -287,9 +288,10 @@ func (s *Service) loadPoolContractContext(ctx context.Context, q *db.Queries, co
 }
 
 // CreatePoolKey creates a new pool key (or rotates existing active pool
-// keys) for a signed flow token contract and returns the plaintext once.
-// The database stores only the SHA-256 hash + last4; events and audit rows
-// carry the additive contract_id + scope_kind and never the secret.
+// keys) for a signed flow or plan token contract and returns the plaintext
+// once. The database stores only the SHA-256 hash + last4; events and audit
+// rows carry the additive contract_id + scope_kind (the contract's kind) and
+// never the secret.
 func (s *Service) CreatePoolKey(ctx context.Context, in PoolKeyCreateInput) (PoolKeyCreateResult, error) {
 	in.ContractID = strings.TrimSpace(in.ContractID)
 	in.AgentID = strings.TrimSpace(in.AgentID)
@@ -341,9 +343,12 @@ func (s *Service) CreatePoolKey(ctx context.Context, in PoolKeyCreateInput) (Poo
 	if expiresAt != nil {
 		expiresTS = ts(*expiresAt)
 	}
+	// The scope kind is pinned to the contract's kind (flow or plan), never
+	// taken from client input; the insert keeps lease_id explicitly NULL.
 	if err := q.InsertPoolKey(ctx, db.InsertPoolKeyParams{
 		ID:         keyID,
 		ContractID: nullableText(ref.ID),
+		ScopeKind:  ref.Kind,
 		KeyHash:    gen.Hash,
 		Last4:      gen.Last4,
 		IpAllow:    nil,
@@ -375,7 +380,7 @@ func (s *Service) CreatePoolKey(ctx context.Context, in PoolKeyCreateInput) (Poo
 		CreatedAt  time.Time  `json:"created_at"`
 		ExpiresAt  *time.Time `json:"expires_at,omitempty"`
 	}{
-		ContractID: ref.ID, ScopeKind: tokencontract.KindFlow,
+		ContractID: ref.ID, ScopeKind: ref.Kind,
 		KeyID: keyID, Last4: gen.Last4, CreatedAt: now, ExpiresAt: expiresAt,
 	}
 	if err := s.insertEvent(ctx, q, ref.ID, agent.WalletID, agent.ID, "endpoint.issued", issuedPayload, now); err != nil {
@@ -393,7 +398,7 @@ func (s *Service) CreatePoolKey(ctx context.Context, in PoolKeyCreateInput) (Poo
 			RotatedKeyIDs  []string `json:"rotated_key_ids"`
 			OverlapSeconds int64    `json:"overlap_seconds"`
 		}{
-			ContractID: ref.ID, ScopeKind: tokencontract.KindFlow,
+			ContractID: ref.ID, ScopeKind: ref.Kind,
 			KeyID: keyID, Last4: gen.Last4,
 			RotatedKeyIDs: rotatedIDs, OverlapSeconds: int64(overlap / time.Second),
 		}
@@ -411,7 +416,7 @@ func (s *Service) CreatePoolKey(ctx context.Context, in PoolKeyCreateInput) (Poo
 		KeyID:          keyID,
 		APIKey:         gen.Plaintext,
 		Last4:          gen.Last4,
-		ScopeKind:      tokencontract.KindFlow,
+		ScopeKind:      ref.Kind,
 		ContractID:     ref.ID,
 		Region:         ref.RegionID,
 		CreatedAt:      now,
@@ -453,7 +458,7 @@ func (s *Service) ListPoolKeys(ctx context.Context, in ListPoolKeysInput) (PoolK
 	}
 	return PoolKeyList{
 		ContractID: ref.ID,
-		ScopeKind:  tokencontract.KindFlow,
+		ScopeKind:  ref.Kind,
 		Region:     ref.RegionID,
 		Keys:       keys,
 	}, nil
@@ -532,7 +537,7 @@ func (s *Service) RevokePoolKey(ctx context.Context, in RevokePoolKeyInput) (Poo
 		Reason     string    `json:"reason"`
 		RevokedAt  time.Time `json:"revoked_at"`
 	}{
-		ContractID: ref.ID, ScopeKind: tokencontract.KindFlow,
+		ContractID: ref.ID, ScopeKind: ref.Kind,
 		KeyID: key.ID, Last4: key.Last4, Reason: "revoked", RevokedAt: now,
 	}
 	if err := s.insertEvent(ctx, q, ref.ID, agent.WalletID, agent.ID, "endpoint.key_revoked", revokedPayload, now); err != nil {

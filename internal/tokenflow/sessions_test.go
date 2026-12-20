@@ -50,12 +50,18 @@ type recordingTx struct {
 	rows     []pgx.Row
 	commit   bool
 	rowCalls int
+	// tag is the command tag Exec returns; the default ("UPDATE 1") keeps
+	// guarded UPDATE ... (execrows) queries reporting one affected row.
+	tag pgconn.CommandTag
 }
 
 func (r *recordingTx) Exec(_ context.Context, sql string, args ...any) (pgconn.CommandTag, error) {
 	r.sqls = append(r.sqls, sql)
 	r.args = append(r.args, args)
-	return pgconn.CommandTag{}, nil
+	if r.tag == (pgconn.CommandTag{}) {
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
+	return r.tag, nil
 }
 func (r *recordingTx) QueryRow(_ context.Context, sql string, args ...any) pgx.Row {
 	r.sqls = append(r.sqls, sql)
@@ -120,6 +126,24 @@ func (q queuedRow) Scan(dest ...any) error {
 				return fmt.Errorf("queuedRow: column %d is %T, want pgtype.Timestamptz", i, q.cols[i])
 			}
 			*p = v
+		case *int64:
+			v, ok := q.cols[i].(int64)
+			if !ok {
+				return fmt.Errorf("queuedRow: column %d is %T, want int64", i, q.cols[i])
+			}
+			*p = v
+		case *int32:
+			v, ok := q.cols[i].(int32)
+			if !ok {
+				return fmt.Errorf("queuedRow: column %d is %T, want int32", i, q.cols[i])
+			}
+			*p = v
+		case *bool:
+			v, ok := q.cols[i].(bool)
+			if !ok {
+				return fmt.Errorf("queuedRow: column %d is %T, want bool", i, q.cols[i])
+			}
+			*p = v
 		default:
 			return fmt.Errorf("queuedRow: unsupported dest %T", d)
 		}
@@ -150,6 +174,29 @@ func lockedKeyRow(id, contractID string, revoked, expired bool, now time.Time) q
 		expiresAt = pgtype.Timestamptz{Time: now.Add(-time.Second), Valid: true}
 	}
 	return queuedRow{cols: []any{id, pgtype.Text{String: contractID, Valid: true}, "flow", revokedAt, expiresAt}}
+}
+
+// planLockedKeyRow is an active, unexpired pool key of scope plan.
+func planLockedKeyRow(id, contractID string) queuedRow {
+	return queuedRow{cols: []any{id, pgtype.Text{String: contractID, Valid: true}, "plan", pgtype.Timestamptz{}, pgtype.Timestamptz{}}}
+}
+
+// planQuotasRow is a GetPlanQuotasForUpdate row: the plan's quota counters,
+// lifetime and refund state (B2-04 session admission).
+func planQuotasRow(contractID string, validUntil pgtype.Timestamptz, maxConcurrency int32, refunded bool, now time.Time) queuedRow {
+	refundedAt := pgtype.Timestamptz{}
+	if refunded {
+		refundedAt = pgtype.Timestamptz{Time: now, Valid: true}
+	}
+	return queuedRow{cols: []any{
+		contractID,
+		int64(200_000_000), int64(10_000_000), int64(40_000_000), // totals in/out/cache
+		int64(200_000_000), int64(10_000_000), int64(40_000_000), // remaining in/out/cache
+		validUntil, maxConcurrency, int32(300000), "flow",
+		"500.00", "CNY", pgtype.Timestamptz{Time: now, Valid: true},
+		false, refundedAt, "",
+		int32(60), "52", "1500",
+	}}
 }
 
 // stubPoolKeys fakes the endpoint-key lookup side of session resolution.
@@ -209,8 +256,24 @@ func newSessionUnitService(t *testing.T, begin tokenflow.TxBeginner, keys tokenf
 	return svc
 }
 
-// flowSessionLookup builds a verified pool key view as the endpoint key
-// service would return it for a signed flow contract.
+// planSessionLookup builds a verified pool key view as the endpoint key
+// service would return it for a signed PLAN contract (B2-04).
+func planSessionLookup(t *testing.T, keyID, contractID, agentID, walletID, regionID string) endpointkeys.PoolKeyLookup {
+	t.Helper()
+	return endpointkeys.PoolKeyLookup{
+		KeyID: keyID, Last4: "a123", ScopeKind: "plan", ContractID: contractID,
+		Kind: tokencontract.KindPlan, WalletID: walletID, AgentID: agentID,
+		RegionID: regionID, Currency: "CNY",
+		Contract: tokencontract.TokenContract{
+			ContractID:  contractID,
+			SpecVersion: tokencontract.SpecVersion,
+			Kind:        tokencontract.KindPlan,
+			Region:      regionID,
+			Currency:    "CNY",
+			Workload:    tokencontract.Workload{Model: "DeepSeek-V4.1-Flash", RecipeID: "rc-12"},
+		},
+	}
+}
 func flowSessionLookup(t *testing.T, keyID, contractID, agentID, walletID, regionID string) endpointkeys.PoolKeyLookup {
 	t.Helper()
 	return endpointkeys.PoolKeyLookup{
@@ -354,11 +417,12 @@ func TestCreateSessionNoCapacityAndFailClosed(t *testing.T) {
 		t.Fatalf("foreign key err = %v, want ErrPoolKeyNotFound", err)
 	}
 
-	// A non-flow contract kind is rejected (plan lands in B2).
+	// A plan contract kind is ADMITTED past the kind gate (B2-04); with the
+	// empty stub deployment list it then fails with ErrNoCapacity.
 	plan := &stubPoolKeys{lookup: flowSessionLookup(t, "ek_1", "ct_1", "ag_1", "w_1", "cn-gd")}
 	plan.lookup.Kind = tokencontract.KindPlan
-	if _, err := newSessionUnitService(t, stubTxBeginner{}, plan, &stubDeployments{}, now).CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrSessionContractKind) {
-		t.Fatalf("plan kind err = %v, want ErrSessionContractKind", err)
+	if _, err := newSessionUnitService(t, stubTxBeginner{}, plan, &stubDeployments{}, now).CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrNoCapacity) {
+		t.Fatalf("plan kind err = %v, want ErrNoCapacity (plan admitted past the kind gate, B2-04)", err)
 	}
 }
 
@@ -425,14 +489,20 @@ func TestCreateSessionLockedRecheck(t *testing.T) {
 		}
 	})
 
-	t.Run("contract kind changed to plan under lock", func(t *testing.T) {
+	t.Run("plan kind under lock requires the plan_quotas row", func(t *testing.T) {
+		// Plan is admitted past the kind gate (B2-04): the transaction then
+		// locks the plan_quotas row. A signed plan without one is data
+		// corruption — integrity failure, nothing written.
 		tx, svc := newEnv(lockedContractRow("ct_1", tokencontract.KindPlan, true),
-			lockedKeyRow("ek_1", "ct_1", false, false, now))
+			queuedRow{err: pgx.ErrNoRows})
 		_, err := svc.CreateSession(ctx, in)
-		if !errors.Is(err, tokenflow.ErrSessionContractKind) {
-			t.Fatalf("err = %v, want ErrSessionContractKind", err)
+		if !errors.Is(err, endpointkeys.ErrPoolContractInvalid) {
+			t.Fatalf("err = %v, want ErrPoolContractInvalid", err)
 		}
 		noInsert(t, tx)
+		if len(tx.sqls) != 2 || !strings.Contains(tx.sqls[1], "FROM plan_quotas") {
+			t.Fatalf("statements = %v, want the contract lock then the plan_quotas lock", tx.sqls)
+		}
 	})
 
 	t.Run("contract unsigned under lock is an integrity failure", func(t *testing.T) {
@@ -443,6 +513,121 @@ func TestCreateSessionLockedRecheck(t *testing.T) {
 			t.Fatalf("err = %v, want ErrPoolContractInvalid (500)", err)
 		}
 		noInsert(t, tx)
+	})
+}
+
+// TestCreateSessionPlanAdmission pins the plan session admission (B2-04,
+// DESIGN.md §4.1): inside the session transaction the plan_quotas row is
+// locked BETWEEN the contracts row lock and the endpoint_keys row lock, an
+// expired (valid_until <= now) or refunded plan rejects new sessions, and
+// at/over the signed max_concurrency the session is rejected with
+// ErrPlanConcurrentLimitExceeded (409 NO_CAPACITY on the endpoint). Nothing
+// is written or committed on any rejection.
+func TestCreateSessionPlanAdmission(t *testing.T) {
+	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	lookup := planSessionLookup(t, "ek_1", "ct_1", "ag_1", "w_1", "cn-gd")
+	dep := tokenflow.PoolDeploymentRef{ID: "pd_1", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"}
+	in := tokenflow.SessionInput{AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc"}
+
+	newEnv := func(pq pgx.Row, active int64) (*recordingTx, *tokenflow.Service) {
+		tx := &recordingTx{rows: []pgx.Row{
+			lockedContractRow("ct_1", tokencontract.KindPlan, true),
+			pq,
+			queuedRow{cols: []any{active}},
+			planLockedKeyRow("ek_1", "ct_1"),
+		}}
+		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
+			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}, now)
+		return tx, svc
+	}
+	noInsert := func(t *testing.T, tx *recordingTx) {
+		t.Helper()
+		for i, s := range tx.sqls {
+			if strings.Contains(s, "INSERT INTO token_sessions") {
+				t.Fatalf("statement %d wrote a session row: %q", i, s)
+			}
+		}
+		if tx.commit {
+			t.Fatal("transaction committed")
+		}
+	}
+
+	t.Run("expired plan rejects new sessions", func(t *testing.T) {
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now, Valid: true}, 2, false, now), 0)
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, tokenflow.ErrPlanNotServiceable) {
+			t.Fatalf("err = %v, want ErrPlanNotServiceable", err)
+		}
+		noInsert(t, tx)
+		if len(tx.sqls) != 2 || !strings.Contains(tx.sqls[1], "FROM plan_quotas") {
+			t.Fatalf("statements = %v, want the contract lock then the plan_quotas lock", tx.sqls)
+		}
+	})
+
+	t.Run("refunded plan rejects new sessions", func(t *testing.T) {
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, true, now), 0)
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, tokenflow.ErrPlanNotServiceable) {
+			t.Fatalf("err = %v, want ErrPlanNotServiceable", err)
+		}
+		noInsert(t, tx)
+	})
+
+	t.Run("at max_concurrency rejects with ErrPlanConcurrentLimitExceeded", func(t *testing.T) {
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, false, now), 2)
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, tokenflow.ErrPlanConcurrentLimitExceeded) {
+			t.Fatalf("err = %v, want ErrPlanConcurrentLimitExceeded", err)
+		}
+		noInsert(t, tx)
+		// The active-session count was read under the plan_quotas lock with
+		// the admission time as the expiry boundary.
+		if len(tx.sqls) != 3 || !strings.Contains(tx.sqls[2], "FROM token_sessions") {
+			t.Fatalf("statements = %v, want contract lock, plan_quotas lock, active count", tx.sqls)
+		}
+		if tx.args[2][0] != "ct_1" || tx.args[2][1] != (pgtype.Timestamptz{Time: now, Valid: true}) {
+			t.Fatalf("count args = %v, want ct_1/now", tx.args[2])
+		}
+	})
+
+	t.Run("under max_concurrency admits in plan lock order", func(t *testing.T) {
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, false, now), 1)
+		ttl := time.Hour
+		res, err := svc.CreateSession(ctx, tokenflow.SessionInput{
+			AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc", TTL: &ttl,
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if res.ContractID != "ct_1" || res.PoolKeyID != "ek_1" || res.DeploymentID != "pd_1" {
+			t.Fatalf("result ids = %+v", res)
+		}
+		// One transaction: contracts lock -> plan_quotas lock -> active
+		// count -> endpoint_keys lock -> session row -> event -> audit.
+		if len(tx.sqls) != 7 || len(tx.args) != 7 || !tx.commit {
+			t.Fatalf("transaction = %d statements committed=%v, want 7 committed", len(tx.sqls), tx.commit)
+		}
+		if !strings.Contains(tx.sqls[0], "FROM contracts") || !strings.Contains(tx.sqls[0], "FOR UPDATE") {
+			t.Fatalf("statement 0 = %q, want the contracts row lock", tx.sqls[0])
+		}
+		if !strings.Contains(tx.sqls[1], "FROM plan_quotas") || !strings.Contains(tx.sqls[1], "FOR UPDATE") {
+			t.Fatalf("statement 1 = %q, want the plan_quotas row lock", tx.sqls[1])
+		}
+		if !strings.Contains(tx.sqls[2], "FROM token_sessions") {
+			t.Fatalf("statement 2 = %q, want the active session count", tx.sqls[2])
+		}
+		if !strings.Contains(tx.sqls[3], "FROM endpoint_keys") || !strings.Contains(tx.sqls[3], "FOR UPDATE") {
+			t.Fatalf("statement 3 = %q, want the endpoint_keys row lock", tx.sqls[3])
+		}
+		if !strings.Contains(tx.sqls[4], "INSERT INTO token_sessions") ||
+			!strings.Contains(tx.sqls[5], "INSERT INTO events") ||
+			!strings.Contains(tx.sqls[6], "INSERT INTO audit_log") {
+			t.Fatalf("statement order = %q", tx.sqls)
+		}
+		if tx.args[1][0] != "ct_1" {
+			t.Fatalf("plan_quotas lock target = %v, want ct_1", tx.args[1])
+		}
 	})
 }
 

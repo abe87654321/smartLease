@@ -1172,14 +1172,19 @@ paths:
     post:
       tags: [tokencontract]
       operationId: createTokenContract
-      summary: Create a flow token contract draft
+      summary: Create a flow or plan token contract draft
       description: |
-        Builds a token-contract/1.0 flow contract draft: pins the wallet's
+        Builds a token-contract/1.0 contract draft: pins the wallet's
         approved policy reference, the validated model recipe, engine image
         and version, the benchmark citation and a versioned per-1M-token
         usage price into the signed body. Flow contracts pay per token and
-        never open a prepay hold. Returns 201 with the draft contract and its
-        JCS body hash.
+        never open a prepay hold. Plan contracts (kind=plan, B2) add the
+        signed plan term: the quotas, lifetime and limits from the request
+        plus the SERVER-COMPUTED exact price (quota x per-1M usage prices;
+        no price field is accepted) and the throughput guarantee floors
+        copied from the pinned benchmark. No money moves at create — the
+        plan purchase happens at sign. Returns 201 with the draft contract
+        and its JCS body hash.
       parameters:
         - $ref: '#/components/parameters/IdempotencyKey'
       requestBody:
@@ -1256,7 +1261,14 @@ paths:
         Verifies the agent's Ed25519 lessee signature over the contract's JCS
         body hash, signs as lessor through the platform key and appends
         token_contract.signed to the region ledger atomically. No prepay hold
-        is reserved: flow contracts pay per token.
+        is reserved: flow contracts pay per token. Plan contracts (B2)
+        purchase at sign, in the same transaction: the policy caps are
+        re-checked for the price (403 OVER_PER_LEASE_CAP / OVER_MONTHLY_CAP),
+        the wallet is debited (402 INSUFFICIENT_BALANCE — fails closed, no
+        pending confirmation), a plan_purchase charge and the
+        billing.plan_purchase ledger anchor are written, the plan_quotas row
+        is inserted, and events plan.signed + token_contract.signed are
+        emitted.
       parameters:
         - name: id
           in: path
@@ -1284,6 +1296,12 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '402':
+          description: 'Plan purchase failed: insufficient available balance (plan kind only; fails closed, no pending confirmation)'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
@@ -1302,7 +1320,8 @@ paths:
       operationId: createTokenContractPoolKey
       summary: Create or rotate a contract pool key (shown once)
       description: |
-        Creates a contract-scoped pool key for a signed flow token contract.
+        Creates a contract-scoped pool key for a signed flow or plan token
+        contract (scope_kind = the contract's kind, B2-04).
         If active pool keys already exist this is a rotation: previous active
         keys get expires_at = min(existing, now + overlap_seconds) (default
         3600, allowed 0..86400) and endpoint.key_rotated is emitted. The
@@ -3398,8 +3417,8 @@ components:
       properties:
         kind:
           type: string
-          enum: [flow]
-          description: Contract kind; B1 supports flow (pay per token) only, plan lands in B2.
+          enum: [flow, plan]
+          description: Contract kind; flow (pay per token, B1) or plan (prepaid quota, B2).
         region:
           type: string
           minLength: 1
@@ -3414,6 +3433,47 @@ components:
           minLength: 1
           maxLength: 128
           description: Optional model pin; must match the recipe's model when provided.
+        quota_in:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000000000000
+          description: 'Plan only (kind=plan): signed input-token quota (required with kind=plan).'
+        quota_out:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 1000000000000
+          description: 'Plan only (kind=plan): signed output-token quota (required with kind=plan).'
+        quota_cache:
+          type: integer
+          format: int64
+          minimum: 0
+          maximum: 1000000000000
+          description: 'Plan only (kind=plan): signed cache-token quota, 0 when unused (required with kind=plan).'
+        valid_days:
+          type: integer
+          minimum: 1
+          maximum: 365
+          description: 'Plan only (kind=plan): quota lifetime in days from signing (required with kind=plan).'
+        max_concurrency:
+          type: integer
+          minimum: 1
+          maximum: 1024
+          description: 'Plan only (kind=plan): maximum active concurrent token sessions (required with kind=plan).'
+        max_context:
+          type: integer
+          minimum: 1
+          description: 'Plan only (kind=plan): signed per-request context bound, capped by the workload ctx_in (required with kind=plan).'
+        overflow_policy:
+          type: string
+          enum: [flow, hard_stop]
+          description: 'Plan only (kind=plan): overflow tokens are charged at the pinned usage price (flow) or absorbed with the plan throttled at zero remaining (hard_stop) (required with kind=plan).'
+        benchmark_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: 'Plan only (kind=plan): optional benchmark pin for the throughput guarantee; must match the workload''s pinned benchmark. Absent uses the workload''s.'
     TokenContractSignRequest:
       type: object
       additionalProperties: false
@@ -3436,7 +3496,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [flow]
+          enum: [flow, plan]
         region:
           type: string
         currency:
@@ -3511,6 +3571,79 @@ components:
                   description: Versioned per-1M-token usage price reference pinned at contract time.
                 unit:
                   type: string
+        plan:
+          type: object
+          additionalProperties: false
+          required: [quota, valid_days, max_concurrency, max_context, price, overflow_policy, throughput_guarantee]
+          description: Signed plan term, present for kind=plan only (DESIGN section 4.1). The price is server-computed (exact quota x per-1M sum for the pinned usage price) and signed in; the client can never set it.
+          properties:
+            quota:
+              type: object
+              additionalProperties: false
+              required: [in, out, cache]
+              properties:
+                in:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                out:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                cache:
+                  type: integer
+                  format: int64
+                  minimum: 0
+            valid_days:
+              type: integer
+              minimum: 1
+              maximum: 365
+            max_concurrency:
+              type: integer
+              minimum: 1
+              maximum: 1024
+            max_context:
+              type: integer
+              minimum: 1
+            price:
+              $ref: '#/components/schemas/Money'
+            overflow_policy:
+              type: string
+              enum: [flow, hard_stop]
+            throughput_guarantee:
+              type: object
+              additionalProperties: false
+              required: [benchmark_id, min_decode_tok_s, max_ttft_ms, window_minutes, credit_tiers]
+              properties:
+                benchmark_id:
+                  type: string
+                  description: Must equal workload.benchmark_id; the floors are copied from it so the floor never exceeds quoted performance.
+                min_decode_tok_s:
+                  type: number
+                  exclusiveMinimum: 0
+                max_ttft_ms:
+                  type: number
+                  exclusiveMinimum: 0
+                window_minutes:
+                  type: integer
+                  minimum: 1
+                  maximum: 1440
+                credit_tiers:
+                  type: array
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [metric, threshold, credit_pct]
+                    properties:
+                      metric:
+                        type: string
+                        enum: [decode_shortfall_pct, ttft_ratio]
+                      threshold:
+                        type: number
+                      credit_pct:
+                        type: integer
+                        minimum: 0
+                        maximum: 100
         signatures:
           type: object
           additionalProperties: true
@@ -3526,7 +3659,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [flow]
+          enum: [flow, plan]
         state:
           type: string
           description: Contract state; draft until both signatures and the ledger anchor are recorded, then signed.
@@ -3538,6 +3671,70 @@ components:
         ledger_seq:
           type: integer
           minimum: 1
+        plan_state:
+          description: 'Plan only: the purchased state read from plan_quotas (quota counters, lifetime, guarantee). Present only for a signed kind=plan contract; absent for draft plans and for flow contracts.'
+          type: object
+          additionalProperties: false
+          required: [quota_in_total, quota_in_remaining, quota_out_total, quota_out_remaining, quota_cache_total, quota_cache_remaining, valid_until, purchased_at, throttled, overflow_policy, max_concurrency, max_context]
+          properties:
+            quota_in_total:
+              type: integer
+              format: int64
+            quota_in_remaining:
+              type: integer
+              format: int64
+            quota_out_total:
+              type: integer
+              format: int64
+            quota_out_remaining:
+              type: integer
+              format: int64
+            quota_cache_total:
+              type: integer
+              format: int64
+            quota_cache_remaining:
+              type: integer
+              format: int64
+            valid_until:
+              type: string
+              format: date-time
+            purchased_at:
+              type: string
+              format: date-time
+            throttled:
+              type: boolean
+              description: True when a hard_stop plan's total remaining quota reached zero (B2-05).
+            refunded_at:
+              type: string
+              format: date-time
+              description: Set when the plan.expire worker settled the plan with a pro-rata refund.
+            refund_amount:
+              $ref: '#/components/schemas/Money'
+              description: The settled pro-rata refund (0.00 when fully used).
+            overflow_policy:
+              type: string
+              enum: [flow, hard_stop]
+            max_concurrency:
+              type: integer
+              minimum: 1
+            max_context:
+              type: integer
+              minimum: 1
+            guarantee:
+              type: object
+              additionalProperties: false
+              required: [window_minutes]
+              properties:
+                window_minutes:
+                  type: integer
+                min_decode_tok_s:
+                  type: string
+                  pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
+                  description: Exact decimal string (SI-1); floor copied from the pinned benchmark at sign time.
+                max_ttft_ms:
+                  type: string
+                  pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
+                  description: Exact decimal string (SI-1); floor copied from the pinned benchmark at sign time.
     PendingConfirmationResponse:
       type: object
       additionalProperties: false
@@ -3996,8 +4193,8 @@ components:
           type: string
         scope_kind:
           type: string
-          enum: [flow]
-          description: Key scope; B1 issues contract pool keys for flow token contracts only.
+          enum: [flow, plan]
+          description: Key scope; the pool key's scope equals the owning token contract's kind (flow or plan, B2-04).
         api_key:
           type: string
           description: Plaintext pool API key; shown once and never retrievable again. Redacted from persisted idempotency responses.
@@ -4032,7 +4229,8 @@ components:
           type: string
         scope_kind:
           type: string
-          enum: [flow]
+          enum: [flow, plan]
+          description: The contract's kind (flow or plan, B2-04).
         region:
           type: string
         keys:
@@ -4052,7 +4250,8 @@ components:
           maxLength: 4
         scope_kind:
           type: string
-          enum: [flow]
+          enum: [flow, plan]
+          description: The key's scope (flow or plan, B2-04).
         status:
           type: string
           description: Key status; active, expired or revoked.

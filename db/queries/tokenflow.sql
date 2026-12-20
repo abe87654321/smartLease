@@ -10,6 +10,13 @@
 INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
 VALUES (sqlc.arg(id), NULL, 'flow', sqlc.arg(wallet_id), sqlc.arg(agent_id), sqlc.arg(region_id), sqlc.arg(body)::text::jsonb, sqlc.arg(body_hash));
 
+-- name: InsertPlanContract :exec
+-- B2-04: kind-plan token contracts (prepaid quota). Same owner invariants as
+-- the flow insert: the kind literal is explicit and lease_id is NULL, so the
+-- 0022 XOR CHECK keeps plan rows invisible to lease queries and vice versa.
+INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+VALUES (sqlc.arg(id), NULL, 'plan', sqlc.arg(wallet_id), sqlc.arg(agent_id), sqlc.arg(region_id), sqlc.arg(body)::text::jsonb, sqlc.arg(body_hash));
+
 -- name: GetTokenContract :one
 SELECT id, kind, lease_id, wallet_id, agent_id, region_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq
 FROM contracts
@@ -82,3 +89,68 @@ INSERT INTO token_sessions (
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9
 );
+
+-- name: InsertPlanQuotas :exec
+-- B2-04 purchase at Sign: one plan_quotas row per signed plan contract,
+-- written in the sign transaction with the wallet debit, the plan_purchase
+-- charge and the ledger append (IMPLEMENTATION.md §6.13). totals start equal
+-- to remaining (nothing drawn down); valid_until = sign time + valid_days;
+-- the guarantee fields come from the signed throughput_guarantee term.
+-- throttled starts false (hard_stop exhaustion is B2-05) and refunded_*
+-- stay NULL until the plan.expire worker settles the plan (B2-06).
+-- price and the guarantee floors are exact decimal strings (SI-1: money is
+-- never a float) cast to the numeric columns.
+INSERT INTO plan_quotas (
+    contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
+    tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
+    valid_until, max_concurrency, max_context, overflow_policy, price, currency,
+    purchased_at, guarantee_window_minutes, guarantee_min_decode_tok_s, guarantee_max_ttft_ms
+) VALUES (
+    sqlc.arg(contract_id), sqlc.arg(tokens_in_total), sqlc.arg(tokens_out_total), sqlc.arg(tokens_cache_total),
+    sqlc.arg(tokens_in_remaining), sqlc.arg(tokens_out_remaining), sqlc.arg(tokens_cache_remaining),
+    sqlc.arg(valid_until), sqlc.arg(max_concurrency), sqlc.arg(max_context), sqlc.arg(overflow_policy),
+    sqlc.arg(price)::text::numeric, sqlc.arg(currency), sqlc.arg(purchased_at),
+    sqlc.arg(guarantee_window_minutes), sqlc.arg(guarantee_min_decode_tok_s)::text::numeric, sqlc.arg(guarantee_max_ttft_ms)::text::numeric
+);
+
+-- name: GetPlanQuotas :one
+-- Plan state read for GET /v1/token-contracts/{id} (B2-04): the signed plan's
+-- quota counters, lifetime and guarantee fields. No row is a data-integrity
+-- failure for a SIGNED plan (the sign tx creates the row atomically); the
+-- caller treats it as such. Money/decimal columns come back as exact decimal
+-- text (SI-1: no float conversions).
+SELECT contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
+       tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
+       valid_until, max_concurrency, max_context, overflow_policy, price::text AS price, currency,
+       purchased_at, throttled, refunded_at, refund_amount::text AS refund_amount,
+       guarantee_window_minutes, guarantee_min_decode_tok_s::text AS guarantee_min_decode_tok_s,
+       guarantee_max_ttft_ms::text AS guarantee_max_ttft_ms
+FROM plan_quotas
+WHERE contract_id = $1;
+
+-- name: GetPlanQuotasForUpdate :one
+-- Session admission for plan contracts (B2-04, IMPLEMENTATION.md §6.13): the
+-- plan_quotas row is locked FOR UPDATE between the contracts row lock and the
+-- endpoint_keys row lock (lock order contracts -> plan_quotas ->
+-- endpoint_keys -> token_sessions) so concurrent session admissions of the
+-- same plan serialize on this row. Decimal columns come back as exact text.
+SELECT contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
+       tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
+       valid_until, max_concurrency, max_context, overflow_policy, price::text AS price, currency,
+       purchased_at, throttled, refunded_at, refund_amount::text AS refund_amount,
+       guarantee_window_minutes, guarantee_min_decode_tok_s::text AS guarantee_min_decode_tok_s,
+       guarantee_max_ttft_ms::text AS guarantee_max_ttft_ms
+FROM plan_quotas
+WHERE contract_id = $1
+FOR UPDATE;
+
+-- name: CountActiveTokenSessionsForContract :one
+-- Plan max_concurrency (B2-04): the count of the contract's non-revoked,
+-- unexpired token sessions, read under the plan_quotas row lock held by the
+-- caller. At/over the signed max_concurrency the new session is rejected
+-- with NO_CAPACITY (DESIGN.md §4.1).
+SELECT count(*)::bigint AS count
+FROM token_sessions
+WHERE contract_id = $1
+  AND revoked_at IS NULL
+  AND expires_at > $2::timestamptz;

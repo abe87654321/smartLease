@@ -5,11 +5,12 @@
 -- cannot leak into each other.
 
 -- name: InsertPoolKey :exec
--- B1 inserts flow scope only; the literal + explicit NULL lease_id keep the
--- 0022 ownership CHECK fail-closed (a future edit cannot silently flip the
--- scope of a pool key insert).
+-- The scope is a parameter pinned by the caller to the contract's kind
+-- ('flow' or 'plan'; B2-04): the Go layer passes it straight from the locked
+-- contract row, never from client input. The explicit NULL lease_id keeps
+-- the 0022 ownership CHECK fail-closed (pool keys never belong to leases).
 INSERT INTO endpoint_keys (id, lease_id, contract_id, scope_kind, key_hash, last4, ip_allow, created_at, expires_at)
-VALUES ($1, NULL, $2, 'flow', $3, $4, $5, $6, $7);
+VALUES ($1, NULL, $2, $3, $4, $5, $6, $7, $8);
 
 -- name: ListPoolKeysForContract :many
 SELECT id, contract_id, scope_kind, last4, ip_allow, created_at, expires_at, revoked_at

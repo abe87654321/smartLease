@@ -92,9 +92,9 @@ func TestSec_SI31_FlowCapUnionSQL(t *testing.T) {
 		t.Error("GetCapsMonthlyCharges is missing the flow contract-owned charge branch")
 	}
 	for fragment, want := range map[string]int{
-		"kind IN ('rental_hour', 'usage')": 2, // one per branch
-		"region_id = $2":                   2, // region isolation (hard rule 10) per branch
-		"c.currency = $3":                  2, // currency filter per branch (hard rule 1)
+		"kind IN ('rental_hour', 'usage', 'plan_purchase')": 2, // one per branch; plan purchases count in the same cap (B2-04)
+		"region_id = $2":  2, // region isolation (hard rule 10) per branch
+		"c.currency = $3": 2, // currency filter per branch (hard rule 1)
 	} {
 		if got := strings.Count(q, fragment); got != want {
 			t.Errorf("GetCapsMonthlyCharges %q count = %d, want %d", fragment, got, want)

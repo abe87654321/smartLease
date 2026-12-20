@@ -64,7 +64,7 @@ FROM (
     WHERE l.agent_id = $1
       AND l.region_id = $2
       AND c.currency = $3
-      AND c.kind IN ('rental_hour', 'usage')
+      AND c.kind IN ('rental_hour', 'usage', 'plan_purchase')
       AND c.window_start >= $4
       AND c.window_start < $5
     UNION ALL
@@ -74,7 +74,7 @@ FROM (
     WHERE ct.agent_id = $1
       AND ct.region_id = $2
       AND c.currency = $3
-      AND c.kind IN ('rental_hour', 'usage')
+      AND c.kind IN ('rental_hour', 'usage', 'plan_purchase')
       AND c.window_start >= $4
       AND c.window_start < $5
 ) monthly_consumption
@@ -88,14 +88,18 @@ type GetCapsMonthlyChargesParams struct {
 	WindowStart_2 pgtype.Timestamptz
 }
 
-// Monthly spend cap counts actual consumption only (rental_hour + usage).
-// Positive credit/refund rows are adjustments and must not consume cap
-// headroom (audit M2). B1-08 (IMPLEMENTATION.md §6.12): the sum spans the
-// agent's lease charges (via leases) and flow contract charges (via
-// contracts) so flow usage consumes the same monthly cap as lease charges
-// and vice versa. The 0022 exactly-one-owner CHECK on charges (lease_id XOR
-// contract_id) means no charge can be counted twice. Region isolation
-// (hard rule 10) filters both joins by the agent's region.
+// Monthly spend cap counts actual consumption only (rental_hour + usage +
+// plan_purchase). Positive credit/refund rows are adjustments and must not
+// consume cap headroom (audit M2). B1-08 (IMPLEMENTATION.md §6.12): the sum
+// spans the agent's lease charges (via leases) and flow contract charges
+// (via contracts) so flow usage consumes the same monthly cap as lease
+// charges and vice versa. B2-04 (IMPLEMENTATION.md §6.13): plan_purchase
+// point charges (prepaid plan quota bought at sign) join the same monthly
+// cap, in BOTH branches — a plan purchase must count against
+// spend_per_month_max even though it never becomes a hold. The 0022
+// exactly-one-owner CHECK on charges (lease_id XOR contract_id) means no
+// charge can be counted twice. Region isolation (hard rule 10) filters both
+// joins by the agent's region.
 func (q *Queries) GetCapsMonthlyCharges(ctx context.Context, arg GetCapsMonthlyChargesParams) (string, error) {
 	row := q.db.QueryRow(ctx, getCapsMonthlyCharges,
 		arg.AgentID,
