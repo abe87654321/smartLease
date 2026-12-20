@@ -305,7 +305,7 @@ Every transition = one ledger record + one event (§6.3).
 | Site power / network outage | counts as downtime. Nodes must have UPS for graceful drain (≥ 15 min). Outage > 60 min → offer migration to another node in the same region at no extra cost (data residency preserved) |
 | Force majeure | narrowly defined in terms (regional grid failure declared by the utility, natural disaster, government order); still refunds unused time |
 | Measurement | platform probes from inside the region every 60 s **plus** optional client probes (`butler sla probe`) from the user's side. Disputes compare both; when they disagree by > 1 percentage point, the more favourable to the user applies for that period |
-| Credits | uptime < 99% → 10%, < 98% → 25%, < 95% → 50% of the period's rental |
+| Credits | uptime < 99% → 10%, < 98% → 25%, < 95% → 50% of the period's charged rental (v1.2: a down hour that was not billed earns no credit — §4.3) |
 | Local calendar | maintenance blackout on major local holidays (region-configured) |
 
 ### 4.5 Hardware honesty

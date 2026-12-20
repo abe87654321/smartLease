@@ -140,7 +140,7 @@ Stateless HTTP server. All state in Postgres. Middleware order: request-id → r
 Runs periodic jobs with Postgres advisory locks (one active instance per job):
 | Job | Interval | Purpose |
 |---|---|---|
-| `billing.hourly` | 5 min | close completed hours: compute time-of-use charge per active lease, write ledger entries |
+| `billing.hourly` | 5 min | close completed hours: skip platform-down hours (v1.2 C-5), compute time-of-use charge per active/expiring lease and retention charge per suspended lease (v1.2 C-1), write ledger entries |
 | `usage.ingest` | 60 s | read metering batches from node agents, charge usage, evaluate usage caps |
 | `renewal.evaluate` | 5 min | leases with expiry ≤ notice window: run §6.4 evaluator |
 | `lease.timers` | 60 s | grace expiry, provisioning timeouts, key overlap expiry, suspended-lease auto-release (v1.2) |
@@ -246,7 +246,7 @@ CREATE TABLE nodes (
   cert_fp text NOT NULL, status text NOT NULL, last_heartbeat timestamptz
 );
 CREATE TABLE benchmarks (id text PRIMARY KEY, node_class text, recipe_id text, engine_version text NOT NULL, method text NOT NULL, ctx_in int, decode_tok_s numeric, ttft_ms numeric, measured_at timestamptz);
-CREATE TABLE recipes (id text PRIMARY KEY, model text, quant text, engine text, engine_image text, engine_version text, params jsonb, mem_required_gb numeric);
+CREATE TABLE recipes (id text PRIMARY KEY, model text, quant text, engine text, engine_image text NOT NULL DEFAULT 'vllm/vllm-openai', engine_version text NOT NULL DEFAULT '0.11.0', params jsonb, mem_required_gb numeric);
 CREATE TABLE node_accelerators (           -- v1.2 C-2: structured accelerator inventory per node class
   node_class text NOT NULL,
   model text NOT NULL,
@@ -386,7 +386,7 @@ month_window = local month of region timezone
 mtd = sum(charges in window for agent) + sum(open holds for agent, uncaptured part)
 fail if hold > policy.spend_per_lease_max
 fail if mtd + hold > policy.spend_per_month_max
-fail if active leases of agent ≥ max_concurrent_leases
+fail if active or suspended leases of agent ≥ max_concurrent_leases   (v1.2 C-1: suspended counts toward concurrency)
 fail if wallet.balance < hold   → INSUFFICIENT_BALANCE (not a confirmation)
 ```
 
