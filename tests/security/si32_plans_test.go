@@ -370,14 +370,27 @@ func TestSec_SI32_PlanIngestLockOrderAndDrawdown(t *testing.T) {
 			contractLock, planLock, walletLock, agentLock)
 	}
 	// Quota drawdown, batch mark and commit all live in one transaction,
-	// after the locks.
+	// after the locks. The mark pinned here is the MAIN-path mark (the one
+	// after the drawdown): the B2-06 absorbed-tail branch also marks the
+	// batch, but earlier (before any drawdown), so the first MarkUsageBatch-
+	// Ingested in the body is not necessarily the main path's.
 	drawdown := strings.Index(body, "q.UpdatePlanQuotasDrawdown(")
-	mark := strings.Index(body, "q.MarkUsageBatchIngested(")
+	markRel := strings.Index(body[drawdown:], "q.MarkUsageBatchIngested(")
+	mark := drawdown + markRel
 	commit := strings.Index(body, "tx.Commit(")
-	if drawdown < 0 || mark < 0 || commit < 0 ||
+	if drawdown < 0 || markRel < 0 || commit < 0 ||
 		agentLock > drawdown || drawdown > mark || mark > commit {
 		t.Fatalf("plan ingest must draw down and mark the batch in the locked transaction: agent=%d drawdown=%d mark=%d commit=%d",
 			agentLock, drawdown, mark, commit)
+	}
+	// B2-06 fix: a settled plan (quota.RefundedAt set, read under the
+	// plan_quotas row lock) is absorbed as prepaid tail usage — the
+	// refunded_at check precedes the drawdown, so a post-settlement batch
+	// never draws down or charges (no double refund, no free tokens).
+	settledCheck := strings.Index(body, "quota.RefundedAt.Valid")
+	if settledCheck < 0 || settledCheck > drawdown {
+		t.Errorf("ingest must check quota.RefundedAt.Valid (absorbed-tail branch) before the drawdown: settled=%d drawdown=%d",
+			settledCheck, drawdown)
 	}
 	// No hold, ever, on the plan path (DESIGN.md §4.1 "no hold").
 	for _, frag := range []string{"Reserve(", "InsertHold"} {

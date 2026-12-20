@@ -634,6 +634,7 @@ SET tokens_in_remaining = tokens_in_remaining - $1,
     tokens_out_remaining = tokens_out_remaining - $2,
     tokens_cache_remaining = tokens_cache_remaining - $3
 WHERE contract_id = $4
+  AND refunded_at IS NULL
   AND tokens_in_remaining >= $1
   AND tokens_out_remaining >= $2
   AND tokens_cache_remaining >= $3
@@ -653,6 +654,13 @@ type UpdatePlanQuotasDrawdownParams struct {
 // holds the plan_quotas FOR UPDATE row lock (ingest lock order contract ->
 // plan_quotas -> wallet -> agent), so a non-1 result under the lock is
 // data drift: the ingest rolls back and the batch stays pending.
+// B2-06 fix: the drawdown is additionally guarded by refunded_at IS NULL —
+// the DB-level backstop that a settled (refunded) plan can never be drawn
+// down again. The caller returns early under the same row lock when
+// refunded_at is set (the batch is absorbed as prepaid tail usage), so this
+// guard only fires on a race or drift: a post-refund drawdown would either
+// count the refunded tokens again (hard_stop free tokens) or charge
+// overflow within the refunded quota (flow under-charge / over-refund).
 func (q *Queries) UpdatePlanQuotasDrawdown(ctx context.Context, arg UpdatePlanQuotasDrawdownParams) (int64, error) {
 	result, err := q.db.Exec(ctx, updatePlanQuotasDrawdown,
 		arg.TokensIn,

@@ -45,6 +45,13 @@ type UsageIngestResult struct {
 	LedgerSeq   int64
 	Throttled   bool
 	Events      []string
+	// PlanSettled is true when a plan batch was absorbed as prepaid tail
+	// usage because its plan was already settled by the plan.expire worker
+	// at ingest time (quota.RefundedAt set): no quota drawdown, no charge,
+	// no ledger entry and no wallet movement — Priced/Charged/Absorbed are
+	// all zero and ChargeID is empty (DECISIONS B2-06 fix; the <=60 s
+	// metering tail must never be charged or drawn down after the refund).
+	PlanSettled bool
 }
 
 // DayWindow returns the UTC [start, end) boundaries of now's local calendar

@@ -198,6 +198,30 @@ func (s *Service) settlePlanExpiry(ctx context.Context, contractID string, now t
 		return PlanExpiryResult{}, fmt.Errorf("%w: stored plan price %s drifted from signed price %s",
 			ErrContractInvalid, storedPrice.ValueString(), c.Plan.Price.ValueString())
 	}
+	// Currency and quota drift fail closed BEFORE any money movement. The
+	// plan_quotas currency must be the wallet (region) currency: the stored
+	// price was parsed in the wallet currency above, and a drifted currency
+	// column would put the refund math on the wrong minor-unit scale. The
+	// quota TOTALS must equal the signed plan quota (the signed body is
+	// authoritative for the pro-rata weights) and remaining can never exceed
+	// total (drawdown only decreases; the 0023 CHECK keeps them non-negative
+	// but not bounded above, so an inflated remaining would over-refund).
+	if quota.Currency != walletRow.Currency {
+		return PlanExpiryResult{}, fmt.Errorf("%w: plan currency %q drifted from wallet currency %q",
+			ErrContractInvalid, quota.Currency, walletRow.Currency)
+	}
+	if quota.TokensInTotal != c.Plan.Quota.In || quota.TokensOutTotal != c.Plan.Quota.Out ||
+		quota.TokensCacheTotal != c.Plan.Quota.Cache {
+		return PlanExpiryResult{}, fmt.Errorf("%w: stored quota totals %d/%d/%d drifted from signed quota %d/%d/%d",
+			ErrContractInvalid, quota.TokensInTotal, quota.TokensOutTotal, quota.TokensCacheTotal,
+			c.Plan.Quota.In, c.Plan.Quota.Out, c.Plan.Quota.Cache)
+	}
+	if quota.TokensInRemaining > quota.TokensInTotal || quota.TokensOutRemaining > quota.TokensOutTotal ||
+		quota.TokensCacheRemaining > quota.TokensCacheTotal {
+		return PlanExpiryResult{}, fmt.Errorf("%w: remaining quota %d/%d/%d exceeds total quota %d/%d/%d",
+			ErrContractInvalid, quota.TokensInRemaining, quota.TokensOutRemaining, quota.TokensCacheRemaining,
+			quota.TokensInTotal, quota.TokensOutTotal, quota.TokensCacheTotal)
+	}
 	// The weights come from the usage price pinned into the contract, with
 	// the region/model/currency cross-checks (hard rules 1 and 10). The
 	// not-yet-valid check is intentionally skipped at settlement: now is
@@ -405,13 +429,17 @@ func (s *Service) settlePlanExpiry(ctx context.Context, contractID string, now t
 	}
 
 	// plan.expired + plan.refunded — emitted for EVERY settlement,
-	// including a zero refund (DESIGN.md §6.3). Each is a once-only write:
-	// the guarded claim above admitted this transaction as the sole
-	// settler, so InsertEventIfAbsent must insert exactly one row — a miss
-	// is data drift (the same fail-closed check as plan.quota_exhausted,
-	// B2-05: no unique index covers these types, so 0 rows means the event
-	// already exists without the settle marker having been set by this
-	// transaction).
+	// including a zero refund (DESIGN.md §6.3). The once-only guarantee is
+	// the one-shot guarded claim above (SettlePlanQuotas under
+	// refunded_at IS NULL): it admitted THIS transaction as the sole
+	// settler, so no other transaction can emit these events for the plan.
+	// That guarded claim — not any events-table dedup — is what makes the
+	// writes once-only: no unique index covers the plan.* event types (only
+	// cap.warning/cap.reached carry events_cap_scope_idx), so
+	// InsertEventIfAbsent here always inserts exactly one row; the
+	// inserted != 1 checks below are a defensive backstop (inert today,
+	// they would only fire if a future migration added a covering unique
+	// index and a duplicate were attempted).
 	scopeKey := planEventScopeKey(contractRow.ID)
 	evPayload, err := planExpiryEventPayload(contractRow, walletRow, scopeKey, validUntil, refund, chargeID, len(keyRows), len(sessionRows))
 	if err != nil {

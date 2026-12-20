@@ -15,6 +15,8 @@ package billing_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"fmt"
 	"strings"
 	"sync"
@@ -23,12 +25,16 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/nodes"
+	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/region"
 	"github.com/ql/compute-lease/internal/tokencontract"
 	"github.com/ql/compute-lease/internal/tokenflow"
 )
@@ -607,5 +613,509 @@ func TestInt_PlanExpiryFailsClosedOnTamperedContract(t *testing.T) {
 	}
 	if len(results) != 1 || results[0].ContractID != planID2 || results[0].Refund.ValueString() != "10.00" {
 		t.Fatalf("second results = %+v err=%v, want the healthy plan settled (10.00)", results, err)
+	}
+}
+
+// TestInt_PlanExpiryLateBatchBothPolicies pins the B2-06 fix (DECISIONS
+// B2-06 fix): a usage batch metered before the plan's valid_until but ingested
+// AFTER the plan.expire settlement is absorbed as prepaid tail usage — it
+// draws down nothing, is charged nothing for BOTH overflow policies, and
+// leaves the plan and wallet untouched (no double refund, no free in-quota
+// tokens, no overflow charge on already-refunded quota). The opposite
+// ordering (ingest first, settle later) draws the batch down normally and the
+// settle refund reflects the lowered remaining quota.
+//
+// Arithmetic (cn-gd DeepSeek-V4.1-Flash: per-1M in/out = 2.00/8.00 CNY):
+// Phase A — 10M-in plan (price 20.00); remaining 4M; settle refunds
+// 4M/10M×20.00 = 8.00 (wallet 80→88). A late 6M-in batch (would overflow the
+// 4M by 2M) is then ingested: absorbed → remaining stays 4M, no charge (flow
+// would otherwise charge 2M×2.00 = 4.00), wallet stays 88.00.
+// Phase B — fresh 10M-in plan (price 20.00, wallet 88→68); a 3M-in batch
+// ingested FIRST draws down to 7M (in-quota, no charge); settle refunds
+// 7M/10M×20.00 = 14.00 (wallet 68→82) — the ingest-first ordering lowers the
+// refund from 20.00 to 14.00.
+func TestInt_PlanExpiryLateBatchBothPolicies(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	lateStart := now.Add(-2 * time.Hour) // metered before valid_until (now-1h)
+
+	for _, tc := range []struct {
+		name   string
+		policy string
+	}{
+		{"flow", tokencontract.OverflowFlow},
+		{"hardstop", tokencontract.OverflowHardStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			suffix := fmt.Sprintf("planlate_%s_%d", tc.name, time.Now().UnixNano())
+			f := seedFlowBillingFixture(t, ctx, pool, suffix, "100.00", "3000.00", "10000.00", now)
+			platform := newFlowPlatformSigner(t)
+			svc := newFlowBillingService(t, pool, platform, now)
+
+			// Phase A: settle FIRST, then a late (overflowing) batch is
+			// ingested and must be absorbed.
+			planA := createSignedPlanContract(t, ctx, pool, f, platform, now,
+				10_000_000, 0, 0, tc.policy)
+			assertFlowWallet(t, ctx, pool, f.walletID, "80.000000", "0.000000")
+			setPlanExpiryRemaining(t, ctx, pool, planA, 4_000_000, 0, 0, false)
+			expirePlanQuotas(t, ctx, pool, planA, now.Add(-time.Hour))
+
+			results, err := svc.RunPlanExpiry(ctx)
+			if err != nil {
+				t.Fatalf("RunPlanExpiry (phase A): %v", err)
+			}
+			if len(results) != 1 || results[0].Refund.ValueString() != "8.00" {
+				t.Fatalf("phase A settle = %+v err=%v, want one 8.00 refund", results, err)
+			}
+			assertFlowWallet(t, ctx, pool, f.walletID, "88.000000", "0.000000")
+
+			insertFlowUsageBatch(t, ctx, pool, "nd_planlate", "ub_late_a", planA, "", 6_000_000, 0, 0, lateStart)
+			res, err := svc.RunUsageIngest(ctx)
+			if err != nil {
+				t.Fatalf("RunUsageIngest (late batch): %v", err)
+			}
+			if len(res) != 1 {
+				t.Fatalf("late batch results = %+v, want 1", res)
+			}
+			lr := res[0]
+			if !lr.PlanSettled {
+				t.Fatalf("late batch result = %+v, want PlanSettled true (absorbed)", lr)
+			}
+			if lr.Priced.ValueString() != "0.00" || lr.Charged.ValueString() != "0.00" ||
+				lr.Absorbed.ValueString() != "0.00" || lr.ChargeID != "" || lr.LedgerSeq != 0 {
+				t.Fatalf("late batch = %+v, want all-zero money and no charge/ledger", lr)
+			}
+			// No drawdown, no charge, no wallet movement from the late batch.
+			assertPlanQuotas(t, ctx, pool, planA, 4_000_000, 0, 0, false)
+			assertFlowWallet(t, ctx, pool, f.walletID, "88.000000", "0.000000")
+			if n := countContractUsageCharges(t, ctx, pool, planA); n != 0 {
+				t.Fatalf("usage charges after late batch = %d, want 0 (absorbed, no charge)", n)
+			}
+			if n := countPlanRefundCharges(t, ctx, pool, planA); n != 1 {
+				t.Fatalf("refund charges = %d, want 1 (no double refund)", n)
+			}
+			var ingested, chargeID, absorbed string
+			if err := pool.QueryRow(ctx, `SELECT ingested_at IS NOT NULL, coalesce(charge_id,''), absorbed_amount::text
+				FROM usage_batches WHERE node_id='nd_planlate' AND batch_id='ub_late_a'`).
+				Scan(&ingested, &chargeID, &absorbed); err != nil {
+				t.Fatal(err)
+			}
+			if ingested != "true" || chargeID != "" || absorbed != "0.000000" {
+				t.Fatalf("late batch row ingested=%s charge=%q absorbed=%s, want true/''/0.000000", ingested, chargeID, absorbed)
+			}
+
+			// Phase B: a batch ingested FIRST draws the quota down, then the
+			// settle refunds the lowered remaining (7M of 10M = 14.00).
+			planB := createSignedPlanContract(t, ctx, pool, f, platform, now,
+				10_000_000, 0, 0, tc.policy)
+			assertFlowWallet(t, ctx, pool, f.walletID, "68.000000", "0.000000")
+			insertFlowUsageBatch(t, ctx, pool, "nd_planlate", "ub_late_b", planB, "", 3_000_000, 0, 0, lateStart)
+			res, err = svc.RunUsageIngest(ctx)
+			if err != nil {
+				t.Fatalf("RunUsageIngest (phase B batch): %v", err)
+			}
+			if len(res) != 1 {
+				t.Fatalf("phase B results = %+v, want 1", res)
+			}
+			if res[0].PlanSettled {
+				t.Fatalf("phase B batch = %+v, want NOT absorbed (ingested before settle)", res[0])
+			}
+			assertPlanQuotas(t, ctx, pool, planB, 7_000_000, 0, 0, false)
+			assertFlowWallet(t, ctx, pool, f.walletID, "68.000000", "0.000000") // in-quota: no charge
+
+			expirePlanQuotas(t, ctx, pool, planB, now.Add(-time.Hour))
+			results, err = svc.RunPlanExpiry(ctx)
+			if err != nil {
+				t.Fatalf("RunPlanExpiry (phase B): %v", err)
+			}
+			if len(results) != 1 || results[0].ContractID != planB || results[0].Refund.ValueString() != "14.00" {
+				t.Fatalf("phase B settle = %+v err=%v, want planB refunded 14.00 (7M of 10M)", results, err)
+			}
+			assertFlowWallet(t, ctx, pool, f.walletID, "82.000000", "0.000000")
+		})
+	}
+}
+
+// TestInt_PlanExpiryNilPlatformSignerSettlesNothing pins the fail-closed rule
+// for the settle path: without a configured platform signer the stored plan
+// contract cannot be re-verified, so the plan is left unsettled with no money,
+// charge, event or revocation.
+func TestInt_PlanExpiryNilPlatformSignerSettlesNothing(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("plansign_%d", time.Now().UnixNano())
+	f := seedFlowBillingFixture(t, ctx, pool, suffix, "100.00", "3000.00", "10000.00", now)
+	platform := newFlowPlatformSigner(t)
+
+	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
+		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow)
+	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
+	setPlanExpiryRemaining(t, ctx, pool, planID, 6_000_000, 500_000, 0, false)
+	expirePlanQuotas(t, ctx, pool, planID, now.Add(-time.Hour))
+
+	// A service with NO platform signer: the settle must fail closed.
+	svc := newFlowBillingService(t, pool, nil, now)
+	results, err := svc.RunPlanExpiry(ctx)
+	if err == nil {
+		t.Fatal("RunPlanExpiry without a platform signer succeeded")
+	}
+	if len(results) != 0 {
+		t.Fatalf("results = %+v, want none", results)
+	}
+	assertPlanUnsettled(t, ctx, pool, planID)
+	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
+	if n := countPlanRefundCharges(t, ctx, pool, planID); n != 0 {
+		t.Fatalf("refund charges = %d, want 0", n)
+	}
+	if n := countPlanRefundLedger(t, ctx, pool, planID); n != 0 {
+		t.Fatalf("refund ledger entries = %d, want 0", n)
+	}
+}
+
+// TestInt_PlanExpiryStoredPriceDriftFailsClosed pins the settle drift guard:
+// a plan_quotas.price that no longer matches the signed plan price is data
+// corruption — the settle fails closed (ErrContractInvalid) and the plan is
+// left unsettled with no money movement.
+func TestInt_PlanExpiryStoredPriceDriftFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("planprice_%d", time.Now().UnixNano())
+	f := seedFlowBillingFixture(t, ctx, pool, suffix, "100.00", "3000.00", "10000.00", now)
+	platform := newFlowPlatformSigner(t)
+
+	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
+		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow) // signed price 28.00
+	// Tamper the stored price (not the signed contract): 28.00 -> 27.00.
+	if _, err := pool.Exec(ctx, `UPDATE plan_quotas SET price = 27.00 WHERE contract_id = $1`, planID); err != nil {
+		t.Fatal(err)
+	}
+	setPlanExpiryRemaining(t, ctx, pool, planID, 6_000_000, 500_000, 0, false)
+	expirePlanQuotas(t, ctx, pool, planID, now.Add(-time.Hour))
+
+	svc := newFlowBillingService(t, pool, platform, now)
+	results, err := svc.RunPlanExpiry(ctx)
+	if err == nil {
+		t.Fatal("RunPlanExpiry on a price-drifted plan succeeded")
+	}
+	if len(results) != 0 {
+		t.Fatalf("results = %+v, want none", results)
+	}
+	assertPlanUnsettled(t, ctx, pool, planID)
+	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
+	if n := countPlanRefundCharges(t, ctx, pool, planID); n != 0 {
+		t.Fatalf("refund charges = %d, want 0", n)
+	}
+}
+
+// TestInt_PlanExpiryCrossRegionFailsClosed pins the region-isolation guard at
+// settlement: a plan whose contracts.region_id no longer matches its wallet's
+// region (hard rule 10) is left unsettled with no money movement.
+func TestInt_PlanExpiryCrossRegionFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("planxreg_%d", time.Now().UnixNano())
+	f := seedFlowBillingFixture(t, ctx, pool, suffix, "100.00", "3000.00", "10000.00", now)
+	platform := newFlowPlatformSigner(t)
+	// A second CN region (for the region_id FK) the plan will be retagged to.
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-bj', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed cn-bj region: %v", err)
+	}
+
+	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
+		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow)
+	// Retag the contract row to a different region than its wallet (cn-gd).
+	if _, err := pool.Exec(ctx, `UPDATE contracts SET region_id = 'cn-bj' WHERE id = $1`, planID); err != nil {
+		t.Fatal(err)
+	}
+	setPlanExpiryRemaining(t, ctx, pool, planID, 6_000_000, 500_000, 0, false)
+	expirePlanQuotas(t, ctx, pool, planID, now.Add(-time.Hour))
+
+	svc := newFlowBillingService(t, pool, platform, now)
+	results, err := svc.RunPlanExpiry(ctx)
+	if err == nil {
+		t.Fatal("RunPlanExpiry on a cross-region plan succeeded")
+	}
+	if len(results) != 0 {
+		t.Fatalf("results = %+v, want none", results)
+	}
+	assertPlanUnsettled(t, ctx, pool, planID)
+	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
+}
+
+// TestInt_PlanExpiryMultiKeyMultiSessionFanout pins the revocation fan-out:
+// settling a plan with multiple pool keys and live sessions revokes EVERY key
+// and session in the same transaction, emitting one endpoint.key_revoked /
+// token_session.revoked event and one audit row per revocation, plus the two
+// plan events.
+func TestInt_PlanExpiryMultiKeyMultiSessionFanout(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("planfan_%d", time.Now().UnixNano())
+	f := seedFlowBillingFixture(t, ctx, pool, suffix, "100.00", "3000.00", "10000.00", now)
+	platform := newFlowPlatformSigner(t)
+
+	planID := createSignedPlanContract(t, ctx, pool, f, platform, now,
+		10_000_000, 1_000_000, 0, tokencontract.OverflowFlow)
+	sessSvc, keys := newPlanExpirySessionServices(t, pool, platform, func() time.Time { return now })
+	depID := "pd_planfan_" + suffix
+	seedPlanExpiryDeployment(t, ctx, pool, depID, "nd_planfan_"+suffix, suffix, now)
+	// Two pool keys, each with one live session (max_concurrency is 2).
+	var keyIDs, sessIDs []string
+	for i := 0; i < 2; i++ {
+		k, s := addPlanExpiryPoolKeyAndSession(t, ctx, sessSvc, keys, f, planID)
+		keyIDs = append(keyIDs, k)
+		sessIDs = append(sessIDs, s)
+	}
+	setPlanExpiryRemaining(t, ctx, pool, planID, 5_000_000, 500_000, 0, false)
+	expirePlanQuotas(t, ctx, pool, planID, now.Add(-time.Hour))
+
+	svc := newFlowBillingService(t, pool, platform, now)
+	results, err := svc.RunPlanExpiry(ctx)
+	if err != nil {
+		t.Fatalf("RunPlanExpiry: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results = %+v, want 1", results)
+	}
+	r := results[0]
+	if r.RevokedKeys != 2 || r.RevokedSessions != 2 {
+		t.Fatalf("revocations = keys %d sessions %d, want 2/2", r.RevokedKeys, r.RevokedSessions)
+	}
+	assertEventSet(t, r.Events, []string{billing.EventPlanExpired, billing.EventPlanRefunded})
+	// Every key and session is revoked in the DB.
+	for _, id := range keyIDs {
+		var rev bool
+		if err := pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM endpoint_keys WHERE id = $1`, id).
+			Scan(&rev); err != nil || !rev {
+			t.Fatalf("pool key %s revoked = %v err=%v, want true", id, rev, err)
+		}
+	}
+	for _, id := range sessIDs {
+		var rev bool
+		if err := pool.QueryRow(ctx, `SELECT revoked_at IS NOT NULL FROM token_sessions WHERE id = $1`, id).
+			Scan(&rev); err != nil || !rev {
+			t.Fatalf("session %s revoked = %v err=%v, want true", id, rev, err)
+		}
+	}
+	// One event + one audit row per revocation, plus the two plan events.
+	if n := countEvents(t, ctx, pool, f.walletID, "endpoint.key_revoked"); n != 2 {
+		t.Fatalf("endpoint.key_revoked events = %d, want 2", n)
+	}
+	if n := countEvents(t, ctx, pool, f.walletID, "token_session.revoked"); n != 2 {
+		t.Fatalf("token_session.revoked events = %d, want 2", n)
+	}
+	if n := countEvents(t, ctx, pool, f.walletID, billing.EventPlanExpired); n != 1 {
+		t.Fatalf("plan.expired events = %d, want 1", n)
+	}
+	if n := countEvents(t, ctx, pool, f.walletID, billing.EventPlanRefunded); n != 1 {
+		t.Fatalf("plan.refunded events = %d, want 1", n)
+	}
+	var audit int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log
+		WHERE agent_id = $1 AND action IN ('endpoint.key_revoked','token_session.revoked')`, f.agentID).
+		Scan(&audit); err != nil {
+		t.Fatal(err)
+	}
+	if audit != 4 {
+		t.Fatalf("revocation audit rows = %d, want 4 (2 keys + 2 sessions)", audit)
+	}
+}
+
+// newJPYPlanCatalogs builds a pricing catalog that carries a JPY region
+// ("jp") with a per-1M usage price for DeepSeek-V4.1-Flash, so a kind-plan
+// contract can be created and settled in a zero-decimal currency end to end.
+// The node catalog gains a "jp" machine so the recipe has a benchmark on an
+// offered node class in the region.
+func newJPYPlanCatalogs(t *testing.T) *pricing.Catalog {
+	t.Helper()
+	jp := region.Region{ID: "jp", Currency: "JPY", Timezone: "Asia/Tokyo", Jurisdiction: "JP"}
+	regReg, err := region.NewRegistry(append(region.DefaultRegions(), jp)...)
+	if err != nil {
+		t.Fatalf("region registry: %v", err)
+	}
+	nodeCat, err := nodes.NewCatalog(regReg, nodes.SeedNodeClasses(),
+		append(nodes.SeedMachines(), nodes.Machine{
+			NodeClass: "dgx-spark-128g", Region: "jp",
+			LocationClass: nodes.LocationSameRegion, NodeTrust: nodes.TrustPlatform,
+		}))
+	if err != nil {
+		t.Fatalf("node catalog: %v", err)
+	}
+	jpPrice := pricing.UsagePrice{
+		ID:         "usage-jp-dsv41f-2026-12",
+		Region:     "jp",
+		Model:      "DeepSeek-V4.1-Flash",
+		Per1MIn:    money.MustParse("20", "JPY"),
+		Per1MOut:   money.MustParse("80", "JPY"),
+		Per1MCache: money.MustParse("5", "JPY"),
+		ValidFrom:  time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC),
+	}
+	usage := append(append([]pricing.UsagePrice{}, pricing.SeedUsagePrices()...), jpPrice)
+	cat, err := pricing.NewCatalog(regReg, nodeCat, pricing.SeedModels(), pricing.SeedRecipes(),
+		pricing.SeedBenchmarks(), usage, pricing.SeedTOUSchedules(), pricing.SeedListRates())
+	if err != nil {
+		t.Fatalf("pricing catalog: %v", err)
+	}
+	return cat
+}
+
+// seedJPYBillingFixture seeds a "jp" JPY region, user, wallet, agent and an
+// approved JPY policy (the JPY counterpart of seedFlowBillingFixture).
+func seedJPYBillingFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix, balance string, now time.Time) flowBillingFixture {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('jp', 'JPY', 'Asia/Tokyo', 'JP', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	f := flowBillingFixture{
+		userID:   "u_" + suffix,
+		walletID: "w_" + suffix,
+		agentID:  "ag_" + suffix,
+		policyID: "pol_" + suffix,
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, f.userID, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'jp', 'JPY', $3::numeric, 0)`, f.walletID, f.userID, balance); err != nil {
+		t.Fatalf("seed wallet: %v", err)
+	}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.lesseePub, f.lesseePriv = pub, priv
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'jpy plan test agent', $3, $4, 'active', $5)`,
+		f.agentID, f.walletID, []byte(pub), auth.KeyFingerprint(pub), now); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	pol := policy.Policy{
+		Agent: f.agentID, Version: 1, Currency: "JPY",
+		Caps: policy.Caps{
+			SpendPerLeaseMax:       "1000000",
+			SpendPerMonthMax:       "3000000",
+			UsagePerLeasePerDayMax: "10000000",
+			MaxConcurrentLeases:    5,
+		},
+		Renewal: policy.Renewal{
+			Mode:                           "auto",
+			RenewPeriodDays:                1,
+			MaxCostPerRenewal:              "80000",
+			IfLastPeriodActualCostPerDayLe: "69000",
+			IfSLARolling7dGe:               "0.99",
+			StopAfter:                      "2027-01-31",
+		},
+	}
+	body, hash, err := policy.CanonicalBody(pol)
+	if err != nil {
+		t.Fatalf("canonical policy: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
+		VALUES ($1, 1, $2, $3::jsonb, $4, $5)`, f.policyID, f.agentID, string(body), hash[:], now); err != nil {
+		t.Fatalf("seed policy: %v", err)
+	}
+	return f
+}
+
+// createSignedPlanContractWithCatalog is createSignedPlanContract against a
+// custom pricing catalog and region (the JPY path uses a non-default catalog).
+func createSignedPlanContractWithCatalog(t *testing.T, ctx context.Context, pool *pgxpool.Pool, cat *pricing.Catalog, f flowBillingFixture, platform contract.Signer, now time.Time, regionID string, quotaIn, quotaOut, quotaCache int64, overflow string) string {
+	t.Helper()
+	svc, err := tokenflow.NewService(pool, cat, platform, tokenflow.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("tokenflow.NewService: %v", err)
+	}
+	res, err := svc.CreatePlan(ctx, tokenflow.PlanCreateInput{
+		AgentID: f.agentID, WalletID: f.walletID, Region: regionID, RecipeID: "rc-12",
+		QuotaIn: quotaIn, QuotaOut: quotaOut, QuotaCache: quotaCache,
+		ValidDays: 30, MaxConcurrency: 2, MaxContext: 300_000,
+		OverflowPolicy: overflow,
+	})
+	if err != nil {
+		t.Fatalf("CreatePlan: %v", err)
+	}
+	c := res.Contract
+	if err := tokencontract.SignAsLessee(&c, f.lesseePriv, now); err != nil {
+		t.Fatalf("SignAsLessee: %v", err)
+	}
+	signed, err := svc.Sign(ctx, tokenflow.SignInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID,
+		LesseeSig: c.Signatures.LesseeAgent.Sig,
+	})
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	if signed.State != tokenflow.StateSigned || signed.LedgerSeq < 1 {
+		t.Fatalf("sign result = %+v", signed)
+	}
+	return signed.ContractID
+}
+
+// TestInt_PlanExpiryJPYZeroDecimal pins the zero-decimal (JPY) settle path
+// end to end: the pro-rata refund is rounded half-away-from-zero to whole
+// JPY (0 minor units) and the wallet, charge and ledger all carry whole-JPY
+// amounts.
+//
+// Arithmetic (jp DeepSeek-V4.1-Flash: per-1M in/out = 20/80 JPY):
+// plan 3M in + 1M out → price 3×20 + 1×80 = 140 JPY (total_weighted 140).
+// remaining 123,456 in + 50,000 out → remaining_weighted = 123456/1e6×20 +
+// 50000/1e6×80 = 2.46912 + 4.0 = 6.46912 JPY. refund = 140×6.46912/140 =
+// 6.46912 → rounded to whole JPY = 6 JPY. Wallet 1000 − 140 + 6 = 866 JPY.
+func TestInt_PlanExpiryJPYZeroDecimal(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("planjpy_%d", time.Now().UnixNano())
+	cat := newJPYPlanCatalogs(t)
+	f := seedJPYBillingFixture(t, ctx, pool, suffix, "1000", now)
+	platform := newFlowPlatformSigner(t)
+
+	planID := createSignedPlanContractWithCatalog(t, ctx, pool, cat, f, platform, now,
+		"jp", 3_000_000, 1_000_000, 0, tokencontract.OverflowFlow)
+	// 1000 − 140 (purchase) = 860 JPY.
+	assertFlowWallet(t, ctx, pool, f.walletID, "860.000000", "0.000000")
+
+	setPlanExpiryRemaining(t, ctx, pool, planID, 123_456, 50_000, 0, false)
+	expirePlanQuotas(t, ctx, pool, planID, now.Add(-time.Hour))
+
+	cfg := billing.Config{Now: func() time.Time { return now }, PlatformSigner: platform}
+	svc, err := billing.NewService(pool, cat, cfg)
+	if err != nil {
+		t.Fatalf("billing.NewService: %v", err)
+	}
+	results, err := svc.RunPlanExpiry(ctx)
+	if err != nil {
+		t.Fatalf("RunPlanExpiry: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("results = %+v, want 1", results)
+	}
+	r := results[0]
+	// 6.46912 JPY rounds half-away-from-zero to 6 JPY (0 decimals).
+	if r.Refund.ValueString() != "6" || r.Currency != "JPY" {
+		t.Fatalf("refund = %s %s, want 6 JPY (zero-decimal rounding)", r.Refund.ValueString(), r.Currency)
+	}
+	assertEventSet(t, r.Events, []string{billing.EventPlanExpired, billing.EventPlanRefunded})
+	// 860 + 6 = 866 JPY.
+	assertFlowWallet(t, ctx, pool, f.walletID, "866.000000", "0.000000")
+	assertPlanSettled(t, ctx, pool, planID, "6.000000", false)
+	var kind, amount, currency string
+	var seq int64
+	if err := pool.QueryRow(ctx, `SELECT kind, amount::text, currency, ledger_seq FROM charges WHERE id = $1`, r.ChargeID).
+		Scan(&kind, &amount, &currency, &seq); err != nil {
+		t.Fatalf("query charge: %v", err)
+	}
+	if kind != "refund" || amount != "6.000000" || currency != "JPY" || seq != r.LedgerSeq {
+		t.Fatalf("charge = kind %s amount %s %s seq %d, want refund 6.000000 JPY %d", kind, amount, currency, seq, r.LedgerSeq)
+	}
+	if n := countPlanRefundCharges(t, ctx, pool, planID); n != 1 {
+		t.Fatalf("refund charges = %d, want 1", n)
 	}
 }

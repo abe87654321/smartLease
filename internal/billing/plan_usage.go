@@ -197,6 +197,48 @@ func (s *Service) ingestPlanUsageBatch(ctx context.Context, tx pgx.Tx, q *db.Que
 		}
 	}
 
+	// A batch metered before the plan's valid_until but ingested AFTER the
+	// plan.expire settlement is prepaid tail usage (the <=60 s metering
+	// window outlives the settle tick). quota.RefundedAt was read under this
+	// same plan_quotas row lock, so a NULL here means unsettled and a set
+	// value means the settlement committed before this transaction reached
+	// the lock — the two paths serialize on this row and cannot interleave
+	// (settle-then-ingest vs ingest-then-settle are the only outcomes, both
+	// correct: DECISIONS B2-06 fix). If settled: the remaining quota was
+	// already refunded (or fully consumed) at settlement, so this batch
+	// draws down nothing and is charged nothing for BOTH overflow policies
+	// — flow would otherwise charge overflow the refund already accounted
+	// for, hard_stop would otherwise hand the agent free in-quota tokens
+	// after the refund. The plan is untouched (no quota decrement, no
+	// wallet movement, no charge/ledger row); the batch is still marked
+	// ingested (NULL charge_id, absorbed 0) so the usage stays visible in
+	// reports. The UpdatePlanQuotasDrawdown guard (refunded_at IS NULL) is
+	// the DB-level backstop for the same invariant.
+	if quota.RefundedAt.Valid {
+		zero, err := money.Zero(money.Currency(walletRow.Currency))
+		if err != nil {
+			return nil, err
+		}
+		updatedBatch, err := q.MarkUsageBatchIngested(ctx, db.MarkUsageBatchIngestedParams{
+			NodeID: batch.NodeID, BatchID: batch.BatchID,
+			IngestedAt:     ts(now),
+			ChargeID:       pgtype.Text{}, // no charge row: absorbed tail, no money
+			AbsorbedAmount: zero.ValueString(),
+		})
+		if err != nil {
+			return nil, err
+		}
+		if updatedBatch != 1 {
+			return nil, ErrUsageBatchAlreadyIngested
+		}
+		return &UsageIngestResult{
+			NodeID: batch.NodeID, BatchID: batch.BatchID, ContractID: contractRow.ID,
+			TokensIn: tokensIn, TokensOut: tokensOut, TokensCache: tokensCache,
+			Currency: walletRow.Currency, Priced: zero, Charged: zero, Absorbed: zero,
+			PlanSettled: true,
+		}, nil
+	}
+
 	// The pinned usage price ref must resolve for BOTH overflow policies:
 	// flow prices the overflow at it, hard_stop must keep it valid so a plan
 	// can never outlive its price pin (IMPLEMENTATION.md §6.14: "verify the
@@ -588,8 +630,14 @@ func (s *Service) recordPlanThrottleEvents(
 		return nil, err
 	}
 	if inserted != 1 {
-		// No unique index covers this event type, so 0 rows means the event
-		// already exists without the flag having been set — data drift.
+		// Defensive backstop, inert today: no unique index covers this
+		// event type (only cap.warning/cap.reached carry
+		// events_cap_scope_idx), so InsertEventIfAbsent always inserts one
+		// row and this branch cannot fire. The once-only guarantee is the
+		// guarded throttle flip above (SetPlanQuotasThrottled under NOT
+		// throttled), which ran exactly once in this transaction; a
+		// duplicate would only be possible if a future migration added a
+		// covering unique index.
 		return nil, fmt.Errorf("%w: plan quota exhausted event already exists", ErrContractInvalid)
 	}
 	events = append(events, EventPlanQuotaExhausted)
