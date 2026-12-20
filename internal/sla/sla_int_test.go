@@ -307,8 +307,11 @@ func TestInt_SLACreditBaseIsChargedRentalOnlyForDownHours(t *testing.T) {
 		t.Fatalf("credit = %s, want rental_charged * tier = %s (err=%v)", r.CreditAmount.ValueString(), wantCredit.ValueString(), err)
 	}
 	var balance string
-	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, seed.walletID).Scan(&balance); err != nil || balance != "1.440000" {
-		t.Fatalf("wallet balance = %q err=%v, want 1.440000", balance, err)
+	// The hold was fake-funded (held=69 without a balance debit), so the
+	// period close released 66.12 back to the 0-balance wallet, and the
+	// credit adds 1.44 on top: 66.12 + 1.44 = 67.56.
+	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, seed.walletID).Scan(&balance); err != nil || balance != "67.560000" {
+		t.Fatalf("wallet balance = %q err=%v, want 67.560000 (66.12 released + 1.44 credit)", balance, err)
 	}
 	var creditCharges int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges
@@ -327,8 +330,115 @@ func TestInt_SLACreditBaseIsChargedRentalOnlyForDownHours(t *testing.T) {
 	if err != nil || len(settlements) != 0 {
 		t.Fatalf("second RunSettlement = %+v err=%v, want empty", settlements, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, seed.walletID).Scan(&balance); err != nil || balance != "1.440000" {
-		t.Fatalf("wallet balance after rerun = %q err=%v, want 1.440000", balance, err)
+	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, seed.walletID).Scan(&balance); err != nil || balance != "67.560000" {
+		t.Fatalf("wallet balance after rerun = %q err=%v, want 67.560000", balance, err)
+	}
+}
+
+// TestInt_SLACreditBaseIncludesBilledDownHoursForV11Contract pins the 1.1
+// twin of the 1.2 test above: a stored lease-contract/1.1 carries no signed
+// downtime term, so the platform-down hour is still billed (charge-then-SLA-
+// credit). The 50% credit applies to the full charged rental including the
+// billed down hour — unlike the 1.2 lease in the test above, which skips the
+// hour and credits the smaller base. Neither version double-compensates:
+// credit is always tier × rental actually charged.
+func TestInt_SLACreditBaseIncludesBilledDownHoursForV11Contract(t *testing.T) {
+	ctx := context.Background()
+	pool := openSLATestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	// Local 16:00/17:00 (peak, multiplier 1.00) -> 69/24 = 2.875 -> 2.88 CNY
+	// per hour; both hours billed = 5.76.
+	periodStart := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	periodEnd := periodStart.Add(2 * time.Hour)
+	seed := seedSLALease(t, ctx, pool, suffix, "0", periodStart, periodEnd, "open", "")
+	// The real billing path captures from the wallet's held amount, so fund
+	// the prepay hold exactly like Reserve would.
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET held = 69 WHERE id = $1`, seed.walletID); err != nil {
+		t.Fatalf("fund hold: %v", err)
+	}
+	// Downgrade the stored contract to lease-contract/1.1 (no downtime term).
+	var body []byte
+	if err := pool.QueryRow(ctx, `SELECT body FROM contracts WHERE id = $1`, seed.contractID).Scan(&body); err != nil {
+		t.Fatalf("query contract body: %v", err)
+	}
+	var c contract.Contract
+	if err := json.Unmarshal(body, &c); err != nil {
+		t.Fatalf("decode contract: %v", err)
+	}
+	c.SpecVersion = contract.SpecVersionV11
+	c.Pricing.Billing.Downtime = ""
+	canonical, err := contract.CanonicalBody(c)
+	if err != nil {
+		t.Fatalf("CanonicalBody 1.1: %v", err)
+	}
+	hash, err := contract.Hash(c)
+	if err != nil {
+		t.Fatalf("Hash 1.1: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE contracts SET body = $2::jsonb, body_hash = $3 WHERE id = $1`,
+		seed.contractID, string(canonical), hash[:]); err != nil {
+		t.Fatalf("downgrade contract: %v", err)
+	}
+	// Platform up in hour 1, down in hour 2 -> uptime 1/2 = 0.5 -> 50% tier.
+	insertSamples(t, ctx, pool, seed.leaseID, "platform", periodStart.Add(30*time.Minute), 1, true)
+	insertSamples(t, ctx, pool, seed.leaseID, "platform", periodStart.Add(90*time.Minute), 1, false)
+
+	// Billing: 1.1 has no downtime term -> both hours bill (5.76), no skip.
+	billClock := periodEnd.Add(time.Minute)
+	billSvc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return billClock }})
+	if err != nil {
+		t.Fatalf("billing.NewService: %v", err)
+	}
+	results, err := billSvc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("billing RunHourly: %v", err)
+	}
+	var bill billing.Settlement
+	for _, r := range results {
+		if r.LeaseID == seed.leaseID {
+			bill = r
+		}
+	}
+	if bill.ChargedHours != 2 || bill.SkippedDownHours != 0 || bill.Charged.ValueString() != "5.76" ||
+		bill.Captured.ValueString() != "5.76" || !bill.PeriodClosed || bill.Released.ValueString() != "63.24" {
+		t.Fatalf("1.1 billing settlement = %+v, want 2 charged / 0 skipped / 5.76 / released 63.24", bill)
+	}
+
+	// SLA settlement: 50% of the full charged base 5.76 = 2.88 — not 1.44,
+	// which would result if the down hour had been skipped as on 1.2.
+	slaClock := periodEnd.Add(10 * time.Minute)
+	svc, err := NewService(pool, Config{Now: func() time.Time { return slaClock }})
+	if err != nil {
+		t.Fatalf("sla NewService: %v", err)
+	}
+	settlements, err := svc.RunSettlement(ctx)
+	if err != nil {
+		t.Fatalf("RunSettlement: %v", err)
+	}
+	if len(settlements) != 1 || settlements[0].LeaseID != seed.leaseID {
+		t.Fatalf("settlements = %+v, want lease %s only", settlements, seed.leaseID)
+	}
+	r := settlements[0]
+	if !r.CreditPercent.Equal(d("0.50")) || r.RentalAmount.ValueString() != "5.76" ||
+		r.CreditAmount.ValueString() != "2.88" || !r.CreditApplied {
+		t.Fatalf("1.1 settlement = %+v, want 50%% credit on full charged base 5.76 = 2.88", r)
+	}
+	var balance, storedRental, storedCredit string
+	// Fake-funded hold: 69 - 5.76 = 63.24 released at period close, then
+	// the 2.88 credit: 63.24 + 2.88 = 66.12.
+	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, seed.walletID).Scan(&balance); err != nil || balance != "66.120000" {
+		t.Fatalf("wallet balance = %q err=%v, want 66.120000 (63.24 released + 2.88 credit)", balance, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT rental_amount::text, credit_amount::text
+		FROM sla_period_settlements WHERE lease_id = $1`, seed.leaseID).Scan(&storedRental, &storedCredit); err != nil ||
+		storedRental != "5.760000" || storedCredit != "2.880000" {
+		t.Fatalf("stored settlement = %s / %s err=%v, want 5.76 / 2.88", storedRental, storedCredit, err)
+	}
+
+	// Idempotent: a second run creates no further credit.
+	settlements, err = svc.RunSettlement(ctx)
+	if err != nil || len(settlements) != 0 {
+		t.Fatalf("second RunSettlement = %+v err=%v, want empty", settlements, err)
 	}
 }
 

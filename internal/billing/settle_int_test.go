@@ -1105,9 +1105,12 @@ func TestInt_HourlyBillingSkipsPlatformDownHours(t *testing.T) {
 		t.Fatalf("rerun results = %+v, want lease A skip-only settlement only", results)
 	}
 	rerun := results[0]
+	// Charged/Released are this-tick deltas (zero); Captured re-reports the
+	// still-open hold's cumulative DB capture (1.73 from the first tick).
 	if rerun.ChargedHours != 0 || rerun.SkippedDownHours != 1 || !rerun.Charged.IsZero() ||
-		!rerun.Captured.IsZero() || !rerun.Released.IsZero() || rerun.PeriodClosed || len(rerun.LedgerSeqs) != 0 {
-		t.Fatalf("rerun settlement = %+v, want skip-only (no money moved)", rerun)
+		rerun.Captured.ValueString() != "1.73" || !rerun.Released.IsZero() || rerun.PeriodClosed ||
+		len(rerun.LedgerSeqs) != 0 {
+		t.Fatalf("rerun settlement = %+v, want skip-only (no money moved, cumulative capture 1.73)", rerun)
 	}
 	assertRentalCharges(t, ctx, pool, fA.leaseID, 1, "1.730000")
 	assertRentalCharges(t, ctx, pool, fB.leaseID, 2, "3.460000")
@@ -1254,15 +1257,16 @@ func TestInt_HourlyBillingSkipsPlatformDownHoursAcrossRenewal(t *testing.T) {
 	if len(results) != 1 {
 		t.Fatalf("results = %+v, want 1", results)
 	}
+	// Period 1 is a full 24h block (8 valley × 1.73 + 8 flat × 2.73 +
+	// 8 peak × 2.88 = 58.72), its hold closes and releases the 10.28
+	// remainder; period 2 bills its up hour (1.73) and skips the down hour.
 	res := results[0]
-	// 3 billed hours (2 in period 1, 1 in period 2), 1 skipped (period 2
-	// hour 1), period 1's hold closed and its remainder released.
-	if res.ChargedHours != 3 || res.SkippedDownHours != 1 || res.Charged.ValueString() != "5.19" ||
-		res.Captured.ValueString() != "5.19" || !res.PeriodClosed || res.Released.ValueString() != "65.54" ||
-		len(res.LedgerSeqs) != 4 { // 3 rental hours + 1 period_closed
+	if res.ChargedHours != 25 || res.SkippedDownHours != 1 || res.Charged.ValueString() != "60.45" ||
+		res.Captured.ValueString() != "60.45" || !res.PeriodClosed || res.Released.ValueString() != "10.28" ||
+		len(res.LedgerSeqs) != 26 { // 24 period-1 hours + 1 period_closed + 1 period-2 hour
 		t.Fatalf("multi-hold result = %+v", res)
 	}
-	assertRentalCharges(t, ctx, pool, f.leaseID, 3, "5.190000")
+	assertRentalCharges(t, ctx, pool, f.leaseID, 25, "60.450000")
 	// The skipped window is period 2 hour 1; it must have no charge row.
 	var downWindowCharges int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges
@@ -1271,25 +1275,29 @@ func TestInt_HourlyBillingSkipsPlatformDownHoursAcrossRenewal(t *testing.T) {
 		f.leaseID, f.periodEnd, f.periodEnd.Add(time.Hour)).Scan(&downWindowCharges); err != nil || downWindowCharges != 0 {
 		t.Fatalf("period-2 down-hour charges = %d err=%v, want 0", downWindowCharges, err)
 	}
-	// Period 1 billed in full; period 2 captured only its billed hour.
-	assertSettleHold(t, ctx, pool, f.holdID, "released", "3.460000")
+	// Period 1 captured its full day; period 2 captured only its billed hour.
+	assertSettleHold(t, ctx, pool, f.holdID, "released", "58.720000")
 	assertSettleHold(t, ctx, pool, hold2ID, "open", "1.730000")
-	// 862 + 65.54 released back from the closed period-1 hold; 138 - 5.19
-	// captured - 65.54 released = 67.27 still held for period 2.
-	assertSettleWallet(t, ctx, pool, f.walletID, "927.540000", "67.270000")
-	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 4)
+	// 138 held - 58.72 (period 1) - 10.28 released - 1.73 (period 2) = 67.27;
+	// balance gains the 10.28 released back.
+	assertSettleWallet(t, ctx, pool, f.walletID, "872.280000", "67.270000")
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 26)
 
-	// Rerun: idempotent; the down hour still has no charge.
+	// Rerun: idempotent; no new money moves. The still-open period-2 hold
+	// re-reports its cumulative 1.73 capture and the down hour is re-reported
+	// as skipped (skip-only settlement).
 	results, err = svc.RunHourly(ctx)
 	if err != nil {
 		t.Fatalf("RunHourly rerun: %v", err)
 	}
 	if len(results) != 1 || results[0].LeaseID != f.leaseID || results[0].ChargedHours != 0 ||
-		results[0].SkippedDownHours != 1 || !results[0].Charged.IsZero() || results[0].PeriodClosed {
-		t.Fatalf("rerun results = %+v, want skip-only settlement", results)
+		results[0].SkippedDownHours != 1 || !results[0].Charged.IsZero() ||
+		results[0].Captured.ValueString() != "1.73" || !results[0].Released.IsZero() ||
+		results[0].PeriodClosed || len(results[0].LedgerSeqs) != 0 {
+		t.Fatalf("rerun results = %+v, want skip-only settlement (cumulative capture 1.73)", results)
 	}
-	assertRentalCharges(t, ctx, pool, f.leaseID, 3, "5.190000")
-	assertSettleWallet(t, ctx, pool, f.walletID, "927.540000", "67.270000")
+	assertRentalCharges(t, ctx, pool, f.leaseID, 25, "60.450000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "872.280000", "67.270000")
 }
 
 // TestInt_SettleCancelDownOnlyFirstHourNotCharged covers the cancel
@@ -1354,4 +1362,46 @@ func TestInt_SettleCancelDownOnlyFirstHourNotCharged(t *testing.T) {
 	assertRentalCharges(t, ctx, pool, fB.leaseID, 1, "1.730000")
 	assertSettleWallet(t, ctx, pool, fB.walletID, "998.270000", "0.000000")
 	assertSettleHold(t, ctx, pool, fB.holdID, "released", "1.730000")
+}
+
+// TestInt_SettleCancelV11ContractChargesDownFirstHour pins the 1.1 side of
+// the C-5 gate under cancel: a stored lease-contract/1.1 keeps its signed
+// charge-then-SLA-credit meaning, so a platform-down first hour is still
+// billed by the minimum-billable-hour rule (unlike the 1.2 down-only cancel
+// above, which charges zero).
+func TestInt_SettleCancelV11ContractChargesDownFirstHour(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc) // valley 0.60 -> 1.73/hour
+	f := seedSettleFixture(t, ctx, pool, suffix, start)
+	updateFixtureContract(t, ctx, pool, f, func(c *contract.Contract) {
+		c.SpecVersion = contract.SpecVersionV11
+		c.Pricing.Billing.Downtime = ""
+	})
+	// First completed hour has a platform down sample.
+	insertSlaSample(t, ctx, pool, f.leaseID, start.Add(30*time.Minute), "platform", false)
+
+	clockNow := start.Add(time.Hour + 30*time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.SettleCancel(ctx, f.leaseID)
+	if err != nil {
+		t.Fatalf("SettleCancel: %v", err)
+	}
+	// The down hour bills: 1 charged / 0 skipped, hold released 67.27.
+	if res.ChargedHours != 1 || res.SkippedDownHours != 0 || res.Charged.ValueString() != "1.73" ||
+		res.Captured.ValueString() != "1.73" || res.Released.ValueString() != "67.27" || !res.PeriodClosed ||
+		len(res.LedgerSeqs) != 2 { // rental_hour + billing.cancelled
+		t.Fatalf("1.1 down-hour cancel = %+v, want 1 charged / 0 skipped / 1.73 / released 67.27", res)
+	}
+	assertRentalCharges(t, ctx, pool, f.leaseID, 1, "1.730000")
+	assertSettleWallet(t, ctx, pool, f.walletID, "998.270000", "0.000000")
+	assertSettleHold(t, ctx, pool, f.holdID, "released", "1.730000")
 }

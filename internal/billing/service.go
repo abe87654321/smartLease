@@ -88,11 +88,19 @@ type Settlement struct {
 	// charge nothing; do not sum across ticks. On cancel or period close
 	// the count is exact for the whole span.
 	SkippedDownHours int
-	Charged          money.Amount
-	Captured         money.Amount
-	Released         money.Amount
-	PeriodClosed     bool
-	LedgerSeqs       []int64
+	// Charged is the money captured by charges written during THIS
+	// settlement (delta). On a skip-only rerun it is zero.
+	Charged money.Amount
+	// Captured is the sum of each touched hold's cumulative captured amount
+	// as re-read from the DB. A still-open hold therefore re-reports its full
+	// capture on every tick, so do not sum Captured across ticks; only
+	// Charged is the per-tick delta.
+	Captured money.Amount
+	// Released is the hold remainder returned to the wallet during THIS
+	// settlement (period close or cancel only; zero on an open-period tick).
+	Released     money.Amount
+	PeriodClosed bool
+	LedgerSeqs   []int64
 }
 
 func billingTimeFrom(t pgtype.Timestamptz) time.Time {
