@@ -183,7 +183,7 @@ One wallet can bind N agents, each with its own key, scopes, caps, renewal polic
 
 | Rule | Detail |
 |---|---|
-| shown once | the key is returned only in the response to `POST /leases/{id}/endpoint/keys` (and the `endpoint.issued` event payload for the subscribing agent). Never retrievable again |
+| shown once | the key is returned only in the response to `POST /leases/{id}/endpoint/keys` — never in event payloads, logs or audit (`endpoint.issued` carries `key_id` + last 4 only). Never retrievable again |
 | stored hashed | server keeps only a hash + last 4 chars |
 | scoped | one key = one lease; optional IP allow-list; optional expiry |
 | rotation | `POST /leases/{id}/endpoint/keys` creates a new key; old key stays valid for an overlap window (default 1h, configurable 0–24h), then dies → `endpoint.key_rotated` |
@@ -197,7 +197,7 @@ Lost key → rotate. The agent writes the key into the user's secret store / `.e
 
 | Rule | Detail |
 |---|---|
-| shown once / stored hashed | same rules as lease keys: the plaintext exists only in the `POST /v1/token-contracts/{id}/keys` response (and the `endpoint.issued` event payload for the subscribing agent); the server keeps only a hash + last 4 chars (hard rule 6 unchanged) |
+| shown once / stored hashed | same rules as lease keys: the plaintext exists only in the `POST /v1/token-contracts/{id}/keys` response — never in event payloads, logs or audit (event payloads carry `key_id` + last 4 only); the server keeps only a hash + last 4 chars (hard rule 6 unchanged) |
 | scoped | one key = one token contract (`scope_kind: "flow"`, `contract_id` set, `lease_id` null); `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` event payloads gain additive `contract_id` + `scope_kind` for pool keys |
 | rotation / revocation | `POST /v1/token-contracts/{id}/keys` rotates (overlap window default 1 h, 0–24 h); `DELETE /v1/token-contracts/{id}/keys/{key_id}` revokes immediately; `GET /v1/token-contracts/{id}/keys` returns metadata only — **no secrets** |
 | not an inference URL | a pool key is **never accepted by a node gateway** (401 at the node) — it only authorizes `POST /v1/token/sessions`, which returns a per-session node URL + session key |
@@ -529,7 +529,7 @@ All reports in the wallet's currency and local timezone; ETags for cheap polling
 | `lease.created / signed / provisioning / ready / expiring / renewed / suspended / resumed / terminated` | state transitions |
 | `lease.migration_offered` | site outage > 60 min |
 | `deploy.stage` | scheduling → pulling → healthcheck → ready |
-| `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` | key lifecycle (`issued` carries the secret once, to the subscribing agent only); v1.2 Tier 2 pool-key payloads gain additive `contract_id` + `scope_kind` |
+| `endpoint.issued / endpoint.key_rotated / endpoint.key_revoked` | key lifecycle — payloads never carry the key secret (plaintext exists only in the creating `POST …/keys` response; payloads carry `key_id` + last 4); v1.2 Tier 2 pool-key payloads gain additive `contract_id` + `scope_kind` |
 | `token_contract.created / token_contract.signed` | flow/plan token contract lifecycle (v1.2 Tier 2) |
 | `token_session.created / token_session.revoked` | pool session lifecycle (v1.2 Tier 2): `created` on session resolution; `revoked` when the owning pool key is revoked (same transaction — `token_sessions.revoked_at` set; payload `contract_id`/`session_id`/`pool_key_id`/`reason`). TTL expiry is **not** an event — sessions die naturally and the gateway enforces `expires_at` |
 | `sla_breach / sla_recovered` | SLA flag changes + credit applied |
