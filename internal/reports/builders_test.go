@@ -767,3 +767,126 @@ func sortedRefKeys(m map[string]string) []string {
 	sort.Strings(keys)
 	return keys
 }
+
+// TestFlowContractReportShape pins the B1-08 additive flow report shape
+// (DECISIONS B1-08(6)): lease-only builds carry no by_contract key and no
+// "By contract" markdown section (existing goldens stay byte-identical);
+// when the wallet has contract rows, the by_contract block appears keyed by
+// contract_id, totals merge the flow charges/tokens, and the markdown
+// renders a By contract section.
+func TestFlowContractReportShape(t *testing.T) {
+	cat := pricing.DefaultCatalog()
+	meta := fixtureMeta(t)
+
+	build := func(typ Type, d reportData) Report {
+		t.Helper()
+		var (
+			fn  func(buildMeta, reportData, *pricing.Catalog) (Report, error)
+			r   Report
+			err error
+		)
+		switch typ {
+		case TypeSummary:
+			fn = BuildSummary
+		case TypeUsage:
+			fn = BuildUsage
+		case TypeCost:
+			fn = BuildCost
+		default:
+			t.Fatalf("unexpected type %s", typ)
+		}
+		if r, err = fn(meta, d, cat); err != nil {
+			t.Fatalf("build %s: %v", typ, err)
+		}
+		return r
+	}
+
+	// Lease-only: no flow shape anywhere.
+	leaseOnly := fixtureData()
+	for _, typ := range []Type{TypeSummary, TypeUsage, TypeCost} {
+		r := build(typ, leaseOnly)
+		if v, _ := lookup(r.Data, "by_contract"); v != nil {
+			t.Fatalf("%s: lease-only report has by_contract key", typ)
+		}
+		md, err := RenderMarkdown(r)
+		if err != nil {
+			t.Fatalf("RenderMarkdown(%s): %v", typ, err)
+		}
+		if strings.Contains(string(md), "By contract") {
+			t.Fatalf("%s: lease-only markdown renders a By contract section", typ)
+		}
+	}
+
+	// Add one flow contract: 20.00 CNY of usage charges (ledger 51..52) and
+	// 500/350/100 tokens across 2 batches (1 pending).
+	d := leaseOnly
+	flowCharge := contractChargeAgg{
+		ContractID: "ct_f1", Kind: "usage", Model: "Qwen3-32B",
+		Amount: dec("20.00"), Count: 2, MinSeq: 51, MaxSeq: 52,
+	}
+	d.contractChargesByKind = append(d.contractChargesByKind, flowCharge)
+	d.contractChargesByContract = append(d.contractChargesByContract, flowCharge)
+	d.usageByContract = append(d.usageByContract, usageContractAgg{
+		ContractID: "ct_f1", Model: "Qwen3-32B",
+		TokensIn: 500, TokensOut: 350, TokensCache: 100, Batches: 2, PendingBatches: 1,
+	})
+
+	// Summary: rental unchanged, usage and net include the flow charges,
+	// cost_per_1k_tokens uses the merged basis (rental+usage-credits) over
+	// the merged output tokens.
+	s := build(TypeSummary, d)
+	assertMoney(t, s.Data, "month_to_date/rental", "453.00", "CNY")
+	assertMoney(t, s.Data, "month_to_date/usage", "179.00", "CNY")    // 159 lease + 20 flow
+	assertMoney(t, s.Data, "month_to_date/net", "617.00", "CNY")      // 597 + 20
+	assertMoney(t, s.Data, "cost_per_1k_tokens", "428.965517", "CNY") // 622.00 / 1450 out
+
+	// Usage: token totals include the contract batches; by_contract is
+	// keyed by contract_id with typed counts and a metric source_ref.
+	u := build(TypeUsage, d)
+	assertInt(t, u.Data, "tokens/in", 2100)
+	assertInt(t, u.Data, "tokens/out", 1450)
+	assertInt(t, u.Data, "tokens/cache", 300)
+	assertInt(t, u.Data, "tokens/batches", 6)
+	assertInt(t, u.Data, "tokens/pending_batches", 2)
+	assertInt(t, u.Data, "by_contract/ct_f1/tokens_in", 500)
+	assertInt(t, u.Data, "by_contract/ct_f1/tokens_out", 350)
+	assertInt(t, u.Data, "by_contract/ct_f1/tokens_cache", 100)
+	assertInt(t, u.Data, "by_contract/ct_f1/batches", 2)
+	assertInt(t, u.Data, "by_contract/ct_f1/pending_batches", 1)
+	assertString(t, u.Data, "by_contract/ct_f1/model", "Qwen3-32B")
+	if ref := u.SourceRefs["by_contract/ct_f1/tokens_in"]; !strings.HasPrefix(ref, "metric:usage:ct_f1:") {
+		t.Errorf("by_contract tokens source_ref = %q, want metric:usage:ct_f1:...", ref)
+	}
+	// The lease rows are unchanged by the flow merge.
+	assertInt(t, u.Data, "by_lease/ls_1/tokens_in", 1200)
+	uMd, err := RenderMarkdown(u)
+	if err != nil {
+		t.Fatalf("RenderMarkdown(usage): %v", err)
+	}
+	if !strings.Contains(string(uMd), "## By contract") ||
+		!strings.Contains(string(uMd), "| ct_f1 | Qwen3-32B | 500 | 350 | 100 | 2 | 1 |") {
+		t.Errorf("usage markdown missing the By contract row for ct_f1:\n%s", uMd)
+	}
+
+	// Cost: totals include the flow usage charges; by_contract carries typed
+	// money + a ledger source_ref; by_lease is unchanged.
+	c := build(TypeCost, d)
+	assertMoney(t, c.Data, "totals/rental", "453.00", "CNY")
+	assertMoney(t, c.Data, "totals/usage", "179.00", "CNY") // 159 lease + 20 flow
+	assertMoney(t, c.Data, "totals/net", "617.00", "CNY")
+	assertMoney(t, c.Data, "by_lease/ls_1/usage", "100.00", "CNY")
+	assertMoney(t, c.Data, "by_contract/ct_f1/usage", "20.00", "CNY")
+	assertMoney(t, c.Data, "by_contract/ct_f1/net", "20.00", "CNY") // flow has no rental
+	assertString(t, c.Data, "by_contract/ct_f1/model", "Qwen3-32B")
+	if ref := c.SourceRefs["by_contract/ct_f1/net"]; ref != "ledger:cn-gd:51..52" {
+		t.Errorf("by_contract net source_ref = %q, want ledger:cn-gd:51..52", ref)
+	}
+	cMd, err := RenderMarkdown(c)
+	if err != nil {
+		t.Fatalf("RenderMarkdown(cost): %v", err)
+	}
+	if !strings.Contains(string(cMd), "## By contract") ||
+		!strings.Contains(string(cMd), "| ct_f1 | Qwen3-32B | 20.00 CNY | 20.00 CNY |") {
+		t.Errorf("cost markdown missing the By contract row for ct_f1:\n%s", cMd)
+	}
+}
