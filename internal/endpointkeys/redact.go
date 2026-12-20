@@ -6,7 +6,9 @@ import (
 	"regexp"
 )
 
-var endpointKeyCreatePathRe = regexp.MustCompile(`^/v1/leases/[^/]+/endpoint/keys$`)
+// endpointKeyCreatePathRe matches the show-once key creation routes: the
+// lease endpoint key create and the contract-scoped pool key create (B1-05).
+var endpointKeyCreatePathRe = regexp.MustCompile(`^/(?:v1/leases/[^/]+/endpoint|v1/token-contracts/[^/]+)/keys$`)
 
 // RedactResponse is an idempotency.Config.RedactResponse hook for show-once
 // endpoint key creation responses. It replaces the plaintext api_key with

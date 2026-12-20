@@ -82,6 +82,7 @@ type Config struct {
 
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
+	poolKeyService  poolKeyService
 	tokenService    tokenflowService
 	events          eventService
 	webhooks        webhookService
@@ -145,6 +146,8 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.endpointService = endpointSvc
+	// Pool keys (B1-05) are contract-scoped operations on the same service.
+	norm.poolKeyService = endpointSvc
 	eventSvc, err := eventbus.NewService(store, eventbus.NewPGSubscriber(pool), eventbus.Config{Now: norm.Now})
 	if err != nil {
 		return nil, err
@@ -321,6 +324,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		tokenflow:       cfg.tokenService,
 		nodes:           cfg.nodeRegistry,
 		endpoints:       cfg.endpointService,
+		poolkeys:        cfg.poolKeyService,
 		events:          cfg.events,
 		webhooks:        cfg.webhooks,
 		reports:         cfg.reports,
@@ -365,6 +369,7 @@ type apiServer struct {
 	tokenflow       tokenflowService
 	nodes           freeCountProvider
 	endpoints       endpointService
+	poolkeys        poolKeyService
 	events          eventService
 	webhooks        webhookService
 	reports         reportService

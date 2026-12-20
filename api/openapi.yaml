@@ -1296,6 +1296,146 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/token-contracts/{id}/keys:
+    post:
+      tags: [tokencontract]
+      operationId: createTokenContractPoolKey
+      summary: Create or rotate a contract pool key (shown once)
+      description: |
+        Creates a contract-scoped pool key for a signed flow token contract.
+        If active pool keys already exist this is a rotation: previous active
+        keys get expires_at = min(existing, now + overlap_seconds) (default
+        3600, allowed 0..86400) and endpoint.key_rotated is emitted. The
+        plaintext api_key is returned only in this response; only its SHA-256
+        hash and last-4 are stored, and persisted idempotency responses
+        redact api_key. Requires a signed (both signatures + ledger anchor)
+        flow contract; cross-agent and unknown contracts return 404 (no
+        existence oracle).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Token contract identifier (ct_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PoolKeyCreateRequest'
+      responses:
+        '201':
+          description: Pool key created (api_key shown once)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolKeyIssuedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    get:
+      tags: [tokencontract]
+      operationId: listTokenContractPoolKeys
+      summary: List pool key metadata for a token contract
+      description: |
+        Returns the pool key metadata (ids, last4, scope, timestamps, computed
+        status) scoped to the calling agent and wallet. No plaintext key or
+        hash material is returned. Cross-agent and unknown contracts return
+        404 (no existence oracle).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Token contract identifier (ct_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Pool key list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PoolKeyListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/token-contracts/{id}/keys/{key_id}:
+    delete:
+      tags: [tokencontract]
+      operationId: revokeTokenContractPoolKey
+      summary: Revoke a contract pool key immediately
+      description: |
+        Revokes one pool key immediately (DB revoked_at + endpoint.key_revoked)
+        and, in the same transaction, revokes every non-revoked, unexpired
+        token session of the key (token_session.revoked). Revoking an
+        already-revoked key is idempotent.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Token contract identifier (ct_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: key_id
+          in: path
+          required: true
+          description: Pool key identifier (ek_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204':
+          description: Pool key revoked
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/events:
     get:
       tags: [events]
@@ -3774,6 +3914,102 @@ components:
           type: string
         lease_status:
           type: string
+    PoolKeyCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        overlap_seconds:
+          type: integer
+          minimum: 0
+          maximum: 86400
+          default: 3600
+          description: Rotation overlap window for previous active pool keys.
+        expires_at:
+          type: string
+          format: date-time
+          description: Optional expiry for the new key (must be in the future).
+    PoolKeyIssuedResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, key_id, contract_id, scope_kind, api_key, last4, region, created_at]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        key_id:
+          type: string
+        contract_id:
+          type: string
+        scope_kind:
+          type: string
+          enum: [flow]
+          description: Key scope; B1 issues contract pool keys for flow token contracts only.
+        api_key:
+          type: string
+          description: Plaintext pool API key; shown once and never retrievable again. Redacted from persisted idempotency responses.
+        last4:
+          type: string
+          minLength: 4
+          maxLength: 4
+        region:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        overlap_seconds:
+          type: integer
+          description: Effective rotation overlap window applied to previous active keys.
+        rotated_key_ids:
+          type: array
+          description: Pool keys whose expiry was shortened by this rotation (absent when none).
+          items:
+            type: string
+    PoolKeyListResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, contract_id, scope_kind, region, keys]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        contract_id:
+          type: string
+        scope_kind:
+          type: string
+          enum: [flow]
+        region:
+          type: string
+        keys:
+          type: array
+          items:
+            $ref: '#/components/schemas/PoolKeyInfo'
+    PoolKeyInfo:
+      type: object
+      additionalProperties: false
+      required: [key_id, last4, scope_kind, status, created_at]
+      properties:
+        key_id:
+          type: string
+        last4:
+          type: string
+          minLength: 4
+          maxLength: 4
+        scope_kind:
+          type: string
+          enum: [flow]
+        status:
+          type: string
+          description: Key status; active, expired or revoked.
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: string
+          format: date-time
     SlaProbeRequest:
       type: object
       additionalProperties: false
