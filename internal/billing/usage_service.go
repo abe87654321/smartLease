@@ -2,6 +2,9 @@ package billing
 
 import (
 	"context"
+	"crypto/ed25519"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 
+	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/caps"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
@@ -18,6 +22,7 @@ import (
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/tokencontract"
 )
 
 // RunUsageIngest prices and charges all pending usage_batches (idempotent by
@@ -73,6 +78,15 @@ func (s *Service) ingestUsageBatch(ctx context.Context, nodeID, batchID string, 
 			return nil, nil
 		}
 		return nil, err
+	}
+	// B1-08 (IMPLEMENTATION.md §6.12): pool (contract) batches carry
+	// contract_id with a NULL lease_id (0022 XOR CHECK); they take the flow
+	// branch. Lease batches keep the existing path below.
+	if batch.ContractID.Valid && strings.TrimSpace(batch.ContractID.String) != "" {
+		if batch.LeaseID.Valid && strings.TrimSpace(batch.LeaseID.String) != "" {
+			return nil, fmt.Errorf("%w: batch has both lease_id and contract_id", ErrInvalidInput)
+		}
+		return s.ingestFlowUsageBatch(ctx, tx, q, batch, now)
 	}
 	if !batch.LeaseID.Valid || strings.TrimSpace(batch.LeaseID.String) == "" {
 		return nil, fmt.Errorf("%w: batch lease_id is missing", ErrInvalidInput)
@@ -329,6 +343,539 @@ func (s *Service) ingestUsageBatch(ctx context.Context, nodeID, batchID string, 
 		return nil, err
 	}
 	return &result, nil
+}
+
+// ingestFlowUsageBatch prices and charges one pending pool (contract) usage
+// batch against a signed flow token contract (B1-08, IMPLEMENTATION.md
+// §6.12). No hold is opened: exposure is bounded by the agent's monthly
+// spend cap (shared with lease charges, credits/refunds excluded) and the
+// wallet's available balance; overage above either bound is absorbed, so the
+// wallet is never charged more than it has and never goes negative. Lock
+// order: usage_batch (held by the caller) -> wallet -> contract -> agent ->
+// policy — the same wallet-first prefix as the lease paths; the overlap with
+// tokenflow.Sign (contract -> wallet -> agent) can only deadlock on a batch
+// for a contract being signed concurrently, which the gateway cannot produce
+// (sessions require a signed contract) — DECISIONS B1-08(1).
+func (s *Service) ingestFlowUsageBatch(ctx context.Context, tx pgx.Tx, q *db.Queries, batch db.GetPendingUsageBatchForUpdateRow, now time.Time) (*UsageIngestResult, error) {
+	contractID := strings.TrimSpace(batch.ContractID.String)
+	sessionID := strings.TrimSpace(batch.SessionID.String)
+	tokensIn, tokensOut, tokensCache := batch.TokensIn.Int64, batch.TokensOut.Int64, batch.TokensCache.Int64
+	if tokensIn < 0 || tokensOut < 0 || tokensCache < 0 ||
+		tokensIn > 1_000_000_000 || tokensOut > 1_000_000_000 || tokensCache > 1_000_000_000 {
+		return nil, fmt.Errorf("%w: invalid token counts", ErrInvalidInput)
+	}
+	if tokensCache > tokensIn {
+		return nil, fmt.Errorf("%w: tokens_cache must not exceed tokens_in", ErrInvalidInput)
+	}
+	windowStart := billingTimeFrom(batch.WindowStart)
+	windowEnd := billingTimeFrom(batch.WindowEnd)
+	if windowStart.IsZero() || windowEnd.IsZero() || windowEnd.Before(windowStart) {
+		return nil, fmt.Errorf("%w: invalid usage batch window", ErrInvalidInput)
+	}
+
+	// The contract row is read unlocked once for its owner columns only, so
+	// the wallet can be locked first; it is then re-read under FOR UPDATE as
+	// the authoritative state (signatures included).
+	preRow, err := q.GetTokenContract(ctx, contractID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrContractNotFound
+		}
+		return nil, err
+	}
+	if preRow.Kind != tokencontract.KindFlow {
+		// kind plan is rejected in B1 (DESIGN §4.1): a batch for any
+		// non-flow contract fails closed before locks or money movement.
+		return nil, fmt.Errorf("%w: batch contract kind %q", ErrContractInvalid, preRow.Kind)
+	}
+	walletRow, err := q.GetWalletByIDForUpdate(ctx, preRow.WalletID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrWalletNotFound
+		}
+		return nil, err
+	}
+	contractRow, err := q.GetTokenContractForUpdate(ctx, contractID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrContractNotFound
+		}
+		return nil, err
+	}
+	agentRow, err := q.GetLeaseAgentContextForUpdate(ctx, contractRow.AgentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrAgentNotFound
+		}
+		return nil, err
+	}
+	c, err := s.verifyStoredFlowContract(ctx, q, contractRow, walletRow, agentRow)
+	if err != nil {
+		return nil, err
+	}
+	if sessionID != "" {
+		// A non-empty session must resolve to this contract's session row.
+		// Expired/revoked sessions are accepted: the usage was metered while
+		// the key was valid (DECISIONS B1-06(5)).
+		if _, err := q.GetTokenSessionByContractAndID(ctx, db.GetTokenSessionByContractAndIDParams{
+			ContractID: contractRow.ID, ID: sessionID,
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, fmt.Errorf("%w: batch session does not belong to contract %s", ErrInvalidInput, contractRow.ID)
+			}
+			return nil, err
+		}
+	}
+
+	// Price from the contract's pinned versioned usage price (IMPLEMENTATION
+	// §6.12): model and region must match the signed body, currency must
+	// match the wallet (hard rule 10), and the price must already be valid.
+	ref := strings.TrimSpace(c.Pricing.Usage.PriceRef)
+	price, err := s.catalog.UsagePriceByID(ref)
+	if err != nil {
+		return nil, fmt.Errorf("%w: usage price %q: %v", ErrContractInvalid, ref, err)
+	}
+	if price.Region != c.Region {
+		return nil, &region.RegionMismatchError{Expected: c.Region, Got: price.Region}
+	}
+	if price.Model != c.Workload.Model {
+		return nil, fmt.Errorf("%w: usage price model %q does not match contract model %q", ErrContractInvalid, price.Model, c.Workload.Model)
+	}
+	if err := price.Per1MIn.CheckCurrency(money.Currency(walletRow.Currency)); err != nil {
+		return nil, err
+	}
+	if price.ValidFrom.After(now) {
+		return nil, fmt.Errorf("%w: usage price %q is not yet valid", ErrContractInvalid, ref)
+	}
+	priced, err := ComputeUsageCharge(price, tokensIn, tokensOut, tokensCache)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrContractInvalid, err)
+	}
+
+	capTime := windowStart
+	if capTime.IsZero() {
+		capTime = now
+	}
+	capState, err := loadFlowCapState(ctx, q, contractRow.AgentID, contractRow.RegionID, walletRow.Currency, walletRow.UserID, capTime)
+	if err != nil {
+		return nil, err
+	}
+	monthlyRemaining, err := remainingCap(capState.monthlyCap, capState.monthlyUsed)
+	if err != nil {
+		return nil, err
+	}
+	walletAvailable, err := money.Parse(walletRow.Balance, walletRow.Currency)
+	if err != nil {
+		return nil, fmt.Errorf("%w: invalid wallet balance", ErrHoldState)
+	}
+	charged, absorbed, err := flowChargeSplit(priced, monthlyRemaining, walletAvailable)
+	if err != nil {
+		return nil, err
+	}
+
+	result := UsageIngestResult{
+		NodeID: batch.NodeID, BatchID: batch.BatchID, ContractID: contractRow.ID,
+		TokensIn: tokensIn, TokensOut: tokensOut, TokensCache: tokensCache,
+		Currency: walletRow.Currency, Priced: priced, Charged: charged, Absorbed: absorbed,
+	}
+	var (
+		chargeID  string
+		ledgerSeq int64
+	)
+	if charged.IsPositive() {
+		if _, err := q.ChargeWalletBalance(ctx, db.ChargeWalletBalanceParams{
+			ID: walletRow.ID, Amount: charged.ValueString(),
+		}); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil, ErrInsufficientBalance
+			}
+			return nil, err
+		}
+		chargeID, err = newBillingID("ch", now)
+		if err != nil {
+			return nil, err
+		}
+		payload, err := json.Marshal(struct {
+			ContractID    string       `json:"contract_id"`
+			ChargeID      string       `json:"charge_id"`
+			Kind          string       `json:"kind"`
+			Amount        money.Amount `json:"amount"`
+			Currency      string       `json:"currency"`
+			PricedAmount  money.Amount `json:"priced_amount"`
+			Absorbed      money.Amount `json:"absorbed_amount"`
+			UsagePriceRef string       `json:"usage_price_ref"`
+			TokensIn      int64        `json:"tokens_in"`
+			TokensOut     int64        `json:"tokens_out"`
+			TokensCache   int64        `json:"tokens_cache"`
+			WindowStart   time.Time    `json:"window_start"`
+			WindowEnd     time.Time    `json:"window_end"`
+			NodeID        string       `json:"node_id"`
+			BatchID       string       `json:"batch_id"`
+			SessionID     string       `json:"session_id,omitempty"`
+		}{
+			ContractID: contractRow.ID, ChargeID: chargeID, Kind: "usage",
+			Amount: charged, Currency: walletRow.Currency,
+			PricedAmount: priced, Absorbed: absorbed,
+			UsagePriceRef: ref,
+			TokensIn:      tokensIn, TokensOut: tokensOut, TokensCache: tokensCache,
+			WindowStart: windowStart.UTC(), WindowEnd: windowEnd.UTC(),
+			NodeID: batch.NodeID, BatchID: batch.BatchID, SessionID: sessionID,
+		})
+		if err != nil {
+			return nil, err
+		}
+		entry, err := ledger.Append(ctx, tx, ledger.AppendInput{
+			RegionID: contractRow.RegionID, Kind: "billing.usage", RefID: contractRow.ID,
+			Body: payload, CreatedAt: now,
+		})
+		if err != nil {
+			return nil, err
+		}
+		ledgerSeq = entry.Seq
+		if err := q.InsertCharge(ctx, db.InsertChargeParams{
+			ID: chargeID, LeaseID: pgtype.Text{}, ContractID: billingNullableText(contractRow.ID), Kind: "usage",
+			Currency: walletRow.Currency, WindowStart: ts(windowStart), WindowEnd: ts(windowEnd),
+			LedgerSeq: entry.Seq, Amount: charged.ValueString(),
+		}); err != nil {
+			return nil, err
+		}
+		if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
+			AgentID:      billingNullableText(contractRow.AgentID),
+			UserID:       billingNullableText(walletRow.UserID),
+			Action:       "billing.usage",
+			ParamsDigest: entry.Hash[:],
+			Result:       billingNullableText(chargeID),
+			LedgerSeq:    pgtype.Int8{Int64: entry.Seq, Valid: true},
+			CreatedAt:    ts(now),
+		}); err != nil {
+			return nil, err
+		}
+		result.ChargeID = chargeID
+		result.LedgerSeq = ledgerSeq
+	}
+
+	updated, err := q.MarkUsageBatchIngested(ctx, db.MarkUsageBatchIngestedParams{
+		NodeID: batch.NodeID, BatchID: batch.BatchID,
+		IngestedAt:     ts(now),
+		ChargeID:       pgtype.Text{String: chargeID, Valid: chargeID != ""},
+		AbsorbedAmount: absorbed.ValueString(),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if updated != 1 {
+		return nil, ErrUsageBatchAlreadyIngested
+	}
+
+	// Monthly cap events for the flow charge (no per-lease daily cap applies:
+	// a flow contract has no lease, and B1 has no per-contract daily throttle).
+	monthlyAfter, err := capState.monthlyUsed.Add(charged)
+	if err != nil {
+		return nil, err
+	}
+	events, err := s.recordFlowCapEvents(ctx, q, contractRow, walletRow, capState, monthlyAfter, capTime, now)
+	if err != nil {
+		return nil, err
+	}
+	result.Events = append(result.Events, events...)
+
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
+// verifyStoredFlowContract re-validates a stored flow token contract against
+// its row, the locked wallet and the agent row, and verifies both
+// signatures (IMPLEMENTATION.md §6.12). Every failure fails closed: the
+// caller returns an error, the transaction rolls back, and the batch stays
+// pending with no money movement.
+func (s *Service) verifyStoredFlowContract(
+	ctx context.Context,
+	q *db.Queries,
+	contractRow db.GetTokenContractForUpdateRow,
+	walletRow db.GetWalletByIDForUpdateRow,
+	agentRow db.GetLeaseAgentContextForUpdateRow,
+) (tokencontract.TokenContract, error) {
+	if contractRow.Kind != tokencontract.KindFlow {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: contract kind %q is not billable in B1", ErrContractInvalid, contractRow.Kind)
+	}
+	// "Signed" means both signatures and the ledger anchor are present.
+	if len(contractRow.LesseeSig) == 0 || len(contractRow.LessorSig) == 0 || !contractRow.LedgerSeq.Valid {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: contract is not signed", ErrContractInvalid)
+	}
+	// The contracts.body column stores the body without its signatures
+	// object; the lessee/lessor signature columns plus the ledger anchor row
+	// are the stored signature state (written by tokenflow.Sign).
+	var c tokencontract.TokenContract
+	if err := json.Unmarshal(contractRow.Body, &c); err != nil {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: decode body: %v", ErrContractInvalid, err)
+	}
+	c.Signatures = nil
+	if err := c.Validate(); err != nil {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: %v", ErrContractInvalid, err)
+	}
+	if c.ContractID != contractRow.ID {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: contract_id mismatch", ErrContractInvalid)
+	}
+	recomputedHash, err := tokencontract.Hash(c)
+	if err != nil {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: %v", ErrContractInvalid, err)
+	}
+	if len(contractRow.BodyHash) != 32 || !constantTimeEqual(recomputedHash[:], contractRow.BodyHash) {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: body_hash mismatch", ErrContractInvalid)
+	}
+	// Row/body ownership and region isolation (hard rule 10).
+	if contractRow.WalletID != walletRow.ID || c.Parties.Wallet != walletRow.ID {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: contract wallet mismatch", ErrContractInvalid)
+	}
+	if contractRow.AgentID != agentRow.ID || c.Parties.Agent != agentRow.ID {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: contract agent mismatch", ErrContractInvalid)
+	}
+	if contractRow.RegionID != walletRow.RegionID || c.Region != walletRow.RegionID {
+		return tokencontract.TokenContract{}, &region.RegionMismatchError{Expected: walletRow.RegionID, Got: c.Region}
+	}
+	if c.Currency != walletRow.Currency {
+		return tokencontract.TokenContract{}, &money.CurrencyMismatchError{
+			Expected: money.Currency(walletRow.Currency), Got: money.Currency(c.Currency),
+		}
+	}
+	// The key fingerprint signed into the body must match the agent's stored
+	// public key.
+	if c.Parties.AgentKeyFP != auth.KeyFingerprint(agentRow.Pubkey) {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: agent key fingerprint mismatch", ErrContractInvalid)
+	}
+	// Reconstruct the stored Signatures block from the row columns and the
+	// ledger anchor entry (the same pattern tokenflow.Get uses), then verify
+	// both signatures against the body hash.
+	entry, err := q.GetLedgerEntryBySeq(ctx, db.GetLedgerEntryBySeqParams{
+		RegionID: contractRow.RegionID, Seq: contractRow.LedgerSeq.Int64,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return tokencontract.TokenContract{}, fmt.Errorf("%w: contract ledger anchor missing", ErrContractInvalid)
+		}
+		return tokencontract.TokenContract{}, err
+	}
+	tsStr := entry.CreatedAt.Time.UTC().Format(time.RFC3339)
+	c.Signatures = &tokencontract.Signatures{
+		LesseeAgent: contract.Signature{
+			Alg: "ed25519",
+			Sig: base64.RawURLEncoding.EncodeToString(contractRow.LesseeSig),
+			Ts:  tsStr,
+		},
+		Lessor: contract.Signature{
+			Alg: "ed25519",
+			Sig: base64.RawURLEncoding.EncodeToString(contractRow.LessorSig),
+			Ts:  tsStr,
+		},
+		Ledger: &contract.LedgerSignature{
+			Hash: "sha256:" + hex.EncodeToString(entry.Hash[:]),
+			Seq:  entry.Seq,
+		},
+	}
+	if err := c.Validate(); err != nil {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: signatures: %v", ErrContractInvalid, err)
+	}
+	if err := tokencontract.VerifyLessee(c, ed25519.PublicKey(agentRow.Pubkey)); err != nil {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: lessee signature: %v", ErrContractInvalid, err)
+	}
+	// The lessor signature verifies against the platform key. Without a
+	// configured platform signer the branch fails closed (DECISIONS B1-08(2)).
+	if s.signer == nil {
+		return tokencontract.TokenContract{}, ErrNoPlatformSigner
+	}
+	platformPub, err := s.signer.PublicKey(ctx)
+	if err != nil {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: platform public key: %v", ErrNoPlatformSigner, err)
+	}
+	if err := tokencontract.VerifyLessor(c, platformPub); err != nil {
+		return tokencontract.TokenContract{}, fmt.Errorf("%w: lessor signature: %v", ErrContractInvalid, err)
+	}
+	return c, nil
+}
+
+// flowCapState is the agent's monthly spend cap state for a flow usage batch
+// (IMPLEMENTATION.md §6.12). Flow contracts have no per-lease daily cap; the
+// monthly cap is the agent's policy spend_per_month_max, shared with lease
+// charges through GetCapsMonthlyCharges.
+type flowCapState struct {
+	monthlyCap   money.Amount
+	monthlyUsed  money.Amount
+	monthStart   time.Time
+	monthEnd     time.Time
+	location     *time.Location
+	walletUserID string
+}
+
+// loadFlowCapState loads the agent's monthly spend cap state: the current
+// approved policy (locked FOR UPDATE, the same lock the lease ingest path
+// takes so a concurrent policy change cannot move the cap mid-charge) and the
+// month-to-date consumption in the region's local billing month. Consumption
+// is lease charges + flow charges (GetCapsMonthlyCharges, B1-08) plus open
+// holds; credits/refunds are excluded by the query.
+func loadFlowCapState(ctx context.Context, q *db.Queries, agentID, regionID, currency, walletUserID string, at time.Time) (flowCapState, error) {
+	tz, err := q.GetRegionTimezone(ctx, regionID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return flowCapState{}, fmt.Errorf("%w: region %q not found", ErrContractInvalid, regionID)
+		}
+		return flowCapState{}, err
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return flowCapState{}, fmt.Errorf("%w: region timezone %q: %v", ErrContractInvalid, tz, err)
+	}
+	policyRow, err := q.GetLatestPolicyForAgentForUpdate(ctx, agentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return flowCapState{}, fmt.Errorf("%w: policy not found for agent", ErrContractInvalid)
+		}
+		return flowCapState{}, err
+	}
+	pol, err := policy.Parse(policyRow.Body)
+	if err != nil {
+		return flowCapState{}, fmt.Errorf("%w: invalid policy: %v", ErrContractInvalid, err)
+	}
+	_, policyHash, err := policy.CanonicalBody(pol)
+	if err != nil {
+		return flowCapState{}, fmt.Errorf("%w: invalid policy: %v", ErrContractInvalid, err)
+	}
+	if len(policyRow.BodyHash) != 32 || !constantTimeEqual(policyHash[:], policyRow.BodyHash) {
+		return flowCapState{}, fmt.Errorf("%w: policy body_hash mismatch", ErrContractInvalid)
+	}
+	if pol.Agent != agentID {
+		return flowCapState{}, fmt.Errorf("%w: policy agent mismatch", ErrContractInvalid)
+	}
+	if pol.Currency != currency {
+		return flowCapState{}, &money.CurrencyMismatchError{
+			Expected: money.Currency(currency), Got: money.Currency(pol.Currency),
+		}
+	}
+	monthlyCap, err := money.Parse(pol.Caps.SpendPerMonthMax, currency)
+	if err != nil || monthlyCap.IsNegative() {
+		return flowCapState{}, fmt.Errorf("%w: invalid monthly spend cap", ErrContractInvalid)
+	}
+	monthStart, monthEnd := caps.MonthWindow(at, loc)
+	chargesRaw, err := q.GetCapsMonthlyCharges(ctx, db.GetCapsMonthlyChargesParams{
+		AgentID: agentID, RegionID: regionID, Currency: currency,
+		WindowStart: ts(monthStart), WindowStart_2: ts(monthEnd),
+	})
+	if err != nil {
+		return flowCapState{}, err
+	}
+	chargeTotal, err := money.Parse(chargesRaw, currency)
+	if err != nil {
+		return flowCapState{}, fmt.Errorf("%w: invalid monthly charges total", ErrContractInvalid)
+	}
+	holdsRaw, err := q.GetCapsOpenHolds(ctx, db.GetCapsOpenHoldsParams{
+		AgentID: agentID, RegionID: regionID, Currency: currency,
+	})
+	if err != nil {
+		return flowCapState{}, err
+	}
+	holdsTotal, err := money.Parse(holdsRaw, currency)
+	if err != nil {
+		return flowCapState{}, fmt.Errorf("%w: invalid open holds total", ErrContractInvalid)
+	}
+	monthlyUsed, err := chargeTotal.Add(holdsTotal)
+	if err != nil {
+		return flowCapState{}, err
+	}
+	if monthlyUsed.IsNegative() {
+		return flowCapState{}, fmt.Errorf("%w: negative usage total", ErrContractInvalid)
+	}
+	return flowCapState{
+		monthlyCap: monthlyCap, monthlyUsed: monthlyUsed,
+		monthStart: monthStart, monthEnd: monthEnd,
+		location: loc, walletUserID: walletUserID,
+	}, nil
+}
+
+// recordFlowCapEvents emits the monthly cap warning/reached events for a flow
+// charge. It reuses the lease path's scope key (agent:<id>:month:<ym>) and
+// dedupe (HasCapEvent + the InsertEventIfAbsent unique index), so each
+// agent-month warns/reaches at most once across lease and flow charges.
+func (s *Service) recordFlowCapEvents(
+	ctx context.Context, q *db.Queries,
+	contractRow db.GetTokenContractForUpdateRow, walletRow db.GetWalletByIDForUpdateRow,
+	state flowCapState, monthlyUsed money.Amount, eventTime, now time.Time,
+) (events []string, err error) {
+	record := func(eventType, scopeKey string, used, limit money.Amount, threshold int, periodStart, periodEnd time.Time) (bool, error) {
+		exists, err := q.HasCapEvent(ctx, db.HasCapEventParams{EventType: eventType, ScopeKey: scopeKey})
+		if err != nil {
+			return false, err
+		}
+		if exists {
+			return false, nil
+		}
+		payload, err := json.Marshal(struct {
+			AgentID          string       `json:"agent_id"`
+			ContractID       string       `json:"contract_id"`
+			WalletID         string       `json:"wallet_id"`
+			Cap              string       `json:"cap"`
+			ScopeKey         string       `json:"scope_key"`
+			Used             money.Amount `json:"used"`
+			Limit            money.Amount `json:"limit"`
+			ThresholdPercent int          `json:"threshold_percent"`
+			PeriodStart      time.Time    `json:"period_start"`
+			PeriodEnd        time.Time    `json:"period_end"`
+		}{
+			AgentID: contractRow.AgentID, ContractID: contractRow.ID, WalletID: walletRow.ID,
+			Cap: UsageCapMonthly, ScopeKey: scopeKey, Used: used, Limit: limit,
+			ThresholdPercent: threshold, PeriodStart: periodStart.UTC(), PeriodEnd: periodEnd.UTC(),
+		})
+		if err != nil {
+			return false, err
+		}
+		inserted, err := q.InsertEventIfAbsent(ctx, db.InsertEventIfAbsentParams{
+			WalletID: walletRow.ID, AgentID: billingNullableText(contractRow.AgentID),
+			Type: eventType, Payload: payload, CreatedAt: ts(now),
+		})
+		if err != nil {
+			return false, err
+		}
+		if inserted != 1 {
+			// Another writer inserted the same (type, scope_key) concurrently;
+			// the unique index is the DB-level dedupe backstop.
+			return false, nil
+		}
+		if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
+			AgentID: billingNullableText(contractRow.AgentID),
+			UserID:  billingNullableText(walletRow.UserID),
+			Action:  eventType, ParamsDigest: nil,
+			Result:    billingNullableText(scopeKey),
+			CreatedAt: ts(now),
+		}); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	warned, reached, err := EvaluateUsageCap(state.monthlyCap, monthlyUsed)
+	if err != nil {
+		return nil, err
+	}
+	monthKey := eventTime.In(state.location).Format("2006-01")
+	scopeKey := fmt.Sprintf("agent:%s:month:%s", contractRow.AgentID, monthKey)
+	if warned {
+		ok, err := record("cap.warning", scopeKey, monthlyUsed, state.monthlyCap, CapWarningPercent, state.monthStart, state.monthEnd)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			events = append(events, "cap.warning")
+		}
+	}
+	if reached {
+		ok, err := record("cap.reached", scopeKey, monthlyUsed, state.monthlyCap, CapReachedPercent, state.monthStart, state.monthEnd)
+		if err != nil {
+			return nil, err
+		}
+		if ok {
+			events = append(events, "cap.reached")
+		}
+	}
+	return events, nil
 }
 
 func verifyStoredContractForBilling(contractRow db.GetContractByLeaseIDForUpdateRow, leaseID, leaseContractID, walletID, leaseRegion, walletCurrency string) (contract.Contract, error) {

@@ -12,18 +12,17 @@ INSERT INTO usage_batches (
 ON CONFLICT (node_id, batch_id) DO NOTHING;
 
 -- name: ListPendingUsageBatches :many
--- Lease batches only: pool (contract) batches stay pending (ingested_at
--- NULL) until the B1-08 contract billing branch lands, and must not error
--- the lease ingest tick.
-SELECT node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+-- Both owners (B1-08): lease batches carry lease_id with NULL contract_id,
+-- pool (contract) batches carry contract_id (+ session_id) with NULL lease_id
+-- (0022 XOR CHECK). The ingest branch dispatches on contract_id.
+SELECT node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 FROM usage_batches
 WHERE ingested_at IS NULL
-  AND lease_id IS NOT NULL
 ORDER BY window_start ASC, node_id ASC, batch_id ASC
 LIMIT sqlc.arg(limit_count)::int;
 
 -- name: GetPendingUsageBatchForUpdate :one
-SELECT node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+SELECT node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 FROM usage_batches
 WHERE node_id = $1
   AND batch_id = $2

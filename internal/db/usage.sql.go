@@ -77,7 +77,7 @@ func (q *Queries) GetLeaseUsageChargesInWindow(ctx context.Context, arg GetLease
 }
 
 const getPendingUsageBatchForUpdate = `-- name: GetPendingUsageBatchForUpdate :one
-SELECT node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+SELECT node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 FROM usage_batches
 WHERE node_id = $1
   AND batch_id = $2
@@ -94,6 +94,8 @@ type GetPendingUsageBatchForUpdateRow struct {
 	NodeID      string
 	BatchID     string
 	LeaseID     pgtype.Text
+	ContractID  pgtype.Text
+	SessionID   pgtype.Text
 	TokensIn    pgtype.Int8
 	TokensOut   pgtype.Int8
 	TokensCache pgtype.Int8
@@ -108,6 +110,8 @@ func (q *Queries) GetPendingUsageBatchForUpdate(ctx context.Context, arg GetPend
 		&i.NodeID,
 		&i.BatchID,
 		&i.LeaseID,
+		&i.ContractID,
+		&i.SessionID,
 		&i.TokensIn,
 		&i.TokensOut,
 		&i.TokensCache,
@@ -254,10 +258,9 @@ func (q *Queries) ListLeasesForUsageCaps(ctx context.Context) ([]ListLeasesForUs
 }
 
 const listPendingUsageBatches = `-- name: ListPendingUsageBatches :many
-SELECT node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+SELECT node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 FROM usage_batches
 WHERE ingested_at IS NULL
-  AND lease_id IS NOT NULL
 ORDER BY window_start ASC, node_id ASC, batch_id ASC
 LIMIT $1::int
 `
@@ -266,6 +269,8 @@ type ListPendingUsageBatchesRow struct {
 	NodeID      string
 	BatchID     string
 	LeaseID     pgtype.Text
+	ContractID  pgtype.Text
+	SessionID   pgtype.Text
 	TokensIn    pgtype.Int8
 	TokensOut   pgtype.Int8
 	TokensCache pgtype.Int8
@@ -273,9 +278,9 @@ type ListPendingUsageBatchesRow struct {
 	WindowEnd   pgtype.Timestamptz
 }
 
-// Lease batches only: pool (contract) batches stay pending (ingested_at
-// NULL) until the B1-08 contract billing branch lands, and must not error
-// the lease ingest tick.
+// Both owners (B1-08): lease batches carry lease_id with NULL contract_id,
+// pool (contract) batches carry contract_id (+ session_id) with NULL lease_id
+// (0022 XOR CHECK). The ingest branch dispatches on contract_id.
 func (q *Queries) ListPendingUsageBatches(ctx context.Context, limitCount int32) ([]ListPendingUsageBatchesRow, error) {
 	rows, err := q.db.Query(ctx, listPendingUsageBatches, limitCount)
 	if err != nil {
@@ -289,6 +294,8 @@ func (q *Queries) ListPendingUsageBatches(ctx context.Context, limitCount int32)
 			&i.NodeID,
 			&i.BatchID,
 			&i.LeaseID,
+			&i.ContractID,
+			&i.SessionID,
 			&i.TokensIn,
 			&i.TokensOut,
 			&i.TokensCache,

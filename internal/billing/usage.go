@@ -27,11 +27,13 @@ const (
 )
 
 // UsageIngestResult reports the outcome of pricing and charging one metered
-// usage batch.
+// usage batch. Exactly one of LeaseID / ContractID is set: lease batches
+// carry LeaseID, flow contract batches carry ContractID (B1-08).
 type UsageIngestResult struct {
 	NodeID      string
 	BatchID     string
 	LeaseID     string
+	ContractID  string
 	TokensIn    int64
 	TokensOut   int64
 	TokensCache int64
@@ -156,4 +158,41 @@ func minAmount(a, b money.Amount) (money.Amount, error) {
 		return a, nil
 	}
 	return b, nil
+}
+
+// flowChargeSplit bounds a priced flow usage batch by the agent's remaining
+// monthly spend cap headroom and the wallet's available balance
+// (IMPLEMENTATION.md §6.12): charged = min(priced, monthlyRemaining,
+// walletAvailable); absorbed = priced - charged. Overage above either bound
+// is absorbed by the platform — the wallet is never charged more than it has
+// and never goes negative. All three amounts must share one currency and be
+// non-negative.
+func flowChargeSplit(priced, monthlyRemaining, walletAvailable money.Amount) (charged, absorbed money.Amount, err error) {
+	for name, amount := range map[string]money.Amount{
+		"priced": priced, "monthly_remaining": monthlyRemaining, "wallet_available": walletAvailable,
+	} {
+		if !amount.Valid() {
+			return money.Amount{}, money.Amount{}, fmt.Errorf("%w: %s must be a valid amount", ErrInvalidInput, name)
+		}
+		if amount.IsNegative() {
+			return money.Amount{}, money.Amount{}, fmt.Errorf("%w: %s must not be negative", ErrInvalidInput, name)
+		}
+	}
+	currency := priced.Currency()
+	if err := monthlyRemaining.CheckCurrency(currency); err != nil {
+		return money.Amount{}, money.Amount{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if err := walletAvailable.CheckCurrency(currency); err != nil {
+		return money.Amount{}, money.Amount{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	if charged, err = minAmount(priced, monthlyRemaining); err != nil {
+		return money.Amount{}, money.Amount{}, err
+	}
+	if charged, err = minAmount(charged, walletAvailable); err != nil {
+		return money.Amount{}, money.Amount{}, err
+	}
+	if absorbed, err = priced.Sub(charged); err != nil {
+		return money.Amount{}, money.Amount{}, err
+	}
+	return charged, absorbed, nil
 }

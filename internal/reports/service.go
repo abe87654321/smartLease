@@ -242,6 +242,63 @@ func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, time
 		})
 	}
 
+	// Flow contract rows (B1-08, DESIGN §6.1): wallet-scoped through
+	// contracts.wallet_id, keyed by contract_id.
+	contractKinds, err := q.SumWalletContractChargesByKind(ctx, db.SumWalletContractChargesByKindParams{
+		WalletID: walletID, Currency: currency,
+		WindowStart: reportTS(w.From), WindowStart_2: reportTS(w.To),
+	})
+	if err != nil {
+		return reportData{}, fmt.Errorf("reports: sum contract charges: %w", err)
+	}
+	for _, row := range contractKinds {
+		amt, err := parseDecimal(row.Amount)
+		if err != nil {
+			return reportData{}, err
+		}
+		out.contractChargesByKind = append(out.contractChargesByKind, contractChargeAgg{
+			Kind: row.Kind, Amount: amt, Count: row.ChargeCount, MinSeq: row.MinSeq, MaxSeq: row.MaxSeq,
+		})
+	}
+
+	contractCharges, err := q.SumWalletContractChargesByContract(ctx, db.SumWalletContractChargesByContractParams{
+		WalletID: walletID, Currency: currency,
+		WindowStart: reportTS(w.From), WindowStart_2: reportTS(w.To),
+	})
+	if err != nil {
+		return reportData{}, fmt.Errorf("reports: sum contract charges by contract: %w", err)
+	}
+	for _, row := range contractCharges {
+		if !row.ContractID.Valid || strings.TrimSpace(row.ContractID.String) == "" {
+			continue
+		}
+		amt, err := parseDecimal(row.Amount)
+		if err != nil {
+			return reportData{}, err
+		}
+		out.contractChargesByContract = append(out.contractChargesByContract, contractChargeAgg{
+			ContractID: row.ContractID.String, Kind: row.Kind, Model: row.Model,
+			Amount: amt, Count: row.ChargeCount, MinSeq: row.MinSeq, MaxSeq: row.MaxSeq,
+		})
+	}
+
+	contractTokens, err := q.SumWalletContractUsageTokens(ctx, db.SumWalletContractUsageTokensParams{
+		WalletID: walletID, WindowStart: reportTS(w.From), WindowStart_2: reportTS(w.To),
+	})
+	if err != nil {
+		return reportData{}, fmt.Errorf("reports: sum contract usage tokens: %w", err)
+	}
+	for _, row := range contractTokens {
+		if !row.ContractID.Valid || strings.TrimSpace(row.ContractID.String) == "" {
+			continue
+		}
+		out.usageByContract = append(out.usageByContract, usageContractAgg{
+			ContractID: row.ContractID.String, Model: row.Model,
+			TokensIn: row.TokensIn, TokensOut: row.TokensOut, TokensCache: row.TokensCache,
+			Batches: row.Batches, PendingBatches: row.PendingBatches,
+		})
+	}
+
 	samples, err := q.ListWalletSlaSamplesInWindow(ctx, db.ListWalletSlaSamplesInWindowParams{
 		WalletID: walletID, At: reportTS(w.From), At_2: reportTS(w.To),
 	})

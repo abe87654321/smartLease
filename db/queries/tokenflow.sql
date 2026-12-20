@@ -62,6 +62,16 @@ WHERE id = $1
   AND (expires_at IS NULL OR expires_at > $3::timestamptz)
 FOR UPDATE;
 
+-- name: GetTokenSessionByContractAndID :one
+-- B1-08 ingest validation: a usage batch's session_id must resolve to a
+-- token_sessions row of its contract. Expired and revoked sessions are
+-- accepted at billing time (DECISIONS B1-06(5)): the usage was metered while
+-- the key was valid, so it is legitimate consumption.
+SELECT id, contract_id, pool_key_id, deployment_id, region_id, created_at, expires_at, revoked_at
+FROM token_sessions
+WHERE contract_id = $1
+  AND id = $2;
+
 -- name: InsertTokenSession :exec
 -- Session resolution (B1-07): the row stores the SHA-256 hash of the
 -- `qls_` session key plus last4 only (session_key_hash UNIQUE, 0022). The

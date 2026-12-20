@@ -75,6 +75,28 @@ type usageHourAgg struct {
 	TokensCache int64
 }
 
+// Flow contract aggregates (B1-08, DESIGN.md §6.1): wallet-scoped rows keyed
+// by contract_id (no lease id); exact decimals, typed Money, source_refs as
+// for lease rows. Existing lease rows and report keys are unchanged.
+type contractChargeAgg struct {
+	ContractID     string
+	Kind           string
+	Model          string
+	Amount         decimal.Decimal
+	Count          int64
+	MinSeq, MaxSeq int64
+}
+
+type usageContractAgg struct {
+	ContractID     string
+	Model          string
+	TokensIn       int64
+	TokensOut      int64
+	TokensCache    int64
+	Batches        int64
+	PendingBatches int64
+}
+
 type slaSampleRow struct {
 	LeaseID string
 	At      time.Time
@@ -108,16 +130,20 @@ type endpointKeyRow struct {
 }
 
 type reportData struct {
-	leases              []leaseInfo
-	chargeTotals        []chargeAgg
-	chargeByLease       []leaseChargeAgg
-	credits             []creditRow
-	usageByLease        []usageLeaseAgg
-	usageByLeaseHour    []usageHourAgg
-	slaSamples          []slaSampleRow
-	duplicates          []duplicateChargeRow
-	failedConfirmations []failedConfirmationRow
-	endpointKeys        []endpointKeyRow
+	leases           []leaseInfo
+	chargeTotals     []chargeAgg
+	chargeByLease    []leaseChargeAgg
+	credits          []creditRow
+	usageByLease     []usageLeaseAgg
+	usageByLeaseHour []usageHourAgg
+	// Flow contract rows (B1-08); empty for wallets without flow usage.
+	contractChargesByKind     []contractChargeAgg
+	contractChargesByContract []contractChargeAgg
+	usageByContract           []usageContractAgg
+	slaSamples                []slaSampleRow
+	duplicates                []duplicateChargeRow
+	failedConfirmations       []failedConfirmationRow
+	endpointKeys              []endpointKeyRow
 }
 
 // figureRecorder records a source_ref for every figure added to report data.
@@ -178,6 +204,28 @@ func metricRef(kind string, from, to time.Time) string {
 
 func metricLeaseRef(kind, leaseID string, from, to time.Time) string {
 	return fmt.Sprintf("metric:%s:%s:%s:%s", kind, leaseID, from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+}
+
+// metricContractRef is the flow-contract analogue of metricLeaseRef: one
+// source_ref per (metric, contract_id, window).
+func metricContractRef(kind, contractID string, from, to time.Time) string {
+	return fmt.Sprintf("metric:%s:%s:%s:%s", kind, contractID, from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+}
+
+// chargeKindRows merges the wallet's lease charge rows and flow contract
+// charge rows into the per-kind aggregate input (B1-08): summary
+// month-to-date and cost totals count flow usage charges in the same kind
+// buckets as lease usage. The 0022 exactly-one-owner CHECK means no charge
+// appears in both slices, so nothing is double-counted.
+func chargeKindRows(leaseRows []chargeAgg, contractRows []contractChargeAgg) []chargeAgg {
+	out := make([]chargeAgg, 0, len(leaseRows)+len(contractRows))
+	out = append(out, leaseRows...)
+	for _, row := range contractRows {
+		out = append(out, chargeAgg{
+			Kind: row.Kind, Amount: row.Amount, Count: row.Count, MinSeq: row.MinSeq, MaxSeq: row.MaxSeq,
+		})
+	}
+	return out
 }
 
 func baselineRef(asOf, model string, from, to time.Time) string {
@@ -449,7 +497,9 @@ func BuildSummary(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, e
 		}
 	}
 
-	kt := aggregateCharges(d.chargeTotals)
+	// B1-08: month-to-date cost includes flow contract usage charges in the
+	// same kind buckets (DESIGN §6.1); existing keys unchanged.
+	kt := aggregateCharges(chargeKindRows(d.chargeTotals, d.contractChargesByKind))
 	rentalAmt, err := amountOf(meta.Currency, kt.amount("rental_hour"))
 	if err != nil {
 		return Report{}, err
@@ -558,9 +608,13 @@ func BuildSummary(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, e
 
 	// cost_per_1k_tokens (DESIGN.md §6.1 C-3): (rental + usage - credits)
 	// per 1k output tokens, refunds excluded; null + no_tokens basis note
-	// when the window has no output tokens.
+	// when the window has no output tokens. B1-08: the output-token
+	// denominator includes flow contract tokens (wallet-scoped).
 	var totalTokensOut int64
 	for _, row := range d.usageByLease {
+		totalTokensOut += row.TokensOut
+	}
+	for _, row := range d.usageByContract {
 		totalTokensOut += row.TokensOut
 	}
 	costPer1K, costPer1KOK, err := costPer1KTokens(meta.Currency, kt.costBasisNet(), totalTokensOut)
@@ -608,6 +662,9 @@ func BuildUsage(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, err
 	lmap := leaseMap(d)
 	usageRef := metricRef("usage", w.From, w.To)
 
+	// B1-08: token totals include flow contract batches (wallet-scoped,
+	// DESIGN §6.1); the lease-only by_lease / by_time_of_use sections are
+	// unchanged.
 	var totalIn, totalOut, totalCache, totalBatches, totalPending int64
 	byLease := map[string]any{}
 	leaseIDs := make([]string, 0, len(d.usageByLease))
@@ -615,6 +672,13 @@ func BuildUsage(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, err
 	for _, row := range d.usageByLease {
 		usageByLeaseID[row.LeaseID] = row
 		leaseIDs = append(leaseIDs, row.LeaseID)
+		totalIn += row.TokensIn
+		totalOut += row.TokensOut
+		totalCache += row.TokensCache
+		totalBatches += row.Batches
+		totalPending += row.PendingBatches
+	}
+	for _, row := range d.usageByContract {
 		totalIn += row.TokensIn
 		totalOut += row.TokensOut
 		totalCache += row.TokensCache
@@ -678,6 +742,33 @@ func BuildUsage(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, err
 		"by_lease":       byLease,
 		"by_time_of_use": byTOU,
 	}
+	// B1-08: flow contract rows, keyed by contract_id (no lease id). The key
+	// is present only when the wallet has contract batches in the window, so
+	// existing report shapes for lease-only wallets are byte-identical.
+	if len(d.usageByContract) > 0 {
+		byContract := map[string]any{}
+		contractIDs := make([]string, 0, len(d.usageByContract))
+		usageByContractID := make(map[string]usageContractAgg, len(d.usageByContract))
+		for _, row := range d.usageByContract {
+			usageByContractID[row.ContractID] = row
+			contractIDs = append(contractIDs, row.ContractID)
+		}
+		sort.Strings(contractIDs)
+		for _, id := range contractIDs {
+			row := usageByContractID[id]
+			ref := metricContractRef("usage", id, w.From, w.To)
+			byContract[id] = map[string]any{
+				"model":           row.Model,
+				"tokens_in":       f.num("by_contract/"+id+"/tokens_in", row.TokensIn, ref),
+				"tokens_out":      f.num("by_contract/"+id+"/tokens_out", row.TokensOut, ref),
+				"tokens_cache":    f.num("by_contract/"+id+"/tokens_cache", row.TokensCache, ref),
+				"batches":         f.num("by_contract/"+id+"/batches", row.Batches, ref),
+				"pending_batches": f.num("by_contract/"+id+"/pending_batches", row.PendingBatches, ref),
+				"source_ref":      ref,
+			}
+		}
+		data["by_contract"] = byContract
+	}
 	return Report{
 		Type: TypeUsage, Region: meta.Region, Currency: meta.Currency, Timezone: meta.Timezone,
 		GeneratedAt: meta.Now, Data: data, SourceRefs: f.refs,
@@ -717,7 +808,9 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 	f := newFigures()
 	lmap := leaseMap(d)
 
-	kt := aggregateCharges(d.chargeTotals)
+	// B1-08: totals include flow contract usage charges in the same kind
+	// buckets (DESIGN §6.1); existing keys unchanged.
+	kt := aggregateCharges(chargeKindRows(d.chargeTotals, d.contractChargesByKind))
 	rental, err := amountOf(meta.Currency, kt.amount("rental_hour"))
 	if err != nil {
 		return Report{}, err
@@ -816,6 +909,77 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 		}
 	}
 
+	// B1-08: flow contract charges, keyed by contract_id (no lease id; a flow
+	// contract has no rental, so net == usage). The key is present only when
+	// the wallet has contract charges in the window, so existing report
+	// shapes for lease-only wallets are unchanged.
+	var byContract map[string]any
+	if len(d.contractChargesByContract) > 0 {
+		byContract = map[string]any{}
+		perContract := map[string]map[string]contractChargeAgg{}
+		perContractMinMax := map[string][2]int64{}
+		contractModels := map[string]string{}
+		for _, row := range d.contractChargesByContract {
+			if perContract[row.ContractID] == nil {
+				perContract[row.ContractID] = map[string]contractChargeAgg{}
+			}
+			perContract[row.ContractID][row.Kind] = row
+			if contractModels[row.ContractID] == "" {
+				contractModels[row.ContractID] = row.Model
+			}
+			mm := perContractMinMax[row.ContractID]
+			if row.MinSeq > 0 {
+				if mm[0] == 0 || row.MinSeq < mm[0] {
+					mm[0] = row.MinSeq
+				}
+				if row.MaxSeq > mm[1] {
+					mm[1] = row.MaxSeq
+				}
+				perContractMinMax[row.ContractID] = mm
+			}
+		}
+		contractIDs := make([]string, 0, len(perContract))
+		for id := range perContract {
+			contractIDs = append(contractIDs, id)
+		}
+		sort.Strings(contractIDs)
+		for _, id := range contractIDs {
+			kinds := perContract[id]
+			get := func(kind string) decimal.Decimal {
+				if row, ok := kinds[kind]; ok {
+					return row.Amount
+				}
+				return decimal.Zero
+			}
+			refFor := func(kind string) string {
+				if row, ok := kinds[kind]; ok && row.MinSeq > 0 {
+					return ledgerRef(meta.Region, row.MinSeq, row.MaxSeq)
+				}
+				return metricContractRef("charges."+kind, id, w.From, w.To)
+			}
+			cUsage, err := amountOf(meta.Currency, get("usage"))
+			if err != nil {
+				return Report{}, err
+			}
+			cNet := get("rental_hour").Add(get("usage")).Sub(get("credit")).Sub(get("refund"))
+			cNetAmt, err := amountOf(meta.Currency, cNet)
+			if err != nil {
+				return Report{}, err
+			}
+			cNetRef := metricContractRef("charges.net", id, w.From, w.To)
+			if mm := perContractMinMax[id]; mm[0] > 0 {
+				cNetRef = ledgerRef(meta.Region, mm[0], mm[1])
+			}
+			base := "by_contract/" + id + "/"
+			byContract[id] = map[string]any{
+				"model":      contractModels[id],
+				"usage":      f.money(base+"usage", cUsage, refFor("usage")),
+				"net":        f.money(base+"net", cNetAmt, cNetRef),
+				"source_ref": cNetRef,
+			}
+		}
+	}
+
 	// Baseline comparison: group usage tokens by model and price them with the
 	// official API baseline. Cached tokens clamp to tokens_in like billing.
 	type modelTokens struct{ in, out, cache int64 }
@@ -825,6 +989,22 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 		if model == "" {
 			model = lmap[row.LeaseID].Model
 		}
+		if model == "" {
+			model = "unknown"
+		}
+		m := byModelTokens[model]
+		if m == nil {
+			m = &modelTokens{}
+			byModelTokens[model] = m
+		}
+		m.in += row.TokensIn
+		m.out += row.TokensOut
+		m.cache += row.TokensCache
+	}
+	// B1-08: flow contract tokens join the per-model baseline comparison so
+	// actual (now including flow) and official API cost stay comparable.
+	for _, row := range d.usageByContract {
+		model := row.Model
 		if model == "" {
 			model = "unknown"
 		}
@@ -917,6 +1097,11 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 		},
 		"by_lease": byLease,
 		"baseline": baseline,
+	}
+	// B1-08: flow contract rows, keyed by contract_id; present only when the
+	// wallet has contract charges in the window (lease-only shape unchanged).
+	if byContract != nil {
+		data["by_contract"] = byContract
 	}
 	return Report{
 		Type: TypeCost, Region: meta.Region, Currency: meta.Currency, Timezone: meta.Timezone,

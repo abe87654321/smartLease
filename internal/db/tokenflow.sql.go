@@ -90,6 +90,49 @@ func (q *Queries) GetTokenContractForUpdate(ctx context.Context, id string) (Get
 	return i, err
 }
 
+const getTokenSessionByContractAndID = `-- name: GetTokenSessionByContractAndID :one
+SELECT id, contract_id, pool_key_id, deployment_id, region_id, created_at, expires_at, revoked_at
+FROM token_sessions
+WHERE contract_id = $1
+  AND id = $2
+`
+
+type GetTokenSessionByContractAndIDParams struct {
+	ContractID string
+	ID         string
+}
+
+type GetTokenSessionByContractAndIDRow struct {
+	ID           string
+	ContractID   string
+	PoolKeyID    string
+	DeploymentID string
+	RegionID     string
+	CreatedAt    pgtype.Timestamptz
+	ExpiresAt    pgtype.Timestamptz
+	RevokedAt    pgtype.Timestamptz
+}
+
+// B1-08 ingest validation: a usage batch's session_id must resolve to a
+// token_sessions row of its contract. Expired and revoked sessions are
+// accepted at billing time (DECISIONS B1-06(5)): the usage was metered while
+// the key was valid, so it is legitimate consumption.
+func (q *Queries) GetTokenSessionByContractAndID(ctx context.Context, arg GetTokenSessionByContractAndIDParams) (GetTokenSessionByContractAndIDRow, error) {
+	row := q.db.QueryRow(ctx, getTokenSessionByContractAndID, arg.ContractID, arg.ID)
+	var i GetTokenSessionByContractAndIDRow
+	err := row.Scan(
+		&i.ID,
+		&i.ContractID,
+		&i.PoolKeyID,
+		&i.DeploymentID,
+		&i.RegionID,
+		&i.CreatedAt,
+		&i.ExpiresAt,
+		&i.RevokedAt,
+	)
+	return i, err
+}
+
 const insertFlowContract = `-- name: InsertFlowContract :exec
 
 INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)

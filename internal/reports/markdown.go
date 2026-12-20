@@ -269,11 +269,29 @@ func usageSections(data map[string]any) []mdSection {
 		touBody = mdTable([]string{"Multiplier", "Input", "Output", "Cache read"}, rows)
 	}
 
-	return []mdSection{
+	sections := []mdSection{
 		{"Token totals", totalsBody},
 		{"By lease", leaseBody},
 		{"Time-of-use split", touBody},
 	}
+	// B1-08: flow contract rows, keyed by contract_id; rendered only when the
+	// wallet has contract batches in the window (existing snapshots unchanged).
+	byContract := asMap(data["by_contract"])
+	if len(byContract) > 0 {
+		rows := make([][]string, 0, len(byContract))
+		for _, id := range sortedMapKeys(byContract) {
+			m := asMap(byContract[id])
+			rows = append(rows, []string{
+				id, fmtAny(m["model"]), fmtAny(m["tokens_in"]), fmtAny(m["tokens_out"]),
+				fmtAny(m["tokens_cache"]), fmtAny(m["batches"]), fmtAny(m["pending_batches"]),
+			})
+		}
+		sections = append(sections, mdSection{
+			"By contract",
+			mdTable([]string{"Contract", "Model", "Input", "Output", "Cache read", "Batches", "Pending"}, rows),
+		})
+	}
+	return sections
 }
 
 func numericLess(a, b string) bool {
@@ -337,11 +355,28 @@ func costSections(data map[string]any) []mdSection {
 		baselineBody.WriteString("\nNo usage tokens in the selected window.\n")
 	}
 
-	return []mdSection{
+	sections := []mdSection{
 		{"Totals", totalsBody},
 		{"By lease", leaseBody},
-		{"Baseline comparison", baselineBody.String()},
 	}
+	// B1-08: flow contract charges, keyed by contract_id; rendered only when
+	// the wallet has contract charges in the window.
+	byContract := asMap(data["by_contract"])
+	if len(byContract) > 0 {
+		rows := make([][]string, 0, len(byContract))
+		for _, id := range sortedMapKeys(byContract) {
+			m := asMap(byContract[id])
+			rows = append(rows, []string{
+				id, fmtAny(m["model"]), fmtMoney(m["usage"]), fmtMoney(m["net"]),
+			})
+		}
+		sections = append(sections, mdSection{
+			"By contract",
+			mdTable([]string{"Contract", "Model", "Usage", "Net"}, rows),
+		})
+	}
+	sections = append(sections, mdSection{"Baseline comparison", baselineBody.String()})
+	return sections
 }
 
 // --- performance ---

@@ -51,8 +51,11 @@ WHERE lease_id = $1
 ORDER BY at;
 
 -- name: InsertCharge :exec
-INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
-VALUES ($1, $2, $3, sqlc.arg(amount)::text::numeric, $4, $5, $6, $7);
+-- Exactly-one owner (0022 CHECK): lease charges carry lease_id with a NULL
+-- contract_id; flow contract charges (B1-08) carry contract_id with a NULL
+-- lease_id.
+INSERT INTO charges (id, lease_id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
+VALUES ($1, $2, sqlc.narg(contract_id), $3, sqlc.arg(amount)::text::numeric, $4, $5, $6, $7);
 
 -- name: AddHoldCaptured :execrows
 UPDATE holds

@@ -26,6 +26,15 @@ import (
 var (
 	// ErrLeaseNotFound is returned when the lease does not exist.
 	ErrLeaseNotFound = errors.New("billing: lease not found")
+	// ErrAgentNotFound is returned when a billing path cannot load the
+	// agent row (flow usage ingest needs the stored agent public key to
+	// verify the lessee signature).
+	ErrAgentNotFound = errors.New("billing: agent not found")
+	// ErrNoPlatformSigner is returned when a flow usage batch needs lessor
+	// signature verification but the service has no platform signing key
+	// configured; the batch is not charged and stays pending (fail closed,
+	// DECISIONS B1-08(2)).
+	ErrNoPlatformSigner = errors.New("billing: platform signer not configured")
 	// ErrContractNotFound is returned when the lease has no linked contract.
 	ErrContractNotFound = errors.New("billing: contract not found")
 	// ErrContractInvalid is returned when the stored contract body/hash is
@@ -47,15 +56,23 @@ type DB interface {
 	Begin(ctx context.Context) (pgx.Tx, error)
 }
 
-// Config configures the billing service clock.
+// Config configures the billing service clock and platform signing key.
 type Config struct {
 	Now func() time.Time
+	// PlatformSigner is the platform signing key. The flow usage ingest
+	// branch (B1-08, IMPLEMENTATION.md §6.12) verifies the stored
+	// token contract's lessor signature against its public key, so it is
+	// required for contract batches. When nil the flow branch fails closed:
+	// contract batches are never charged and stay pending. The lease path
+	// (hourly billing, period close, cancel, lease usage) does not need it.
+	PlatformSigner contract.Signer
 }
 
 // Service runs hourly billing, period close and cancel settlement.
 type Service struct {
 	db      DB
 	catalog *pricing.Catalog
+	signer  contract.Signer
 	now     func() time.Time
 }
 
@@ -70,7 +87,7 @@ func NewService(database DB, catalog *pricing.Catalog, cfg Config) (*Service, er
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Service{db: database, catalog: catalog, now: cfg.Now}, nil
+	return &Service{db: database, catalog: catalog, signer: cfg.PlatformSigner, now: cfg.Now}, nil
 }
 
 // Settlement reports the charges captured and hold amount released for one

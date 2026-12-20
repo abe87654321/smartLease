@@ -18,6 +18,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	eventbus "github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/lease"
@@ -70,8 +71,13 @@ type Config struct {
 	MigrationOfferInterval  time.Duration
 	GCInterval              time.Duration
 	LedgerVerifyInterval    time.Duration
-	Now                     func() time.Time
-	Logger                  *slog.Logger
+	// PlatformSigner is the platform signing key; the flow usage ingest
+	// branch verifies stored token contract lessor signatures with it
+	// (B1-08). Nil keeps the lease paths working; contract batches fail
+	// closed (DECISIONS B1-08(2)).
+	PlatformSigner contract.Signer
+	Now            func() time.Time
+	Logger         *slog.Logger
 }
 
 func main() {
@@ -109,6 +115,14 @@ func configFromEnv() (Config, error) {
 	dsn := strings.TrimSpace(os.Getenv("DATABASE_URL"))
 	if dsn == "" {
 		return Config{}, errors.New("DATABASE_URL is required")
+	}
+	var platformSigner contract.Signer
+	if keyFile := strings.TrimSpace(os.Getenv("PLATFORM_SIGNING_KEY_FILE")); keyFile != "" {
+		signer, err := contract.NewFileSigner(keyFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("PLATFORM_SIGNING_KEY_FILE: %w", err)
+		}
+		platformSigner = signer
 	}
 	appBase := strings.TrimSpace(os.Getenv("APP_BASE_URL"))
 	if appBase == "" {
@@ -162,6 +176,7 @@ func configFromEnv() (Config, error) {
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
 		EndpointDomain:          strings.TrimSpace(os.Getenv("ENDPOINT_DOMAIN")),
+		PlatformSigner:          platformSigner,
 		Interval:                interval,
 		UsageInterval:           usageInterval,
 		RenewalInterval:         renewalInterval,
@@ -240,7 +255,7 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("catalog seed: %w", err)
 	}
-	billingSvc, err := billing.NewService(pool, catalog, billing.Config{Now: cfg.Now})
+	billingSvc, err := billing.NewService(pool, catalog, billing.Config{Now: cfg.Now, PlatformSigner: cfg.PlatformSigner})
 	if err != nil {
 		return err
 	}

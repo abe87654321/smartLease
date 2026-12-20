@@ -82,8 +82,8 @@ func (q *Queries) CloseHold(ctx context.Context, id string) (int64, error) {
 }
 
 const insertCharge = `-- name: InsertCharge :exec
-INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
-VALUES ($1, $2, $3, $8::text::numeric, $4, $5, $6, $7)
+INSERT INTO charges (id, lease_id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
+VALUES ($1, $2, $8, $3, $9::text::numeric, $4, $5, $6, $7)
 `
 
 type InsertChargeParams struct {
@@ -94,9 +94,13 @@ type InsertChargeParams struct {
 	WindowStart pgtype.Timestamptz
 	WindowEnd   pgtype.Timestamptz
 	LedgerSeq   int64
+	ContractID  pgtype.Text
 	Amount      string
 }
 
+// Exactly-one owner (0022 CHECK): lease charges carry lease_id with a NULL
+// contract_id; flow contract charges (B1-08) carry contract_id with a NULL
+// lease_id.
 func (q *Queries) InsertCharge(ctx context.Context, arg InsertChargeParams) error {
 	_, err := q.db.Exec(ctx, insertCharge,
 		arg.ID,
@@ -106,6 +110,7 @@ func (q *Queries) InsertCharge(ctx context.Context, arg InsertChargeParams) erro
 		arg.WindowStart,
 		arg.WindowEnd,
 		arg.LedgerSeq,
+		arg.ContractID,
 		arg.Amount,
 	)
 	return err

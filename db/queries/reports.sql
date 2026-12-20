@@ -63,6 +63,59 @@ WHERE l.wallet_id = $1
   AND c.window_start < $4
 ORDER BY c.ledger_seq ASC, c.id ASC;
 
+-- Flow contract charge/token reads (B1-08, DESIGN.md §6.1): wallet-scoped
+-- through contracts.wallet_id like every other report query; flow rows are
+-- keyed by contract_id (no lease id) and never mix currencies (region
+-- isolation, hard rule 10).
+
+-- name: SumWalletContractChargesByKind :many
+SELECT c.kind,
+       SUM(c.amount)::text AS amount,
+       COUNT(*)::bigint AS charge_count,
+       MIN(c.ledger_seq)::bigint AS min_seq,
+       MAX(c.ledger_seq)::bigint AS max_seq
+FROM charges c
+JOIN contracts ct ON ct.id = c.contract_id
+WHERE ct.wallet_id = $1
+  AND c.currency = $2
+  AND c.window_start >= $3
+  AND c.window_start < $4
+GROUP BY c.kind
+ORDER BY c.kind;
+
+-- name: SumWalletContractChargesByContract :many
+SELECT c.contract_id,
+       c.kind,
+       COALESCE(ct.body->'workload'->>'model', '')::text AS model,
+       SUM(c.amount)::text AS amount,
+       COUNT(*)::bigint AS charge_count,
+       MIN(c.ledger_seq)::bigint AS min_seq,
+       MAX(c.ledger_seq)::bigint AS max_seq
+FROM charges c
+JOIN contracts ct ON ct.id = c.contract_id
+WHERE ct.wallet_id = $1
+  AND c.currency = $2
+  AND c.window_start >= $3
+  AND c.window_start < $4
+GROUP BY c.contract_id, c.kind, (ct.body->'workload'->>'model')
+ORDER BY c.contract_id, c.kind;
+
+-- name: SumWalletContractUsageTokens :many
+SELECT ub.contract_id,
+       COALESCE(ct.body->'workload'->>'model', '')::text AS model,
+       COALESCE(SUM(ub.tokens_in), 0)::bigint AS tokens_in,
+       COALESCE(SUM(ub.tokens_out), 0)::bigint AS tokens_out,
+       COALESCE(SUM(ub.tokens_cache), 0)::bigint AS tokens_cache,
+       COUNT(*)::bigint AS batches,
+       COUNT(*) FILTER (WHERE ub.ingested_at IS NULL)::bigint AS pending_batches
+FROM usage_batches ub
+JOIN contracts ct ON ct.id = ub.contract_id
+WHERE ct.wallet_id = $1
+  AND ub.window_start >= $2
+  AND ub.window_start < $3
+GROUP BY ub.contract_id, (ct.body->'workload'->>'model')
+ORDER BY ub.contract_id;
+
 -- name: SumWalletUsageTokensForReport :many
 SELECT ub.lease_id,
        COALESCE(c.body->'workload'->>'model', '')::text AS model,

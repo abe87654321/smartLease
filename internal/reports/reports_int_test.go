@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -297,4 +298,174 @@ func TestInt_ReportsWalletScopingAndFigures(t *testing.T) {
 	if _, err := svc.Generate(ctx, Query{WalletID: w1, Type: Type("bogus")}); !errors.Is(err, ErrUnsupportedType) {
 		t.Errorf("bad type err = %v", err)
 	}
+}
+
+// TestInt_ReportsFlowContractInclusion pins DESIGN.md §6.1 for B1-08: wallet
+// summary/usage/cost reports include flow contract usage charges and tokens
+// (typed money, source_refs, wallet-scoped, keyed by contract_id with no
+// lease id), while the existing lease rows and report keys are unchanged and
+// other wallets' contracts never leak.
+func TestInt_ReportsFlowContractInclusion(t *testing.T) {
+	ctx := context.Background()
+	pool := openReportsTestPool(t)
+	suffix := fmt.Sprintf("rptf_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) // 2026-12-18 18:00 Asia/Shanghai
+	w1, w2 := "w_f1_"+suffix, "w_f2_"+suffix
+	u1, u2 := "u_f1_"+suffix, "u_f2_"+suffix
+	ag1, ag2 := "ag_f1_"+suffix, "ag_f2_"+suffix
+	ls1 := "ls_f1_" + suffix
+	ct1, ctOther := "ctf1_"+suffix, "ctfo_"+suffix
+
+	mustExec(t, pool, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`)
+	mustExec(t, pool, `INSERT INTO users (id, created_at) VALUES ($1, $2), ($3, $2)`, u1, now, u2)
+	mustExec(t, pool, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES
+		($1, $2, 'cn-gd', 'CNY', 500, 0), ($3, $4, 'cn-gd', 'CNY', 500, 0)`, w1, u1, w2, u2)
+	mustExec(t, pool, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at) VALUES
+		($1, $2, 'flow rep agent', '\x01', $3, 'active', $4),
+		($5, $6, 'flow rep agent 2', '\x02', $7, 'active', $4)`,
+		ag1, w1, "fpf1_"+suffix, now, ag2, w2, "fpf2_"+suffix)
+
+	winStart := time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC)
+	periodStart := time.Date(2026, 12, 2, 2, 0, 0, 0, time.UTC)
+	// Lease side (unchanged behaviour): one active lease with rental + usage charges.
+	mustExec(t, pool, `INSERT INTO leases
+		(id, wallet_id, agent_id, region_id, contract_id, state, sla_status, period_start, period_end, created_at)
+		VALUES ($1, $2, $3, 'cn-gd', $4, 'active', 'ok', $5, $6, $5)`,
+		ls1, w1, ag1, "ctfl1_"+suffix, periodStart, periodStart.AddDate(1, 0, 0))
+	mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, sha256($5::bytea))`,
+		"ctfl1_"+suffix, ls1, w1, ag1, contractBody("ctfl1_"+suffix, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8"))
+
+	// Flow side: a contract-owned charge + token rows for w1 and, in w2, an
+	// identical-shaped row that must not leak.
+	flowContract := func(id, wallet, agent, model string) {
+		body := fmt.Sprintf(`{"workload": {"model": %q, "recipe_id": "rc-20", "benchmark_id": "bm-x"}}`, model)
+		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, NULL, 'flow', $2, $3, 'cn-gd', $4::jsonb, sha256($4::bytea))`, id, wallet, agent, body)
+	}
+	flowContract(ct1, w1, ag1, "Qwen3-32B")
+	flowContract(ctOther, w2, ag2, "Qwen3-32B")
+
+	insertCharge := func(id, leaseID, contractID, kind, amount string, seq int64) {
+		var leaseRef, contractRef any
+		if leaseID != "" {
+			leaseRef = leaseID
+		}
+		if contractID != "" {
+			contractRef = contractID
+		}
+		mustExec(t, pool, `INSERT INTO charges (id, lease_id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
+			VALUES ($1, $2, $3, $4, $5::numeric, 'CNY', $6, $7, $8)`,
+			id, leaseRef, contractRef, kind, amount, winStart, winStart.Add(time.Hour), seq)
+	}
+	insertCharge("ch_f_rent_"+suffix, ls1, "", "rental_hour", "40.00", 1)
+	insertCharge("ch_f_use_"+suffix, ls1, "", "usage", "10.00", 2)
+	insertCharge("ch_f_ct1a_"+suffix, "", ct1, "usage", "15.00", 3)
+	insertCharge("ch_f_ct1b_"+suffix, "", ct1, "usage", "5.00", 4)
+	insertCharge("ch_f_other_"+suffix, "", ctOther, "usage", "777.00", 5)
+
+	insertLeaseBatch := func(batch string, in, out, cache int64, ingested *time.Time) {
+		mustExec(t, pool, `INSERT INTO usage_batches
+			(node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, ingested_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			"nd_f", batch, ls1, in, out, cache, winStart, winStart.Add(time.Minute), ingested)
+	}
+	insertContractBatch := func(batch, contractID string, in, out, cache int64, ingested *time.Time) {
+		mustExec(t, pool, `INSERT INTO usage_batches
+			(node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, ingested_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			"nd_f", batch, contractID, in, out, cache, winStart, winStart.Add(time.Minute), ingested)
+	}
+	ingestedAt := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
+	insertLeaseBatch("b_l1", 1000, 500, 200, &ingestedAt)
+	insertContractBatch("b_c1", ct1, 400, 300, 100, &ingestedAt)
+	insertContractBatch("b_c2", ct1, 100, 50, 0, nil) // pending
+	insertContractBatch("b_other", ctOther, 900000, 800000, 0, &ingestedAt)
+
+	cat := pricing.DefaultCatalog()
+	clock := now
+	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	gen := func(typ Type, wallet string) Report {
+		t.Helper()
+		r, err := svc.Generate(ctx, Query{WalletID: wallet, Type: typ})
+		if err != nil {
+			t.Fatalf("Generate(%s, %s): %v", typ, wallet, err)
+		}
+		return r
+	}
+
+	// Summary: month-to-date usage counts lease + flow usage charges; rental
+	// and net are the union as well.
+	summary := gen(TypeSummary, w1)
+	assertMoney(t, summary.Data, "month_to_date/rental", "40.00", "CNY")
+	assertMoney(t, summary.Data, "month_to_date/usage", "30.00", "CNY") // 10 lease + 20 flow
+	assertMoney(t, summary.Data, "month_to_date/net", "70.00", "CNY")
+	if ref := summary.SourceRefs["month_to_date/usage"]; !strings.HasPrefix(ref, "ledger:cn-gd:") {
+		t.Errorf("summary usage source_ref = %q, want a ledger range", ref)
+	}
+
+	// Usage: token totals include flow contract batches; by_lease is
+	// unchanged; by_contract is keyed by contract_id with source_refs.
+	usageRep := gen(TypeUsage, w1)
+	assertInt(t, usageRep.Data, "tokens/in", 1500)   // 1000 lease + 400 + 100 flow
+	assertInt(t, usageRep.Data, "tokens/out", 850)   // 500 + 300 + 50
+	assertInt(t, usageRep.Data, "tokens/cache", 300) // 200 + 100
+	assertInt(t, usageRep.Data, "tokens/batches", 3)
+	assertInt(t, usageRep.Data, "tokens/pending_batches", 1)
+	assertInt(t, usageRep.Data, "by_lease/"+ls1+"/tokens_in", 1000)
+	assertInt(t, usageRep.Data, "by_contract/"+ct1+"/tokens_in", 500)
+	assertInt(t, usageRep.Data, "by_contract/"+ct1+"/tokens_out", 350)
+	assertInt(t, usageRep.Data, "by_contract/"+ct1+"/tokens_cache", 100)
+	assertInt(t, usageRep.Data, "by_contract/"+ct1+"/batches", 2)
+	assertInt(t, usageRep.Data, "by_contract/"+ct1+"/pending_batches", 1)
+	assertString(t, usageRep.Data, "by_contract/"+ct1+"/model", "Qwen3-32B")
+	if v, _ := lookup(usageRep.Data, "by_contract/"+ctOther); v != nil {
+		t.Fatal("usage report leaked other wallet contract")
+	}
+	if ref := usageRep.SourceRefs["by_contract/"+ct1+"/tokens_in"]; !strings.HasPrefix(ref, "metric:usage:"+ct1+":") {
+		t.Errorf("by_contract tokens source_ref = %q, want metric:usage:<contract>:...", ref)
+	}
+
+	// Cost: totals include flow usage charges; by_contract rows carry typed
+	// money + ledger source_refs; by_lease is unchanged.
+	costRep := gen(TypeCost, w1)
+	assertMoney(t, costRep.Data, "totals/rental", "40.00", "CNY")
+	assertMoney(t, costRep.Data, "totals/usage", "30.00", "CNY") // 10 lease + 20 flow
+	assertMoney(t, costRep.Data, "totals/net", "70.00", "CNY")
+	assertMoney(t, costRep.Data, "by_lease/"+ls1+"/usage", "10.00", "CNY")
+	assertMoney(t, costRep.Data, "by_lease/"+ls1+"/rental", "40.00", "CNY")
+	assertMoney(t, costRep.Data, "by_contract/"+ct1+"/usage", "20.00", "CNY")
+	assertMoney(t, costRep.Data, "by_contract/"+ct1+"/net", "20.00", "CNY") // flow has no rental
+	assertString(t, costRep.Data, "by_contract/"+ct1+"/model", "Qwen3-32B")
+	if ref := costRep.SourceRefs["by_contract/"+ct1+"/usage"]; ref != "ledger:cn-gd:3..4" {
+		t.Errorf("by_contract usage source_ref = %q, want ledger:cn-gd:3..4", ref)
+	}
+	if v, _ := lookup(costRep.Data, "by_contract/"+ctOther); v != nil {
+		t.Fatal("cost report leaked other wallet contract")
+	}
+
+	// Wallet 2 sees its own flow rows and none of w1's.
+	w2Summary := gen(TypeSummary, w2)
+	assertMoney(t, w2Summary.Data, "month_to_date/usage", "777.00", "CNY")
+	w2Cost := gen(TypeCost, w2)
+	if v, _ := lookup(w2Cost.Data, "by_contract/"+ct1); v != nil {
+		t.Fatal("wallet 2 cost report leaked wallet 1 contract")
+	}
+	assertMoney(t, w2Cost.Data, "by_contract/"+ctOther+"/usage", "777.00", "CNY")
+
+	// ETag stable across generated_at ticks when the data is unchanged.
+	etag1 := summary.ETag("json")
+	clock = now.Add(time.Hour)
+	summaryLater, err := svc.Generate(ctx, Query{WalletID: w1, Type: TypeSummary})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summaryLater.ETag("json") != etag1 {
+		t.Error("ETag changed when only generated_at changed")
+	}
+	clock = now
 }

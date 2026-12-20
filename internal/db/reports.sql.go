@@ -491,6 +491,202 @@ func (q *Queries) SumWalletChargesByLease(ctx context.Context, arg SumWalletChar
 	return items, nil
 }
 
+const sumWalletContractChargesByContract = `-- name: SumWalletContractChargesByContract :many
+SELECT c.contract_id,
+       c.kind,
+       COALESCE(ct.body->'workload'->>'model', '')::text AS model,
+       SUM(c.amount)::text AS amount,
+       COUNT(*)::bigint AS charge_count,
+       MIN(c.ledger_seq)::bigint AS min_seq,
+       MAX(c.ledger_seq)::bigint AS max_seq
+FROM charges c
+JOIN contracts ct ON ct.id = c.contract_id
+WHERE ct.wallet_id = $1
+  AND c.currency = $2
+  AND c.window_start >= $3
+  AND c.window_start < $4
+GROUP BY c.contract_id, c.kind, (ct.body->'workload'->>'model')
+ORDER BY c.contract_id, c.kind
+`
+
+type SumWalletContractChargesByContractParams struct {
+	WalletID      string
+	Currency      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+type SumWalletContractChargesByContractRow struct {
+	ContractID  pgtype.Text
+	Kind        string
+	Model       string
+	Amount      string
+	ChargeCount int64
+	MinSeq      int64
+	MaxSeq      int64
+}
+
+func (q *Queries) SumWalletContractChargesByContract(ctx context.Context, arg SumWalletContractChargesByContractParams) ([]SumWalletContractChargesByContractRow, error) {
+	rows, err := q.db.Query(ctx, sumWalletContractChargesByContract,
+		arg.WalletID,
+		arg.Currency,
+		arg.WindowStart,
+		arg.WindowStart_2,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SumWalletContractChargesByContractRow{}
+	for rows.Next() {
+		var i SumWalletContractChargesByContractRow
+		if err := rows.Scan(
+			&i.ContractID,
+			&i.Kind,
+			&i.Model,
+			&i.Amount,
+			&i.ChargeCount,
+			&i.MinSeq,
+			&i.MaxSeq,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sumWalletContractChargesByKind = `-- name: SumWalletContractChargesByKind :many
+
+SELECT c.kind,
+       SUM(c.amount)::text AS amount,
+       COUNT(*)::bigint AS charge_count,
+       MIN(c.ledger_seq)::bigint AS min_seq,
+       MAX(c.ledger_seq)::bigint AS max_seq
+FROM charges c
+JOIN contracts ct ON ct.id = c.contract_id
+WHERE ct.wallet_id = $1
+  AND c.currency = $2
+  AND c.window_start >= $3
+  AND c.window_start < $4
+GROUP BY c.kind
+ORDER BY c.kind
+`
+
+type SumWalletContractChargesByKindParams struct {
+	WalletID      string
+	Currency      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+type SumWalletContractChargesByKindRow struct {
+	Kind        string
+	Amount      string
+	ChargeCount int64
+	MinSeq      int64
+	MaxSeq      int64
+}
+
+// Flow contract charge/token reads (B1-08, DESIGN.md §6.1): wallet-scoped
+// through contracts.wallet_id like every other report query; flow rows are
+// keyed by contract_id (no lease id) and never mix currencies (region
+// isolation, hard rule 10).
+func (q *Queries) SumWalletContractChargesByKind(ctx context.Context, arg SumWalletContractChargesByKindParams) ([]SumWalletContractChargesByKindRow, error) {
+	rows, err := q.db.Query(ctx, sumWalletContractChargesByKind,
+		arg.WalletID,
+		arg.Currency,
+		arg.WindowStart,
+		arg.WindowStart_2,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SumWalletContractChargesByKindRow{}
+	for rows.Next() {
+		var i SumWalletContractChargesByKindRow
+		if err := rows.Scan(
+			&i.Kind,
+			&i.Amount,
+			&i.ChargeCount,
+			&i.MinSeq,
+			&i.MaxSeq,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sumWalletContractUsageTokens = `-- name: SumWalletContractUsageTokens :many
+SELECT ub.contract_id,
+       COALESCE(ct.body->'workload'->>'model', '')::text AS model,
+       COALESCE(SUM(ub.tokens_in), 0)::bigint AS tokens_in,
+       COALESCE(SUM(ub.tokens_out), 0)::bigint AS tokens_out,
+       COALESCE(SUM(ub.tokens_cache), 0)::bigint AS tokens_cache,
+       COUNT(*)::bigint AS batches,
+       COUNT(*) FILTER (WHERE ub.ingested_at IS NULL)::bigint AS pending_batches
+FROM usage_batches ub
+JOIN contracts ct ON ct.id = ub.contract_id
+WHERE ct.wallet_id = $1
+  AND ub.window_start >= $2
+  AND ub.window_start < $3
+GROUP BY ub.contract_id, (ct.body->'workload'->>'model')
+ORDER BY ub.contract_id
+`
+
+type SumWalletContractUsageTokensParams struct {
+	WalletID      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+type SumWalletContractUsageTokensRow struct {
+	ContractID     pgtype.Text
+	Model          string
+	TokensIn       int64
+	TokensOut      int64
+	TokensCache    int64
+	Batches        int64
+	PendingBatches int64
+}
+
+func (q *Queries) SumWalletContractUsageTokens(ctx context.Context, arg SumWalletContractUsageTokensParams) ([]SumWalletContractUsageTokensRow, error) {
+	rows, err := q.db.Query(ctx, sumWalletContractUsageTokens, arg.WalletID, arg.WindowStart, arg.WindowStart_2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SumWalletContractUsageTokensRow{}
+	for rows.Next() {
+		var i SumWalletContractUsageTokensRow
+		if err := rows.Scan(
+			&i.ContractID,
+			&i.Model,
+			&i.TokensIn,
+			&i.TokensOut,
+			&i.TokensCache,
+			&i.Batches,
+			&i.PendingBatches,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const sumWalletUsageTokensByLeaseLocalHour = `-- name: SumWalletUsageTokensByLeaseLocalHour :many
 SELECT ub.lease_id,
        EXTRACT(HOUR FROM (ub.window_start AT TIME ZONE $1::text))::int AS local_hour,

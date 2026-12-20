@@ -7,16 +7,34 @@ SELECT timezone FROM regions WHERE id = $1;
 -- name: GetCapsMonthlyCharges :one
 -- Monthly spend cap counts actual consumption only (rental_hour + usage).
 -- Positive credit/refund rows are adjustments and must not consume cap
--- headroom (audit M2).
-SELECT COALESCE(SUM(c.amount), 0)::text AS total
-FROM charges c
-JOIN leases l ON l.id = c.lease_id
-WHERE l.agent_id = $1
-  AND l.region_id = $2
-  AND c.currency = $3
-  AND c.kind IN ('rental_hour', 'usage')
-  AND c.window_start >= $4
-  AND c.window_start < $5;
+-- headroom (audit M2). B1-08 (IMPLEMENTATION.md §6.12): the sum spans the
+-- agent's lease charges (via leases) and flow contract charges (via
+-- contracts) so flow usage consumes the same monthly cap as lease charges
+-- and vice versa. The 0022 exactly-one-owner CHECK on charges (lease_id XOR
+-- contract_id) means no charge can be counted twice. Region isolation
+-- (hard rule 10) filters both joins by the agent's region.
+SELECT COALESCE(SUM(amount), 0)::text AS total
+FROM (
+    SELECT c.amount
+    FROM charges c
+    JOIN leases l ON l.id = c.lease_id
+    WHERE l.agent_id = $1
+      AND l.region_id = $2
+      AND c.currency = $3
+      AND c.kind IN ('rental_hour', 'usage')
+      AND c.window_start >= $4
+      AND c.window_start < $5
+    UNION ALL
+    SELECT c.amount
+    FROM charges c
+    JOIN contracts ct ON ct.id = c.contract_id
+    WHERE ct.agent_id = $1
+      AND ct.region_id = $2
+      AND c.currency = $3
+      AND c.kind IN ('rental_hour', 'usage')
+      AND c.window_start >= $4
+      AND c.window_start < $5
+) monthly_consumption;
 
 -- name: GetCapsOpenHolds :one
 SELECT COALESCE(SUM(h.amount - h.captured), 0)::text AS total

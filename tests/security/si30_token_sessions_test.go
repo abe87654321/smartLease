@@ -340,8 +340,8 @@ func TestSec_SI30_TokenSessionSQLPinning(t *testing.T) {
 	// the insert must see revocation/rotation state changes committed
 	// concurrently (a live session for a revoked key was the MEDIUM review
 	// finding).
-	if strings.Index(tf, "name: LockTokenContractForSession") < 0 ||
-		strings.Index(tf, "name: LockPoolKeyForSession") < 0 {
+	if !strings.Contains(tf, "name: LockTokenContractForSession") ||
+		!strings.Contains(tf, "name: LockPoolKeyForSession") {
 		t.Fatal("tokenflow.sql is missing the session lock re-verification queries")
 	}
 	if strings.Index(tf, "name: LockTokenContractForSession") > strings.Index(tf, "name: LockPoolKeyForSession") {
