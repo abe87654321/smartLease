@@ -408,12 +408,17 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatal("plan quota with max_concurrency = 0 was accepted, want CHECK violation")
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
+		VALUES ('ct_plan2', 0, 0, 0, 0, 0, 0, now(), 1, 0, 'flow', 1, 'CNY', now())`); err == nil {
+		t.Fatal("plan quota with max_context = 0 was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total, tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context, overflow_policy, price, currency, purchased_at)
 		VALUES ('ct_plan', 0, 0, 0, 0, 0, 0, now(), 1, 1, 'hard_stop', 1, 'CNY', now())`); err == nil {
 		t.Fatal("second plan quota for the same contract was accepted, want PRIMARY KEY violation")
 	}
 	// Guarantee measurement columns on usage batches (gateway-measured).
 	mustExec(t, ctx, db, `INSERT INTO usage_batches (node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, duration_ms, ttft_ms)
 		VALUES ('nd_2', 'b_plan', 'ct_plan', 100, 500, 10, now(), now() + interval '1 minute', 2500, 800)`)
+	assertUsageBatchMeasurementColumns(t, ctx, db, true)
 	if _, err := db.ExecContext(ctx, `INSERT INTO usage_batches (node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, duration_ms)
 		VALUES ('nd_2', 'b_plan_neg_dur', 'ct_plan2', 1, 1, 0, now(), now() + interval '1 minute', -1)`); err == nil {
 		t.Fatal("usage batch with negative duration_ms was accepted, want CHECK violation")
@@ -426,13 +431,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	// credits/refunds stay excluded kinds, and no other kind is added.
 	mustExec(t, ctx, db, `INSERT INTO charges (id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
 		VALUES ('ch_pp', 'ct_plan', 'plan_purchase', 99.999999, 'CNY', '2026-12-20T00:00:00Z', '2026-12-20T00:00:01Z', 20)`)
-	var kindCheck string
-	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.charges'::regclass AND conname = 'charges_kind_check'`).Scan(&kindCheck); err != nil {
-		t.Fatalf("charges_kind_check constraint missing: %v", err)
-	}
-	if !strings.Contains(kindCheck, "'plan_purchase'") {
-		t.Fatalf("charges_kind_check does not allow plan_purchase: %s", kindCheck)
-	}
+	// Post-up constraint definition: the re-added kind CHECK allows plan_purchase.
+	assertChargesKindCheck(t, ctx, db, true)
 	if _, err := db.ExecContext(ctx, `INSERT INTO charges (id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
 		VALUES ('ch_pp_bad', 'ct_plan2', 'plan_refund', 1.00, 'CNY', now(), now() + interval '1 hour', 21)`); err == nil {
 		t.Fatal("charge with kind plan_refund was accepted, want CHECK violation")
@@ -452,24 +452,49 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		VALUES ('ct_plan2', '2026-12-20T01:00:00Z', '2026-12-20T02:00:00Z', 100000, -1, 'CNY', 45, now())`); err == nil {
 		t.Fatal("plan guarantee credit with negative credit_amount was accepted, want CHECK violation")
 	}
-	// The 0023 indexes exist.
-	var planIdxCount int
-	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_indexes WHERE schemaname = 'public' AND indexname IN (
-		'plan_quotas_valid_until_idx', 'plan_quotas_throttled_idx')`).Scan(&planIdxCount); err != nil {
-		t.Fatalf("count 0023 indexes: %v", err)
-	}
-	if planIdxCount != 2 {
-		t.Fatalf("0023 indexes present = %d, want 2", planIdxCount)
+	// The 0023 partial indexes exist and carry the refunded_at IS NULL predicate.
+	for _, name := range []string{"plan_quotas_valid_until_idx", "plan_quotas_throttled_idx"} {
+		var indexDef string
+		if err := db.QueryRowContext(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1`, name).Scan(&indexDef); err != nil {
+			t.Fatalf("query 0023 index %s: %v", name, err)
+		}
+		if !strings.Contains(indexDef, "WHERE refunded_at IS NULL") {
+			t.Fatalf("index %s missing the refunded_at IS NULL predicate: %s", name, indexDef)
+		}
 	}
 
-	// Remove the plan purchase charge before the migration Down: 0023 down
-	// restores the pre-0023 kind CHECK only when no plan_purchase rows exist
-	// (the restored CHECK would reject them).
+	// 0023 down with a surviving plan_purchase row: the guarded DO block must
+	// skip restoring the pre-0023 kind CHECK (the restored CHECK would reject
+	// the row) and leave the five-kind CHECK in place. DownContext rolls back
+	// a SINGLE migration (pinned goose v3.30.2), so DownToContext is used for
+	// every rollback below.
+	if err := goose.DownToContext(ctx, db, dir, 22); err != nil {
+		t.Fatalf("goose down to 22 (plan_purchase row present): %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 22)
+	assertTableExists(t, ctx, db, "plan_quotas", false)
+	assertTableExists(t, ctx, db, "plan_guarantee_credits", false)
+	assertUsageBatchMeasurementColumns(t, ctx, db, false)
+	assertChargesKindCheck(t, ctx, db, true)
+
+	// Re-apply 0023, remove the plan_purchase row, then down again: the guard
+	// must now restore the 0005 four-kind CHECK.
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to 23: %v", err)
+	}
+	assertUsageBatchMeasurementColumns(t, ctx, db, true)
 	mustExec(t, ctx, db, `DELETE FROM charges WHERE id = 'ch_pp'`)
-
-	if err := goose.DownContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose down: %v", err)
+	if err := goose.DownToContext(ctx, db, dir, 22); err != nil {
+		t.Fatalf("goose down to 22 (restore branch): %v", err)
 	}
+	assertGooseVersion(t, ctx, db, 22)
+	assertChargesKindCheck(t, ctx, db, false)
+
+	// Full rollback: every migration down to version 0.
+	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
+		t.Fatalf("goose down to 0: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 0)
 	for _, table := range expectedTables {
 		assertTableExists(t, ctx, db, table, false)
 	}
@@ -481,8 +506,11 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	for _, table := range expectedTables {
 		assertTableExists(t, ctx, db, table, true)
 	}
-	if err := goose.DownContext(ctx, db, dir); err != nil {
-		t.Fatalf("second goose down: %v", err)
+	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
+		t.Fatalf("second goose down to 0: %v", err)
+	}
+	for _, table := range expectedTables {
+		assertTableExists(t, ctx, db, table, false)
 	}
 }
 
@@ -501,5 +529,53 @@ func assertTableExists(t *testing.T, ctx context.Context, db *sql.DB, table stri
 	}
 	if regclass.Valid != want {
 		t.Fatalf("table %s exists = %v, want %v", table, regclass.Valid, want)
+	}
+}
+
+func assertGooseVersion(t *testing.T, ctx context.Context, db *sql.DB, want int64) {
+	t.Helper()
+	got, err := goose.GetDBVersionContext(ctx, db)
+	if err != nil {
+		t.Fatalf("goose version: %v", err)
+	}
+	if got != want {
+		t.Fatalf("goose version = %d, want %d", got, want)
+	}
+}
+
+// assertChargesKindCheck pins the definition of charges_kind_check: the four
+// 0005 kinds are always present; plan_purchase is present only after 0023 up
+// (and only while the 0023 down guard skipped its restore).
+func assertChargesKindCheck(t *testing.T, ctx context.Context, db *sql.DB, wantPlanPurchase bool) {
+	t.Helper()
+	var def string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.charges'::regclass AND conname = 'charges_kind_check'`).Scan(&def); err != nil {
+		t.Fatalf("charges_kind_check constraint missing: %v", err)
+	}
+	for _, kind := range []string{"rental_hour", "usage", "credit", "refund"} {
+		if !strings.Contains(def, "'"+kind+"'") {
+			t.Fatalf("charges_kind_check missing kind %s: %s", kind, def)
+		}
+	}
+	if hasPlanPurchase := strings.Contains(def, "'plan_purchase'"); hasPlanPurchase != wantPlanPurchase {
+		t.Fatalf("charges_kind_check plan_purchase = %v, want %v: %s", hasPlanPurchase, wantPlanPurchase, def)
+	}
+}
+
+func assertUsageBatchMeasurementColumns(t *testing.T, ctx context.Context, db *sql.DB, want bool) {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'usage_batches' AND column_name IN ('duration_ms', 'ttft_ms')`).Scan(&n); err != nil {
+		t.Fatalf("count usage_batches measurement columns: %v", err)
+	}
+	if want {
+		if n != 2 {
+			t.Fatalf("usage_batches measurement columns present = %d, want 2", n)
+		}
+		return
+	}
+	if n != 0 {
+		t.Fatalf("usage_batches still has %d of duration_ms/ttft_ms after 0023 down, want 0", n)
 	}
 }
