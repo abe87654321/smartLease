@@ -31,7 +31,8 @@ const (
 	SpecVersion = "token-contract/1.0"
 	// KindFlow is a pay-per-token contract: no rental, no hold, no term (B1).
 	KindFlow = "flow"
-	// KindPlan is a prepaid-quota contract; its signed quota term lands in B2.
+	// KindPlan is a prepaid-quota contract. B1 rejects kind plan: the signed
+	// quota terms land in B2 (DESIGN.md §4.1).
 	KindPlan = "plan"
 	// UsageUnit is the signed token usage pricing unit (DESIGN.md §4.1).
 	UsageUnit = "per_1M_tokens"
@@ -176,12 +177,14 @@ func (c TokenContract) Validate() error {
 	if c.SpecVersion != SpecVersion {
 		return fmt.Errorf("%w: unsupported spec_version %q (want %s)", ErrInvalidContract, c.SpecVersion, SpecVersion)
 	}
-	// Kinds are flow (B1) and plan (B2, quota terms validated when they land);
-	// anything else is rejected (DESIGN.md §4.1).
+	// B1 implements flow only: a token-contract/1.0 body with kind plan is
+	// rejected until B2 lands the signed quota terms (DESIGN.md §4.1).
 	switch c.Kind {
-	case KindFlow, KindPlan:
+	case KindFlow:
+	case KindPlan:
+		return fmt.Errorf("%w: kind %q is not yet available in B1 (plan lands in B2)", ErrInvalidContract, KindPlan)
 	default:
-		return fmt.Errorf("%w: unknown kind %q (want %s or %s)", ErrInvalidContract, c.Kind, KindFlow, KindPlan)
+		return fmt.Errorf("%w: unknown kind %q (want %s)", ErrInvalidContract, c.Kind, KindFlow)
 	}
 	if !regionIDPattern.MatchString(c.Region) {
 		return fmt.Errorf("%w: bad region %q", ErrInvalidContract, c.Region)

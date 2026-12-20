@@ -14,6 +14,9 @@ import (
 
 	"github.com/ql/compute-lease/internal/canonjson"
 	"github.com/ql/compute-lease/internal/contract"
+	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/nodes"
+	"github.com/ql/compute-lease/internal/region"
 	"github.com/ql/compute-lease/internal/tokencontract"
 )
 
@@ -102,10 +105,11 @@ func TestSec_SI27_TokenContractJCSHashAndSignatureTamper(t *testing.T) {
 		t.Fatalf("reordered contract JSON hashed differently: %x vs %x", reorderedHash, h)
 	}
 
-	// Any semantic change must change the hash.
+	// Any semantic change must change the hash. (Kind cannot be mutated to
+	// plan: B1 rejects it in Validate — pinned in the spec/kind guards.)
 	for name, mutate := range map[string]func(*tokencontract.TokenContract){
 		"price_ref changed": func(c *tokencontract.TokenContract) { c.Pricing.Usage.PriceRef = "usage-cn-gd-2027-01" },
-		"kind changed":      func(c *tokencontract.TokenContract) { c.Kind = tokencontract.KindPlan },
+		"region changed":    func(c *tokencontract.TokenContract) { c.Region = "us-east"; c.Currency = "USD" },
 		"ctx_in changed":    func(c *tokencontract.TokenContract) { c.Workload.CtxIn = 200000 },
 		"model changed":     func(c *tokencontract.TokenContract) { c.Workload.Model = "Other-Model" },
 	} {
@@ -127,8 +131,9 @@ func TestSec_SI27_TokenContractJCSHashAndSignatureTamper(t *testing.T) {
 		}
 	}
 
-	// Smuggled rental/hold fields cannot ride along: they are dropped on
-	// decode and cannot change the signed body hash.
+	// Smuggled lease-only money terms cannot ride along: unknown keys — at
+	// the top level or inside pricing — are dropped on decode and cannot
+	// change the signed body hash.
 	raw, err := json.Marshal(c)
 	if err != nil {
 		t.Fatal(err)
@@ -139,6 +144,9 @@ func TestSec_SI27_TokenContractJCSHashAndSignatureTamper(t *testing.T) {
 	}
 	generic2["pricing"].(map[string]any)["rental"] = map[string]any{"rate_per_day_list": json.Number("69.00")}
 	generic2["pricing"].(map[string]any)["prepay_hold"] = json.Number("69.00")
+	generic2["term"] = map[string]any{"period_days": json.Number("30")}
+	generic2["prepay_hold"] = json.Number("69.00")
+	generic2["rental"] = map[string]any{"rate_per_day_list": json.Number("69.00")}
 	smuggledRaw, err := json.Marshal(generic2)
 	if err != nil {
 		t.Fatal(err)
@@ -152,7 +160,7 @@ func TestSec_SI27_TokenContractJCSHashAndSignatureTamper(t *testing.T) {
 		t.Fatal(err)
 	}
 	if smuggledHash != h {
-		t.Fatalf("smuggled rental/hold fields changed the signed hash: %x vs %x", smuggledHash, h)
+		t.Fatalf("smuggled rental/hold/term fields changed the signed hash: %x vs %x", smuggledHash, h)
 	}
 
 	// Both signatures verify over the JCS hash and break on body tampering.
@@ -204,9 +212,10 @@ func TestSec_SI27_TokenContractJCSHashAndSignatureTamper(t *testing.T) {
 	}
 }
 
-// SI-27 (B1): flow is the only buildable kind; the package rejects unknown
-// kinds and lease spec versions, and a body with a stripped or foreign
-// spec_version fails validation.
+// SI-27 (B1): flow is the only kind in B1 — DESIGN.md §4.1: a
+// token-contract/1.0 body with kind "plan" is rejected until B2. The package
+// also rejects unknown kinds and lease spec versions, and a body with a
+// stripped or foreign spec_version fails validation.
 func TestSec_SI27_TokenContractSpecAndKindGuards(t *testing.T) {
 	c := si27TokenContractFixture(t)
 	if c.Kind != tokencontract.KindFlow {
@@ -216,6 +225,7 @@ func TestSec_SI27_TokenContractSpecAndKindGuards(t *testing.T) {
 	for name, mutate := range map[string]func(*tokencontract.TokenContract){
 		"unknown kind":       func(c *tokencontract.TokenContract) { c.Kind = "lease" },
 		"empty kind":         func(c *tokencontract.TokenContract) { c.Kind = "" },
+		"plan kind rejected": func(c *tokencontract.TokenContract) { c.Kind = tokencontract.KindPlan },
 		"lease spec version": func(c *tokencontract.TokenContract) { c.SpecVersion = "lease-contract/1.2" },
 		"old spec version":   func(c *tokencontract.TokenContract) { c.SpecVersion = "token-contract/0.9" },
 		"currency swapped":   func(c *tokencontract.TokenContract) { c.Currency = "USD" },
@@ -230,5 +240,151 @@ func TestSec_SI27_TokenContractSpecAndKindGuards(t *testing.T) {
 		if err := bad.Validate(); !errors.Is(err, tokencontract.ErrInvalidContract) {
 			t.Fatalf("%s Validate = %v, want ErrInvalidContract", name, err)
 		}
+	}
+}
+
+// si27LeaseContractFixture builds a lease-contract/1.2 body for the same
+// agent/wallet/policy as the token fixture (SI-12 style), used to prove the
+// two specs do not replay signatures across each other.
+func si27LeaseContractFixture(t *testing.T) contract.Contract {
+	t.Helper()
+	lc, err := contract.Build(contract.BuildInput{
+		ContractID: "ct_sec0271",
+		Region: region.Region{
+			ID:           "cn-gd",
+			Currency:     "CNY",
+			Timezone:     "Asia/Shanghai",
+			Jurisdiction: "CN",
+			Enabled:      true,
+		},
+		WalletID:      "w_sec",
+		AgentID:       "ag_sec",
+		AgentKeyFP:    "ed25519:12345678",
+		NodeClass:     "dgx-spark-128g",
+		NodeTrust:     nodes.TrustPlatform,
+		LocationClass: nodes.LocationSameCity,
+		Network:       contract.Network{Mode: "frp", TunnelRegion: "cn-gd", TLS: "passthrough_sni"},
+		PolicyRef:     "pol-ag_sec",
+		PolicyVersion: 1,
+		PolicyHash:    "sha256:" + strings.Repeat("0d", 32),
+		ApprovedAt:    time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC),
+		Workload: contract.Workload{
+			Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm", RecipeID: "rc-12",
+			EngineImage: "vllm/vllm-openai", EngineVersion: "0.11.0",
+			CtxIn: 300000, CtxOut: 32768, BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
+		},
+		Term: contract.TermInput{
+			Start:      time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC),
+			PeriodDays: 1,
+			Renewal: contract.RenewalInput{
+				Mode: "auto", RenewPeriodDays: 1,
+				MaxCostPerRenewal:       money.MustParse("80.00", "CNY"),
+				NoticeHoursBeforeExpiry: 24,
+			},
+		},
+		Pricing: contract.PricingInput{
+			RatePerDayList:             money.MustParse("69.00", "CNY"),
+			TOUEnabled:                 true,
+			TOUScheduleRef:             "tou-cn-gd-2026",
+			UsageEnabled:               true,
+			UsagePriceRef:              "usage-cn-gd-2026-12",
+			PrepayHold:                 money.MustParse("69.00", "CNY"),
+			Proration:                  "per_hour",
+			MinBillableHours:           1,
+			RetentionRatePerDay:        money.MustParse("13.80", "CNY"),
+			RetentionReleaseAfterHours: 48,
+		},
+	})
+	if err != nil {
+		t.Fatalf("lease Build: %v", err)
+	}
+	return lc
+}
+
+// SI-27: token and lease contract specs are structurally disjoint and their
+// signatures do not replay across specs. Even when the same agent and
+// platform keys sign both bodies, a signature over a lease-contract JCS hash
+// fails against a token-contract body and vice versa.
+func TestSec_SI27_TokenContractSignaturesDoNotReplayAcrossSpecs(t *testing.T) {
+	lesseePub, lesseePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform, err := contract.NewFileSignerFromKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{6}, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	platformPub, err := platform.PublicKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 20, 10, 0, 0, 0, time.UTC)
+
+	tc := si27TokenContractFixture(t)
+	if err := tokencontract.SignAsLessee(&tc, lesseePriv, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := tokencontract.SignAsLessor(context.Background(), &tc, platform, ts); err != nil {
+		t.Fatal(err)
+	}
+	lc := si27LeaseContractFixture(t)
+	if err := contract.SignAsLessee(&lc, lesseePriv, ts); err != nil {
+		t.Fatal(err)
+	}
+	if err := contract.SignAsLessor(context.Background(), &lc, platform, ts); err != nil {
+		t.Fatal(err)
+	}
+
+	// Each spec verifies its own signatures.
+	if err := tokencontract.VerifyContract(tc, lesseePub, platformPub); err != nil {
+		t.Fatalf("token VerifyContract: %v", err)
+	}
+	if err := contract.VerifyContract(lc, lesseePub, platformPub); err != nil {
+		t.Fatalf("lease VerifyContract: %v", err)
+	}
+
+	// Pin the specs structurally disjoint: the token body carries none of
+	// the lease-only terms, and the lease body carries no token kind.
+	tcBody, err := tokencontract.CanonicalBody(tc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lcBody, err := contract.CanonicalBody(lc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, forbidden := range []string{`"term"`, `"node"`, `"sla"`, `"data_terms"`, `"rental"`, `"prepay_hold"`, `"tenancy"`} {
+		if bytes.Contains(tcBody, []byte(forbidden)) {
+			t.Fatalf("token contract body contains lease-only field %s: %s", forbidden, tcBody)
+		}
+	}
+	if bytes.Contains(lcBody, []byte(`"kind"`)) {
+		t.Fatalf("lease contract body carries the token-contract kind field: %s", lcBody)
+	}
+
+	// Cross-spec replay 1: the lease signatures attached to the token body
+	// must not verify (different JCS body → different hash).
+	crossed := tc
+	crossed.Signatures = &tokencontract.Signatures{
+		LesseeAgent: lc.Signatures.LesseeAgent,
+		Lessor:      lc.Signatures.Lessor,
+	}
+	if err := tokencontract.VerifyContract(crossed, lesseePub, platformPub); err == nil {
+		t.Fatal("lease-contract signatures verified against a token-contract body")
+	} else if !errors.Is(err, tokencontract.ErrSignatureInvalid) {
+		t.Fatalf("lease-sig-on-token verify = %v, want ErrSignatureInvalid", err)
+	}
+
+	// Cross-spec replay 2: the token signatures attached to the lease body
+	// must not verify either.
+	crossedLease := lc
+	crossedLease.Signatures = &contract.Signatures{
+		LesseeAgent: tc.Signatures.LesseeAgent,
+		Lessor:      tc.Signatures.Lessor,
+	}
+	if err := contract.VerifyContract(crossedLease, lesseePub, platformPub); err == nil {
+		t.Fatal("token-contract signatures verified against a lease-contract body")
+	} else if !errors.Is(err, contract.ErrSignatureInvalid) {
+		t.Fatalf("token-sig-on-lease verify = %v, want ErrSignatureInvalid", err)
 	}
 }

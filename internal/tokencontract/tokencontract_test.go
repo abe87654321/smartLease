@@ -199,8 +199,8 @@ func TestBuildRejectsInvalidInputs(t *testing.T) {
 	}
 }
 
-// TestValidateRejects pins body-level rules: exact spec version, kind
-// flow/plan (plan accepted for B2, others rejected), region/currency
+// TestValidateRejects pins body-level rules: exact spec version, kind flow
+// only in B1 (plan rejected until B2, DESIGN.md §4.1), region/currency
 // consistency, usage unit/enabled/price_ref, signature shape.
 func TestValidateRejects(t *testing.T) {
 	cases := []struct {
@@ -211,6 +211,7 @@ func TestValidateRejects(t *testing.T) {
 		{"lease spec_version", func(c *TokenContract) { c.SpecVersion = "lease-contract/1.2" }},
 		{"unknown kind", func(c *TokenContract) { c.Kind = "lease" }},
 		{"empty kind", func(c *TokenContract) { c.Kind = "" }},
+		{"plan kind rejected in B1", func(c *TokenContract) { c.Kind = KindPlan }},
 		{"currency mismatch for region", func(c *TokenContract) { c.Currency = "USD" }},
 		{"unparseable currency", func(c *TokenContract) { c.Currency = "XYZ" }},
 		{"unregistered region", func(c *TokenContract) { c.Region = "xx-zz" }},
@@ -250,13 +251,6 @@ func TestValidateRejects(t *testing.T) {
 			}
 		})
 	}
-
-	// Plan is accepted by package validation for B2 (DESIGN.md §4.1).
-	c := mustBuild(t, validInput())
-	c.Kind = KindPlan
-	if err := c.Validate(); err != nil {
-		t.Fatalf("plan kind Validate = %v, want nil", err)
-	}
 }
 
 // TestCanonicalBodyDeterministicJCS pins RFC 8785 canonicalisation: key order
@@ -295,10 +289,11 @@ func TestCanonicalBodyDeterministicJCS(t *testing.T) {
 		t.Fatalf("reordered body hashed differently: %x vs %x", reorderedHash, h)
 	}
 
-	// Any semantic change must change the hash.
+	// Any semantic change must change the hash. (Kind cannot be mutated to
+	// plan: B1 rejects it in Validate, which is pinned in TestValidateRejects.)
 	for name, mutate := range map[string]func(*TokenContract){
 		"price_ref changed": func(c *TokenContract) { c.Pricing.Usage.PriceRef = "usage-cn-gd-2027-01" },
-		"kind changed":      func(c *TokenContract) { c.Kind = KindPlan },
+		"region changed":    func(c *TokenContract) { c.Region = "us-east"; c.Currency = "USD" },
 		"model changed":     func(c *TokenContract) { c.Workload.Model = "Other-Model" },
 		"ctx_in changed":    func(c *TokenContract) { c.Workload.CtxIn = 200000 },
 	} {
@@ -347,6 +342,23 @@ func signBoth(t *testing.T, c *TokenContract, lesseePriv ed25519.PrivateKey, pla
 	}
 }
 
+// cloneContract deep-copies a contract so that tamper mutations which touch
+// the shared *Signatures (alg/ts/sig) cannot corrupt the original. Without
+// this, later wrong-key/wrong-hash assertions would pass for the wrong reason
+// because the original's signature bytes would already be clobbered.
+func cloneContract(c TokenContract) TokenContract {
+	out := c
+	if c.Signatures != nil {
+		s := *c.Signatures
+		if c.Signatures.Ledger != nil {
+			l := *c.Signatures.Ledger
+			s.Ledger = &l
+		}
+		out.Signatures = &s
+	}
+	return out
+}
+
 // TestSignVerifyAndTamper pins the Ed25519 trust layer: both signatures
 // verify over the JCS body hash, any body change breaks them, and
 // malformed/missing/unknown-alg signatures are rejected.
@@ -385,7 +397,7 @@ func TestSignVerifyAndTamper(t *testing.T) {
 		want   error
 	}{
 		{"price_ref", func(c *TokenContract) { c.Pricing.Usage.PriceRef = "usage-cn-gd-2027-01" }, ErrSignatureInvalid},
-		{"kind", func(c *TokenContract) { c.Kind = KindPlan }, ErrSignatureInvalid},
+		{"kind", func(c *TokenContract) { c.Kind = KindPlan }, ErrInvalidContract},
 		{"model", func(c *TokenContract) { c.Workload.Model = "Other-Model" }, ErrSignatureInvalid},
 		{"ctx_in", func(c *TokenContract) { c.Workload.CtxIn = 200000 }, ErrSignatureInvalid},
 		{"wallet", func(c *TokenContract) { c.Parties.Wallet = "w_other" }, ErrSignatureInvalid},
@@ -394,7 +406,7 @@ func TestSignVerifyAndTamper(t *testing.T) {
 	}
 	for _, tc := range tamperCases {
 		t.Run(tc.name, func(t *testing.T) {
-			tampered := c
+			tampered := cloneContract(c)
 			tc.mutate(&tampered)
 			err := VerifyContract(tampered, lesseePub, platformPub)
 			if !errors.Is(err, tc.want) {
@@ -421,30 +433,47 @@ func TestSignVerifyAndTamper(t *testing.T) {
 		t.Fatalf("lessor-missing VerifyLessor = %v, want ErrSignatureInvalid", err)
 	}
 
-	// Unknown algorithm / malformed timestamp / wrong key.
+	// Unknown algorithm / malformed timestamp / truncated signature. Each
+	// mutation runs on a deep copy so the original stays intact.
 	for name, mutate := range map[string]func(*TokenContract){
 		"unknown alg":   func(c *TokenContract) { c.Signatures.LesseeAgent.Alg = "rsa" },
 		"bad timestamp": func(c *TokenContract) { c.Signatures.Lessor.Ts = "nope" },
 		"truncated sig": func(c *TokenContract) { c.Signatures.LesseeAgent.Sig = c.Signatures.LesseeAgent.Sig[:20] },
 	} {
-		tampered := c
+		tampered := cloneContract(c)
 		mutate(&tampered)
 		if err := VerifyContract(tampered, lesseePub, platformPub); !errors.Is(err, ErrSignatureInvalid) {
 			t.Fatalf("%s verify = %v, want ErrSignatureInvalid", name, err)
 		}
 	}
+	// The original contract must still verify: the mutations above must not
+	// have leaked through the shared *Signatures pointer.
+	if err := VerifyContract(c, lesseePub, platformPub); err != nil {
+		t.Fatalf("original contract corrupted by tamper mutations: %v", err)
+	}
+
 	otherPub, _, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Control: the attached signature verifies with the right key...
+	if err := VerifyLessee(c, lesseePub); err != nil {
+		t.Fatalf("control VerifyLessee: %v", err)
+	}
+	// ...so a wrong key must fail at the Ed25519 step, not a shape check.
 	if err := VerifyLessee(c, otherPub); !errors.Is(err, ErrSignatureInvalid) {
 		t.Fatalf("wrong key VerifyLessee = %v, want ErrSignatureInvalid", err)
 	}
 
-	// Direct signature verification over a wrong hash fails.
+	// Direct signature verification over a wrong hash fails, while the same
+	// signature verifies over the correct hash (control) — the rejection is
+	// the Ed25519 check, not the shape check.
 	h, err := Hash(c)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if err := VerifySignature(lesseePub, h, c.Signatures.LesseeAgent); err != nil {
+		t.Fatalf("control VerifySignature over correct hash: %v", err)
 	}
 	wrong := h
 	wrong[0] ^= 1
