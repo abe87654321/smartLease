@@ -267,7 +267,7 @@ func TestInt_TokenFlowCreateSignGetLifecycle(t *testing.T) {
 		c.Workload.BenchmarkID != "bm-2026-12-dgxspark-dsv41f-fp8" {
 		t.Fatalf("workload = %+v", c.Workload)
 	}
-	if !c.Pricing.Usage.Enabled || c.Pricing.Usage.PriceRef != "usage-cn-gd-2026-12" || c.Pricing.Usage.Unit != "per_1M_tokens" {
+	if !c.Pricing.Usage.Enabled || c.Pricing.Usage.PriceRef != "usage-cn-gd-dsv41f-2026-12" || c.Pricing.Usage.Unit != "per_1M_tokens" {
 		t.Fatalf("pricing = %+v", c.Pricing)
 	}
 	if c.Signatures != nil {
@@ -405,7 +405,7 @@ func TestInt_TokenFlowCreateSignGetLifecycle(t *testing.T) {
 	}
 	if detail.State != tokenflow.StateSigned || detail.Kind != "flow" ||
 		detail.ContractID != res.ContractID || detail.ContractHash != res.ContractHash ||
-		detail.LedgerSeq != signed.LedgerSeq || detail.Contract.Pricing.Usage.PriceRef != "usage-cn-gd-2026-12" {
+		detail.LedgerSeq != signed.LedgerSeq || detail.Contract.Pricing.Usage.PriceRef != "usage-cn-gd-dsv41f-2026-12" {
 		t.Fatalf("detail = %+v", detail)
 	}
 	if err := tokencontract.VerifyContract(detail.Contract, f.lesseePub, platformPub); err != nil {

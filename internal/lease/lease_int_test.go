@@ -209,7 +209,7 @@ func TestInt_LeaseCreateDraftAndSignFlow(t *testing.T) {
 	}
 	if res.Contract.Pricing.Rental.RatePerDayList.String() != "69" ||
 		res.Contract.Pricing.Rental.TimeOfUse.ScheduleRef != "tou-cn-gd-2026" ||
-		res.Contract.Pricing.Usage.PriceRef != "usage-cn-gd-2026-12" ||
+		res.Contract.Pricing.Usage.PriceRef != "usage-cn-gd-dsv41f-2026-12" ||
 		res.Contract.Pricing.Billing.PrepayHold.String() != "69" ||
 		res.Contract.Pricing.Billing.Proration != "per_hour" ||
 		res.Contract.Pricing.Billing.MinBillableHours != 1 {

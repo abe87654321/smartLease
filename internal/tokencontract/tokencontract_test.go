@@ -507,7 +507,11 @@ func TestSignErrors(t *testing.T) {
 	if err := SignAsLessor(context.Background(), &c, nil, time.Now()); !errors.Is(err, ErrInvalidContract) {
 		t.Fatalf("nil signer SignAsLessor = %v, want ErrInvalidContract", err)
 	}
-	if err := SignAsLessor(nil, &c, platform, time.Now()); !errors.Is(err, ErrInvalidContract) {
+	// The nil-ctx guard is a production check (SignAsLessor rejects a nil
+	// context); a typed-nil variable keeps this pin without a nil literal
+	// (staticcheck SA1012).
+	var nilCtx context.Context
+	if err := SignAsLessor(nilCtx, &c, platform, time.Now()); !errors.Is(err, ErrInvalidContract) {
 		t.Fatalf("nil ctx SignAsLessor = %v, want ErrInvalidContract", err)
 	}
 }

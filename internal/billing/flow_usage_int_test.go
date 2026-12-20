@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -645,6 +646,9 @@ func TestInt_FlowUsageFailsClosedWithoutMoney(t *testing.T) {
 			t.Fatalf("error = %v, want ErrContractInvalid", err)
 		}
 		assertNoMoneyMovement(t, sub.walletID, res.ContractID, "nd_flow", "ub_unsigned", "500.000000")
+		// Keep the shared test DB clean: the failed batch stays pending and
+		// would error the next RunUsageIngest tick of a later test.
+		removePendingBatch(t, ctx, pool, "nd_flow", "ub_unsigned")
 	})
 
 	t.Run("tampered_body", func(t *testing.T) {
@@ -662,6 +666,7 @@ func TestInt_FlowUsageFailsClosedWithoutMoney(t *testing.T) {
 			t.Fatalf("error = %v, want ErrContractInvalid", err)
 		}
 		assertNoMoneyMovement(t, sub.walletID, contractID, "nd_flow", "ub_tampered", "500.000000")
+		removePendingBatch(t, ctx, pool, "nd_flow", "ub_tampered")
 	})
 
 	t.Run("wrong_price_model_resigned", func(t *testing.T) {
@@ -713,6 +718,7 @@ func TestInt_FlowUsageFailsClosedWithoutMoney(t *testing.T) {
 			t.Fatalf("error = %v, want ErrContractInvalid", err)
 		}
 		assertNoMoneyMovement(t, sub.walletID, contractID, "nd_flow", "ub_wrongprice", "500.000000")
+		removePendingBatch(t, ctx, pool, "nd_flow", "ub_wrongprice")
 	})
 
 	t.Run("no_platform_signer", func(t *testing.T) {
@@ -727,6 +733,7 @@ func TestInt_FlowUsageFailsClosedWithoutMoney(t *testing.T) {
 			t.Fatalf("error = %v, want ErrNoPlatformSigner", err)
 		}
 		assertNoMoneyMovement(t, sub.walletID, contractID, "nd_flow", "ub_nosigner", "500.000000")
+		removePendingBatch(t, ctx, pool, "nd_flow", "ub_nosigner")
 	})
 }
 
@@ -807,4 +814,227 @@ func mustExecFlow(t *testing.T, pool *pgxpool.Pool, ctx context.Context, sqlText
 	if _, err := pool.Exec(ctx, sqlText, args...); err != nil {
 		t.Fatalf("exec %q: %v", sqlText, err)
 	}
+}
+
+// TestInt_FlowUsageConcurrentChargesAggregateBounded pins the concurrency
+// contract of flow billing: overlapping RunUsageIngest ticks serialize on
+// the wallet row lock (FOR UPDATE), each batch is processed by exactly one
+// tick (GetPendingUsageBatchForUpdate SKIP LOCKED + ingested_at guard), and
+// the aggregate charge is bounded by min(total priced, monthly headroom,
+// starting balance) — the wallet ends exactly at zero, never negative, with
+// no cap events and no double charge.
+func TestInt_FlowUsageConcurrentChargesAggregateBounded(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("flowc_%d", time.Now().UnixNano())
+	// The 50.00 balance is the binding bound (monthly cap 3000.00 is loose).
+	f := seedFlowBillingFixture(t, ctx, pool, suffix, "50.00", "3000.00", "10000.00", now)
+	platform := newFlowPlatformSigner(t)
+	contractID := createSignedFlowContract(t, ctx, pool, f, platform, now)
+	svc := newFlowBillingService(t, pool, platform, now)
+
+	// 5 batches x 20M input tokens = 40.00 CNY priced each (2.00 CNY/1M in
+	// the cn-gd DeepSeek-V4.1-Flash price); total priced 200.00.
+	const n = 5
+	for i := 1; i <= n; i++ {
+		insertFlowUsageBatch(t, ctx, pool, "nd_flow", fmt.Sprintf("ub_cc%d_%s", i, suffix), contractID, "", 20_000_000, 0, 0, now.Add(time.Duration(i)*time.Second))
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, 3)
+	for g := 0; g < 3; g++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_, errs[i] = svc.RunUsageIngest(ctx)
+		}(g)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent tick %d: %v", i, err)
+		}
+	}
+
+	// Deterministic aggregates, independent of tick interleaving: the first
+	// batch to commit charges min(40, 3000, 50) = 40.00, the second
+	// min(40, 2960, 10) = 10.00, the rest min(40, ..., 0) = 0.00. So total
+	// charged = 50.00 (= min(200 priced, 3000 headroom, 50 balance)) across
+	// exactly two charge rows; absorbed = 200 - 50 = 150.00; wallet 0.
+	assertNoHolds(t, ctx, pool, f.walletID)
+	assertFlowWallet(t, ctx, pool, f.walletID, "0.000000", "0.000000")
+
+	var count int
+	var total string
+	if err := pool.QueryRow(ctx, `SELECT count(*), coalesce(sum(amount), 0)::text FROM charges WHERE contract_id = $1`, contractID).Scan(&count, &total); err != nil {
+		t.Fatalf("query charges: %v", err)
+	}
+	if count != 2 || total != "50.000000" {
+		t.Fatalf("contract charges = %d rows totaling %s, want exactly 2 rows totaling 50.000000", count, total)
+	}
+
+	var ingested int
+	var absorbed string
+	if err := pool.QueryRow(ctx, `SELECT count(*), coalesce(sum(absorbed_amount), 0)::text
+		FROM usage_batches WHERE contract_id = $1 AND ingested_at IS NOT NULL`, contractID).Scan(&ingested, &absorbed); err != nil {
+		t.Fatalf("query batches: %v", err)
+	}
+	if ingested != n {
+		t.Fatalf("ingested contract batches = %d, want %d (each processed exactly once)", ingested, n)
+	}
+	if absorbed != "150.000000" {
+		t.Fatalf("total absorbed = %s, want 150.000000 (200.00 priced - 50.00 charged)", absorbed)
+	}
+
+	// Per-batch invariant: charged + absorbed == priced (40.00) for every batch.
+	var badSplits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_batches b
+		LEFT JOIN charges c ON c.id = b.charge_id
+		WHERE b.contract_id = $1
+		  AND (coalesce(c.amount, 0) + b.absorbed_amount)::numeric <> 40.000000`, contractID).Scan(&badSplits); err != nil {
+		t.Fatalf("query splits: %v", err)
+	}
+	if badSplits != 0 {
+		t.Fatalf("%d batches violate charged+absorbed == priced (40.00)", badSplits)
+	}
+
+	// Ledger: exactly one billing.usage append per charged batch.
+	var ledgerCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE region_id = 'cn-gd' AND kind = 'billing.usage' AND ref_id = $1`, contractID).Scan(&ledgerCount); err != nil {
+		t.Fatalf("query ledger: %v", err)
+	}
+	if ledgerCount != 2 {
+		t.Fatalf("ledger billing.usage entries = %d, want 2", ledgerCount)
+	}
+	var maxSeq int64
+	if err := pool.QueryRow(ctx, `SELECT max(seq) FROM ledger_entries WHERE region_id = 'cn-gd'`).Scan(&maxSeq); err != nil {
+		t.Fatalf("query max seq: %v", err)
+	}
+	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", 1, maxSeq); err != nil {
+		t.Fatalf("ledger verify: %v", err)
+	}
+
+	// 50.00 of a 3000.00 monthly cap (1.67%%) emits no cap events.
+	scope := fmt.Sprintf("agent:%s:month:2026-12", f.agentID)
+	var events int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type IN ('cap.warning', 'cap.reached') AND payload->>'scope_key' = $1`, scope).Scan(&events); err != nil {
+		t.Fatalf("query events: %v", err)
+	}
+	if events != 0 {
+		t.Fatalf("cap events = %d, want 0 (1.67%% of the monthly cap)", events)
+	}
+}
+
+// TestInt_FlowUsageCrossRegionCurrencyFailsClosed pins hard rule 10 + hard
+// rule 1 at the flow ingest boundary: a contract row whose region disagrees
+// with the wallet (a signed-body invariant violation) fails with a
+// RegionMismatchError, and a wallet whose currency disagrees with the signed
+// contract fails with a CurrencyMismatchError — both before any money moves,
+// with the batch left pending.
+func TestInt_FlowUsageCrossRegionCurrencyFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	platform := newFlowPlatformSigner(t)
+	suffix := fmt.Sprintf("flowx_%d", time.Now().UnixNano())
+
+	t.Run("cross_region", func(t *testing.T) {
+		sub := seedFlowBillingFixture(t, ctx, pool, suffix+"_r", "500.00", "3000.00", "10000.00", now)
+		contractID := createSignedFlowContract(t, ctx, pool, sub, platform, now)
+		// Invariant violation: the row's region is flipped to another region
+		// while the signed body and the wallet stay cn-gd. The signatures
+		// still verify; the row/body-vs-wallet region check must reject.
+		mustExecFlow(t, pool, ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+			VALUES ('us-west', 'USD', 'America/Los_Angeles', 'US', true) ON CONFLICT DO NOTHING`)
+		mustExecFlow(t, pool, ctx, `UPDATE contracts SET region_id = 'us-west' WHERE id = $1`, contractID)
+		svc := newFlowBillingService(t, pool, platform, now)
+		insertFlowUsageBatch(t, ctx, pool, "nd_flow", "ub_xregion_"+suffix, contractID, "", 1_000_000, 0, 0, now)
+		_, err := svc.RunUsageIngest(ctx)
+		var mismatch *region.RegionMismatchError
+		if !errors.As(err, &mismatch) {
+			t.Fatalf("cross-region error = %v, want *region.RegionMismatchError", err)
+		}
+		assertFlowWallet(t, ctx, pool, sub.walletID, "500.000000", "0.000000")
+		assertNoHolds(t, ctx, pool, sub.walletID)
+		assertContractCharges(t, ctx, pool, contractID, 0, "")
+		assertBatchStillPending(t, ctx, pool, "nd_flow", "ub_xregion_"+suffix)
+		removePendingBatch(t, ctx, pool, "nd_flow", "ub_xregion_"+suffix)
+	})
+
+	t.Run("cross_currency", func(t *testing.T) {
+		sub := seedFlowBillingFixture(t, ctx, pool, suffix+"_c", "500.00", "3000.00", "10000.00", now)
+		contractID := createSignedFlowContract(t, ctx, pool, sub, platform, now)
+		// Invariant violation: the wallet's currency is flipped away from the
+		// signed contract's currency (the schema allows the row state; the
+		// ingest check is the defense).
+		mustExecFlow(t, pool, ctx, `UPDATE wallets SET currency = 'USD' WHERE id = $1`, sub.walletID)
+		svc := newFlowBillingService(t, pool, platform, now)
+		insertFlowUsageBatch(t, ctx, pool, "nd_flow", "ub_xcurrency_"+suffix, contractID, "", 1_000_000, 0, 0, now)
+		_, err := svc.RunUsageIngest(ctx)
+		var mismatch *money.CurrencyMismatchError
+		if !errors.As(err, &mismatch) {
+			t.Fatalf("cross-currency error = %v, want *money.CurrencyMismatchError", err)
+		}
+		assertFlowWallet(t, ctx, pool, sub.walletID, "500.000000", "0.000000")
+		assertNoHolds(t, ctx, pool, sub.walletID)
+		assertContractCharges(t, ctx, pool, contractID, 0, "")
+		assertBatchStillPending(t, ctx, pool, "nd_flow", "ub_xcurrency_"+suffix)
+		removePendingBatch(t, ctx, pool, "nd_flow", "ub_xcurrency_"+suffix)
+	})
+}
+
+// TestInt_FlowUsageContractKindFailsClosed pins the kind gate at the flow
+// ingest boundary: a usage batch referencing a kind-'plan' contract fails
+// with ErrContractInvalid at the row-level kind check (before any lock,
+// decode or signature work), and a batch referencing a kind-'lease' contract
+// fails with ErrContractNotFound because the kind-pinned
+// GetTokenContract (kind IN ('flow','plan')) never returns lease rows —
+// both with no money movement and the batch left pending.
+func TestInt_FlowUsageContractKindFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	platform := newFlowPlatformSigner(t)
+	suffix := fmt.Sprintf("flowk_%d", time.Now().UnixNano())
+
+	t.Run("plan_kind", func(t *testing.T) {
+		sub := seedFlowBillingFixture(t, ctx, pool, suffix+"_p", "500.00", "3000.00", "10000.00", now)
+		// A kind-'plan' contract row (0022: plan requires lease_id NULL).
+		// The body content is irrelevant: the row-level kind check fires
+		// before decode or signature verification.
+		planID := "ct-plan-" + suffix
+		mustExecFlow(t, pool, ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, NULL, 'plan', $2, $3, 'cn-gd', $4::jsonb, $5)`,
+			planID, sub.walletID, sub.agentID, `{"kind":"plan"}`, make([]byte, 32))
+		svc := newFlowBillingService(t, pool, platform, now)
+		insertFlowUsageBatch(t, ctx, pool, "nd_flow", "ub_plankind_"+suffix, planID, "", 1_000_000, 0, 0, now)
+		_, err := svc.RunUsageIngest(ctx)
+		if !errors.Is(err, billing.ErrContractInvalid) {
+			t.Fatalf("plan-kind error = %v, want ErrContractInvalid", err)
+		}
+		assertFlowWallet(t, ctx, pool, sub.walletID, "500.000000", "0.000000")
+		assertNoHolds(t, ctx, pool, sub.walletID)
+		assertContractCharges(t, ctx, pool, planID, 0, "")
+		assertBatchStillPending(t, ctx, pool, "nd_flow", "ub_plankind_"+suffix)
+		removePendingBatch(t, ctx, pool, "nd_flow", "ub_plankind_"+suffix)
+	})
+
+	t.Run("lease_kind", func(t *testing.T) {
+		// The settle fixture carries a kind-'lease' contract (with its
+		// lease_id): a usage batch referencing it by contract_id must be
+		// invisible to the kind-pinned token contract read.
+		settleF := seedSettleFixture(t, ctx, pool, suffix+"_l", now)
+		svc := newFlowBillingService(t, pool, platform, now)
+		leaseContractID := settleF.contractID
+		insertFlowUsageBatch(t, ctx, pool, "nd_flow", "ub_leasekind_"+suffix, leaseContractID, "", 1_000_000, 0, 0, now)
+		_, err := svc.RunUsageIngest(ctx)
+		if !errors.Is(err, billing.ErrContractNotFound) {
+			t.Fatalf("lease-kind error = %v, want ErrContractNotFound", err)
+		}
+		assertFlowWallet(t, ctx, pool, settleF.walletID, "931.000000", "69.000000")
+		assertContractCharges(t, ctx, pool, leaseContractID, 0, "")
+		assertBatchStillPending(t, ctx, pool, "nd_flow", "ub_leasekind_"+suffix)
+		removePendingBatch(t, ctx, pool, "nd_flow", "ub_leasekind_"+suffix)
+	})
 }

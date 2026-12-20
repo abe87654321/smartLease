@@ -1,7 +1,9 @@
 package nodes_test
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
@@ -206,7 +209,15 @@ func TestInt_NodeReportUsageBatchAndThrottleFlagPush(t *testing.T) {
 // read is lease-only. Pool (contract) batches — which the B1-08 contract
 // billing branch has not landed yet — stay pending (ingested_at NULL) and
 // must not error the lease ingest tick; lease batches are ingested as before.
-func TestInt_PendingBatchReadStaysLeaseOnly(t *testing.T) {
+// TestInt_PendingBatchFailClosedWithoutPlatformSigner pins the B1-08
+// replacement of the B1-06 "pending read stays lease-only" contract
+// (DECISIONS B1-06(8), superseded): the pending read now covers contract
+// (pool) batches too, and a worker without a platform signing key fails
+// closed on them — the lease batch is still ingested, the contract batch
+// stays pending with no charge and no extra wallet movement, and the tick
+// returns ErrNoPlatformSigner until the signer is configured, at which
+// point the contract batch is billed.
+func TestInt_PendingBatchFailClosedWithoutPlatformSigner(t *testing.T) {
 	ctx := context.Background()
 	pool := openNodesTestPool(t)
 	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
@@ -270,45 +281,131 @@ func TestInt_PendingBatchReadStaysLeaseOnly(t *testing.T) {
 		t.Fatalf("contract batch = %+v err=%v", res, err)
 	}
 
-	// Ingest: the lease batch is priced/charged; the contract batch is
-	// invisible to the lease-only pending read, so no error and no result.
+	walletID := f.walletID
+	var balanceBefore string
+	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, walletID).Scan(&balanceBefore); err != nil {
+		t.Fatal(err)
+	}
+	// chargeTotal sums one owner's charges (lease filter or contract filter).
+	chargeTotal := func(leaseIDFilter, contractIDFilter string) string {
+		t.Helper()
+		var (
+			total string
+			err   error
+		)
+		if leaseIDFilter != "" {
+			err = pool.QueryRow(ctx, `SELECT coalesce(sum(amount), 0)::text FROM charges WHERE lease_id = $1`, leaseIDFilter).Scan(&total)
+		} else {
+			err = pool.QueryRow(ctx, `SELECT coalesce(sum(amount), 0)::text FROM charges WHERE contract_id = $1`, contractIDFilter).Scan(&total)
+		}
+		if err != nil {
+			t.Fatalf("charge total: %v", err)
+		}
+		return total
+	}
+	// walletDeltaIs asserts balance + delta == balanceBefore (exact numeric,
+	// no float).
+	walletDeltaIs := func(delta string) {
+		t.Helper()
+		var ok bool
+		if err := pool.QueryRow(ctx, `SELECT (balance::numeric + $2::numeric) = $3::numeric FROM wallets WHERE id = $1`,
+			walletID, delta, balanceBefore).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		if !ok {
+			t.Fatalf("wallet delta %s does not reconcile with balance before %s", delta, balanceBefore)
+		}
+	}
+
+	// Tick 1 (no platform signer): the lease batch is ingested; the contract
+	// batch fails closed (ErrNoPlatformSigner) and stays pending with no
+	// charge and no wallet movement beyond the lease charge.
 	billingSvc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: nowFunc})
 	if err != nil {
 		t.Fatal(err)
 	}
 	results, err := billingSvc.RunUsageIngest(ctx)
-	if err != nil {
-		t.Fatalf("RunUsageIngest with a pending contract batch: %v (must not error; B1-08 owns contract billing)", err)
+	if !errors.Is(err, billing.ErrNoPlatformSigner) {
+		t.Fatalf("tick1 err = %v, want ErrNoPlatformSigner (fail closed)", err)
 	}
-	var foundLease bool
-	for i := range results {
-		if results[i].LeaseID == leaseID {
-			foundLease = true
-		}
-		if results[i].LeaseID == "" {
-			t.Fatalf("ingest result without a lease owner (pending read must be lease-only): %+v", results[i])
-		}
+	if len(results) != 1 || results[0].LeaseID != leaseID || results[0].ContractID != "" {
+		t.Fatalf("tick1 results = %+v, want exactly the lease batch", results)
 	}
-	if !foundLease {
-		t.Fatalf("lease batch not ingested: %+v", results)
+	leaseCharge := chargeTotal(leaseID, "")
+	if got := chargeTotal("", contractID); got != "0" {
+		t.Fatalf("contract charges after unsigned tick = %s, want none", got)
 	}
+	walletDeltaIs(leaseCharge)
 
-	// Steady state: the contract batch is still pending, the lease batch is
-	// marked ingested; a second ingest tick is a no-op without error.
-	var leaseIngested, contractIngested int
+	// Tick 2 (still no signer): stable fail-closed — same error, no double
+	// ingest of the lease, contract batch still pending.
+	results, err = billingSvc.RunUsageIngest(ctx)
+	if !errors.Is(err, billing.ErrNoPlatformSigner) {
+		t.Fatalf("tick2 err = %v, want ErrNoPlatformSigner", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("tick2 results = %+v, want none (lease already ingested, contract still pending)", results)
+	}
+	var leaseIngested, contractPending int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_batches WHERE node_id = $1 AND batch_id = $2 AND ingested_at IS NOT NULL`, leaseNode, leaseBatchID).Scan(&leaseIngested); err != nil {
 		t.Fatal(err)
 	}
 	if leaseIngested != 1 {
 		t.Fatalf("lease batch ingested rows = %d, want 1", leaseIngested)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_batches WHERE node_id = $1 AND batch_id = $2 AND ingested_at IS NULL`, poolNode, contractBatchID).Scan(&contractIngested); err != nil {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_batches WHERE node_id = $1 AND batch_id = $2 AND ingested_at IS NULL`, poolNode, contractBatchID).Scan(&contractPending); err != nil {
+		t.Fatal(err)
+	}
+	if contractPending != 1 {
+		t.Fatalf("contract batch still pending rows = %d, want 1", contractPending)
+	}
+	walletDeltaIs(leaseCharge)
+
+	// Tick 3 (signer configured — the same key seedPoolFlowContract signed
+	// with): the contract batch is now billed; no error; the wallet delta is
+	// exactly lease + contract charges.
+	signer, err := contract.NewFileSignerFromKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{7}, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	billingSvc, err = billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: nowFunc, PlatformSigner: signer})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err = billingSvc.RunUsageIngest(ctx)
+	if err != nil {
+		t.Fatalf("tick3 with signer: %v", err)
+	}
+	if len(results) != 1 || results[0].ContractID != contractID || results[0].LeaseID != "" {
+		t.Fatalf("tick3 results = %+v, want exactly the contract batch", results)
+	}
+	// 50k input tokens at the cn-gd DeepSeek-V4.1-Flash price (2.00 CNY/1M)
+	// = exactly 0.10 CNY.
+	if results[0].Charged.ValueString() != "0.10" || results[0].Currency != "CNY" {
+		t.Fatalf("tick3 charged = %s %s, want 0.10 CNY", results[0].Charged.ValueString(), results[0].Currency)
+	}
+	// numeric(20,6)::text renders with six decimals.
+	if got := chargeTotal("", contractID); got != "0.100000" {
+		t.Fatalf("contract charges after signed tick = %s, want 0.100000", got)
+	}
+	var contractIngested int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM usage_batches WHERE node_id = $1 AND batch_id = $2 AND ingested_at IS NOT NULL`, poolNode, contractBatchID).Scan(&contractIngested); err != nil {
 		t.Fatal(err)
 	}
 	if contractIngested != 1 {
-		t.Fatalf("contract batch still pending rows = %d, want 1", contractIngested)
+		t.Fatalf("contract batch ingested rows = %d, want 1", contractIngested)
 	}
-	if _, err := billingSvc.RunUsageIngest(ctx); err != nil {
-		t.Fatalf("second RunUsageIngest: %v", err)
+	// The lease wallet is untouched by tick 3 (only the lease charge from
+	// tick 1 moved it); the flow charge landed on the pool contract's
+	// wallet.
+	walletDeltaIs(leaseCharge)
+	poolWalletID := "w_pf_lo" + suffix
+	var poolBalance string
+	if err := pool.QueryRow(ctx, `SELECT balance::text FROM wallets WHERE id = $1`, poolWalletID).Scan(&poolBalance); err != nil {
+		t.Fatal(err)
+	}
+	// Pool contract wallet seeded at 1000.00; 1000.00 - 0.10 = 999.90.
+	if poolBalance != "999.900000" {
+		t.Fatalf("pool wallet balance = %s, want 999.900000 (1000.00 - 0.10 flow charge)", poolBalance)
 	}
 }
