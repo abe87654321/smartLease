@@ -120,7 +120,7 @@ func copyPrefixes(in []netip.Prefix) []netip.Prefix {
 func keyFromListRow(row db.ListEndpointKeysForLeaseRow, now time.Time) Key {
 	return Key{
 		ID:        row.ID,
-		LeaseID:   row.LeaseID,
+		LeaseID:   row.LeaseID.String,
 		Last4:     row.Last4,
 		IPAllow:   copyPrefixes(row.IpAllow),
 		CreatedAt: timeFrom(row.CreatedAt),
@@ -133,7 +133,7 @@ func keyFromListRow(row db.ListEndpointKeysForLeaseRow, now time.Time) Key {
 func keyFromRevokeRow(row db.GetEndpointKeyForLeaseForUpdateRow, now time.Time) Key {
 	return Key{
 		ID:        row.ID,
-		LeaseID:   row.LeaseID,
+		LeaseID:   row.LeaseID.String,
 		Last4:     row.Last4,
 		IPAllow:   copyPrefixes(row.IpAllow),
 		CreatedAt: timeFrom(row.CreatedAt),
@@ -255,7 +255,7 @@ func (s *Service) CreateKey(ctx context.Context, in CreateInput) (CreateResult, 
 	}
 	if err := q.InsertEndpointKey(ctx, db.InsertEndpointKeyParams{
 		ID:        keyID,
-		LeaseID:   lease.ID,
+		LeaseID:   nullableText(lease.ID),
 		KeyHash:   gen.Hash,
 		Last4:     gen.Last4,
 		IpAllow:   ipAllow,
@@ -266,7 +266,7 @@ func (s *Service) CreateKey(ctx context.Context, in CreateInput) (CreateResult, 
 	}
 
 	rotatedRows, err := q.ExpireOtherEndpointKeys(ctx, db.ExpireOtherEndpointKeysParams{
-		LeaseID: lease.ID,
+		LeaseID: nullableText(lease.ID),
 		ID:      keyID,
 		Column3: ts(now.Add(overlap)),
 	})
@@ -363,7 +363,7 @@ func (s *Service) GetEndpoint(ctx context.Context, in GetInput) (Endpoint, error
 	if err != nil {
 		return Endpoint{}, err
 	}
-	rows, err := q.ListEndpointKeysForLease(ctx, lease.ID)
+	rows, err := q.ListEndpointKeysForLease(ctx, nullableText(lease.ID))
 	if err != nil {
 		return Endpoint{}, err
 	}
@@ -414,7 +414,7 @@ func (s *Service) RevokeKey(ctx context.Context, in RevokeInput) (RevokeResult, 
 		return RevokeResult{}, ErrAgentNotActive
 	}
 	row, err := q.GetEndpointKeyForLeaseForUpdate(ctx, db.GetEndpointKeyForLeaseForUpdateParams{
-		LeaseID: lease.ID,
+		LeaseID: nullableText(lease.ID),
 		ID:      in.KeyID,
 	})
 	if err != nil {
@@ -429,7 +429,7 @@ func (s *Service) RevokeKey(ctx context.Context, in RevokeInput) (RevokeResult, 
 		return RevokeResult{Key: key, Idempotent: true}, nil
 	}
 	rows, err := q.RevokeEndpointKey(ctx, db.RevokeEndpointKeyParams{
-		LeaseID: lease.ID,
+		LeaseID: nullableText(lease.ID),
 		ID:      in.KeyID,
 		Column3: ts(now),
 	})

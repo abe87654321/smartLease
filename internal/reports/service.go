@@ -184,7 +184,7 @@ func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, time
 			return reportData{}, err
 		}
 		out.chargeByLease = append(out.chargeByLease, leaseChargeAgg{
-			LeaseID: row.LeaseID, Kind: row.Kind, Amount: amt, Count: row.ChargeCount,
+			LeaseID: row.LeaseID.String, Kind: row.Kind, Amount: amt, Count: row.ChargeCount,
 			MinSeq: row.MinSeq, MaxSeq: row.MaxSeq,
 		})
 	}
@@ -202,7 +202,7 @@ func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, time
 			return reportData{}, err
 		}
 		out.credits = append(out.credits, creditRow{
-			ChargeID: row.ID, LeaseID: row.LeaseID, Amount: amt,
+			ChargeID: row.ID, LeaseID: row.LeaseID.String, Amount: amt,
 			WindowStart: reportTime(row.WindowStart), WindowEnd: reportTime(row.WindowEnd),
 			LedgerSeq: row.LedgerSeq,
 		})
@@ -275,7 +275,7 @@ func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, time
 			return reportData{}, err
 		}
 		out.duplicates = append(out.duplicates, duplicateChargeRow{
-			LeaseID: row.LeaseID, Kind: row.Kind, Amount: amt, Currency: row.Currency,
+			LeaseID: row.LeaseID.String, Kind: row.Kind, Amount: amt, Currency: row.Currency,
 			WindowStart: reportTime(row.WindowStart), Count: row.ChargeCount,
 			MinSeq: row.MinSeq, MaxSeq: row.MaxSeq,
 		})
@@ -300,7 +300,7 @@ func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, time
 	}
 	for _, row := range keys {
 		ek := endpointKeyRow{
-			ID: row.ID, LeaseID: row.LeaseID, Last4: row.Last4,
+			ID: row.ID, LeaseID: row.LeaseID.String, Last4: row.Last4,
 			CreatedAt: reportTime(row.CreatedAt),
 		}
 		if row.ExpiresAt.Valid {

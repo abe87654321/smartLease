@@ -165,7 +165,7 @@ func verifyContractLocked(ctx context.Context, q *db.Queries, leaseRow db.Lease)
 	if !leaseRow.ContractID.Valid || strings.TrimSpace(leaseRow.ContractID.String) == "" {
 		return contract.Contract{}, ErrContractNotFound
 	}
-	row, err := q.GetContractByLeaseIDForUpdate(ctx, leaseRow.ID)
+	row, err := q.GetContractByLeaseIDForUpdate(ctx, nullableText(leaseRow.ID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return contract.Contract{}, ErrContractNotFound

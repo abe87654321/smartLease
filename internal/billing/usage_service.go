@@ -124,7 +124,7 @@ func (s *Service) ingestUsageBatch(ctx context.Context, nodeID, batchID string, 
 	if !leaseRow.ContractID.Valid || strings.TrimSpace(leaseRow.ContractID.String) == "" {
 		return nil, ErrContractNotFound
 	}
-	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, leaseRow.ID)
+	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, billingNullableText(leaseRow.ID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, ErrContractNotFound
@@ -263,7 +263,7 @@ func (s *Service) ingestUsageBatch(ctx context.Context, nodeID, batchID string, 
 		}
 		ledgerSeq = entry.Seq
 		if err := q.InsertCharge(ctx, db.InsertChargeParams{
-			ID: chargeID, LeaseID: leaseRow.ID, Kind: "usage",
+			ID: chargeID, LeaseID: billingNullableText(leaseRow.ID), Kind: "usage",
 			Currency: walletRow.Currency, WindowStart: ts(windowStart), WindowEnd: ts(windowEnd),
 			LedgerSeq: entry.Seq, Amount: charged.ValueString(),
 		}); err != nil {
@@ -331,7 +331,7 @@ func (s *Service) ingestUsageBatch(ctx context.Context, nodeID, batchID string, 
 	return &result, nil
 }
 
-func verifyStoredContractForBilling(contractRow db.Contract, leaseID, leaseContractID, walletID, leaseRegion, walletCurrency string) (contract.Contract, error) {
+func verifyStoredContractForBilling(contractRow db.GetContractByLeaseIDForUpdateRow, leaseID, leaseContractID, walletID, leaseRegion, walletCurrency string) (contract.Contract, error) {
 	if contractRow.ID != leaseContractID {
 		return contract.Contract{}, ErrContractNotFound
 	}

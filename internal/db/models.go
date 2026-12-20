@@ -54,13 +54,14 @@ type Benchmark struct {
 
 type Charge struct {
 	ID          string
-	LeaseID     string
+	LeaseID     pgtype.Text
 	Kind        string
 	Amount      pgtype.Numeric
 	Currency    string
 	WindowStart pgtype.Timestamptz
 	WindowEnd   pgtype.Timestamptz
 	LedgerSeq   int64
+	ContractID  pgtype.Text
 }
 
 type Confirmation struct {
@@ -77,12 +78,16 @@ type Confirmation struct {
 
 type Contract struct {
 	ID        string
-	LeaseID   string
+	LeaseID   pgtype.Text
 	Body      []byte
 	BodyHash  []byte
 	LesseeSig []byte
 	LessorSig []byte
 	LedgerSeq pgtype.Int8
+	Kind      string
+	WalletID  string
+	AgentID   string
+	RegionID  string
 }
 
 type ContractProposal struct {
@@ -108,14 +113,16 @@ type DeviceRequest struct {
 }
 
 type EndpointKey struct {
-	ID        string
-	LeaseID   string
-	KeyHash   []byte
-	Last4     string
-	IpAllow   []netip.Prefix
-	CreatedAt pgtype.Timestamptz
-	ExpiresAt pgtype.Timestamptz
-	RevokedAt pgtype.Timestamptz
+	ID         string
+	LeaseID    pgtype.Text
+	KeyHash    []byte
+	Last4      string
+	IpAllow    []netip.Prefix
+	CreatedAt  pgtype.Timestamptz
+	ExpiresAt  pgtype.Timestamptz
+	RevokedAt  pgtype.Timestamptz
+	ContractID pgtype.Text
+	ScopeKind  string
 }
 
 type Event struct {
@@ -254,6 +261,18 @@ type PolicyProposal struct {
 	ExpiresAt pgtype.Timestamptz
 }
 
+type PoolDeployment struct {
+	ID        string
+	NodeID    string
+	RegionID  string
+	NodeClass string
+	RecipeID  string
+	Model     string
+	Status    string
+	CreatedAt pgtype.Timestamptz
+	UpdatedAt pgtype.Timestamptz
+}
+
 type Recipe struct {
 	ID            string
 	Model         pgtype.Text
@@ -321,6 +340,19 @@ type SlaSample struct {
 	RttMs   pgtype.Numeric
 }
 
+type TokenSession struct {
+	ID             string
+	ContractID     string
+	PoolKeyID      string
+	DeploymentID   string
+	SessionKeyHash []byte
+	Last4          string
+	RegionID       string
+	CreatedAt      pgtype.Timestamptz
+	ExpiresAt      pgtype.Timestamptz
+	RevokedAt      pgtype.Timestamptz
+}
+
 type UsageBatch struct {
 	NodeID         string
 	BatchID        string
@@ -333,6 +365,8 @@ type UsageBatch struct {
 	IngestedAt     pgtype.Timestamptz
 	ChargeID       pgtype.Text
 	AbsorbedAmount pgtype.Numeric
+	ContractID     pgtype.Text
+	SessionID      pgtype.Text
 }
 
 type User struct {

@@ -23,7 +23,7 @@ RETURNING id, last4
 `
 
 type ExpireOtherEndpointKeysParams struct {
-	LeaseID string
+	LeaseID pgtype.Text
 	ID      string
 	Column3 pgtype.Timestamptz
 }
@@ -61,13 +61,13 @@ FOR UPDATE
 `
 
 type GetEndpointKeyForLeaseForUpdateParams struct {
-	LeaseID string
+	LeaseID pgtype.Text
 	ID      string
 }
 
 type GetEndpointKeyForLeaseForUpdateRow struct {
 	ID        string
-	LeaseID   string
+	LeaseID   pgtype.Text
 	Last4     string
 	IpAllow   []netip.Prefix
 	CreatedAt pgtype.Timestamptz
@@ -177,7 +177,7 @@ INSERT INTO endpoint_keys (
 
 type InsertEndpointKeyParams struct {
 	ID        string
-	LeaseID   string
+	LeaseID   pgtype.Text
 	KeyHash   []byte
 	Last4     string
 	IpAllow   []netip.Prefix
@@ -207,7 +207,7 @@ ORDER BY created_at ASC, id ASC
 
 type ListEndpointKeysForLeaseRow struct {
 	ID        string
-	LeaseID   string
+	LeaseID   pgtype.Text
 	Last4     string
 	IpAllow   []netip.Prefix
 	CreatedAt pgtype.Timestamptz
@@ -215,7 +215,7 @@ type ListEndpointKeysForLeaseRow struct {
 	RevokedAt pgtype.Timestamptz
 }
 
-func (q *Queries) ListEndpointKeysForLease(ctx context.Context, leaseID string) ([]ListEndpointKeysForLeaseRow, error) {
+func (q *Queries) ListEndpointKeysForLease(ctx context.Context, leaseID pgtype.Text) ([]ListEndpointKeysForLeaseRow, error) {
 	rows, err := q.db.Query(ctx, listEndpointKeysForLease, leaseID)
 	if err != nil {
 		return nil, err
@@ -252,7 +252,7 @@ WHERE lease_id = $1
 `
 
 type RevokeEndpointKeyParams struct {
-	LeaseID string
+	LeaseID pgtype.Text
 	ID      string
 	Column3 pgtype.Timestamptz
 }

@@ -88,7 +88,7 @@ VALUES ($1, $2, $3, $8::text::numeric, $4, $5, $6, $7)
 
 type InsertChargeParams struct {
 	ID          string
-	LeaseID     string
+	LeaseID     pgtype.Text
 	Kind        string
 	Currency    string
 	WindowStart pgtype.Timestamptz
@@ -304,7 +304,7 @@ WHERE lease_id = $1 AND kind = 'rental_hour'
 ORDER BY window_start
 `
 
-func (q *Queries) ListRentalChargeWindows(ctx context.Context, leaseID string) ([]pgtype.Timestamptz, error) {
+func (q *Queries) ListRentalChargeWindows(ctx context.Context, leaseID pgtype.Text) ([]pgtype.Timestamptz, error) {
 	rows, err := q.db.Query(ctx, listRentalChargeWindows, leaseID)
 	if err != nil {
 		return nil, err

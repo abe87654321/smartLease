@@ -312,7 +312,7 @@ ORDER BY created_at ASC, id ASC
 `
 
 type ListActiveEndpointKeyHashesForLeaseParams struct {
-	LeaseID string
+	LeaseID pgtype.Text
 	Column2 pgtype.Timestamptz
 }
 

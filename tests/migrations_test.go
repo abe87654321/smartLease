@@ -85,6 +85,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"migration_offers",
 		"node_accelerators",
 		"benchmarks",
+		"pool_deployments",
+		"token_sessions",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -272,6 +274,81 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO migration_offers (id, lease_id, node_id, outage_started_at, reason, offered_at)
 		VALUES ('mo_dup', 'ls_1', 'nd_1', (SELECT outage_started_at FROM migration_offers WHERE id = 'mo_1'), 'SITE_OUTAGE', now())`); err == nil {
 		t.Fatal("duplicate migration offer for same lease/node/outage was accepted, want UNIQUE violation")
+	}
+
+	// B1-02 schema: token flow generalization (IMPLEMENTATION.md §5). Existing
+	// lease contracts keep kind='lease' and get their owner columns
+	// backfilled from the lease.
+	var ctWallet, ctAgent, ctRegion, ctKind string
+	if err := db.QueryRowContext(ctx, `SELECT wallet_id, agent_id, region_id, kind FROM contracts WHERE id = 'ct_1'`).Scan(&ctWallet, &ctAgent, &ctRegion, &ctKind); err != nil {
+		t.Fatalf("query backfilled lease contract: %v", err)
+	}
+	if ctWallet != "w_1" || ctAgent != "ag_1" || ctRegion != "cn-gd" || ctKind != "lease" {
+		t.Fatalf("backfilled lease contract = %s/%s/%s/%s, want w_1/ag_1/cn-gd/lease", ctWallet, ctAgent, ctRegion, ctKind)
+	}
+	// A flow contract carries no lease; a lease contract requires one.
+	mustExec(t, ctx, db, `INSERT INTO contracts (id, kind, wallet_id, agent_id, region_id, body, body_hash) VALUES ('ct_flow', 'flow', 'w_1', 'ag_1', 'cn-gd', '{}', '\x00')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash) VALUES ('ct_flow_ls', 'ls_1', 'flow', 'w_1', 'ag_1', 'cn-gd', '{}', '\x00')`); err == nil {
+		t.Fatal("flow contract with a lease_id was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO contracts (id, kind, wallet_id, agent_id, region_id, body, body_hash) VALUES ('ct_lease_nls', 'lease', 'w_1', 'ag_1', 'cn-gd', '{}', '\x00')`); err == nil {
+		t.Fatal("lease contract without a lease_id was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash) VALUES ('ct_bogus', 'ls_1', 'bogus', 'w_1', 'ag_1', 'cn-gd', '{}', '\x00')`); err == nil {
+		t.Fatal("contract with invalid kind was accepted, want CHECK violation")
+	}
+	// charges: exactly one of lease_id/contract_id is set.
+	mustExec(t, ctx, db, `INSERT INTO charges (id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES ('ch_cf', 'ct_flow', 'usage', 1.00, 'CNY', '2026-12-19T00:00:00Z', '2026-12-19T00:00:01Z', 10)`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO charges (id, lease_id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES ('ch_both', 'ls_1', 'ct_flow', 'usage', 1.00, 'CNY', now(), now() + interval '1 hour', 11)`); err == nil {
+		t.Fatal("charge with both lease_id and contract_id was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO charges (id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES ('ch_none', 'usage', 1.00, 'CNY', now(), now() + interval '1 hour', 12)`); err == nil {
+		t.Fatal("charge without an owner was accepted, want CHECK violation")
+	}
+	// endpoint_keys: scope_kind and exactly one owner.
+	mustExec(t, ctx, db, `INSERT INTO endpoint_keys (id, contract_id, scope_kind, key_hash, last4, created_at) VALUES ('ek_flow', 'ct_flow', 'flow', '\x02', 'wxyz', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO endpoint_keys (id, lease_id, contract_id, scope_kind, key_hash, last4, created_at) VALUES ('ek_lease_contract', 'ls_1', 'ct_flow', 'lease', '\x03', 'abcd', now())`); err == nil {
+		t.Fatal("lease-scope key with a contract_id was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO endpoint_keys (id, lease_id, scope_kind, key_hash, last4, created_at) VALUES ('ek_flow_lease', 'ls_1', 'flow', '\x04', 'abcd', now())`); err == nil {
+		t.Fatal("flow-scope key with a lease_id was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO endpoint_keys (id, contract_id, scope_kind, key_hash, last4, created_at) VALUES ('ek_bogus', 'ct_flow', 'bogus', '\x05', 'abcd', now())`); err == nil {
+		t.Fatal("endpoint key with invalid scope_kind was accepted, want CHECK violation")
+	}
+	// pool deployments (one per node) and token sessions.
+	mustExec(t, ctx, db, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_2', 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-fp-pool', 'active')`)
+	mustExec(t, ctx, db, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at) VALUES ('pd_1', 'nd_2', 'cn-gd', 'dgx-spark-128g', 'rc_1', 'DeepSeek-V4.1-Flash', 'active', now(), now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at) VALUES ('pd_bad', 'nd_2', 'cn-gd', 'dgx-spark-128g', 'rc_1', 'DeepSeek-V4.1-Flash', 'bogus', now(), now())`); err == nil {
+		t.Fatal("invalid pool deployment status was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at) VALUES ('pd_dup', 'nd_2', 'cn-gd', 'dgx-spark-128g', 'rc_1', 'DeepSeek-V4.1-Flash', 'active', now(), now())`); err == nil {
+		t.Fatal("second pool deployment on the same node was accepted, want UNIQUE violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at) VALUES ('ts_1', 'ct_flow', 'ek_flow', 'pd_1', '\x06', 'wxyz', 'cn-gd', now(), now() + interval '1 hour')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at) VALUES ('ts_dup', 'ct_flow', 'ek_flow', 'pd_1', '\x06', 'wxyz', 'cn-gd', now(), now())`); err == nil {
+		t.Fatal("duplicate token session key hash was accepted, want UNIQUE violation")
+	}
+	// usage_batches: exactly one of lease_id/contract_id is set.
+	mustExec(t, ctx, db, `INSERT INTO usage_batches (node_id, batch_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_2', 'b_cf', 'ct_flow', 'ts_1', 5, 10, 0, now(), now() + interval '1 minute')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO usage_batches (node_id, batch_id, lease_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_2', 'b_both', 'ls_1', 'ct_flow', 1, 1, 0, now(), now() + interval '1 minute')`); err == nil {
+		t.Fatal("usage batch with both lease_id and contract_id was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO usage_batches (node_id, batch_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_2', 'b_none', 1, 1, 0, now(), now() + interval '1 minute')`); err == nil {
+		t.Fatal("usage batch without an owner was accepted, want CHECK violation")
+	}
+	// The 0022 indexes exist.
+	var flowIdxCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_indexes WHERE schemaname = 'public' AND indexname IN (
+		'contracts_wallet_id_kind_idx', 'contracts_kind_idx',
+		'charges_contract_id_window_start_idx', 'endpoint_keys_contract_id_idx',
+		'usage_batches_contract_id_ingested_at_idx',
+		'pool_deployments_region_model_status_idx',
+		'token_sessions_contract_expires_idx', 'token_sessions_deployment_expires_idx')`).Scan(&flowIdxCount); err != nil {
+		t.Fatalf("count 0022 indexes: %v", err)
+	}
+	if flowIdxCount != 8 {
+		t.Fatalf("0022 indexes present = %d, want 8", flowIdxCount)
 	}
 
 	if err := goose.DownContext(ctx, db, dir); err != nil {

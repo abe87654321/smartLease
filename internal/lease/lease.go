@@ -965,7 +965,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 	}
 	if err := q.InsertContract(ctx, db.InsertContractParams{
 		ID:       contractID,
-		LeaseID:  leaseID,
+		LeaseID:  nullableText(leaseID),
 		Body:     string(bodyBytes),
 		BodyHash: contractHash[:],
 	}); err != nil {
@@ -1089,7 +1089,7 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 		return SignResult{}, ErrDraftExpired
 	}
 
-	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, leaseRow.ID)
+	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, nullableText(leaseRow.ID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return SignResult{}, ErrContractNotFound

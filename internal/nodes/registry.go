@@ -906,7 +906,7 @@ func loadAssignment(ctx context.Context, q *db.Queries, nodeID string, now time.
 		return nil, fmt.Errorf("%w: stored contract body hash is invalid", ErrInvalidNode)
 	}
 	hashRows, err := q.ListActiveEndpointKeyHashesForLease(ctx, db.ListActiveEndpointKeyHashesForLeaseParams{
-		LeaseID: row.LeaseID,
+		LeaseID: nullableText(row.LeaseID),
 		Column2: ts(now),
 	})
 	if err != nil {

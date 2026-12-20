@@ -219,7 +219,7 @@ func loadVerifiedContractRead(ctx context.Context, q *db.Queries, leaseRow db.Le
 	if !leaseRow.ContractID.Valid || strings.TrimSpace(leaseRow.ContractID.String) == "" {
 		return contract.Contract{}, "", ErrContractNotFound
 	}
-	row, err := q.GetContractByLeaseID(ctx, leaseRow.ID)
+	row, err := q.GetContractByLeaseID(ctx, nullableText(leaseRow.ID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return contract.Contract{}, "", ErrContractNotFound

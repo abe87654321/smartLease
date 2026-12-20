@@ -421,7 +421,7 @@ func loadVerifiedContractForLease(ctx context.Context, tx pgx.Tx, leaseRow db.Le
 	if !leaseRow.ContractID.Valid || strings.TrimSpace(leaseRow.ContractID.String) == "" {
 		return contract.Contract{}, [32]byte{}, ErrContractNotFound
 	}
-	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, leaseRow.ID)
+	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, nullableText(leaseRow.ID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return contract.Contract{}, [32]byte{}, ErrContractNotFound
@@ -578,7 +578,7 @@ func (s *Service) computeRenewalState(ctx context.Context, tx pgx.Tx, leaseRow d
 			return renewalComputation{}, prevErr
 		}
 		chargesText, err := q.GetLeaseRentalChargesInWindow(ctx, db.GetLeaseRentalChargesInWindowParams{
-			LeaseID:       leaseRow.ID,
+			LeaseID:       nullableText(leaseRow.ID),
 			Currency:      walletRow.Currency,
 			WindowStart:   ts(windowStart),
 			WindowStart_2: ts(windowEnd),

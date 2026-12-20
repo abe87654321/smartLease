@@ -157,8 +157,8 @@ func newSLAID(prefix string, now time.Time) (string, error) {
 	return prefix + "_" + enc, nil
 }
 
-func verifyStoredContract(row db.Contract, leaseID, contractID, walletID, walletRegion, walletCurrency string) (contract.Contract, error) {
-	if row.ID != contractID || row.LeaseID != leaseID {
+func verifyStoredContract(row db.GetContractByLeaseIDForUpdateRow, leaseID, contractID, walletID, walletRegion, walletCurrency string) (contract.Contract, error) {
+	if row.ID != contractID || row.LeaseID.String != leaseID {
 		return contract.Contract{}, ErrContractNotFound
 	}
 	var c contract.Contract
@@ -198,13 +198,17 @@ func loadStoredContract(ctx context.Context, q *db.Queries, leaseRow db.Lease, w
 		return contract.Contract{}, ErrContractNotFound
 	}
 	var (
-		row db.Contract
+		row db.GetContractByLeaseIDForUpdateRow
 		err error
 	)
 	if forUpdate {
-		row, err = q.GetContractByLeaseIDForUpdate(ctx, leaseRow.ID)
+		row, err = q.GetContractByLeaseIDForUpdate(ctx, nullableText(leaseRow.ID))
 	} else {
-		row, err = q.GetContractByLeaseID(ctx, leaseRow.ID)
+		var plain db.GetContractByLeaseIDRow
+		plain, err = q.GetContractByLeaseID(ctx, nullableText(leaseRow.ID))
+		if err == nil {
+			row = db.GetContractByLeaseIDForUpdateRow(plain)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -811,7 +815,7 @@ func (s *Service) settlePeriod(ctx context.Context, leaseID string, periodStart,
 		return SettlementResult{}, false, fmt.Errorf("%w: %v", ErrContractInvalid, err)
 	}
 	rentalRaw, err := q.GetLeaseRentalChargesInWindow(ctx, db.GetLeaseRentalChargesInWindowParams{
-		LeaseID: leaseID, Currency: walletRow.Currency,
+		LeaseID: nullableText(leaseID), Currency: walletRow.Currency,
 		WindowStart: ts(periodStart), WindowStart_2: ts(periodEnd),
 	})
 	if err != nil {
@@ -888,7 +892,7 @@ func (s *Service) settlePeriod(ctx context.Context, leaseID string, periodStart,
 			return SettlementResult{}, false, err
 		}
 		if err := q.InsertCharge(ctx, db.InsertChargeParams{
-			ID: chargeID, LeaseID: leaseID, Kind: "credit", Currency: walletRow.Currency,
+			ID: chargeID, LeaseID: nullableText(leaseID), Kind: "credit", Currency: walletRow.Currency,
 			WindowStart: ts(periodStart), WindowEnd: ts(periodEnd),
 			LedgerSeq: entry.Seq, Amount: creditAmount.ValueString(),
 		}); err != nil {

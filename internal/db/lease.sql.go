@@ -117,9 +117,19 @@ FROM contracts
 WHERE lease_id = $1
 `
 
-func (q *Queries) GetContractByLeaseID(ctx context.Context, leaseID string) (Contract, error) {
+type GetContractByLeaseIDRow struct {
+	ID        string
+	LeaseID   pgtype.Text
+	Body      []byte
+	BodyHash  []byte
+	LesseeSig []byte
+	LessorSig []byte
+	LedgerSeq pgtype.Int8
+}
+
+func (q *Queries) GetContractByLeaseID(ctx context.Context, leaseID pgtype.Text) (GetContractByLeaseIDRow, error) {
 	row := q.db.QueryRow(ctx, getContractByLeaseID, leaseID)
-	var i Contract
+	var i GetContractByLeaseIDRow
 	err := row.Scan(
 		&i.ID,
 		&i.LeaseID,
@@ -139,9 +149,19 @@ WHERE lease_id = $1
 FOR UPDATE
 `
 
-func (q *Queries) GetContractByLeaseIDForUpdate(ctx context.Context, leaseID string) (Contract, error) {
+type GetContractByLeaseIDForUpdateRow struct {
+	ID        string
+	LeaseID   pgtype.Text
+	Body      []byte
+	BodyHash  []byte
+	LesseeSig []byte
+	LessorSig []byte
+	LedgerSeq pgtype.Int8
+}
+
+func (q *Queries) GetContractByLeaseIDForUpdate(ctx context.Context, leaseID pgtype.Text) (GetContractByLeaseIDForUpdateRow, error) {
 	row := q.db.QueryRow(ctx, getContractByLeaseIDForUpdate, leaseID)
-	var i Contract
+	var i GetContractByLeaseIDForUpdateRow
 	err := row.Scan(
 		&i.ID,
 		&i.LeaseID,
@@ -343,7 +363,7 @@ WHERE lease_id = $1
 `
 
 type GetLeaseRentalChargesInWindowParams struct {
-	LeaseID       string
+	LeaseID       pgtype.Text
 	Currency      string
 	WindowStart   pgtype.Timestamptz
 	WindowStart_2 pgtype.Timestamptz
@@ -454,7 +474,7 @@ VALUES ($1, $2, $4::text::jsonb, $3)
 
 type InsertContractParams struct {
 	ID       string
-	LeaseID  string
+	LeaseID  pgtype.Text
 	BodyHash []byte
 	Body     string
 }

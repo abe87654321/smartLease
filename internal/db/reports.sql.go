@@ -94,7 +94,7 @@ type ListWalletCreditsInWindowParams struct {
 
 type ListWalletCreditsInWindowRow struct {
 	ID          string
-	LeaseID     string
+	LeaseID     pgtype.Text
 	Amount      string
 	Currency    string
 	WindowStart pgtype.Timestamptz
@@ -161,7 +161,7 @@ type ListWalletDuplicateChargeGroupsParams struct {
 }
 
 type ListWalletDuplicateChargeGroupsRow struct {
-	LeaseID     string
+	LeaseID     pgtype.Text
 	Kind        string
 	Amount      string
 	Currency    string
@@ -215,7 +215,7 @@ ORDER BY ek.lease_id, ek.created_at, ek.id
 
 type ListWalletEndpointKeysForReportRow struct {
 	ID        string
-	LeaseID   string
+	LeaseID   pgtype.Text
 	Last4     string
 	CreatedAt pgtype.Timestamptz
 	ExpiresAt pgtype.Timestamptz
@@ -451,7 +451,7 @@ type SumWalletChargesByLeaseParams struct {
 }
 
 type SumWalletChargesByLeaseRow struct {
-	LeaseID     string
+	LeaseID     pgtype.Text
 	Kind        string
 	Amount      string
 	ChargeCount int64

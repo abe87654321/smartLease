@@ -354,7 +354,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	if !leaseRow.ContractID.Valid || strings.TrimSpace(leaseRow.ContractID.String) == "" {
 		return Settlement{}, ErrContractNotFound
 	}
-	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, leaseRow.ID)
+	contractRow, err := q.GetContractByLeaseIDForUpdate(ctx, billingNullableText(leaseRow.ID))
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return Settlement{}, ErrContractNotFound
@@ -463,7 +463,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	if err != nil {
 		return Settlement{}, fmt.Errorf("%w: %v", ErrHoldState, err)
 	}
-	existingRows, err := q.ListRentalChargeWindows(ctx, leaseRow.ID)
+	existingRows, err := q.ListRentalChargeWindows(ctx, billingNullableText(leaseRow.ID))
 	if err != nil {
 		return Settlement{}, err
 	}
@@ -622,7 +622,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		}
 		if err := q.InsertCharge(ctx, db.InsertChargeParams{
 			ID:          chargeID,
-			LeaseID:     leaseRow.ID,
+			LeaseID:     billingNullableText(leaseRow.ID),
 			Kind:        "rental_hour",
 			Currency:    walletRow.Currency,
 			WindowStart: ts(line.WindowStart),
