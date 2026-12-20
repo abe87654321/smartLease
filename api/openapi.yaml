@@ -3002,7 +3002,7 @@ components:
     LeaseContract:
       type: object
       additionalProperties: false
-      description: LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.1 or lease-contract/1.2; 1.2 adds pricing.billing.downtime and workload.engine_image/engine_version).
+      description: LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.2; lease-contract/1.1 is still accepted for stored contracts — 1.2 adds the signed terms pricing.billing.downtime, workload.engine_image/engine_version and pricing.retention).
       required: [contract_id, spec_version, region, currency, parties, authorization, node, workload, term, pricing, sla, data_terms, termination]
       properties:
         contract_id:

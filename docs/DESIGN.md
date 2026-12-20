@@ -275,11 +275,11 @@ active ──expiry, renewal off/denied──▶ expiring (24h grace, event) ─
 active ──lessee cancels──▶ terminating ──▶ terminated (pro-rata refund)
 active ──site outage > 60 min──▶ active (migration offered; event lease.migration_offered)
 active ──suspend──▶ suspended ──resume──▶ active (events lease.suspended / lease.resumed)
-suspended ──48h release (release_after_hours)──▶ terminated (auto-release: hold settled, endpoint keys revoked)
+suspended ──release_after_hours elapse──▶ terminated (auto-release: all open holds closed and released, ledger `billing.released` reason `suspend_release`, endpoint keys revoked; also before period end)
 suspended ──lessee cancels──▶ terminating
 ```
 
-**While `suspended` (v1.2, C-1):** the node agent stops the inference runtime but keeps the weights (fast resume); the endpoint returns 503 `LEASE_SUSPENDED`; each completed hour bills at the signed `pricing.retention` rate (§4.3); the lease still counts against `max_concurrent_leases`; automatic renewal is skipped while suspended; cancel while suspended settles through the normal cancel path.
+**While `suspended` (v1.2, C-1):** the node agent stops the inference runtime but keeps the weights (fast resume); the endpoint returns 503 `LEASE_SUSPENDED`; each completed hour bills at the signed `pricing.retention` rate (§4.3); the lease still counts against `max_concurrent_leases`; automatic renewal is skipped while suspended; cancel while suspended settles through the normal cancel path. The `suspended` state and the `pricing.retention` term are lease-contract/1.2 concepts: a lease whose stored contract is `lease-contract/1.1` (no signed retention term) **cannot be suspended** — `POST /leases/{id}/suspend` is rejected (409) with zero state change, and no platform-invented release hours are used anywhere in the suspend/settle/release paths.
 
 **SLA is not a state.** Each lease carries `sla_status: ok | degraded | breached` (per current period). Changes emit `sla_breach` / `sla_recovered` events; credits are applied automatically. The lease keeps running.
 
@@ -290,7 +290,7 @@ Every transition = one ledger record + one event (§6.3).
 - **`prepay_hold`**: amount reserved from the wallet at signing = list rate × period (upper bound of time-of-use price). Not yet charged.
 - **Actual charge**: computed per hour using the time-of-use schedule; minimum **1 billable hour**.
 - **Downtime not billed (v1.2, C-5)**: a completed hour in which a platform probe marked the lease down is **not charged** — no `rental_hour` line, no ledger entry. Hours with no platform samples are billed normally. Signed as `pricing.billing.downtime: "not_billed"`.
-- **Suspended hours (v1.2, C-1)**: while the lease is `suspended`, each completed hour bills at `pricing.retention.rate_per_day / 24`, recorded as a `rental_hour` charge with no time-of-use multiplier. The retention rate is a signed contract term (default per decision S: 20% of the daily list rate; auto-release after 48h).
+- **Suspended hours (v1.2, C-1)**: while the lease is `suspended`, each completed hour bills at `pricing.retention.rate_per_day / 24`, rounded half-away-from-zero to currency minor units, recorded as a `rental_hour` charge with no time-of-use multiplier. The retention rate is a signed contract term (default per decision S: 20% of the daily list rate; auto-release after 48h).
 - **At period end**: actual charge captured from the hold; remainder released.
 - **On cancel**: hours used (min 1) charged; remainder released within 24h. A down-only hour counts as not used for the minimum-hour rule.
 - **Usage (tokens)** is metered separately and charged daily against the wallet, never against the hold.

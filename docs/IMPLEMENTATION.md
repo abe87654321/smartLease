@@ -442,6 +442,12 @@ Every state change writes to `events` in the same transaction (outbox). SSE `/v1
 | SI-18 | Webhook SSRF blocked | URLs to 127.0.0.1, 10/8, 169.254.169.254, DNS-rebinding fixture → rejected |
 | SI-19 | Untrusted/generated marking present | reports/ask, contract.proposed, community names → `untrusted: true` |
 | SI-20 | frps sees no plaintext | e2e: capture traffic at frps container → TLS ClientHello only, no HTTP plaintext |
+| SI-21 | Node control channel requires a verified client cert; identity always from the cert | `si21_node_control_test.go`: `TestSec_NodeControlChannelRequiresVerifiedCertAndCertIdentity` — missing/unverified/unknown/disabled cert → identical 401 (no oracle); body-supplied `node_id` ignored; covers heartbeat/desired-state/healthcheck/deploy-stage/usage-batches |
+| SI-22 | Endpoint gateway stores key hashes only and throttles | `si22_gateway_test.go`: `TestSec_EndpointGatewayHashesKeyAndThrottles` — plaintext keys rejected, only 32-byte SHA-256 hashes bound per lease; bad key → 401 before upstream/sink; throttled lease → 429 `CAP_REACHED` |
+| SI-23 | Audit query is wallet- and region-scoped through the acting agent | `si23_audit_scope_test.go`: `TestSec_AuditQueryWalletAndRegionScoped` — static SQL guard requires `EXISTS (agents ag … ag.wallet_id = $1)`, forbids `user_id`/wallet fallback fragments; `since`/`after`/`limit`/`agent` scope validated |
+| SI-24 | MCP exposes no approval tool; HTTP transport loopback-only | `si24_mcp_test.go`: `TestSec_MCPNoApprovalToolAndLoopbackOnly` — tool/resource inventory exactly the DESIGN §10.2 set with no approval surface; HTTP mode rejects non-loopback Host / DNS-rebinding |
+| SI-25 | Request signatures are host-bound (v2); CLI refuses origin mismatch | `si25_host_bound_signature_test.go`: `TestSec_HostBoundSignatureRejectsCapturedHost` (captured request replayed to another host fails), `TestSec_CLIRefusesCredentialOriginMismatchAndPlainHTTP` |
+| SI-26 | Suspend/resume routes sit behind the full signature + idempotency stack | `si26_suspend_resume_test.go`: `TestSec_SI26_SuspendResumeRoutesSecurityStack` — `POST /v1/leases/{id}/suspend|resume`: unsigned → 401, signed without `Idempotency-Key` → 400, replay byte-identical, key reuse across lease ids → 409; cross-tenant 404 pinned by `TestInt_B006SuspendResumeCancel` + cmd/api mapping |
 
 ---
 
@@ -544,7 +550,7 @@ External security review + pen test; regional compliance checklist (DESIGN §9.4
 
 - **Unit**: pure logic (money, canonjson, caps math, renewal evaluator, TOU pricing) — fast, no I/O.
 - **Integration (`TestInt_*`)**: Postgres via testcontainers; every query and transaction path.
-- **Security (`TestSec_*`)**: SI-1…SI-20; run in CI on every PR; failures block merge.
+- **Security (`TestSec_*`)**: SI-1…SI-26 (table in §7 is the authoritative inventory, one row per invariant with its test file); run in CI on every PR; failures block merge.
 - **E2E (`tests/e2e`)**: docker-compose stack with fake node (and a real tiny CPU model behind gateway for A1-12/13); simulated clock (`internal/clock` interface — never call `time.Now()` directly outside it).
 - **Property tests**: caps and renewal (random policies, costs, concurrency).
 - **v1.2 Tier 1 (B0) suites**: TP-aware fit (multi-card / mixed / non-power-of-two classes fail closed when no power-of-two TP degree fits); downtime billing (down hour not charged, no-sample hour billed normally, reruns idempotent, SLA credit on charged rental only); `suspended` lifecycle (counts toward caps, no auto-renew, gateway 503 with no usage batch, retention-rate billing, auto-release settles hold + revokes keys + terminates exactly once, cancel-while-suspended, suspend/resume optimistic concurrency).
