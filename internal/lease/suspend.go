@@ -14,7 +14,6 @@ import (
 
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
-	"github.com/ql/compute-lease/internal/pricing"
 )
 
 // Suspend suspends an active lease (v1.2 C-1, DESIGN.md §4.2/§4.3). The lease
@@ -26,6 +25,12 @@ import (
 // returned on the TransitionResult so the API never re-reads the row.
 // Only the owning agent may suspend; any other agent/wallet sees the lease as
 // not found.
+//
+// Suspension requires a signed lease-contract/1.2 retention term (v1.2 B0-07
+// ruling): a contract without a usable
+// pricing.retention.release_after_hours term is rejected with
+// ErrInvalidStateTransition (HTTP 409) and the lease stays active — there is
+// no platform-default window fallback.
 func (s *Service) Suspend(ctx context.Context, leaseID, agentID string) (TransitionResult, error) {
 	leaseID = strings.TrimSpace(leaseID)
 	agentID = strings.TrimSpace(agentID)
@@ -57,7 +62,19 @@ func (s *Service) Suspend(ctx context.Context, leaseID, agentID string) (Transit
 	if err != nil {
 		return TransitionResult{}, err
 	}
-	releaseAt := now.Add(time.Duration(retentionReleaseHours(c)) * time.Hour)
+	hours, err := retentionReleaseHours(c)
+	if err != nil {
+		// v1.2 B0-07 ruling (DECISIONS.md): the suspended state and the
+		// pricing.retention term are lease-contract/1.2 concepts. A contract
+		// without a signed retention term keeps its signed meaning and cannot
+		// be suspended — reject like any other illegal state transition, with
+		// no state change, no window write and no ledger entry. Cancel and
+		// auto-release of a SUSPENDED lease are therefore always a lease whose
+		// signed contract carries a usable retention term (they fail closed
+		// otherwise).
+		return TransitionResult{}, fmt.Errorf("%w: contract has no signed pricing.retention term; suspend requires lease-contract/1.2", ErrInvalidStateTransition)
+	}
+	releaseAt := now.Add(time.Duration(hours) * time.Hour)
 	tr, err := transitionLocked(ctx, tx, row, TriggerSuspend, "", nil, now)
 	if err != nil {
 		return TransitionResult{}, err
@@ -179,15 +196,18 @@ func verifyContractLocked(ctx context.Context, q *db.Queries, leaseRow db.Lease)
 	return c, nil
 }
 
-// retentionReleaseHours reads the signed suspension window from the lease's
-// contract. Pre-v1.2 contracts (spec_version 1.1, no pricing.retention term)
-// fall back to the platform default so suspension keeps working for leases
-// signed before the C-1 term existed.
-func retentionReleaseHours(c contract.Contract) int {
+// retentionReleaseHours reads the signed release deadline (hours) from the
+// lease's contract. The suspension window is a signed lease-contract/1.2 term
+// (DESIGN.md §4.3): a contract without a usable
+// pricing.retention.release_after_hours term fails closed with
+// ErrContractInvalid — there is no platform-default fallback, so suspend,
+// retention billing and auto-release of a suspended lease always run on
+// signed numbers.
+func retentionReleaseHours(c contract.Contract) (int, error) {
 	if c.Pricing.Retention != nil && c.Pricing.Retention.ReleaseAfterHours >= 1 {
-		return c.Pricing.Retention.ReleaseAfterHours
+		return c.Pricing.Retention.ReleaseAfterHours, nil
 	}
-	return pricing.DefaultSuspendReleaseHours
+	return 0, fmt.Errorf("%w: contract has no usable pricing.retention.release_after_hours term", ErrContractInvalid)
 }
 
 // suspensionExpired reports whether a suspension window's release deadline has

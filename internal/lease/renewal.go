@@ -1440,18 +1440,22 @@ func (s *Service) terminateExpiredLease(ctx context.Context, leaseID string, now
 }
 
 // releaseSuspendedLease settles any open hold at the signed retention rate
-// (billing may have been delayed) and transitions suspended -> terminated in
-// one transaction (v1.2 C-1, DESIGN.md §4.3). The lease-end trigger revokes
-// the lease's endpoint keys; the transition writes the single
-// lease.terminated ledger entry, event and audit row. Idempotent by the
-// state guard: a second run finds no suspended lease.
+// (billing may have been delayed) and closes it — releasing the unused
+// remainder back to the wallet balance — then transitions suspended ->
+// terminated in one transaction (v1.2 C-1, DESIGN.md §4.3). The hold close
+// happens in the SAME transaction as the charges (billing.SettleReleaseInTx),
+// so a release before the period end no longer leaves the hold open forever
+// (round-1 money bug: frozen wallet.held, open hold still counted against
+// caps). The lease-end trigger revokes the lease's endpoint keys; the
+// transition writes the single lease.terminated ledger entry, event and audit
+// row. Idempotent by the state guard: a second run finds no suspended lease.
 func (s *Service) releaseSuspendedLease(ctx context.Context, leaseID string, now time.Time) (TransitionResult, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return TransitionResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := billing.SettleLeaseInTx(ctx, tx, s.catalog, leaseID, now); err != nil &&
+	if _, err := billing.SettleReleaseInTx(ctx, tx, s.catalog, leaseID, now); err != nil &&
 		!errors.Is(err, billing.ErrNoOpenHold) {
 		return TransitionResult{}, err
 	}

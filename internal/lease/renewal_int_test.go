@@ -1052,7 +1052,9 @@ func TestInt_LeaseTimersAutoReleaseSuspendedLease(t *testing.T) {
 		t.Fatalf("release charges count=%d sum=%s, want 24 / 13.920000", chargeCount, chargeSum)
 	}
 	assertRenewalHold(t, ctx, pool, f.holdID, "released", "69.000000", "13.920000")
-	assertWallet(t, ctx, pool, f.walletID, "972.160000", "0.000000")
+	// 1000.00 - 69.00 (hold) + (69.00 - 13.92) (hold close releases the
+	// unused remainder) = 986.08; nothing is held once the hold is closed.
+	assertWallet(t, ctx, pool, f.walletID, "986.080000", "0.000000")
 	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", tr.LedgerSeq, tr.LedgerSeq); err != nil {
 		t.Fatalf("VerifyRegion released: %v", err)
 	}
@@ -1085,5 +1087,121 @@ func TestInt_LeaseTimersAutoReleaseSuspendedLease(t *testing.T) {
 		t.Fatalf("rerun RunLeaseTimers = %+v err=%v, want none", again, err)
 	}
 	assertRenewalHold(t, ctx, pool, f.holdID, "released", "69.000000", "13.920000")
-	assertWallet(t, ctx, pool, f.walletID, "972.160000", "0.000000")
+	assertWallet(t, ctx, pool, f.walletID, "986.080000", "0.000000")
+}
+
+// TestInt_LeaseTimersAutoReleaseSuspendedLeaseBeforePeriodEnd (v1.2 C-1,
+// DESIGN.md §4.3, B0-07 fix): releasing a suspended lease BEFORE its period
+// ends must settle the elapsed hours at the signed retention rate AND close
+// the open hold in the same transaction, releasing the unused remainder back
+// to the wallet balance. (Round-1 bug: release used period-end settlement,
+// which only closes the hold once now >= period_end; a before-period-end
+// release left the hold open forever, freezing wallet.held and counting
+// against the agent's open-hold cap.)
+func TestInt_LeaseTimersAutoReleaseSuspendedLeaseBeforePeriodEnd(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	suffix := fmt.Sprintf("autorelbe%d", time.Now().UnixNano())
+	// The 30-day hold (2070.00) exceeds leaseTestPolicy's per-lease cap, so
+	// the fixture policy is widened for this test only.
+	pol := leaseTestPolicy()
+	pol.Caps.SpendPerLeaseMax = "2500.00"
+	pol.Caps.SpendPerMonthMax = "30000.00"
+	f := seedActiveRenewalLease(t, ctx, pool, suffix, "3000.00", pol, start, 30)
+	assertWallet(t, ctx, pool, f.walletID, "930.000000", "2070.000000")
+
+	// Suspend five hours in: the signed retention window (48h) opens and the
+	// release deadline (start+53h) is 667h before the period end (start+720h).
+	clockNow := start.Add(5 * time.Hour)
+	svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	susp, err := svc.Suspend(ctx, f.leaseID, f.agentID)
+	if err != nil || susp.From != lease.StateActive || susp.To != lease.StateSuspended || susp.SuspendReleaseAt == nil {
+		t.Fatalf("Suspend = %+v err=%v", susp, err)
+	}
+	releaseAt := *susp.SuspendReleaseAt
+	if !releaseAt.Equal(start.Add(53 * time.Hour)) {
+		t.Fatalf("release deadline = %v, want start+53h", releaseAt)
+	}
+
+	// Before the deadline the timer must not touch the lease.
+	clockNow = releaseAt.Add(-time.Minute)
+	early, err := svc.RunLeaseTimers(ctx)
+	if err != nil || len(early) != 0 {
+		t.Fatalf("early RunLeaseTimers = %+v err=%v, want none", early, err)
+	}
+	assertRenewalHold(t, ctx, pool, f.holdID, "open", "2070.000000", "0.000000")
+
+	// Past the deadline, still far before period end: settle the elapsed hours
+	// at the retention rate AND close the hold, releasing the remainder. All
+	// 53 elapsed hours bill the retention rate 13.80 CNY/day -> 0.58/hour
+	// (no TOU): 53 x 0.58 = 30.74. The pre-suspension lag corner applies:
+	// settlement is state-based and period-start-anchored, so the first 5
+	// (pre-suspension) hours bill at the retention rate too — documented in
+	// DECISIONS.md.
+	clockNow = releaseAt.Add(time.Minute)
+	results, err := svc.RunLeaseTimers(ctx)
+	if err != nil || len(results) != 1 {
+		t.Fatalf("RunLeaseTimers = %+v err=%v, want 1 release", results, err)
+	}
+	tr := results[0]
+	if tr.LeaseID != f.leaseID || tr.From != lease.StateSuspended || tr.To != lease.StateTerminated ||
+		tr.EventType != "lease.terminated" || tr.Version != susp.Version+1 || tr.LedgerSeq < 1 {
+		t.Fatalf("release transition = %+v", tr)
+	}
+	assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateTerminated, tr.Version, f.periodEnd, 30)
+	var windowSuspendedAt, windowReleaseAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT suspended_at, suspend_release_at FROM leases WHERE id = $1`, f.leaseID).Scan(&windowSuspendedAt, &windowReleaseAt); err != nil {
+		t.Fatalf("query suspension window: %v", err)
+	}
+	if windowSuspendedAt != nil || windowReleaseAt != nil {
+		t.Fatalf("released lease suspension window = %v/%v, want cleared (nil/nil)", windowSuspendedAt, windowReleaseAt)
+	}
+	var chargeCount int
+	var chargeSum string
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 53 || chargeSum != "30.740000" {
+		t.Fatalf("release charges count=%d sum=%s, want 53 / 30.740000", chargeCount, chargeSum)
+	}
+	assertRenewalHold(t, ctx, pool, f.holdID, "released", "2070.000000", "30.740000")
+	// 930.00 + (2070.00 - 30.74) (hold close releases the unused remainder) =
+	// 2969.26; nothing is held once the hold is closed.
+	assertWallet(t, ctx, pool, f.walletID, "2969.260000", "0.000000")
+	// The closed hold no longer counts against the agent's open-hold cap.
+	var openHolds string
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(SUM(h.amount - h.captured), 0)::text
+		FROM holds h JOIN leases l ON l.id = h.lease_id
+		WHERE l.agent_id = $1 AND h.currency = 'CNY' AND h.status = 'open'`, f.agentID).Scan(&openHolds); err != nil {
+		t.Fatal(err)
+	}
+	if openHolds != "0.000000" {
+		t.Fatalf("caps open holds = %s, want 0.000000", openHolds)
+	}
+	// The hold close is recorded as a release settlement, not a period close,
+	// and the lease-termination entry is written once.
+	var releasedLedger, terminatedLedger int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE kind = 'billing.released' AND ref_id = $1`, f.leaseID).Scan(&releasedLedger); err != nil || releasedLedger != 1 {
+		t.Fatalf("billing.released ledger entries = %d err=%v, want 1", releasedLedger, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE kind = 'lease.terminated' AND ref_id = $1`, f.leaseID).Scan(&terminatedLedger); err != nil || terminatedLedger != 1 {
+		t.Fatalf("lease.terminated ledger entries = %d err=%v, want 1", terminatedLedger, err)
+	}
+	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", tr.LedgerSeq, tr.LedgerSeq); err != nil {
+		t.Fatalf("VerifyRegion released: %v", err)
+	}
+
+	// Rerun is a no-op: the lease is already terminated and the hold closed.
+	again, err := svc.RunLeaseTimers(ctx)
+	if err != nil || len(again) != 0 {
+		t.Fatalf("rerun RunLeaseTimers = %+v err=%v, want none", again, err)
+	}
+	assertRenewalHold(t, ctx, pool, f.holdID, "released", "2070.000000", "30.740000")
+	assertWallet(t, ctx, pool, f.walletID, "2969.260000", "0.000000")
 }

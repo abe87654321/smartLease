@@ -214,6 +214,7 @@ type realControl struct {
 	hashes        []string
 	throttled     bool
 	suspended     bool
+	stateOverride string // when set, the served assignment state regardless of deploy progress (restart simulation)
 	batches       chan nodes.UsageBatchInput
 	leasesHandler *nodes.Assignment
 }
@@ -226,12 +227,19 @@ func (c *realControl) handler() http.Handler {
 	}
 	mux.HandleFunc("POST /node/v1/heartbeat", func(w http.ResponseWriter, _ *http.Request) {
 		c.mu.Lock()
-		deployed := c.leasesHandler != nil
+		deployed := c.leasesHandler != nil || c.stateOverride != ""
 		if deployed {
-			state := c.leasesHandler.State
+			state := "active"
+			if c.leasesHandler != nil {
+				state = c.leasesHandler.State
+			}
 			hashes := append([]string(nil), c.hashes...)
 			throttled := c.throttled
 			suspended := c.suspended
+			if c.stateOverride != "" {
+				state = c.stateOverride
+				suspended = suspended || state == "suspended"
+			}
 			if suspended {
 				state = "suspended"
 			}
@@ -532,5 +540,210 @@ func TestRealNodeAgentWiresGatewayTunnelAndUsageSink(t *testing.T) {
 			t.Fatalf("resumed runtime not serving: status=%d body=%s err=%v", status, body, err)
 		}
 		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// TestRealNodeAgentRestartDuringSuspension (v1.2 B0-07): after a nodeagent
+// restart the in-memory instance map is empty, but the control plane still
+// owns the assignment. A lease suspended at restart time has no local
+// runtime — the nodeagent must still bind the gateway (endpoint key hashes,
+// SNI domain, 503 flag) so the endpoint answers 503 LEASE_SUSPENDED instead
+// of 401 UNAUTHENTICATED from an unknown key. On terminal release the lease
+// is cleaned up: the SNI certificate and gateway binding are removed (requests
+// fail the TLS handshake — the 503 state is gone) and the tunnel proxy is
+// unbound (frpc config has no proxies).
+func TestRealNodeAgentRestartDuringSuspension(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	pki := newRealTestPKI(t, dir)
+	const endpointKey = "qlk_cn-gd_REAL_RESTART_SUSPENDED_KEY_0123"
+	sum := sha256.Sum256([]byte(endpointKey))
+	control := &realControl{
+		hashes:        []string{hex.EncodeToString(sum[:])},
+		stateOverride: "suspended", // the control plane serves a suspended lease: restart during suspension
+		batches:       make(chan nodes.UsageBatchInput, 4),
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := &http.Server{Handler: control.handler(), TLSConfig: pki.serverTLS}
+	tlsLn := tls.NewListener(ln, pki.serverTLS)
+	go func() { _ = srv.Serve(tlsLn) }()
+	defer srv.Close()
+
+	// Pre-place the per-lease certificate (pluggable filesystem provider seam).
+	leaseCA, err := tunnel.NewDevCA(time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certPEM, keyPEM, err := leaseCA.IssueLeaseCert("ls_real", "cn-gd", tunnel.DefaultEndpointDomain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	certDir := filepath.Join(dir, "lease-certs")
+	if err := os.MkdirAll(certDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "ls-real.crt"), certPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(certDir, "ls-real.key"), keyPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tokenFile := filepath.Join(dir, "frpc.token")
+	if err := os.WriteFile(tokenFile, []byte("test-frpc-token-0123456789"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	frpcConfig := filepath.Join(dir, "frpc.json")
+	launcher := &fakeLauncher{}
+	cfg := Config{
+		APIURL: "https://" + ln.Addr().String(), CertFile: pki.clientCertFile, KeyFile: pki.clientKeyFile,
+		CAFile: pki.caFile, ServerName: "localhost", HeartbeatInterval: 50 * time.Millisecond,
+		Runtime: "dev-cpu", Mode: "real", NodeID: "nd_real", GatewayAddr: "127.0.0.1:0",
+		GatewayUpstreamURL: defaultGatewayUpstream, EndpointDomain: tunnel.DefaultEndpointDomain,
+		LeaseCertDir: certDir, TunnelConfigPath: frpcConfig, TunnelTokenFile: tokenFile,
+		TunnelServerAddr: "frps.dev.test", TunnelServerPort: 7000, TunnelTrustedCA: pki.caFile,
+		TunnelServerName: "frps.dev.test", FRPCBinary: "frpc", Now: time.Now, Logger: testLogger(),
+		tunnelLauncher: launcher,
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() { runDone <- runNode(runCtx, cfg) }()
+	defer func() {
+		runCancel()
+		select {
+		case <-runDone:
+		case <-time.After(5 * time.Second):
+			t.Error("real nodeagent did not stop")
+		}
+	}()
+	// If the node process exits early (e.g. a transient control-channel error
+	// aborting the heartbeat loop), surface the real error instead of burning
+	// the whole polling deadline.
+	nodeExited := func(phase string) {
+		select {
+		case err := <-runDone:
+			t.Fatalf("real nodeagent exited during %s: %v", phase, err)
+		default:
+		}
+	}
+
+	// The suspended lease's proxy must be registered (tunnel bound). The
+	// supervisor writes the config and then launches frpc, so wait for the
+	// SECOND launch call (initial proxy-less config + post-lease-update
+	// rewrite). Do not poll the config file meanwhile: Windows rejects a
+	// rename over a file whose handle is still held (e.g. by our own read),
+	// and a failed rewrite would kill the tunnel supervisor.
+	deadline := time.Now().Add(20 * time.Second)
+	for len(launcher.calls()) < 2 {
+		nodeExited("tunnel bind")
+		if time.Now().After(deadline) {
+			t.Fatalf("frpc never relaunched with the lease proxy: calls=%v", launcher.calls())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	var doc struct {
+		Proxies []struct {
+			LocalPort int `json:"localPort"`
+		} `json:"proxies"`
+	}
+	var raw []byte
+	raw, rerr := os.ReadFile(frpcConfig)
+	if rerr != nil {
+		t.Fatalf("read frpc config: %v", rerr)
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Proxies) != 1 {
+		t.Fatalf("frpc config has %d proxies after lease update, want 1: %s", len(doc.Proxies), raw)
+	}
+	localPort := doc.Proxies[0].LocalPort
+
+	// The suspended lease's endpoint must answer 503 LEASE_SUSPENDED over its
+	// SNI virtual host — even though this process never deployed a local
+	// runtime for it. Keep-alives are disabled so every call opens a fresh
+	// TLS connection: after terminal cleanup the SNI certificate is gone and
+	// only connections established BEFORE the cleanup would still be served.
+	client := &http.Client{Transport: &http.Transport{
+		DisableKeepAlives: true,
+		TLSClientConfig:   &tls.Config{RootCAs: leaseCA.CertPool(), ServerName: "ls-real.cn-gd.ep.ql.example", MinVersion: tls.VersionTLS12},
+	}}
+	gatewayURL := fmt.Sprintf("https://127.0.0.1:%d/v1/chat/completions", localPort)
+	call := func() (int, []byte, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, gatewayURL,
+			strings.NewReader(`{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"hello restarted node"}]}`))
+		if err != nil {
+			return 0, nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+endpointKey)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return 0, nil, err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return resp.StatusCode, body, nil
+	}
+	var status int
+	var body []byte
+	deadline = time.Now().Add(20 * time.Second)
+	for {
+		var cerr error
+		status, body, cerr = call()
+		if cerr == nil && status == http.StatusServiceUnavailable && strings.Contains(string(body), "LEASE_SUSPENDED") {
+			break
+		}
+		nodeExited("suspended endpoint poll")
+		if time.Now().After(deadline) {
+			t.Fatalf("suspended endpoint after restart = %d %q err=%v, want 503 LEASE_SUSPENDED", status, body, cerr)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// A suspended lease produces no upstream traffic and no usage batches.
+	time.Sleep(200 * time.Millisecond)
+	if got := len(control.batches); got != 0 {
+		t.Fatalf("usage batches while suspended = %d, want 0", got)
+	}
+
+	// Terminal release: the control plane reports the lease terminated. The
+	// node must clean up — the SNI certificate and the gateway binding go
+	// away (requests fail the TLS handshake, so the 503 state is gone) and the
+	// tunnel proxy is unbound.
+	control.mu.Lock()
+	control.suspended = false
+	control.stateOverride = "terminated"
+	control.mu.Unlock()
+	deadline = time.Now().Add(20 * time.Second)
+	var lastStatus int
+	var lastBody []byte
+	for {
+		var cerr error
+		lastStatus, lastBody, cerr = call()
+		if cerr != nil {
+			break // the SNI certificate is gone: new connections fail the TLS handshake
+		}
+		nodeExited("terminal handshake poll")
+		if time.Now().After(deadline) {
+			t.Fatalf("terminal cleanup incomplete: last status=%d body=%s", lastStatus, lastBody)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	// The proxy-removal rewrite happens before the third launch, so wait for
+	// the launch count (same Windows-rename reason as above) and read the
+	// config exactly once.
+	for len(launcher.calls()) < 3 {
+		nodeExited("terminal tunnel unbind")
+		if time.Now().After(deadline) {
+			t.Fatalf("frpc never relaunched without the lease proxy: calls=%v", launcher.calls())
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if raw, rerr := os.ReadFile(frpcConfig); rerr != nil {
+		t.Fatalf("read frpc config: %v", rerr)
+	} else if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Proxies) != 0 {
+		t.Fatalf("tunnel proxy not unbound after terminal release: %s", raw)
 	}
 }

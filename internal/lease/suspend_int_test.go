@@ -12,7 +12,6 @@ import (
 
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/lease"
-	"github.com/ql/compute-lease/internal/pricing"
 )
 
 // rewriteStoredLeaseContract mutates the lease's stored contract body. With
@@ -322,18 +321,22 @@ func leaseRowB006(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID
 	return state, version, suspendedAt, releaseAt
 }
 
-// TestInt_B006SuspendV11ContractFallsBackToDefaultReleaseHours pins the
-// pre-v1.2 path: a stored lease-contract/1.1 has no pricing.retention term,
-// so suspension keeps working using the platform default release window
-// (pricing.DefaultSuspendReleaseHours) instead of failing.
-func TestInt_B006SuspendV11ContractFallsBackToDefaultReleaseHours(t *testing.T) {
+// TestInt_B007SuspendV11ContractRejected (v1.2 B0-07 ruling, DECISIONS.md):
+// the suspended state and the pricing.retention term are lease-contract/1.2
+// concepts. A stored lease-contract/1.1 has no retention term, so Suspend
+// rejects it with ErrInvalidStateTransition (HTTP 409) — no state change, no
+// version bump, no suspension window, no ledger entry. The lease keeps its
+// signed 1.1 meaning; suspension is simply not available for it. Cancel and
+// auto-release of a SUSPENDED lease are therefore always a lease whose signed
+// contract carries a usable retention term (both fail closed otherwise).
+func TestInt_B007SuspendV11ContractRejected(t *testing.T) {
 	ctx := context.Background()
 	pool := openLeaseTestPool(t)
-	suffix := fmt.Sprintf("b006v11_%d", time.Now().UnixNano())
-	f, svc, leaseID, now, _ := seedActiveLeaseB006(t, ctx, pool, suffix)
+	suffix := fmt.Sprintf("b007v11_%d", time.Now().UnixNano())
+	f, svc, leaseID, _, _ := seedActiveLeaseB006(t, ctx, pool, suffix)
 
 	// Downgrade the stored contract to lease-contract/1.1 (no retention term,
-	// consistent body + hash).
+	// consistent body + hash) — same rewrite the old fallback test used.
 	rewriteStoredLeaseContract(t, ctx, pool, leaseID, true, func(c *contract.Contract) {
 		c.SpecVersion = contract.SpecVersionV11
 		c.Pricing.Billing.Downtime = ""
@@ -341,31 +344,48 @@ func TestInt_B006SuspendV11ContractFallsBackToDefaultReleaseHours(t *testing.T) 
 		c.Workload.EngineVersion = ""
 		c.Workload.EngineImage = ""
 	})
+	state, versionBefore, suspendedAt, releaseAt := leaseRowB006(t, ctx, pool, leaseID)
+	if state != string(lease.StateActive) || suspendedAt != nil || releaseAt != nil {
+		t.Fatalf("precondition = %s v%d %v/%v, want active with no window", state, versionBefore, suspendedAt, releaseAt)
+	}
 
-	wantRelease := now.Add(time.Duration(pricing.DefaultSuspendReleaseHours) * time.Hour)
-	res, err := svc.Suspend(ctx, leaseID, f.agentID)
-	if err != nil {
-		t.Fatalf("Suspend on 1.1 contract: %v", err)
+	_, err := svc.Suspend(ctx, leaseID, f.agentID)
+	if !errors.Is(err, lease.ErrInvalidStateTransition) {
+		t.Fatalf("Suspend on 1.1 contract err = %v, want ErrInvalidStateTransition", err)
 	}
-	if res.From != lease.StateActive || res.To != lease.StateSuspended || res.EventType != "lease.suspended" {
-		t.Fatalf("suspend result = %+v", res)
+
+	// No state change: still active, same version, no suspension window...
+	state, version, suspendedAt, releaseAt := leaseRowB006(t, ctx, pool, leaseID)
+	if state != string(lease.StateActive) {
+		t.Fatalf("lease state after rejected suspend = %q, want active", state)
 	}
-	if res.SuspendedAt == nil || !res.SuspendedAt.Equal(now) {
-		t.Fatalf("result suspended_at = %v, want %v", res.SuspendedAt, now)
+	if version != versionBefore {
+		t.Fatalf("lease version = %d, want unchanged %d", version, versionBefore)
 	}
-	if res.SuspendReleaseAt == nil || !res.SuspendReleaseAt.Equal(wantRelease) {
-		t.Fatalf("result suspend_release_at = %v, want default %v", res.SuspendReleaseAt, wantRelease)
+	if suspendedAt != nil || releaseAt != nil {
+		t.Fatalf("suspension window after rejected suspend = %v/%v, want nil/nil", suspendedAt, releaseAt)
 	}
-	var state string
-	var suspendedAt, releaseAt *time.Time
+	// ...and no suspension was recorded anywhere.
+	var n int
 	if err := pool.QueryRow(ctx,
-		`SELECT state, suspended_at, suspend_release_at FROM leases WHERE id = $1`, leaseID).
-		Scan(&state, &suspendedAt, &releaseAt); err != nil {
+		`SELECT count(*)::int FROM ledger_entries WHERE kind IN ('lease.suspended', 'billing.released') AND ref_id = $1`, leaseID).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if state != string(lease.StateSuspended) || suspendedAt == nil || !suspendedAt.Equal(now) ||
-		releaseAt == nil || !releaseAt.Equal(wantRelease) {
-		t.Fatalf("lease row = %s %v/%v, want suspended %v/%v", state, suspendedAt, releaseAt, now, wantRelease)
+	if n != 0 {
+		t.Fatalf("suspension/release ledger entries = %d, want 0", n)
+	}
+	if err := pool.QueryRow(ctx,
+		`SELECT count(*)::int FROM events WHERE type = 'lease.suspended' AND payload->>'lease_id' = $1`, leaseID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("lease.suspended events = %d, want 0", n)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM audit_log WHERE action = 'lease.suspended'`, f.agentID).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("lease.suspended audit rows = %d, want 0", n)
 	}
 }
 

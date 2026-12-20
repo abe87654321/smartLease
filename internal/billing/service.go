@@ -202,13 +202,34 @@ func (s *Service) SettleCancel(ctx context.Context, leaseID string) (Settlement,
 	return s.settleLease(ctx, leaseID, s.now().UTC(), true)
 }
 
+// settleMode selects how settleLeaseInTx settles and closes the lease's
+// holds.
+type settleMode int
+
+const (
+	// settleNormal settles elapsed hours and closes a hold only once its
+	// period has ended (hourly ticks, grace termination).
+	settleNormal settleMode = iota
+	// settleCancel settles elapsed hours (enforcing the contract's minimum
+	// billable hours) and closes every open hold immediately (cancel).
+	settleCancel
+	// settleRelease settles elapsed hours at the signed retention rate and
+	// closes every open hold immediately, releasing the unused remainder to
+	// the wallet balance (auto-release of a suspended lease).
+	settleRelease
+)
+
 func (s *Service) settleLease(ctx context.Context, leaseID string, now time.Time, cancel bool) (Settlement, error) {
+	mode := settleNormal
+	if cancel {
+		mode = settleCancel
+	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
 		return Settlement{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	res, err := settleLeaseInTx(ctx, tx, s.catalog, leaseID, now, cancel)
+	res, err := settleLeaseInTx(ctx, tx, s.catalog, leaseID, now, mode)
 	if err != nil {
 		return Settlement{}, err
 	}
@@ -232,7 +253,7 @@ func SettleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
 		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
 	}
-	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, false)
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleNormal)
 }
 
 // SettleCancelInTx charges completed hours (enforcing the contract minimum
@@ -249,10 +270,32 @@ func SettleCancelInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, 
 	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
 		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
 	}
-	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, true)
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleCancel)
 }
 
-func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, cancel bool) (Settlement, error) {
+// SettleReleaseInTx settles open holds for leaseID inside the caller's
+// transaction and closes them, releasing the unused remainder back to the
+// wallet balance. Only a SUSPENDED lease may use it: the elapsed hours bill
+// the signed retention rate (state-based, no TOU) and the holds close in the
+// same transaction as the charges, so an auto-released lease never leaves a
+// frozen hold behind (v1.2 B0-07). A second call finds no open hold and
+// returns ErrNoOpenHold without moving money again. lease.timers uses it to
+// settle and terminate a suspended lease whose suspend_release_at has passed,
+// before or after the lease period ended.
+func SettleReleaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time) (Settlement, error) {
+	if tx == nil {
+		return Settlement{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
+	}
+	if catalog == nil {
+		return Settlement{}, fmt.Errorf("%w: pricing catalog is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
+		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
+	}
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleRelease)
+}
+
+func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, mode settleMode) (Settlement, error) {
 	q := db.New(tx)
 
 	// Lock order: wallet -> lease -> contract -> holds, then ledger. This
@@ -282,14 +325,22 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	if leaseRow.WalletID != walletRow.ID {
 		return Settlement{}, ErrHoldState
 	}
-	if cancel {
+	switch mode {
+	case settleCancel:
 		// v1.2 C-1: a suspended lease cancels like an active one.
 		switch leaseRow.State {
 		case "active", "suspended", "terminating":
 		default:
 			return Settlement{}, ErrLeaseNotActive
 		}
-	} else {
+	case settleRelease:
+		// v1.2 B0-07: release settlement runs only on a suspended lease —
+		// the release worker settles before the suspended->terminated
+		// transition commits, so no other state may reach this path.
+		if leaseRow.State != "suspended" {
+			return Settlement{}, ErrLeaseNotActive
+		}
+	default: // settleNormal
 		// v1.2 C-1: suspended leases keep billing (at the retention rate).
 		switch leaseRow.State {
 		case "active", "expiring", "suspended":
@@ -423,7 +474,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		}
 	}
 	minHours := 0
-	if cancel {
+	if mode == settleCancel {
 		minHours = c.Pricing.Billing.MinBillableHours
 		if minHours < 1 {
 			minHours = 1
@@ -654,9 +705,15 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		}
 		kind := "billing.period_closed"
 		reason := "period_end"
-		if cancel {
+		switch mode {
+		case settleCancel:
 			kind = "billing.cancelled"
 			reason = "cancel"
+		case settleRelease:
+			// v1.2 B0-07: the release worker settled the retention period and
+			// is closing the hold as the suspended lease terminates.
+			kind = "billing.released"
+			reason = "suspend_release"
 		}
 		payload, err := json.Marshal(struct {
 			LeaseID     string       `json:"lease_id"`
@@ -765,7 +822,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			}
 		}
 		state := openHoldState{row: holdRow, amount: holdAmount, captured: holdCaptured, start: holdStart, end: holdEnd, periodDay: int(holdRow.PeriodDays)}
-		if cancel {
+		if mode == settleCancel || mode == settleRelease {
 			states = append(states, state)
 			continue
 		}
@@ -781,7 +838,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		}
 	}
 
-	if cancel {
+	if mode == settleCancel {
 		if len(existingRows) == 0 && newlyChargedHours == 0 && len(states) > 0 {
 			first := &states[0]
 			lines, err := ComputeHourlyCharges(ComputeInput{
@@ -802,6 +859,8 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 				}
 			}
 		}
+	}
+	if mode == settleCancel || mode == settleRelease {
 		for _, state := range states {
 			if err := closeHold(state.row, state.amount, state.captured, state.start, state.end); err != nil {
 				return Settlement{}, err

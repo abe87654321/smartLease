@@ -201,6 +201,40 @@ func (e *gatewayEnv) request(t *testing.T, method, path, token, body string) (*h
 	return resp, raw
 }
 
+// requestSNI is like request but controls the TLS ServerName sent in the
+// ClientHello (per-lease virtual host / SNI routing). Server certificate
+// verification is skipped: the tests exercise SNI selection, not PKI.
+func (e *gatewayEnv) requestSNI(t *testing.T, method, path, token, body, serverName string) (*http.Response, []byte) {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, e.base+path, reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{
+		InsecureSkipVerify: true, ServerName: serverName, MinVersion: tls.VersionTLS12,
+	}}}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("%s %s (sni=%s): %v", method, path, serverName, err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp, raw
+}
+
 func decodeErrorCode(t *testing.T, body []byte) apierr.Code {
 	t.Helper()
 	var env apierr.Response
@@ -334,6 +368,73 @@ func TestGatewaySuspendedLeaseReturns503(t *testing.T) {
 		`{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"hi"}]}`)
 	if resp.StatusCode != http.StatusOK || len(env.sink.snapshot()) != 1 {
 		t.Fatalf("resumed status=%d batches=%d body=%s", resp.StatusCode, len(env.sink.snapshot()), body)
+	}
+}
+
+// TestGatewaySuspendedLeasePerLeaseSNI (v1.2 C-1 + per-lease virtual hosts):
+// a suspended lease answers 503 LEASE_SUSPENDED only to its own key over its
+// own SNI virtual host. The same key presented over another lease's virtual
+// host is 401 UNAUTHENTICATED (a lease A key can never be used over lease B's
+// host, and a suspended lease's 503 is never revealed through a foreign
+// virtual host), suspension never reaches the upstream or the usage sink, and
+// the other lease keeps serving over its own SNI.
+func TestGatewaySuspendedLeasePerLeaseSNI(t *testing.T) {
+	env := newGatewayEnv(t, nil)
+	const keyA = "qlk_cn-gd_sni_a_key_1234567890"
+	const keyB = "qlk_cn-gd_sni_b_key_1234567890"
+	const body = `{"model":"x","messages":[{"role":"user","content":"hi"}]}`
+	const domainA = "ls-a.cn-gd.ep.ql.example"
+	const domainB = "ls-b.cn-gd.ep.ql.example"
+	if err := env.gw.SetLease("ls_a", [][]byte{keyHash(keyA)}, env.upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.gw.SetLease("ls_b", [][]byte{keyHash(keyB)}, env.upstream.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.gw.SetLeaseDomain("ls_a", domainA); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.gw.SetLeaseDomain("ls_b", domainB); err != nil {
+		t.Fatal(err)
+	}
+	env.gw.SetSuspended("ls_a", true)
+
+	// Correct key + correct SNI over the suspended lease: 503 LEASE_SUSPENDED.
+	resp, respBody := env.requestSNI(t, http.MethodPost, "/v1/chat/completions", keyA, body, domainA)
+	if resp.StatusCode != http.StatusServiceUnavailable || decodeErrorCode(t, respBody) != apierr.CodeLeaseSuspended {
+		t.Fatalf("suspended correct SNI status=%d body=%s, want 503 LEASE_SUSPENDED", resp.StatusCode, respBody)
+	}
+	// Correct key over the OTHER lease's virtual host: 401, not 503.
+	resp, respBody = env.requestSNI(t, http.MethodPost, "/v1/chat/completions", keyA, body, domainB)
+	if resp.StatusCode != http.StatusUnauthorized || decodeErrorCode(t, respBody) != apierr.CodeUnauthenticated {
+		t.Fatalf("suspended wrong SNI status=%d body=%s, want 401 UNAUTHENTICATED", resp.StatusCode, respBody)
+	}
+	// Correct key with a non-matching SNI: 401.
+	resp, respBody = env.requestSNI(t, http.MethodPost, "/v1/chat/completions", keyA, body, "other.example")
+	if resp.StatusCode != http.StatusUnauthorized || decodeErrorCode(t, respBody) != apierr.CodeUnauthenticated {
+		t.Fatalf("suspended unmatched SNI status=%d body=%s, want 401 UNAUTHENTICATED", resp.StatusCode, respBody)
+	}
+	if got := atomic.LoadInt64(env.upCalls); got != 0 || len(env.sink.snapshot()) != 0 {
+		t.Fatalf("suspended requests reached upstream/sink: calls=%d batches=%d", got, len(env.sink.snapshot()))
+	}
+
+	// Lease B is unaffected by A's suspension: 200 over its own SNI, and its
+	// usage batch is the only one.
+	resp, respBody = env.requestSNI(t, http.MethodPost, "/v1/chat/completions", keyB, body, domainB)
+	if resp.StatusCode != http.StatusOK || len(env.sink.snapshot()) != 1 {
+		t.Fatalf("lease B status=%d batches=%d body=%s, want 200 + 1 batch", resp.StatusCode, len(env.sink.snapshot()), respBody)
+	}
+	for _, b := range env.sink.snapshot() {
+		if b.LeaseID != "ls_b" {
+			t.Fatalf("usage batch lease = %q, want ls_b: %+v", b.LeaseID, b)
+		}
+	}
+
+	// Resume: A serves over its own SNI again.
+	env.gw.SetSuspended("ls_a", false)
+	resp, respBody = env.requestSNI(t, http.MethodPost, "/v1/chat/completions", keyA, body, domainA)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("resumed A status=%d body=%s, want 200", resp.StatusCode, respBody)
 	}
 }
 

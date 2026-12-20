@@ -296,6 +296,17 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			if err := configureGateway(*a, inst.Endpoint); err != nil {
 				return err
 			}
+		} else if a.Suspended {
+			// v1.2 B0-07: after a nodeagent restart the in-memory instance
+			// map is empty, but the control plane still owns the assignment.
+			// A suspended lease needs no local runtime, so bind the gateway
+			// (key hashes, SNI domain, 503 flag) against the default upstream
+			// — requests answer 503 LEASE_SUSPENDED instead of 401 from an
+			// unknown key. The runtime stays stopped until the control plane
+			// re-provisions the lease.
+			if err := configureGateway(*a, cfg.GatewayUpstreamURL); err != nil {
+				return err
+			}
 		}
 		activeLease = a.LeaseID
 		return setTunnelLease(a.LeaseID, a.Region)
