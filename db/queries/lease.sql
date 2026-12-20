@@ -83,6 +83,15 @@ UPDATE leases
 SET suspended_at = NULL, suspend_release_at = NULL
 WHERE id = $1 AND state = 'terminating' AND version = $2;
 
+-- name: ClearLeaseSuspensionOnRelease :exec
+-- Clears the suspension window after the release worker has terminated a
+-- suspended lease (suspended -> terminated via suspend_expired, version
+-- already bumped). Mirrors ClearLeaseSuspensionOnCancel so a terminated
+-- lease never carries a live-looking suspension window.
+UPDATE leases
+SET suspended_at = NULL, suspend_release_at = NULL
+WHERE id = $1 AND state = 'terminated' AND version = $2;
+
 -- name: ListDeployStagesForLease :many
 SELECT (payload->>'stage')::text AS stage, created_at
 FROM events
@@ -145,6 +154,18 @@ SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_stat
 FROM leases
 WHERE state = 'expiring'
   AND period_end IS NOT NULL
+ORDER BY id;
+
+-- name: ListSuspendedLeasesForRelease :many
+-- v1.2 C-1 (DESIGN.md §4.3): suspended leases whose suspend_release_at has
+-- been reached are settled at the retention rate and terminated by the lease
+-- timer (B0-07).
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at, period_days
+FROM leases
+WHERE state = 'suspended'
+  AND suspend_release_at IS NOT NULL
+  AND suspend_release_at <= sqlc.arg(now)::timestamptz
 ORDER BY id;
 
 -- name: UpdateLeaseRenewed :execrows

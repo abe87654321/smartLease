@@ -88,6 +88,14 @@ type Runtime interface {
 	Start(ctx context.Context, spec Spec) (Instance, error)
 	Healthcheck(ctx context.Context, instance Instance) error
 	Stop(ctx context.Context, instance Instance) error
+	// v1.2 C-1 (DESIGN.md §4.3) suspension lifecycle: StopRuntime stops the
+	// lease's runtime in place, keeping its deployment state (weights,
+	// container, server entry) so StartRuntime can resume it without a fresh
+	// pull; StartRuntime brings a stopped runtime back up and healthchecks it
+	// before the lease is served again. Both reject a spec whose lease does
+	// not match the instance and are idempotent on the matching state.
+	StopRuntime(ctx context.Context, spec Spec, instance Instance) error
+	StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error)
 }
 
 // StageReporter pushes deploy.stage progress to the control plane.
@@ -172,4 +180,24 @@ func (s *Supervisor) Stop(ctx context.Context, instance Instance) error {
 		return fmt.Errorf("supervisor: stop runtime: %w", err)
 	}
 	return nil
+}
+
+// StopRuntime stops a deployed instance in place for lease suspension (v1.2
+// C-1). Deployment state is kept so StartRuntime can resume it; no deploy
+// stage is re-reported (the control plane already has the lease as ready).
+func (s *Supervisor) StopRuntime(ctx context.Context, spec Spec, instance Instance) error {
+	if err := s.runtime.StopRuntime(ctx, spec, instance); err != nil {
+		return fmt.Errorf("supervisor: stop runtime: %w", err)
+	}
+	return nil
+}
+
+// StartRuntime resumes a stopped runtime (v1.2 C-1) and healthchecks it
+// before the lease is served again. No deploy stage is re-reported.
+func (s *Supervisor) StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error) {
+	inst, err := s.runtime.StartRuntime(ctx, spec, instance)
+	if err != nil {
+		return Instance{}, fmt.Errorf("supervisor: start runtime: %w", err)
+	}
+	return inst, nil
 }

@@ -1348,7 +1348,8 @@ func (s *Service) Renew(ctx context.Context, in RenewInput) (RenewalResult, erro
 }
 
 // RunLeaseTimers terminates expiring leases whose grace period after
-// period_end has elapsed (DESIGN.md §4.2).
+// period_end has elapsed (DESIGN.md §4.2) and releases suspended leases
+// whose suspend_release_at has been reached (v1.2 C-1, DESIGN.md §4.3).
 func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error) {
 	now := s.now().UTC()
 	tx, err := s.db.Begin(ctx)
@@ -1357,9 +1358,14 @@ func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error
 	}
 	q := db.New(tx)
 	leases, err := q.ListExpiringLeasesForTimers(ctx)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, fmt.Errorf("lease: list expiring leases for timers: %w", err)
+	}
+	suspended, err := q.ListSuspendedLeasesForRelease(ctx, ts(now))
 	_ = tx.Rollback(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("lease: list expiring leases for timers: %w", err)
+		return nil, fmt.Errorf("lease: list suspended leases for release: %w", err)
 	}
 	results := make([]TransitionResult, 0)
 	var skipped []error
@@ -1370,6 +1376,25 @@ func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error
 		}
 		tr, err := s.terminateExpiredLease(ctx, lease.ID, now)
 		if err != nil {
+			if isSkippableLeaseJobError(err) {
+				skipped = append(skipped, fmt.Errorf("lease %s: %w", lease.ID, err))
+				continue
+			}
+			return results, err
+		}
+		results = append(results, tr)
+	}
+	for _, lease := range suspended {
+		tr, err := s.releaseSuspendedLease(ctx, lease.ID, now)
+		if err != nil {
+			if errors.Is(err, billing.ErrContractInvalid) {
+				// v1.2 C-1 fail-closed: a suspended lease whose stored
+				// contract has no usable pricing.retention term cannot be
+				// settled. It stays suspended, money is untouched, and the
+				// error is reported without blocking other releases.
+				skipped = append(skipped, fmt.Errorf("lease %s: %w", lease.ID, err))
+				continue
+			}
 			if isSkippableLeaseJobError(err) {
 				skipped = append(skipped, fmt.Errorf("lease %s: %w", lease.ID, err))
 				continue
@@ -1406,6 +1431,49 @@ func (s *Service) terminateExpiredLease(ctx context.Context, leaseID string, now
 	}
 	tr, err := transitionLocked(ctx, tx, leaseRow, TriggerGraceExpired, "", nil, now)
 	if err != nil {
+		return TransitionResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return TransitionResult{}, err
+	}
+	return tr, nil
+}
+
+// releaseSuspendedLease settles any open hold at the signed retention rate
+// (billing may have been delayed) and transitions suspended -> terminated in
+// one transaction (v1.2 C-1, DESIGN.md §4.3). The lease-end trigger revokes
+// the lease's endpoint keys; the transition writes the single
+// lease.terminated ledger entry, event and audit row. Idempotent by the
+// state guard: a second run finds no suspended lease.
+func (s *Service) releaseSuspendedLease(ctx context.Context, leaseID string, now time.Time) (TransitionResult, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := billing.SettleLeaseInTx(ctx, tx, s.catalog, leaseID, now); err != nil &&
+		!errors.Is(err, billing.ErrNoOpenHold) {
+		return TransitionResult{}, err
+	}
+	q := db.New(tx)
+	leaseRow, err := q.GetLeaseByIDForUpdate(ctx, leaseID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TransitionResult{}, ErrLeaseNotFound
+		}
+		return TransitionResult{}, err
+	}
+	if leaseRow.State != StateSuspended {
+		return TransitionResult{}, ErrInvalidStateTransition
+	}
+	tr, err := transitionLocked(ctx, tx, leaseRow, TriggerSuspendExpired, "", nil, now)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	if err := q.ClearLeaseSuspensionOnRelease(ctx, db.ClearLeaseSuspensionOnReleaseParams{
+		ID:      leaseRow.ID,
+		Version: int32(tr.Version),
+	}); err != nil {
 		return TransitionResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {

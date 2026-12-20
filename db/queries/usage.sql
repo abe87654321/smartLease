@@ -66,7 +66,8 @@ SET usage_throttled = $2
 WHERE id = $1;
 
 -- name: ListLeasesForUsageCaps :many
+-- v1.2 C-1: suspended leases still count against the usage caps.
 SELECT id, wallet_id, agent_id, region_id, state
 FROM leases
-WHERE state IN ('active', 'expiring', 'provisioning', 'terminating')
+WHERE state IN ('active', 'expiring', 'provisioning', 'terminating', 'suspended')
 ORDER BY id;

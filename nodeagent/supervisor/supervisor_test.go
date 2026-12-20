@@ -31,14 +31,16 @@ func testSpec(leaseID string) supervisor.Spec {
 }
 
 type recordingRuntime struct {
-	mu           sync.Mutex
-	calls        []string
-	startErr     error
-	pullErr      error
-	healthErr    error
-	stopCalls    int
-	instance     supervisor.Instance
-	healthChecks int
+	mu              sync.Mutex
+	calls           []string
+	startErr        error
+	pullErr         error
+	healthErr       error
+	stopCalls       int
+	instance        supervisor.Instance
+	healthChecks    int
+	stopRuntimeErr  error
+	startRuntimeErr error
 }
 
 func (r *recordingRuntime) Pull(_ context.Context, spec supervisor.Spec) error {
@@ -73,6 +75,20 @@ func (r *recordingRuntime) Stop(_ context.Context, inst supervisor.Instance) err
 	r.calls = append(r.calls, "stop:"+inst.LeaseID)
 	r.stopCalls++
 	return nil
+}
+
+func (r *recordingRuntime) StopRuntime(_ context.Context, _ supervisor.Spec, inst supervisor.Instance) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, "stop_runtime:"+inst.LeaseID)
+	return r.stopRuntimeErr
+}
+
+func (r *recordingRuntime) StartRuntime(_ context.Context, _ supervisor.Spec, inst supervisor.Instance) (supervisor.Instance, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls = append(r.calls, "start_runtime:"+inst.LeaseID)
+	return r.instance, r.startRuntimeErr
 }
 
 type recordingReporter struct {
@@ -243,13 +259,18 @@ func TestDockerRuntimeBuildsContainerLifecycleCommands(t *testing.T) {
 	}
 	runArgs := strings.Join(runner.calls[1], " ")
 	for _, want := range []string{
-		"docker run -d --rm", "--name ql-ls_docker", "compute-lease.lease_id=ls_docker",
+		"docker run -d", "--name ql-ls_docker", "compute-lease.lease_id=ls_docker",
 		"-p 127.0.0.1:", ":8000", "vllm/vllm-openai:test", "--model DeepSeek-V4.1-Flash",
 		"--served-model-name DeepSeek-V4.1-Flash", "--max-model-len 100000", "--host 0.0.0.0", "--port 8000",
 	} {
 		if !strings.Contains(runArgs, want) {
 			t.Errorf("run args missing %q: %s", want, runArgs)
 		}
+	}
+	// v1.2 C-1: no --rm — a suspended container must survive docker stop so
+	// it can be resumed without a fresh pull.
+	if strings.Contains(runArgs, "--rm") {
+		t.Errorf("run args must not remove the container on exit: %s", runArgs)
 	}
 	instAgain, err := rt.Start(ctx, spec)
 	if err != nil || instAgain.Endpoint != inst.Endpoint {
@@ -258,16 +279,32 @@ func TestDockerRuntimeBuildsContainerLifecycleCommands(t *testing.T) {
 	if len(runner.calls) != 2 {
 		t.Fatalf("idempotent Start ran extra command: %v", runner.calls)
 	}
-	if err := rt.Stop(ctx, inst); err != nil {
+	// v1.2 C-1: StopRuntime stops the container in place (no auto-removal),
+	// Start resumes it with docker start on the same published port, and a
+	// full Stop still force-removes.
+	if err := rt.StopRuntime(ctx, spec, inst); err != nil {
+		t.Fatalf("StopRuntime: %v", err)
+	}
+	if len(runner.calls) != 3 || strings.Join(runner.calls[2], " ") != "docker stop ql-ls_docker" {
+		t.Fatalf("stop_runtime calls = %v, want docker stop", runner.calls)
+	}
+	instResumed, err := rt.Start(ctx, spec)
+	if err != nil || instResumed.Endpoint != inst.Endpoint {
+		t.Fatalf("Start on stopped entry = %+v err=%v, want same endpoint", instResumed, err)
+	}
+	if len(runner.calls) != 4 || strings.Join(runner.calls[3], " ") != "docker start ql-ls_docker" {
+		t.Fatalf("resume calls = %v, want docker start", runner.calls)
+	}
+	if err := rt.Stop(ctx, instResumed); err != nil {
 		t.Fatalf("Stop: %v", err)
 	}
-	if len(runner.calls) != 3 || strings.Join(runner.calls[2], " ") != "docker rm -f ql-ls_docker" {
-		t.Fatalf("stop calls = %v", runner.calls)
+	if len(runner.calls) != 5 || strings.Join(runner.calls[4], " ") != "docker rm -f ql-ls_docker" {
+		t.Fatalf("stop calls = %v, want docker rm -f", runner.calls)
 	}
-	if err := rt.Stop(ctx, inst); err != nil {
+	if err := rt.Stop(ctx, instResumed); err != nil {
 		t.Fatalf("second Stop: %v", err)
 	}
-	if len(runner.calls) != 3 {
+	if len(runner.calls) != 5 {
 		t.Fatalf("idempotent Stop ran extra command: %v", runner.calls)
 	}
 
@@ -363,5 +400,129 @@ func TestDevCPURuntimeServesTinyModelOnLoopback(t *testing.T) {
 	}
 	if err := rt.Stop(ctx, inst); err != nil {
 		t.Fatalf("second Stop should be idempotent: %v", err)
+	}
+}
+
+// TestSupervisorStopAndStartRuntime (v1.2 C-1): the supervisor exposes the
+// suspension lifecycle — StopRuntime stops the instance in place, StartRuntime
+// brings it back — and resume does NOT re-report deploy stages (the control
+// plane already has the lease as ready).
+func TestSupervisorStopAndStartRuntime(t *testing.T) {
+	rt := &recordingRuntime{}
+	rep := &recordingReporter{}
+	sup, err := supervisor.New(rt, rep)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	ctx := context.Background()
+	inst, err := sup.Deploy(ctx, testSpec("ls_1"))
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if err := sup.StopRuntime(ctx, testSpec("ls_1"), inst); err != nil {
+		t.Fatalf("StopRuntime: %v", err)
+	}
+	restarted, err := sup.StartRuntime(ctx, testSpec("ls_1"), inst)
+	if err != nil {
+		t.Fatalf("StartRuntime: %v", err)
+	}
+	if restarted.LeaseID != "ls_1" || restarted.Endpoint != inst.Endpoint {
+		t.Fatalf("restarted = %+v, want %+v", restarted, inst)
+	}
+	if len(rep.stages) != 4 {
+		t.Fatalf("stages after resume = %v, want the original 4 deploy stages only", rep.stages)
+	}
+	wantTail := []string{"stop_runtime:ls_1", "start_runtime:ls_1"}
+	if len(rt.calls) < 2 || rt.calls[len(rt.calls)-2] != wantTail[0] || rt.calls[len(rt.calls)-1] != wantTail[1] {
+		t.Fatalf("runtime calls = %v, want tail %v", rt.calls, wantTail)
+	}
+
+	// Errors from the runtime are surfaced (wrapped), not swallowed.
+	rt.stopRuntimeErr = errors.New("runtime wedged")
+	if err := sup.StopRuntime(ctx, testSpec("ls_1"), inst); err == nil {
+		t.Fatal("StopRuntime succeeded despite runtime error")
+	}
+	rt.stopRuntimeErr = nil
+	rt.startRuntimeErr = errors.New("healthcheck failed")
+	if _, err := sup.StartRuntime(ctx, testSpec("ls_1"), inst); err == nil {
+		t.Fatal("StartRuntime succeeded despite runtime error")
+	}
+}
+
+// TestDevCPURuntimeStopStartRuntimeKeepsDeployment (v1.2 C-1): StopRuntime
+// shuts the lease server down without wiping the deployment entry, so
+// StartRuntime restarts it serving the same workload spec; a spec/instance
+// lease mismatch is rejected; after a full Stop (wipe) resume fails closed.
+func TestDevCPURuntimeStopStartRuntimeKeepsDeployment(t *testing.T) {
+	rt := supervisor.NewDevCPURuntime()
+	ctx := context.Background()
+	spec := testSpec("ls_susp")
+	if err := rt.Pull(ctx, spec); err != nil {
+		t.Fatalf("Pull: %v", err)
+	}
+	inst, err := rt.Start(ctx, spec)
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	if err := rt.Healthcheck(ctx, inst); err != nil {
+		t.Fatalf("Healthcheck: %v", err)
+	}
+
+	// Suspend: stop in place. The server is down...
+	if err := rt.StopRuntime(ctx, spec, inst); err != nil {
+		t.Fatalf("StopRuntime: %v", err)
+	}
+	if err := rt.Healthcheck(ctx, inst); err == nil {
+		t.Fatal("Healthcheck succeeded after StopRuntime")
+	}
+	// ...and StopRuntime is idempotent.
+	if err := rt.StopRuntime(ctx, spec, inst); err != nil {
+		t.Fatalf("second StopRuntime: %v", err)
+	}
+
+	// A spec whose lease does not match the instance is rejected.
+	if err := rt.StopRuntime(ctx, testSpec("ls_other"), inst); !errors.Is(err, supervisor.ErrInvalidSpec) {
+		t.Fatalf("StopRuntime mismatch err = %v, want ErrInvalidSpec", err)
+	}
+	if _, err := rt.StartRuntime(ctx, testSpec("ls_other"), inst); !errors.Is(err, supervisor.ErrInvalidSpec) {
+		t.Fatalf("StartRuntime mismatch err = %v, want ErrInvalidSpec", err)
+	}
+
+	// Resume: the runtime restarts, healthchecks and serves the same
+	// workload (weights were kept, not wiped and re-pulled).
+	restarted, err := rt.StartRuntime(ctx, spec, inst)
+	if err != nil {
+		t.Fatalf("StartRuntime: %v", err)
+	}
+	if restarted.LeaseID != "ls_susp" || restarted.Endpoint == "" {
+		t.Fatalf("restarted = %+v, want lease ls_susp with endpoint", restarted)
+	}
+	if err := rt.Healthcheck(ctx, restarted); err != nil {
+		t.Fatalf("Healthcheck after resume: %v", err)
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(restarted.Endpoint + "/health")
+	if err != nil {
+		t.Fatalf("GET /health after resume: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), spec.Model) ||
+		!strings.Contains(string(body), spec.RecipeID) || !strings.Contains(string(body), "ls_susp") {
+		t.Fatalf("resumed server lost the workload spec: status=%d body=%s", resp.StatusCode, body)
+	}
+
+	// Resume is idempotent while running: no restart, same endpoint.
+	again, err := rt.StartRuntime(ctx, spec, restarted)
+	if err != nil || again.Endpoint != restarted.Endpoint {
+		t.Fatalf("idempotent StartRuntime = %+v err=%v, want same endpoint", again, err)
+	}
+
+	// A full Stop wipes the entry; resume of a wiped lease fails closed.
+	if err := rt.Stop(ctx, restarted); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if _, err := rt.StartRuntime(ctx, spec, restarted); !errors.Is(err, supervisor.ErrInvalidSpec) {
+		t.Fatalf("StartRuntime after full Stop err = %v, want ErrInvalidSpec", err)
 	}
 }

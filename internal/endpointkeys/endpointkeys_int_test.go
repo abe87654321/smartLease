@@ -401,6 +401,66 @@ func TestInt_EndpointKeysCreateListRotateRevoke(t *testing.T) {
 	}
 }
 
+// TestInt_EndpointStatusSuspendedListsKeysUntilRelease (v1.2 C-1): while a
+// lease is suspended the endpoint reports status "suspended" and still lists
+// its keys — the keys stay provisioned (the node gateway answers 503) until
+// the lease is released, at which point the lease-end trigger revokes them.
+func TestInt_EndpointStatusSuspendedListsKeysUntilRelease(t *testing.T) {
+	ctx := context.Background()
+	pool := openEndpointTestPool(t)
+	now := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("eksusp_%d", time.Now().UnixNano())
+	f := seedEndpointLease(t, ctx, pool, suffix, now, "active")
+	svc, err := endpointkeys.NewService(pool, endpointkeys.Config{
+		Now:            func() time.Time { return now },
+		EndpointDomain: "ep.ql.example",
+	})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	created, err := svc.CreateKey(ctx, endpointkeys.CreateInput{
+		LeaseID: f.leaseID, AgentID: f.agentID, WalletID: f.walletID,
+	})
+	if err != nil {
+		t.Fatalf("CreateKey: %v", err)
+	}
+
+	// Suspend the lease (B0-06 writes the window in the same transition).
+	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'suspended',
+		suspended_at = $2, suspend_release_at = $2 + 48 * interval '1 hour', version = version + 1
+		WHERE id = $1`, f.leaseID, now); err != nil {
+		t.Fatalf("suspend lease: %v", err)
+	}
+	endpoint, err := svc.GetEndpoint(ctx, endpointkeys.GetInput{LeaseID: f.leaseID, AgentID: f.agentID, WalletID: f.walletID})
+	if err != nil {
+		t.Fatalf("GetEndpoint suspended: %v", err)
+	}
+	if endpoint.Status != "suspended" || len(endpoint.Keys) != 1 || endpoint.Keys[0].Status != "active" {
+		t.Fatalf("suspended endpoint = %+v, want status suspended with the key still active", endpoint)
+	}
+	rawEndpoint, _ := json.Marshal(endpoint)
+	if bytes.Contains(rawEndpoint, []byte(created.APIKey)) {
+		t.Fatalf("endpoint metadata leaked the plaintext key: %s", rawEndpoint)
+	}
+
+	// Release (suspended -> terminated) revokes the key via the lease-end
+	// trigger; the endpoint then reports terminated with the key revoked.
+	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'terminated' WHERE id = $1`, f.leaseID); err != nil {
+		t.Fatalf("terminate lease: %v", err)
+	}
+	var revokedAt sql.NullTime
+	if err := pool.QueryRow(ctx, `SELECT revoked_at FROM endpoint_keys WHERE id = $1`, created.Key.ID).Scan(&revokedAt); err != nil || !revokedAt.Valid {
+		t.Fatalf("released key revoked_at valid=%v err=%v, want revoked", revokedAt.Valid, err)
+	}
+	endpoint, err = svc.GetEndpoint(ctx, endpointkeys.GetInput{LeaseID: f.leaseID, AgentID: f.agentID, WalletID: f.walletID})
+	if err != nil {
+		t.Fatalf("GetEndpoint released: %v", err)
+	}
+	if endpoint.Status != "terminated" || len(endpoint.Keys) != 1 || endpoint.Keys[0].Status != "revoked" {
+		t.Fatalf("released endpoint = %+v, want status terminated with the key revoked", endpoint)
+	}
+}
+
 func TestInt_EndpointKeysExplicitExpiryTerminatingAndExpiredRevoke(t *testing.T) {
 	ctx := context.Background()
 	pool := openEndpointTestPool(t)

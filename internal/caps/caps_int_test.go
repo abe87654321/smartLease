@@ -441,6 +441,97 @@ func TestInt_CapsCheckRejectsStalePolicy(t *testing.T) {
 	}
 }
 
+// TestInt_CapsSuspendedLeaseCountsTowardConcurrency (v1.2 C-1): a suspended
+// lease keeps its hold and its concurrency slot until it is released or
+// cancelled, so it counts toward max_concurrent_leases like an active one.
+func TestInt_CapsSuspendedLeaseCountsTowardConcurrency(t *testing.T) {
+	ctx := context.Background()
+	pool := openCapsTestPool(t)
+	suffix := fmt.Sprintf("capsusp%d", time.Now().UnixNano())
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	userID := "u_" + suffix
+	walletID := "w_" + suffix
+	agentID := "ag_" + suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, userID, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'cn-gd', 'CNY', 500, 0)`, walletID, userID); err != nil {
+		t.Fatalf("seed wallet: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'caps suspend agent', $3, 'ed25519:00000009', 'active', $4)`, agentID, walletID, []byte{9}, now); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	pol := policy.Policy{
+		Agent: agentID, Version: 1, Currency: "CNY",
+		Caps: policy.Caps{
+			SpendPerLeaseMax: "200.00", SpendPerMonthMax: "1000.00",
+			UsagePerLeasePerDayMax: "50.00", MaxConcurrentLeases: 2,
+		},
+		Renewal: policy.Renewal{Mode: "ask", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
+	}
+	seedCapsPolicy(t, ctx, pool, "pol_"+suffix, agentID, pol, now)
+	seedLease := func(leaseID, state string) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end)
+			VALUES ($1, $2, $3, 'cn-gd', $4, $5, $6)`, leaseID, walletID, agentID, state, now, now.Add(24*time.Hour)); err != nil {
+			t.Fatalf("seed lease %s: %v", leaseID, err)
+		}
+		if state == "suspended" {
+			if _, err := pool.Exec(ctx, `UPDATE leases SET suspended_at = $2, suspend_release_at = $2 + 48 * interval '1 hour' WHERE id = $1`,
+				leaseID, now); err != nil {
+				t.Fatalf("seed suspension window %s: %v", leaseID, err)
+			}
+		}
+	}
+	hold, err := money.Parse("69.00", "CNY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(excludeLeaseID string) (caps.Result, error) {
+		t.Helper()
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		return caps.Check(ctx, tx, caps.CheckInput{
+			AgentID: agentID, WalletID: walletID, RegionID: "cn-gd",
+			Policy: pol, Hold: hold, Now: now, ExcludeLeaseID: excludeLeaseID,
+		})
+	}
+
+	// One active lease: a second lease is allowed (1 < 2).
+	seedLease("ls_"+suffix+"_a1", "active")
+	if res, err := check(""); err != nil || res.ActiveLeases != 1 {
+		t.Fatalf("1 active Check = %+v err=%v, want ok with 1 counted", res, err)
+	}
+
+	// A suspended lease consumes the last slot: 2 >= 2.
+	seedLease("ls_"+suffix+"_s1", "suspended")
+	if _, err := check(""); !errors.Is(err, caps.ErrMaxConcurrentLeases) {
+		t.Fatalf("1 active + 1 suspended Check err = %v, want ErrMaxConcurrentLeases", err)
+	}
+
+	// Renewal of the suspended lease excludes its own slot and passes.
+	if res, err := check("ls_" + suffix + "_s1"); err != nil || res.ActiveLeases != 1 {
+		t.Fatalf("excluding suspended Check = %+v err=%v, want ok with 1 counted", res, err)
+	}
+
+	// Once the suspended lease is terminated it frees the slot again.
+	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'terminated' WHERE id = $1`, "ls_"+suffix+"_s1"); err != nil {
+		t.Fatalf("terminate suspended lease: %v", err)
+	}
+	if res, err := check(""); err != nil || res.ActiveLeases != 1 {
+		t.Fatalf("after release Check = %+v err=%v, want ok with 1 counted", res, err)
+	}
+}
+
 func seedCapsPolicy(t *testing.T, ctx context.Context, pool *pgxpool.Pool, policyID, agentID string, pol policy.Policy, now time.Time) {
 	t.Helper()
 	body, hash, err := policy.CanonicalBody(pol)

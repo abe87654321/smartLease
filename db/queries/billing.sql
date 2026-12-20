@@ -12,10 +12,11 @@ INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, peri
 VALUES ($1, $2, $3, sqlc.arg(amount)::text::numeric, $4, $5, $6, 'open', sqlc.arg(period_days));
 
 -- name: ListActiveLeasesForBilling :many
+-- v1.2 C-1: suspended leases keep billing (at the retention rate, no TOU).
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at
 FROM leases
-WHERE state IN ('active', 'expiring')
+WHERE state IN ('active', 'expiring', 'suspended')
   AND period_start IS NOT NULL
   AND period_end IS NOT NULL
   AND period_start < sqlc.arg(now)::timestamptz

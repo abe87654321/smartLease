@@ -102,6 +102,6 @@ SELECT l.id::text AS lease_id,
 FROM leases l
 JOIN contracts c ON c.lease_id = l.id
 WHERE l.node_id = $1
-  AND l.state IN ('provisioning', 'active', 'expiring', 'terminating')
+  AND l.state IN ('provisioning', 'active', 'expiring', 'terminating', 'suspended')
 ORDER BY l.created_at DESC, l.id DESC
 LIMIT 1;

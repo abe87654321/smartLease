@@ -16,7 +16,7 @@ SELECT count(*)::bigint AS count
 FROM leases
 WHERE agent_id = $1
   AND region_id = $2
-  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating')
+  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating', 'suspended')
 `
 
 type CountActiveLeasesForAgentParams struct {
@@ -24,6 +24,7 @@ type CountActiveLeasesForAgentParams struct {
 	RegionID string
 }
 
+// v1.2 C-1: a suspended lease keeps its concurrency slot until released.
 func (q *Queries) CountActiveLeasesForAgent(ctx context.Context, arg CountActiveLeasesForAgentParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countActiveLeasesForAgent, arg.AgentID, arg.RegionID)
 	var count int64
@@ -37,7 +38,7 @@ FROM leases
 WHERE agent_id = $1
   AND region_id = $2
   AND id <> $3
-  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating')
+  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating', 'suspended')
 `
 
 type CountActiveLeasesForAgentExcludingParams struct {
@@ -46,6 +47,7 @@ type CountActiveLeasesForAgentExcludingParams struct {
 	ID       string
 }
 
+// v1.2 C-1: a suspended lease keeps its concurrency slot until released.
 func (q *Queries) CountActiveLeasesForAgentExcluding(ctx context.Context, arg CountActiveLeasesForAgentExcludingParams) (int64, error) {
 	row := q.db.QueryRow(ctx, countActiveLeasesForAgentExcluding, arg.AgentID, arg.RegionID, arg.ID)
 	var count int64

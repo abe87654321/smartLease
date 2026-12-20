@@ -55,6 +55,9 @@ type DockerRuntime struct {
 type dockerContainer struct {
 	name     string
 	endpoint string
+	// stopped (v1.2 C-1) marks a container stopped by StopRuntime; Start /
+	// StartRuntime resume it with docker start, full Stop force-removes it.
+	stopped bool
 }
 
 // NewDockerRuntime validates cfg and builds the container runtime.
@@ -95,16 +98,27 @@ func (r *DockerRuntime) Pull(ctx context.Context, spec Spec) error {
 }
 
 // Start launches one detached vLLM container for the lease, publishing its
-// port on 127.0.0.1 only. Start is idempotent per lease.
+// port on 127.0.0.1 only. Start is idempotent per lease. A container stopped
+// by StopRuntime is resumed with docker start on its original published port
+// (v1.2 C-1).
 func (r *DockerRuntime) Start(ctx context.Context, spec Spec) (Instance, error) {
 	if err := spec.Validate(); err != nil {
 		return Instance{}, err
 	}
 	r.mu.Lock()
 	if existing, ok := r.containers[spec.LeaseID]; ok {
-		inst := Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}
+		if !existing.stopped {
+			inst := Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}
+			r.mu.Unlock()
+			return inst, nil
+		}
+		name, endpoint := existing.name, existing.endpoint
+		existing.stopped = false
 		r.mu.Unlock()
-		return inst, nil
+		if _, err := r.runner.Run(ctx, r.binary, "start", name); err != nil {
+			return Instance{}, fmt.Errorf("docker start: %w", err)
+		}
+		return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, nil
 	}
 	r.mu.Unlock()
 
@@ -163,6 +177,54 @@ func (r *DockerRuntime) Stop(ctx context.Context, instance Instance) error {
 	return nil
 }
 
+// StopRuntime stops the lease's container in place (docker stop), keeping it
+// so StartRuntime can resume it without a fresh pull (v1.2 C-1). Stopping an
+// unknown or already-stopped instance is a no-op.
+func (r *DockerRuntime) StopRuntime(ctx context.Context, spec Spec, instance Instance) error {
+	if spec.LeaseID != instance.LeaseID {
+		return fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.LeaseID, instance.LeaseID)
+	}
+	r.mu.Lock()
+	c, ok := r.containers[spec.LeaseID]
+	shouldStop := ok && !c.stopped
+	if shouldStop {
+		c.stopped = true
+	}
+	r.mu.Unlock()
+	if !shouldStop {
+		return nil
+	}
+	if _, err := r.runner.Run(ctx, r.binary, "stop", c.name); err != nil {
+		return fmt.Errorf("docker stop: %w", err)
+	}
+	return nil
+}
+
+// StartRuntime resumes a container stopped by StopRuntime (docker start on
+// the original published port) and healthchecks it before the lease is
+// served again (v1.2 C-1). An already-running lease returns its current
+// instance without extra commands; a lease with no entry (never deployed or
+// force-removed) is an error.
+func (r *DockerRuntime) StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error) {
+	if spec.LeaseID != instance.LeaseID {
+		return Instance{}, fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.LeaseID, instance.LeaseID)
+	}
+	r.mu.Lock()
+	_, ok := r.containers[spec.LeaseID]
+	r.mu.Unlock()
+	if !ok {
+		return Instance{}, fmt.Errorf("%w: no docker runtime state for lease %q", ErrInvalidSpec, spec.LeaseID)
+	}
+	inst, err := r.Start(ctx, spec)
+	if err != nil {
+		return Instance{}, err
+	}
+	if err := r.Healthcheck(ctx, inst); err != nil {
+		return Instance{}, fmt.Errorf("docker runtime: resume healthcheck: %w", err)
+	}
+	return inst, nil
+}
+
 func freeLoopbackPort() (int, error) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -187,8 +249,11 @@ func containerName(leaseID string) string {
 }
 
 func dockerRunArgs(name, image string, spec Spec, port int) []string {
+	// No --rm: a suspended lease's container is stopped (docker stop) and
+	// must survive so it can be resumed without a fresh pull (v1.2 C-1).
+	// Tearing it down is Stop's explicit docker rm -f.
 	return []string{
-		"run", "-d", "--rm",
+		"run", "-d",
 		"--name", name,
 		"--label", "compute-lease.lease_id=" + spec.LeaseID,
 		"--label", "compute-lease.recipe_id=" + spec.RecipeID,

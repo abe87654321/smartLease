@@ -1413,3 +1413,202 @@ func TestInt_SettleCancelV11ContractChargesDownFirstHour(t *testing.T) {
 	assertSettleWallet(t, ctx, pool, f.walletID, "998.270000", "0.000000")
 	assertSettleHold(t, ctx, pool, f.holdID, "released", "1.730000")
 }
+
+// TestInt_SuspendedLeaseBillsRetentionRateNotTOU (v1.2 C-1): completed hours
+// for a suspended lease bill the signed pricing.retention rate per day
+// (13.80 CNY -> 0.575 -> 0.58/hour, rounded) with no TOU multiplier, kind
+// rental_hour. An active control lease bills the TOU list rate for the same
+// hours in the same pool. After resume the lease bills the list rate again.
+func TestInt_SuspendedLeaseBillsRetentionRateNotTOU(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	base := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc) // valley 0.60 -> 1.73/hour at list
+	fS := seedSettleFixture(t, ctx, pool, base+"s", start)
+	fA := seedSettleFixture(t, ctx, pool, base+"a", start)
+
+	// Suspend the "s" lease after two completed hours; the next tick bills
+	// those hours at the retention rate, not the TOU list rate.
+	suspendedAt := start.Add(2 * time.Hour)
+	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'suspended',
+		suspended_at = $2, suspend_release_at = $2 + 48 * interval '1 hour', version = version + 1
+		WHERE id = $1`, fS.leaseID, suspendedAt); err != nil {
+		t.Fatalf("suspend lease: %v", err)
+	}
+
+	clockNow := start.Add(2*time.Hour + 15*time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly: %v", err)
+	}
+	byLease := map[string]billing.Settlement{}
+	for _, r := range results {
+		byLease[r.LeaseID] = r
+	}
+	resS, okS := byLease[fS.leaseID]
+	resA, okA := byLease[fA.leaseID]
+	if !okS || !okA {
+		t.Fatalf("missing settlements: suspended=%v active=%v results=%+v", okS, okA, results)
+	}
+	// Suspended: 2h x 0.58 retention (0.575 rounds half away from zero), no TOU.
+	if resS.ChargedHours != 2 || resS.Charged.ValueString() != "1.16" || resS.Captured.ValueString() != "1.16" ||
+		resS.PeriodClosed || !resS.Released.IsZero() || len(resS.LedgerSeqs) != 2 {
+		t.Fatalf("suspended settlement = %+v, want 2h / charged 1.16", resS)
+	}
+	// Active control: the same hours at the TOU list rate (valley 0.60 -> 1.73/h).
+	if resA.ChargedHours != 2 || resA.Charged.ValueString() != "3.46" {
+		t.Fatalf("active settlement = %+v, want 2h / charged 3.46", resA)
+	}
+	assertRentalCharges(t, ctx, pool, fS.leaseID, 2, "1.160000")
+	assertRentalCharges(t, ctx, pool, fA.leaseID, 2, "3.460000")
+	sqs := assertSettleLedgerRange(t, ctx, pool, fS.leaseID, 2)
+	var bodyText string
+	if err := pool.QueryRow(ctx, `SELECT body::text FROM ledger_entries WHERE seq = $1`, sqs[0]).Scan(&bodyText); err != nil {
+		t.Fatalf("query suspended charge ledger body: %v", err)
+	}
+	var payload struct {
+		Kind     string `json:"kind"`
+		ListRate struct {
+			Amount   string `json:"amount"`
+			Currency string `json:"currency"`
+		} `json:"list_rate_per_day"`
+		TOUMultiplier string `json:"tou_multiplier"`
+		ScheduleRef   string `json:"tou_schedule_ref"`
+	}
+	if err := json.Unmarshal([]byte(bodyText), &payload); err != nil {
+		t.Fatalf("decode charge payload: %v (%s)", err, bodyText)
+	}
+	if payload.Kind != "rental_hour" || payload.ListRate.Amount != "13.80" || payload.ListRate.Currency != "CNY" ||
+		payload.TOUMultiplier != "1" || payload.ScheduleRef != "" {
+		t.Fatalf("suspended charge payload = %+v, want retention rate 13.80, multiplier 1, no schedule ref", payload)
+	}
+	assertSettleHold(t, ctx, pool, fS.holdID, "open", "1.160000")
+	assertSettleWallet(t, ctx, pool, fS.walletID, "931.000000", "67.840000")
+	assertSettleHold(t, ctx, pool, fA.holdID, "open", "3.460000")
+	assertSettleWallet(t, ctx, pool, fA.walletID, "931.000000", "65.540000")
+
+	// Rerun at the same clock is a no-op for both leases.
+	results, err = svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly rerun: %v", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("rerun results = %+v, want none", results)
+	}
+	assertSettleHold(t, ctx, pool, fS.holdID, "open", "1.160000")
+	assertSettleWallet(t, ctx, pool, fS.walletID, "931.000000", "67.840000")
+
+	// Resume: the next completed hour bills the TOU list rate again.
+	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'active',
+		suspended_at = NULL, suspend_release_at = NULL, version = version + 1
+		WHERE id = $1`, fS.leaseID); err != nil {
+		t.Fatalf("resume lease: %v", err)
+	}
+	clockNow = start.Add(3*time.Hour + 15*time.Minute)
+	results, err = svc.RunHourly(ctx)
+	if err != nil {
+		t.Fatalf("RunHourly after resume: %v", err)
+	}
+	byLease = map[string]billing.Settlement{}
+	for _, r := range results {
+		byLease[r.LeaseID] = r
+	}
+	resS2, okS2 := byLease[fS.leaseID]
+	resA2, okA2 := byLease[fA.leaseID]
+	if !okS2 || !okA2 {
+		t.Fatalf("missing post-resume settlements: suspended=%v active=%v", okS2, okA2)
+	}
+	// Local hour 02 is still valley: list rate 1.73 for both leases now.
+	if resS2.ChargedHours != 1 || resS2.Charged.ValueString() != "1.73" {
+		t.Fatalf("post-resume suspended settlement = %+v, want 1h / 1.73 list rate", resS2)
+	}
+	if resA2.ChargedHours != 1 || resA2.Charged.ValueString() != "1.73" {
+		t.Fatalf("post-resume active settlement = %+v, want 1h / 1.73", resA2)
+	}
+	assertSettleHold(t, ctx, pool, fS.holdID, "open", "2.890000")
+	assertSettleWallet(t, ctx, pool, fS.walletID, "931.000000", "66.110000")
+}
+
+// TestInt_SuspendedLeaseMissingRetentionTermFailsClosed covers the
+// lease-contract/1.1 corner: a suspended lease whose stored contract has no
+// pricing.retention term cannot be billed. Billing fails closed (no charge,
+// no hold movement, lease stays suspended) and the worker reports the error
+// while still billing healthy leases in the same run.
+func TestInt_SuspendedLeaseMissingRetentionTermFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	base := fmt.Sprintf("%d", time.Now().UnixNano())
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	fS := seedSettleFixture(t, ctx, pool, base+"s", start)
+	// Downgrade the stored contract to lease-contract/1.1 (no retention term,
+	// consistent body + hash).
+	updateFixtureContract(t, ctx, pool, fS, func(c *contract.Contract) {
+		c.SpecVersion = contract.SpecVersionV11
+		c.Pricing.Billing.Downtime = ""
+		c.Workload.EngineVersion = ""
+		c.Workload.EngineImage = ""
+		c.Pricing.Retention = nil
+	})
+	// Healthy active lease in the same pool: must keep billing.
+	fH := seedSettleFixture(t, ctx, pool, base+"h", start)
+
+	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'suspended',
+		suspended_at = $2, suspend_release_at = $2 + 48 * interval '1 hour', version = version + 1
+		WHERE id = $1`, fS.leaseID, start); err != nil {
+		t.Fatalf("suspend lease: %v", err)
+	}
+
+	clockNow := start.Add(2*time.Hour + 15*time.Minute)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	results, err := svc.RunHourly(ctx)
+	if err == nil || !errors.Is(err, billing.ErrContractInvalid) {
+		t.Fatalf("RunHourly err = %v, want joined billing.ErrContractInvalid", err)
+	}
+	var resH billing.Settlement
+	foundH := false
+	for _, r := range results {
+		if r.LeaseID == fS.leaseID {
+			t.Fatalf("suspended 1.1 lease was settled: %+v", r)
+		}
+		if r.LeaseID == fH.leaseID {
+			resH = r
+			foundH = true
+		}
+	}
+	if !foundH || resH.ChargedHours != 2 || resH.Charged.ValueString() != "3.46" {
+		t.Fatalf("healthy settlement = %+v found=%v, want 2h / 3.46", resH, foundH)
+	}
+	// Fail closed: no charges written, hold and wallet untouched, still suspended.
+	assertRentalCharges(t, ctx, pool, fS.leaseID, 0, "0.000000")
+	assertSettleHold(t, ctx, pool, fS.holdID, "open", "0.000000")
+	assertSettleWallet(t, ctx, pool, fS.walletID, "931.000000", "69.000000")
+	var ledgerCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1`, fS.leaseID).Scan(&ledgerCount); err != nil {
+		t.Fatal(err)
+	}
+	if ledgerCount != 0 {
+		t.Fatalf("ledger entries for suspended 1.1 lease = %d, want 0 (nothing written before the error)", ledgerCount)
+	}
+	var state string
+	if err := pool.QueryRow(ctx, `SELECT state FROM leases WHERE id = $1`, fS.leaseID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != "suspended" {
+		t.Fatalf("lease state = %q, want suspended (fail closed, no state change)", state)
+	}
+}

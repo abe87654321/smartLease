@@ -173,6 +173,11 @@ type Assignment struct {
 	// UsageThrottled is the usage-cap throttle flag; when true the node
 	// gateway must answer 429 CAP_REACHED for this lease.
 	UsageThrottled bool `json:"usage_throttled,omitempty"`
+	// Suspended is set when the lease is in the suspended state (v1.2 C-1).
+	// The node agent stops the inference runtime in place (keeping weights)
+	// and the gateway answers 503 LEASE_SUSPENDED until the lease is resumed
+	// or released.
+	Suspended bool `json:"suspended,omitempty"`
 }
 
 // NodeState is the desired-state response returned to a node agent.
@@ -934,5 +939,6 @@ func loadAssignment(ctx context.Context, q *db.Queries, nodeID string, now time.
 		State:             row.State,
 		EndpointKeyHashes: keyHashes,
 		UsageThrottled:    row.UsageThrottled,
+		Suspended:         row.State == "suspended",
 	}, nil
 }

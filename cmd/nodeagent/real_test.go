@@ -213,6 +213,7 @@ type realControl struct {
 	mu            sync.Mutex
 	hashes        []string
 	throttled     bool
+	suspended     bool
 	batches       chan nodes.UsageBatchInput
 	leasesHandler *nodes.Assignment
 }
@@ -230,6 +231,10 @@ func (c *realControl) handler() http.Handler {
 			state := c.leasesHandler.State
 			hashes := append([]string(nil), c.hashes...)
 			throttled := c.throttled
+			suspended := c.suspended
+			if suspended {
+				state = "suspended"
+			}
 			c.mu.Unlock()
 			write(w, nodes.NodeState{
 				SpecVersion: nodes.SpecVersion, NodeID: "nd_real", Status: nodes.NodeStatusActive,
@@ -237,7 +242,7 @@ func (c *realControl) handler() http.Handler {
 					LeaseID: "ls_real", NodeID: "nd_real", ContractID: "ct_real", ContractHash: "sha256:" + strings.Repeat("ab", 32),
 					Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
 					RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
-					CtxIn: 4096, CtxOut: 512, State: state, EndpointKeyHashes: hashes, UsageThrottled: throttled,
+					CtxIn: 4096, CtxOut: 512, State: state, EndpointKeyHashes: hashes, UsageThrottled: throttled, Suspended: suspended,
 				},
 			})
 			return
@@ -306,7 +311,7 @@ func (c *realControl) assignmentLocked(state string) *nodes.Assignment {
 		Region: "cn-gd", Currency: "CNY", NodeClass: "dgx-spark-128g", NodeTrust: "platform",
 		RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
 		CtxIn: 4096, CtxOut: 512, State: state,
-		EndpointKeyHashes: append([]string(nil), c.hashes...), UsageThrottled: c.throttled,
+		EndpointKeyHashes: append([]string(nil), c.hashes...), UsageThrottled: c.throttled, Suspended: c.suspended,
 	}
 }
 
@@ -475,6 +480,56 @@ func TestRealNodeAgentWiresGatewayTunnelAndUsageSink(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("throttle not applied: status=%d body=%s err=%v", status, body, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// v1.2 C-1: a suspended assignment stops the runtime in place (no wipe)
+	// and the gateway serves 503 LEASE_SUSPENDED, winning over throttling.
+	control.mu.Lock()
+	control.suspended = true
+	control.mu.Unlock()
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		status, body, err = call()
+		if err == nil && status == http.StatusServiceUnavailable && strings.Contains(string(body), "LEASE_SUSPENDED") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("suspension not applied: status=%d body=%s err=%v", status, body, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Resume: the node restarts the stopped runtime and healthchecks it; the
+	// lease is still throttled, so the gateway answers 429 again.
+	control.mu.Lock()
+	control.suspended = false
+	control.mu.Unlock()
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		status, body, err = call()
+		if err == nil && status == http.StatusTooManyRequests && strings.Contains(string(body), "CAP_REACHED") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("resume not applied: status=%d body=%s err=%v", status, body, err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	// Unthrottle: the restarted runtime serves traffic end to end again.
+	control.mu.Lock()
+	control.throttled = false
+	control.mu.Unlock()
+	deadline = time.Now().Add(5 * time.Second)
+	for {
+		status, body, err = call()
+		if err == nil && status == http.StatusOK && strings.Contains(string(body), "dev-cpu ok") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("resumed runtime not serving: status=%d body=%s err=%v", status, body, err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

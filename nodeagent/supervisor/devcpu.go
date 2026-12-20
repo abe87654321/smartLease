@@ -26,6 +26,12 @@ type devServer struct {
 	server   *http.Server
 	listener net.Listener
 	endpoint string
+	// spec is the workload this entry was deployed with; a resume rebuilds
+	// the server from it so suspension never wipes the deployment (v1.2 C-1).
+	spec Spec
+	// stopped marks an entry whose server was shut down by StopRuntime;
+	// Start/StartRuntime restart it, Stop (full wipe) removes it.
+	stopped bool
 }
 
 // NewDevCPURuntime builds the dev CPU runtime.
@@ -42,16 +48,41 @@ func (r *DevCPURuntime) Pull(_ context.Context, spec Spec) error {
 }
 
 // Start launches the loopback-only tiny model server for spec.LeaseID. It is
-// idempotent per lease.
+// idempotent per lease. A lease entry stopped by StopRuntime is restarted
+// (fresh listener/endpoint) from the stored spec, keeping the deployment.
 func (r *DevCPURuntime) Start(ctx context.Context, spec Spec) (Instance, error) {
 	if err := spec.Validate(); err != nil {
 		return Instance{}, err
 	}
 	r.mu.Lock()
 	if existing, ok := r.servers[spec.LeaseID]; ok {
-		inst := Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}
+		if !existing.stopped {
+			inst := Instance{LeaseID: spec.LeaseID, Endpoint: existing.endpoint}
+			r.mu.Unlock()
+			return inst, nil
+		}
+		// Stopped by StopRuntime: restart from the stored spec.
+		srv := &http.Server{
+			Handler:           devCPUHandler(existing.spec),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       15 * time.Second,
+			WriteTimeout:      30 * time.Second,
+			IdleTimeout:       60 * time.Second,
+		}
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			r.mu.Unlock()
+			return Instance{}, fmt.Errorf("dev-cpu: listen loopback: %w", err)
+		}
+		endpoint := "http://" + ln.Addr().String()
+		existing.server = srv
+		existing.listener = ln
+		existing.endpoint = endpoint
+		existing.stopped = false
 		r.mu.Unlock()
-		return inst, nil
+
+		go func() { _ = srv.Serve(ln) }()
+		return Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}, nil
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -66,7 +97,7 @@ func (r *DevCPURuntime) Start(ctx context.Context, spec Spec) (Instance, error) 
 		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
-	ds := &devServer{server: srv, listener: ln, endpoint: endpoint}
+	ds := &devServer{server: srv, listener: ln, endpoint: endpoint, spec: spec}
 	r.servers[spec.LeaseID] = ds
 	r.mu.Unlock()
 
@@ -111,6 +142,79 @@ func (r *DevCPURuntime) Stop(ctx context.Context, instance Instance) error {
 		return err
 	}
 	return nil
+}
+
+// StopRuntime stops the lease's dev server in place, keeping the deployment
+// entry (stored spec) so StartRuntime can resume it (v1.2 C-1). Stopping an
+// unknown or already-stopped instance is a no-op.
+func (r *DevCPURuntime) StopRuntime(ctx context.Context, spec Spec, instance Instance) error {
+	if spec.LeaseID != instance.LeaseID {
+		return fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.LeaseID, instance.LeaseID)
+	}
+	r.mu.Lock()
+	ds, ok := r.servers[spec.LeaseID]
+	shouldStop := ok && !ds.stopped
+	if shouldStop {
+		ds.stopped = true
+	}
+	r.mu.Unlock()
+	if !shouldStop {
+		return nil
+	}
+	shutdownCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if err := ds.server.Shutdown(shutdownCtx); err != nil {
+		_ = ds.listener.Close()
+		return err
+	}
+	return nil
+}
+
+// StartRuntime resumes a runtime stopped by StopRuntime: it restarts the
+// dev server from the stored spec and healthchecks it before returning
+// (v1.2 C-1). An already-running lease returns its current instance without
+// restarting; a lease with no entry (never deployed or fully wiped) is an
+// error.
+func (r *DevCPURuntime) StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error) {
+	if spec.LeaseID != instance.LeaseID {
+		return Instance{}, fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.LeaseID, instance.LeaseID)
+	}
+	r.mu.Lock()
+	ds, ok := r.servers[spec.LeaseID]
+	if !ok {
+		r.mu.Unlock()
+		return Instance{}, fmt.Errorf("%w: no dev-cpu runtime state for lease %q", ErrInvalidSpec, spec.LeaseID)
+	}
+	if !ds.stopped {
+		inst := Instance{LeaseID: spec.LeaseID, Endpoint: ds.endpoint}
+		r.mu.Unlock()
+		return inst, nil
+	}
+	srv := &http.Server{
+		Handler:           devCPUHandler(ds.spec),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		r.mu.Unlock()
+		return Instance{}, fmt.Errorf("dev-cpu: listen loopback: %w", err)
+	}
+	endpoint := "http://" + ln.Addr().String()
+	ds.server = srv
+	ds.listener = ln
+	ds.endpoint = endpoint
+	ds.stopped = false
+	r.mu.Unlock()
+
+	go func() { _ = srv.Serve(ln) }()
+	inst := Instance{LeaseID: spec.LeaseID, Endpoint: endpoint}
+	if err := r.Healthcheck(ctx, inst); err != nil {
+		return Instance{}, fmt.Errorf("dev-cpu: resume healthcheck: %w", err)
+	}
+	return inst, nil
 }
 
 func devCPUHandler(spec Spec) http.Handler {

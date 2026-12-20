@@ -207,7 +207,7 @@ func (q *Queries) InsertUsageBatch(ctx context.Context, arg InsertUsageBatchPara
 const listLeasesForUsageCaps = `-- name: ListLeasesForUsageCaps :many
 SELECT id, wallet_id, agent_id, region_id, state
 FROM leases
-WHERE state IN ('active', 'expiring', 'provisioning', 'terminating')
+WHERE state IN ('active', 'expiring', 'provisioning', 'terminating', 'suspended')
 ORDER BY id
 `
 
@@ -219,6 +219,7 @@ type ListLeasesForUsageCapsRow struct {
 	State    string
 }
 
+// v1.2 C-1: suspended leases still count against the usage caps.
 func (q *Queries) ListLeasesForUsageCaps(ctx context.Context) ([]ListLeasesForUsageCapsRow, error) {
 	rows, err := q.db.Query(ctx, listLeasesForUsageCaps)
 	if err != nil {

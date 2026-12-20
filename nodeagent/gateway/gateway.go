@@ -102,6 +102,10 @@ type leaseState struct {
 	upstream    *url.URL
 	usesDefault bool
 	throttled   bool
+	// suspended (v1.2 C-1) makes the gateway answer 503 LEASE_SUSPENDED for
+	// every request of this lease, before throttling, metering or upstream
+	// handling. Cleared when the lease resumes or is removed.
+	suspended bool
 	// meteringFailed is a sticky fail-closed flag set when a metered response
 	// lacked valid non-zero usage (or a stream ended without a usage chunk).
 	// Control-plane throttle updates cannot clear it; only
@@ -392,6 +396,25 @@ func (g *Gateway) SetThrottled(leaseID string, throttled bool) {
 	state.throttled = throttled
 }
 
+// SetSuspended sets or clears the lease-suspension flag for leaseID (v1.2
+// C-1). While suspended the gateway answers 503 LEASE_SUSPENDED for every
+// request of this lease — before throttling, metering and any upstream call —
+// and suspension wins over throttling. The flag is cleared when the lease
+// resumes; RemoveLease drops it with the rest of the lease state.
+func (g *Gateway) SetSuspended(leaseID string, suspended bool) {
+	if strings.TrimSpace(leaseID) == "" {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	state, ok := g.leases[leaseID]
+	if !ok {
+		state = &leaseState{}
+		g.leases[leaseID] = state
+	}
+	state.suspended = suspended
+}
+
 // SetLeaseDomain binds leaseID to its per-lease TLS SNI domain. When set, a
 // request authenticated with a lease's key is rejected unless the TLS
 // ServerName on the connection equals domain, so a key for lease A cannot be
@@ -455,11 +478,11 @@ func (g *Gateway) RemoveLease(leaseID string) {
 }
 
 // authorize checks the bearer key against every active hash using
-// constant-time comparisons and returns the owning lease, its upstream and
-// throttle state.
-func (g *Gateway) authorize(token string) (leaseID string, upstream *url.URL, ok bool, throttled bool) {
+// constant-time comparisons and returns the owning lease, its upstream,
+// throttle and suspension state.
+func (g *Gateway) authorize(token string) (leaseID string, upstream *url.URL, ok bool, throttled, suspended bool) {
 	if !strings.HasPrefix(token, endpointKeyPrefix) {
-		return "", nil, false, false
+		return "", nil, false, false, false
 	}
 	sum := sha256.Sum256([]byte(token))
 	g.mu.RLock()
@@ -477,9 +500,10 @@ func (g *Gateway) authorize(token string) (leaseID string, upstream *url.URL, ok
 		}
 	}
 	if matched == 0 || matchedState == nil || matchedState.upstream == nil {
-		return "", nil, false, false
+		return "", nil, false, false, false
 	}
-	return matchedLease, matchedState.upstream, true, matchedState.throttled || matchedState.meteringFailed
+	return matchedLease, matchedState.upstream, true,
+		matchedState.throttled || matchedState.meteringFailed, matchedState.suspended
 }
 
 // Listen binds the configured loopback address and wraps it in TLS with the
@@ -534,7 +558,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
 		return
 	}
-	leaseID, upstream, keyOK, throttled := g.authorize(token)
+	leaseID, upstream, keyOK, throttled, suspended := g.authorize(token)
 	if !keyOK {
 		writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
 		return
@@ -548,6 +572,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
 			return
 		}
+	}
+	if suspended {
+		// v1.2 C-1: a suspended lease serves nothing — no throttle check,
+		// no slot acquisition, no upstream call, no usage batch. Suspension
+		// wins over throttling.
+		writeGatewayError(w, apierr.New(apierr.CodeLeaseSuspended, "lease is suspended"))
+		return
 	}
 	if throttled {
 		writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage cap reached for this lease"))

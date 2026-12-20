@@ -306,3 +306,26 @@ func TestHourlyChargeRejectsInvalidMultiplier(t *testing.T) {
 		t.Errorf("HourlyCharge(invalid amount) error = %v, want ErrInvalidInput", err)
 	}
 }
+
+// TestHourlyChargeRetentionRateRounding pins the v1.2 C-1 suspended-retention
+// arithmetic: the retention rate is passed as a per-DAY rate (like the rental
+// list rate) and divided by 24 per hour, rounded to the currency's minor
+// units (half away from zero). 13.80 CNY / 24 = 0.575 -> 0.58, so two
+// completed suspended hours bill 1.16 — NOT the naive 0.575*2 = 1.15.
+func TestHourlyChargeRetentionRateRounding(t *testing.T) {
+	retentionDay := money.MustParse("13.80", "CNY")
+	one, err := HourlyCharge(retentionDay, decimal.NewFromInt(1))
+	if err != nil {
+		t.Fatalf("HourlyCharge: %v", err)
+	}
+	if one.ValueString() != "0.58" {
+		t.Fatalf("HourlyCharge(13.80/day) = %s, want 0.58 (0.575 rounds half away from zero)", one.ValueString())
+	}
+	two, err := one.Add(one)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if two.ValueString() != "1.16" {
+		t.Fatalf("two suspended hours = %s, want 1.16 (per-hour rounding, not 0.575*2=1.15)", two.ValueString())
+	}
+}

@@ -145,7 +145,7 @@ const listActiveLeasesForBilling = `-- name: ListActiveLeasesForBilling :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at
 FROM leases
-WHERE state IN ('active', 'expiring')
+WHERE state IN ('active', 'expiring', 'suspended')
   AND period_start IS NOT NULL
   AND period_end IS NOT NULL
   AND period_start < $1::timestamptz
@@ -168,6 +168,7 @@ type ListActiveLeasesForBillingRow struct {
 	CreatedAt      pgtype.Timestamptz
 }
 
+// v1.2 C-1: suspended leases keep billing (at the retention rate, no TOU).
 func (q *Queries) ListActiveLeasesForBilling(ctx context.Context, now pgtype.Timestamptz) ([]ListActiveLeasesForBillingRow, error) {
 	rows, err := q.db.Query(ctx, listActiveLeasesForBilling, now)
 	if err != nil {

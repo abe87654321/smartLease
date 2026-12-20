@@ -156,10 +156,20 @@ func (s *Service) RunHourly(ctx context.Context) ([]Settlement, error) {
 		return nil, fmt.Errorf("billing: list active leases: %w", err)
 	}
 	results := make([]Settlement, 0, len(leases))
+	var skipped []error
 	for _, lease := range leases {
 		res, err := s.settleLease(ctx, lease.ID, now, false)
 		if err != nil {
 			if errors.Is(err, ErrLeaseNotActive) {
+				continue
+			}
+			if errors.Is(err, ErrContractInvalid) && lease.State == "suspended" {
+				// v1.2 C-1 fail-closed: a suspended lease whose stored
+				// contract has no usable pricing.retention term cannot be
+				// billed. It stays suspended (money untouched) for the
+				// release worker and the error is reported without blocking
+				// healthy leases in the same tick.
+				skipped = append(skipped, fmt.Errorf("lease %s: %w", lease.ID, err))
 				continue
 			}
 			if errors.Is(err, ErrNoOpenHold) {
@@ -178,7 +188,7 @@ func (s *Service) RunHourly(ctx context.Context) ([]Settlement, error) {
 			results = append(results, res)
 		}
 	}
-	return results, nil
+	return results, errors.Join(skipped...)
 }
 
 // SettleCancel charges completed hours (enforcing the contract's minimum
@@ -280,8 +290,9 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			return Settlement{}, ErrLeaseNotActive
 		}
 	} else {
+		// v1.2 C-1: suspended leases keep billing (at the retention rate).
 		switch leaseRow.State {
-		case "active", "expiring":
+		case "active", "expiring", "suspended":
 		default:
 			return Settlement{}, ErrLeaseNotActive
 		}
@@ -353,6 +364,24 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			return Settlement{}, &region.RegionMismatchError{Expected: leaseRow.RegionID, Got: sched.Region}
 		}
 		schedule = &sched
+	}
+
+	// v1.2 C-1 (DESIGN.md §4.3): a suspended lease bills the signed
+	// pricing.retention rate per day with no TOU multiplier. The retention
+	// term is a required lease-contract/1.2 term; a suspended lease whose
+	// stored contract lacks it (or carries an unusable rate) cannot be
+	// billed and fails closed before any hold, charge or ledger write.
+	if leaseRow.State == "suspended" {
+		if c.Pricing.Retention == nil || c.Pricing.Retention.RatePerDay.Decimal().IsZero() {
+			return Settlement{}, fmt.Errorf("%w: suspended lease has no pricing.retention term", ErrContractInvalid)
+		}
+		retention, err := money.FromDecimal(c.Pricing.Retention.RatePerDay.Decimal(), money.Currency(c.Currency))
+		if err != nil || !retention.IsPositive() {
+			return Settlement{}, fmt.Errorf("%w: invalid retention rate", ErrContractInvalid)
+		}
+		listRate = retention
+		schedule = nil
+		scheduleRef = ""
 	}
 
 	tz, err := q.GetRegionTimezone(ctx, leaseRow.RegionID)

@@ -31,6 +31,16 @@ func newRuntime(cfg Config, runtimeName string) (supervisor.Runtime, error) {
 	}
 }
 
+// assignmentSpec maps the control-plane desired state onto the supervisor
+// deployment spec.
+func assignmentSpec(a nodes.Assignment) supervisor.Spec {
+	return supervisor.Spec{
+		LeaseID: a.LeaseID, ContractID: a.ContractID, ContractHash: a.ContractHash,
+		NodeID: a.NodeID, Region: a.Region, RecipeID: a.RecipeID, Model: a.Model,
+		Quant: a.Quant, Engine: a.Engine, CtxIn: a.CtxIn, CtxOut: a.CtxOut,
+	}
+}
+
 // controlUsageSink pushes gateway usage batches to the mTLS control channel.
 type controlUsageSink struct {
 	control *nodes.FakeNode
@@ -140,6 +150,7 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 		tunnelLease    string
 		loadedCerts    = map[string]bool{}
 		instances      = map[string]supervisor.Instance{}
+		runtimeStopped = map[string]bool{}
 		cleanupExpired = func(leaseID string) {
 			if leaseID == "" {
 				return
@@ -147,6 +158,7 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			gw.RemoveLease(leaseID)
 			certStore.RemoveLease(leaseID)
 			delete(loadedCerts, leaseID)
+			delete(runtimeStopped, leaseID)
 			if inst, ok := instances[leaseID]; ok {
 				delete(instances, leaseID)
 				stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(context.Background()), 5*time.Second)
@@ -206,6 +218,7 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			return err
 		}
 		gw.SetThrottled(a.LeaseID, a.UsageThrottled)
+		gw.SetSuspended(a.LeaseID, a.Suspended)
 		return nil
 	}
 	releaseLease := func() error {
@@ -220,11 +233,7 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 		if err := ensureCert(a.LeaseID, a.Region); err != nil {
 			return err
 		}
-		inst, err := sup.Deploy(ctx, supervisor.Spec{
-			LeaseID: a.LeaseID, ContractID: a.ContractID, ContractHash: a.ContractHash,
-			NodeID: a.NodeID, Region: a.Region, RecipeID: a.RecipeID, Model: a.Model,
-			Quant: a.Quant, Engine: a.Engine, CtxIn: a.CtxIn, CtxOut: a.CtxOut,
-		})
+		inst, err := sup.Deploy(ctx, assignmentSpec(a))
 		if err != nil {
 			return err
 		}
@@ -265,6 +274,25 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			activeLease = ""
 		}
 		if inst, ok := instances[a.LeaseID]; ok {
+			// v1.2 C-1: a suspended assignment stops the runtime in place
+			// (weights kept for fast resume); the tunnel and gateway stay
+			// bound so the endpoint answers 503 LEASE_SUSPENDED. A resumed
+			// assignment restarts the stopped runtime and healthchecks it.
+			if a.Suspended && !runtimeStopped[a.LeaseID] {
+				if err := sup.StopRuntime(runCtx, assignmentSpec(*a), inst); err != nil {
+					return err
+				}
+				runtimeStopped[a.LeaseID] = true
+			}
+			if !a.Suspended && runtimeStopped[a.LeaseID] {
+				restarted, err := sup.StartRuntime(runCtx, assignmentSpec(*a), inst)
+				if err != nil {
+					return err
+				}
+				inst = restarted
+				instances[a.LeaseID] = inst
+				delete(runtimeStopped, a.LeaseID)
+			}
 			if err := configureGateway(*a, inst.Endpoint); err != nil {
 				return err
 			}

@@ -47,6 +47,26 @@ func (q *Queries) ClearLeaseSuspensionOnCancel(ctx context.Context, arg ClearLea
 	return err
 }
 
+const clearLeaseSuspensionOnRelease = `-- name: ClearLeaseSuspensionOnRelease :exec
+UPDATE leases
+SET suspended_at = NULL, suspend_release_at = NULL
+WHERE id = $1 AND state = 'terminated' AND version = $2
+`
+
+type ClearLeaseSuspensionOnReleaseParams struct {
+	ID      string
+	Version int32
+}
+
+// Clears the suspension window after the release worker has terminated a
+// suspended lease (suspended -> terminated via suspend_expired, version
+// already bumped). Mirrors ClearLeaseSuspensionOnCancel so a terminated
+// lease never carries a live-looking suspension window.
+func (q *Queries) ClearLeaseSuspensionOnRelease(ctx context.Context, arg ClearLeaseSuspensionOnReleaseParams) error {
+	_, err := q.db.Exec(ctx, clearLeaseSuspensionOnRelease, arg.ID, arg.Version)
+	return err
+}
+
 const consumeLeaseConfirmation = `-- name: ConsumeLeaseConfirmation :execrows
 UPDATE confirmations
 SET status = 'consumed'
@@ -775,6 +795,71 @@ func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentPa
 			&i.SuspendedAt,
 			&i.SuspendReleaseAt,
 			&i.ContractBody,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSuspendedLeasesForRelease = `-- name: ListSuspendedLeasesForRelease :many
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at, period_days
+FROM leases
+WHERE state = 'suspended'
+  AND suspend_release_at IS NOT NULL
+  AND suspend_release_at <= $1::timestamptz
+ORDER BY id
+`
+
+type ListSuspendedLeasesForReleaseRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+}
+
+// v1.2 C-1 (DESIGN.md §4.3): suspended leases whose suspend_release_at has
+// been reached are settled at the retention rate and terminated by the lease
+// timer (B0-07).
+func (q *Queries) ListSuspendedLeasesForRelease(ctx context.Context, now pgtype.Timestamptz) ([]ListSuspendedLeasesForReleaseRow, error) {
+	rows, err := q.db.Query(ctx, listSuspendedLeasesForRelease, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSuspendedLeasesForReleaseRow{}
+	for rows.Next() {
+		var i ListSuspendedLeasesForReleaseRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.NodeID,
+			&i.ContractID,
+			&i.State,
+			&i.SlaStatus,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Version,
+			&i.ConfirmationID,
+			&i.CreatedAt,
+			&i.PeriodDays,
 		); err != nil {
 			return nil, err
 		}

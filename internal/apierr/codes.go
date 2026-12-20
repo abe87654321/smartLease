@@ -25,6 +25,7 @@ const (
 	CodeOverMonthlyCap           Code = "OVER_MONTHLY_CAP"
 	CodeMaxConcurrentLeases      Code = "MAX_CONCURRENT_LEASES"
 	CodeCapReached               Code = "CAP_REACHED"
+	CodeLeaseSuspended           Code = "LEASE_SUSPENDED"
 	CodeRegionMismatch           Code = "REGION_MISMATCH"
 	CodeRegionDisabled           Code = "REGION_DISABLED"
 	CodeWorkloadDoesNotFit       Code = "WORKLOAD_DOES_NOT_FIT"
@@ -58,6 +59,7 @@ var codeOrder = []Code{
 	CodeOverMonthlyCap,
 	CodeMaxConcurrentLeases,
 	CodeCapReached,
+	CodeLeaseSuspended,
 	CodeRegionMismatch,
 	CodeRegionDisabled,
 	CodeWorkloadDoesNotFit,
@@ -90,6 +92,7 @@ var codeHTTP = map[Code]int{
 	CodeOverMonthlyCap:           http.StatusForbidden,
 	CodeMaxConcurrentLeases:      http.StatusConflict,
 	CodeCapReached:               http.StatusTooManyRequests,
+	CodeLeaseSuspended:           http.StatusServiceUnavailable,
 	CodeRegionMismatch:           http.StatusUnprocessableEntity,
 	CodeRegionDisabled:           http.StatusUnprocessableEntity,
 	CodeWorkloadDoesNotFit:       http.StatusUnprocessableEntity,

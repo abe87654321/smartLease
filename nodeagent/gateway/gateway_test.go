@@ -288,6 +288,55 @@ func TestGatewayThrottleReturns429CapReached(t *testing.T) {
 	}
 }
 
+// TestGatewaySuspendedLeaseReturns503 (v1.2 C-1, DESIGN.md §4.3): while a
+// lease is suspended the gateway rejects every request with 503
+// LEASE_SUSPENDED before any throttling, upstream call or usage metering, and
+// suspension wins over throttling. Clearing the suspension restores service.
+func TestGatewaySuspendedLeaseReturns503(t *testing.T) {
+	env := newGatewayEnv(t, nil)
+	const token = "qlk_cn-gd_suspended_key_123456"
+	if err := env.gw.SetKeyHashes("ls_1", [][]byte{keyHash(token)}); err != nil {
+		t.Fatal(err)
+	}
+	env.gw.SetSuspended("ls_1", true)
+	resp, body := env.request(t, http.MethodPost, "/v1/chat/completions", token,
+		`{"model":"x","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusServiceUnavailable || decodeErrorCode(t, body) != apierr.CodeLeaseSuspended {
+		t.Fatalf("suspended status=%d body=%s, want 503 LEASE_SUSPENDED", resp.StatusCode, body)
+	}
+	if atomic.LoadInt64(env.upCalls) != 0 || len(env.sink.snapshot()) != 0 {
+		t.Fatalf("suspended request reached upstream/sink: calls=%d batches=%d",
+			atomic.LoadInt64(env.upCalls), len(env.sink.snapshot()))
+	}
+
+	// Suspension wins over throttling: same 503, not 429.
+	env.gw.SetThrottled("ls_1", true)
+	resp, body = env.request(t, http.MethodPost, "/v1/chat/completions", token,
+		`{"model":"x","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusServiceUnavailable || decodeErrorCode(t, body) != apierr.CodeLeaseSuspended {
+		t.Fatalf("suspended+throttled status=%d body=%s, want 503 LEASE_SUSPENDED", resp.StatusCode, body)
+	}
+
+	// Resume clears the 503; the (still throttled) lease then throttles.
+	env.gw.SetSuspended("ls_1", false)
+	resp, body = env.request(t, http.MethodPost, "/v1/chat/completions", token,
+		`{"model":"x","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusTooManyRequests || decodeErrorCode(t, body) != apierr.CodeCapReached {
+		t.Fatalf("resumed+throttled status=%d body=%s, want 429 CAP_REACHED", resp.StatusCode, body)
+	}
+	if atomic.LoadInt64(env.upCalls) != 0 || len(env.sink.snapshot()) != 0 {
+		t.Fatalf("throttled request reached upstream/sink")
+	}
+
+	// Fully restored: 200 and exactly one usage batch.
+	env.gw.SetThrottled("ls_1", false)
+	resp, body = env.request(t, http.MethodPost, "/v1/chat/completions", token,
+		`{"model":"DeepSeek-V4.1-Flash","messages":[{"role":"user","content":"hi"}]}`)
+	if resp.StatusCode != http.StatusOK || len(env.sink.snapshot()) != 1 {
+		t.Fatalf("resumed status=%d batches=%d body=%s", resp.StatusCode, len(env.sink.snapshot()), body)
+	}
+}
+
 func TestGatewayKeyRotationRevocationAndHashedOnly(t *testing.T) {
 	env := newGatewayEnv(t, nil)
 	const oldToken = "qlk_cn-gd_old_key_1234567890"

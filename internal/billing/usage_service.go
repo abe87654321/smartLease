@@ -380,7 +380,8 @@ func constantTimeEqual(a, b []byte) bool {
 
 func leaseStateCapsApply(state string) bool {
 	switch state {
-	case "provisioning", "active", "expiring", "terminating":
+	// v1.2 C-1: suspended leases still count against the usage caps.
+	case "provisioning", "active", "expiring", "terminating", "suspended":
 		return true
 	default:
 		return false

@@ -935,3 +935,155 @@ func TestInt_RenewalRenewRejectsExpiredAndReplay(t *testing.T) {
 		assertWallet(t, ctx, pool, due.walletID, "802.000000", "138.000000")
 	})
 }
+
+// TestInt_SuspendedLeaseNeverAutoRenewsAndRequestRenewalRejected (v1.2 C-1):
+// a suspended lease is never auto-renewed — not even while it sits inside the
+// renewal notice window — and explicit renewal requests are rejected. The
+// renewal worker only ever terminates suspended leases (B0-07).
+func TestInt_SuspendedLeaseNeverAutoRenewsAndRequestRenewalRejected(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	suffix := fmt.Sprintf("renewsusp%d", time.Now().UnixNano())
+	f := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), start, 1)
+
+	// Suspend one hour in; a 1-day period is inside its renewal notice window
+	// from period start, so an active lease would evaluate right now.
+	clockNow := start.Add(time.Hour)
+	svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	susp, err := svc.Suspend(ctx, f.leaseID, f.agentID)
+	if err != nil || susp.From != lease.StateActive || susp.To != lease.StateSuspended {
+		t.Fatalf("Suspend = %+v err=%v", susp, err)
+	}
+
+	// Renewal evaluation skips suspended leases: no action, no confirmation.
+	results, err := svc.RunRenewalEvaluation(ctx)
+	if err != nil || len(results) != 0 {
+		t.Fatalf("RunRenewalEvaluation results=%+v err=%v, want none (suspended never auto-renews)", results, err)
+	}
+	var confCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM confirmations WHERE agent_id = $1`, f.agentID).Scan(&confCount); err != nil || confCount != 0 {
+		t.Fatalf("confirmations = %d err=%v, want 0", confCount, err)
+	}
+	assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateSuspended, susp.Version, f.periodEnd, 1)
+	assertRenewalHold(t, ctx, pool, f.holdID, "open", "69.000000", "0.000000")
+
+	// An explicit renewal request on a suspended lease is rejected.
+	if _, err := svc.RequestRenewal(ctx, f.leaseID, f.agentID); !errors.Is(err, lease.ErrInvalidStateTransition) {
+		t.Fatalf("RequestRenewal err = %v, want ErrInvalidStateTransition", err)
+	}
+	assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateSuspended, susp.Version, f.periodEnd, 1)
+}
+
+// TestInt_LeaseTimersAutoReleaseSuspendedLease (v1.2 C-1, DESIGN.md §4.3):
+// past suspend_release_at the lease timer settles the open hold at the signed
+// retention rate (no TOU), transitions suspended -> terminated with a single
+// lease.terminated ledger entry/event/audit row, revokes endpoint keys via the
+// lease-end trigger, and is idempotent on rerun.
+func TestInt_LeaseTimersAutoReleaseSuspendedLease(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	suffix := fmt.Sprintf("autores%d", time.Now().UnixNano())
+	f := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), start, 1)
+
+	// An endpoint key exists so the release must revoke it via the trigger.
+	keyHash := sha256.Sum256([]byte("auto-release-key-" + suffix))
+	if _, err := pool.Exec(ctx, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at)
+		VALUES ($1, $2, $3, 'abcd', $4)`, "ek_auto_"+suffix, f.leaseID, keyHash[:], start); err != nil {
+		t.Fatalf("seed endpoint key: %v", err)
+	}
+
+	// Suspend two hours in: from here on the retention rate applies and
+	// the 48h release window opens.
+	clockNow := start.Add(2 * time.Hour)
+	svc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	susp, err := svc.Suspend(ctx, f.leaseID, f.agentID)
+	if err != nil || susp.From != lease.StateActive || susp.To != lease.StateSuspended || susp.SuspendReleaseAt == nil {
+		t.Fatalf("Suspend = %+v err=%v", susp, err)
+	}
+	releaseAt := *susp.SuspendReleaseAt
+
+	// Before the deadline the timer must not touch the lease.
+	clockNow = releaseAt.Add(-time.Minute)
+	early, err := svc.RunLeaseTimers(ctx)
+	if err != nil || len(early) != 0 {
+		t.Fatalf("early RunLeaseTimers = %+v err=%v, want none", early, err)
+	}
+	assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateSuspended, susp.Version, f.periodEnd, 1)
+	assertRenewalHold(t, ctx, pool, f.holdID, "open", "69.000000", "0.000000")
+
+	// Past the deadline: settle at the retention rate and terminate.
+	clockNow = releaseAt.Add(time.Minute)
+	results, err := svc.RunLeaseTimers(ctx)
+	if err != nil || len(results) != 1 {
+		t.Fatalf("RunLeaseTimers = %+v err=%v, want 1 release", results, err)
+	}
+	tr := results[0]
+	if tr.LeaseID != f.leaseID || tr.From != lease.StateSuspended || tr.To != lease.StateTerminated ||
+		tr.EventType != "lease.terminated" || tr.Version != susp.Version+1 || tr.LedgerSeq < 1 {
+		t.Fatalf("release transition = %+v", tr)
+	}
+	assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateTerminated, tr.Version, f.periodEnd, 1)
+	var windowSuspendedAt, windowReleaseAt *time.Time
+	if err := pool.QueryRow(ctx, `SELECT suspended_at, suspend_release_at FROM leases WHERE id = $1`, f.leaseID).Scan(&windowSuspendedAt, &windowReleaseAt); err != nil {
+		t.Fatalf("query suspension window: %v", err)
+	}
+	if windowSuspendedAt != nil || windowReleaseAt != nil {
+		t.Fatalf("released lease suspension window = %v/%v, want cleared (nil/nil)", windowSuspendedAt, windowReleaseAt)
+	}
+	// All 24 completed period hours bill the retention rate 13.80 CNY/day ->
+	// 0.575 -> 0.58/hour (rounded half away from zero), no TOU: 24 x 0.58.
+	var chargeCount int
+	var chargeSum string
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
+		t.Fatal(err)
+	}
+	if chargeCount != 24 || chargeSum != "13.920000" {
+		t.Fatalf("release charges count=%d sum=%s, want 24 / 13.920000", chargeCount, chargeSum)
+	}
+	assertRenewalHold(t, ctx, pool, f.holdID, "released", "69.000000", "13.920000")
+	assertWallet(t, ctx, pool, f.walletID, "972.160000", "0.000000")
+	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", tr.LedgerSeq, tr.LedgerSeq); err != nil {
+		t.Fatalf("VerifyRegion released: %v", err)
+	}
+	var terminatedLedger, terminatedEvents, terminatedAudit int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE kind = 'lease.terminated' AND ref_id = $1`, f.leaseID).Scan(&terminatedLedger); err != nil || terminatedLedger != 1 {
+		t.Fatalf("lease.terminated ledger entries = %d err=%v, want 1", terminatedLedger, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events
+		WHERE wallet_id = $1 AND type = 'lease.terminated' AND payload->>'lease_id' = $2`, f.walletID, f.leaseID).Scan(&terminatedEvents); err != nil || terminatedEvents != 1 {
+		t.Fatalf("lease.terminated events = %d err=%v, want 1", terminatedEvents, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log
+		WHERE action = 'lease.terminated'
+		  AND ledger_seq IN (SELECT seq FROM ledger_entries WHERE kind = 'lease.terminated' AND ref_id = $1)`, f.leaseID).Scan(&terminatedAudit); err != nil || terminatedAudit != 1 {
+		t.Fatalf("lease.terminated audit rows = %d err=%v, want 1", terminatedAudit, err)
+	}
+	// The lease-end trigger revoked the endpoint key and recorded it.
+	var revokedKeys, keyRevokedEvents int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM endpoint_keys WHERE lease_id = $1 AND revoked_at IS NOT NULL`, f.leaseID).Scan(&revokedKeys); err != nil || revokedKeys != 1 {
+		t.Fatalf("revoked endpoint keys = %d err=%v, want 1", revokedKeys, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events
+		WHERE type = 'endpoint.key_revoked' AND payload->>'lease_id' = $1`, f.leaseID).Scan(&keyRevokedEvents); err != nil || keyRevokedEvents != 1 {
+		t.Fatalf("endpoint.key_revoked events = %d err=%v, want 1", keyRevokedEvents, err)
+	}
+
+	// Rerun is a no-op: the lease is already terminated, nothing to release.
+	again, err := svc.RunLeaseTimers(ctx)
+	if err != nil || len(again) != 0 {
+		t.Fatalf("rerun RunLeaseTimers = %+v err=%v, want none", again, err)
+	}
+	assertRenewalHold(t, ctx, pool, f.holdID, "released", "69.000000", "13.920000")
+	assertWallet(t, ctx, pool, f.walletID, "972.160000", "0.000000")
+}

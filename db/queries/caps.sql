@@ -28,16 +28,18 @@ WHERE l.agent_id = $1
   AND h.status = 'open';
 
 -- name: CountActiveLeasesForAgent :one
+-- v1.2 C-1: a suspended lease keeps its concurrency slot until released.
 SELECT count(*)::bigint AS count
 FROM leases
 WHERE agent_id = $1
   AND region_id = $2
-  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating');
+  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating', 'suspended');
 
 -- name: CountActiveLeasesForAgentExcluding :one
+-- v1.2 C-1: a suspended lease keeps its concurrency slot until released.
 SELECT count(*)::bigint AS count
 FROM leases
 WHERE agent_id = $1
   AND region_id = $2
   AND id <> $3
-  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating');
+  AND state IN ('signed', 'provisioning', 'active', 'expiring', 'terminating', 'suspended');

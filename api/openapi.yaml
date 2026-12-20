@@ -1981,6 +1981,7 @@ components:
             - OVER_MONTHLY_CAP
             - MAX_CONCURRENT_LEASES
             - CAP_REACHED
+            - LEASE_SUSPENDED
             - REGION_MISMATCH
             - REGION_DISABLED
             - WORKLOAD_DOES_NOT_FIT
@@ -3427,7 +3428,7 @@ components:
           type: string
         status:
           type: string
-          description: Lease state (provisioning, active, expiring, terminating, terminated, failed).
+          description: Lease state (provisioning, active, expiring, suspended, terminating, terminated, failed).
         keys:
           type: array
           items:

@@ -28,6 +28,7 @@ func TestCodesMatchSpecAndOpenAPI(t *testing.T) {
 		"OVER_MONTHLY_CAP",
 		"MAX_CONCURRENT_LEASES",
 		"CAP_REACHED",
+		"LEASE_SUSPENDED",
 		"REGION_MISMATCH",
 		"REGION_DISABLED",
 		"WORKLOAD_DOES_NOT_FIT",
@@ -73,8 +74,9 @@ func TestCodesMatchSpecAndOpenAPI(t *testing.T) {
 		t.Fatalf("read api/openapi.yaml: %v", err)
 	}
 	// Parse the ApiError.code enum block explicitly and require a two-way
-	// match, so a code missing from codes.go is caught too.
-	spec := string(body)
+	// match, so a code missing from codes.go is caught too. Normalise
+	// line endings first: the working tree may carry CRLF (autocrlf).
+	spec := strings.ReplaceAll(string(body), "\r\n", "\n")
 	start := strings.Index(spec, "\n    ApiError:\n")
 	if start < 0 {
 		t.Fatal("api/openapi.yaml missing ApiError schema")
