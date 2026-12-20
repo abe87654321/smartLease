@@ -602,21 +602,25 @@ func (s *Service) signPlanPurchase(ctx context.Context, tx pgx.Tx, q *db.Queries
 	}
 	// The purchase is a point-in-time charge: window_start = window_end =
 	// sign time (DECISIONS B2-04).
+	// The body carries the plan terms that defined the purchase
+	// (IMPLEMENTATION.md §6.13: contract_id, price, currency, quota,
+	// valid_days, overflow_policy) plus the charge reference.
 	ledgerBody, err := json.Marshal(struct {
-		ContractID string `json:"contract_id"`
-		ChargeID   string `json:"charge_id"`
-		Kind       string `json:"kind"`
-		Amount     string `json:"amount"`
-		Currency   string `json:"currency"`
-		QuotaIn    int64  `json:"quota_in"`
-		QuotaOut   int64  `json:"quota_out"`
-		QuotaCache int64  `json:"quota_cache"`
-		ValidDays  int    `json:"valid_days"`
+		ContractID     string `json:"contract_id"`
+		ChargeID       string `json:"charge_id"`
+		Kind           string `json:"kind"`
+		Amount         string `json:"amount"`
+		Currency       string `json:"currency"`
+		QuotaIn        int64  `json:"quota_in"`
+		QuotaOut       int64  `json:"quota_out"`
+		QuotaCache     int64  `json:"quota_cache"`
+		ValidDays      int    `json:"valid_days"`
+		OverflowPolicy string `json:"overflow_policy"`
 	}{
 		ContractID: row.ID, ChargeID: chargeID, Kind: chargeKindPlanPurchase,
 		Amount: price.ValueString(), Currency: walletRow.Currency,
 		QuotaIn: c.Plan.Quota.In, QuotaOut: c.Plan.Quota.Out, QuotaCache: c.Plan.Quota.Cache,
-		ValidDays: c.Plan.ValidDays,
+		ValidDays: c.Plan.ValidDays, OverflowPolicy: c.Plan.OverflowPolicy,
 	})
 	if err != nil {
 		return SignResult{}, err

@@ -640,6 +640,189 @@ func TestPlanDESIGNExample(t *testing.T) {
 	}
 }
 
+// TestPlanBoundaryValuesAccepted pins that the exact bound values of the plan
+// term are VALID (the rejection table covers the out-of-bounds neighbours):
+// quota 10^12, valid_days 365, max_concurrency 1024, window 1 and 1440.
+func TestPlanBoundaryValuesAccepted(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*PlanBuildInput)
+	}{
+		{"quota 1e12 all buckets", func(in *PlanBuildInput) {
+			in.Plan.Quota.In = maxQuotaTokens
+			in.Plan.Quota.Out = maxQuotaTokens
+			in.Plan.Quota.Cache = maxQuotaTokens
+		}},
+		{"valid_days 365", func(in *PlanBuildInput) { in.Plan.ValidDays = 365 }},
+		{"max_concurrency 1024", func(in *PlanBuildInput) { in.Plan.MaxConcurrency = maxPlanConcurrency }},
+		{"window 1 minute", func(in *PlanBuildInput) { in.Plan.ThroughputGuarantee.WindowMinutes = 1 }},
+		{"window 1440 minutes", func(in *PlanBuildInput) { in.Plan.ThroughputGuarantee.WindowMinutes = 1440 }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := validPlanInput()
+			tc.mutate(&in)
+			c := mustBuildPlan(t, in)
+			if err := c.Validate(); err != nil {
+				t.Fatalf("boundary plan Validate = %v, want nil", err)
+			}
+		})
+	}
+}
+
+// TestPlanBodyNotationInvariance pins that JSON notation variants that do not
+// change the parsed contract also do not change its JCS body hash or its
+// signatures: a credit-tier threshold written "1.10" is the same JCS number
+// as "1.1" (RFC 8785 normalizes numbers), and an unknown key smuggled into
+// the plan object is dropped by struct decoding (the canonical form is
+// struct-based). Both variants must verify with the original signatures.
+func TestPlanBodyNotationInvariance(t *testing.T) {
+	lesseePub, lesseePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform, err := contract.NewFileSignerFromKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{11}, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	platformPub, err := platform.PublicKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 20, 15, 0, 0, 0, time.UTC)
+
+	c := mustBuildPlan(t, validPlanInput())
+	signBoth(t, &c, lesseePriv, platform, ts)
+	h, err := Hash(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := CanonicalBody(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Variant A: the ttft_ratio 1.1 tier threshold re-encoded with a
+	// trailing zero. JCS number canonicalization makes it the same number.
+	variant := bytes.Replace(body, []byte(`"threshold":1.1}`), []byte(`"threshold":1.10}`), 1)
+	if bytes.Equal(variant, body) {
+		t.Fatal("the 1.1 tier threshold was not found in the canonical body")
+	}
+	var va TokenContract
+	if err := json.Unmarshal(variant, &va); err != nil {
+		t.Fatalf("unmarshal trailing-zero variant: %v", err)
+	}
+	if err := va.Validate(); err != nil {
+		t.Fatalf("trailing-zero tier variant Validate = %v, want nil (numerically equal to the standard set)", err)
+	}
+	vaHash, err := Hash(va)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vaHash != h {
+		t.Fatalf(`tier threshold "1.10" vs "1.1" changed the hash: %x vs %x`, vaHash, h)
+	}
+	// The canonical body never carries the signatures (Hash is over the
+	// body without them); re-attach the originals to verify.
+	sigCopy := *c.Signatures
+	va.Signatures = &sigCopy
+	if err := VerifyContract(va, lesseePub, platformPub); err != nil {
+		t.Fatalf("trailing-zero tier variant verify = %v, want nil", err)
+	}
+
+	// Variant B: an unknown key smuggled into the plan object. Struct
+	// decoding drops it, so the canonical form (and hash) are unchanged.
+	var generic map[string]any
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&generic); err != nil {
+		t.Fatal(err)
+	}
+	planObj, ok := generic["plan"].(map[string]any)
+	if !ok {
+		t.Fatal("canonical body has no plan object")
+	}
+	planObj["smuggled_field"] = "attacker-controlled value"
+	smuggled, err := json.Marshal(generic)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var vb TokenContract
+	if err := json.Unmarshal(smuggled, &vb); err != nil {
+		t.Fatalf("unmarshal smuggled variant: %v", err)
+	}
+	if err := vb.Validate(); err != nil {
+		t.Fatalf("smuggled variant Validate = %v, want nil (unknown key dropped)", err)
+	}
+	vbHash, err := Hash(vb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if vbHash != h {
+		t.Fatalf("smuggled unknown plan key changed the hash: %x vs %x", vbHash, h)
+	}
+	sigCopy2 := *c.Signatures
+	vb.Signatures = &sigCopy2
+	if err := VerifyContract(vb, lesseePub, platformPub); err != nil {
+		t.Fatalf("smuggled variant verify = %v, want nil", err)
+	}
+}
+
+// TestPlanAttachLedger pins the ledger anchor on PLAN contracts (B2-04 fix
+// round 1): unsigned plans cannot be attached; a signed plan attaches with
+// the body hash unchanged and still validates and verifies.
+func TestPlanAttachLedger(t *testing.T) {
+	ledgerHash := [32]byte{}
+	for i := range ledgerHash {
+		ledgerHash[i] = byte(i + 1)
+	}
+
+	fresh := mustBuildPlan(t, validPlanInput())
+	if err := AttachLedger(&fresh, ledgerHash, 1024); !errors.Is(err, ErrInvalidContract) {
+		t.Fatalf("unsigned plan AttachLedger = %v, want ErrInvalidContract", err)
+	}
+
+	lesseePub, lesseePriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	platform, err := contract.NewFileSignerFromKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{12}, ed25519.SeedSize)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	platformPub, err := platform.PublicKey(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ts := time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)
+
+	c := mustBuildPlan(t, validPlanInput())
+	signBoth(t, &c, lesseePriv, platform, ts)
+	hBefore, err := Hash(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := AttachLedger(&c, ledgerHash, 1024); err != nil {
+		t.Fatalf("plan AttachLedger: %v", err)
+	}
+	if c.Signatures.Ledger == nil || c.Signatures.Ledger.Hash != "sha256:"+hex.EncodeToString(ledgerHash[:]) || c.Signatures.Ledger.Seq != 1024 {
+		t.Fatalf("plan ledger = %+v, want sha256 anchor seq 1024", c.Signatures.Ledger)
+	}
+	if err := c.Validate(); err != nil {
+		t.Fatalf("plan Validate after attach: %v", err)
+	}
+	hAfter, err := Hash(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hBefore != hAfter {
+		t.Fatalf("plan ledger attach changed the body hash: %x vs %x", hBefore, hAfter)
+	}
+	if err := VerifyContract(c, lesseePub, platformPub); err != nil {
+		t.Fatalf("plan VerifyContract after attach: %v", err)
+	}
+}
+
 // TestCanonicalBodyDeterministicJCS pins RFC 8785 canonicalisation: key order
 // is irrelevant, any semantic change changes the hash, signatures are
 // excluded from the hashed body.

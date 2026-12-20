@@ -179,6 +179,41 @@ func seedPoolDeploymentAndSessions(t *testing.T, ctx context.Context, pool *pgxp
 	}
 }
 
+// seedPlanContract inserts a raw kind-plan contract row (lessee/lessor
+// signatures and ledger_seq set when signed) plus — unless omitQuotas — a
+// plan_quotas row with the given lifetime (validUntil / refundedAt nil =
+// not set). The pool key paths check the contract row and the plan_quotas
+// row (not the contract body), so a minimal valid body JSON suffices.
+func seedPlanContract(t *testing.T, ctx context.Context, pool *pgxpool.Pool, id, walletID, agentID string, signed bool, validUntil, refundedAt *time.Time, now time.Time, omitQuotas bool) {
+	t.Helper()
+	var sigBytes []byte
+	var ledgerSeq any
+	if signed {
+		sigBytes = []byte{1, 2, 3}
+		ledgerSeq = int64(1)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq)
+		VALUES ($1, NULL, 'plan', $2, $3, 'cn-gd', $4::jsonb, $5, $6, $6, $7)`,
+		id, walletID, agentID, `{"contract_id":"`+id+`"}`, make([]byte, 32), sigBytes, ledgerSeq); err != nil {
+		t.Fatalf("seed plan contract: %v", err)
+	}
+	if omitQuotas {
+		return
+	}
+	var refundAmount any
+	if refundedAt != nil {
+		refundAmount = "500.00"
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO plan_quotas (contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
+		tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining, valid_until, max_concurrency, max_context,
+		overflow_policy, price, currency, purchased_at, refunded_at, refund_amount)
+		VALUES ($1, 200000000, 10000000, 40000000, 200000000, 10000000, 40000000, $2, 2, 300000,
+		'flow', 500.00, 'CNY', $3, $4, $5)`,
+		id, validUntil, now, refundedAt, refundAmount); err != nil {
+		t.Fatalf("seed plan_quotas: %v", err)
+	}
+}
+
 // assertNoPlaintext verifies that none of the rows written by the pool key
 // lifecycle contain the plaintext key (SI-9 style, pool scope).
 func assertNoPoolPlaintext(t *testing.T, ctx context.Context, pool *pgxpool.Pool, plaintext, walletID, agentID string) {
@@ -622,14 +657,17 @@ func TestInt_PoolKeyLookupActiveByHash(t *testing.T) {
 }
 
 // TestInt_PoolKeysErrorBranches pins the remaining create/list rejections:
-// unsigned (draft) contracts, B1's plan-kind rejection, lease-kind
-// invisibility, and the defensive region/currency consistency checks.
+// unsigned (draft) contracts, plan serviceability rejections (B2-04: a
+// signed plan admits pool keys, an expired/refunded plan does not),
+// cross-agent invisibility, lease-kind invisibility, and the defensive
+// region/currency consistency checks.
 func TestInt_PoolKeysErrorBranches(t *testing.T) {
 	ctx := context.Background()
 	pool := openEndpointTestPool(t)
 	now := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
 	suffix := fmt.Sprintf("pkerr_%d", time.Now().UnixNano())
 	f := seedSignedFlowContract(t, ctx, pool, suffix, "cn-gd", "CNY", now)
+	other := seedSignedFlowContract(t, ctx, pool, suffix+"_other", "cn-gd", "CNY", now)
 	svc := newPoolIntService(t, pool, &now)
 
 	// Draft contract: create rejected (not signed), list still readable.
@@ -651,22 +689,132 @@ func TestInt_PoolKeysErrorBranches(t *testing.T) {
 		t.Fatalf("draft ListPoolKeys = %+v err=%v, want empty list", list, err)
 	}
 
-	// Plan-kind contract (B1 rejects until B2): create and list rejected.
-	if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq)
-		VALUES ($1, NULL, 'plan', $2, $3, 'cn-gd', $4::jsonb, $5, $6, $6, 1)`,
-		"ct_plan_"+suffix, f.walletID, f.agentID, `{"contract_id":"ct_plan_`+suffix+`"}`, make([]byte, 32), []byte{1, 2, 3}); err != nil {
-		t.Fatal(err)
-	}
+	// Plan-kind contract (B2-04 admits signed plans): create succeeds with
+	// the scope pinned to the contract kind and a NULL lease_id, and list
+	// returns the key. The plan must be serviceable (not expired, not
+	// refunded) — the plan_quotas row is checked under lock in the create
+	// transaction.
 	planID := "ct_plan_" + suffix
-	if _, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+	planValid := now.AddDate(0, 0, 30)
+	seedPlanContract(t, ctx, pool, planID, f.walletID, f.agentID, true, &planValid, nil, now, false)
+	planKey, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
 		ContractID: planID, AgentID: f.agentID, WalletID: f.walletID,
-	}); !errors.Is(err, endpointkeys.ErrPoolContractKind) {
-		t.Fatalf("plan CreatePoolKey err = %v, want ErrPoolContractKind", err)
+	})
+	if err != nil {
+		t.Fatalf("plan CreatePoolKey: %v", err)
+	}
+	if planKey.ScopeKind != "plan" || planKey.ContractID != planID || planKey.Region != "cn-gd" {
+		t.Fatalf("plan pool key = %+v, want scope plan on %s in cn-gd", planKey, planID)
+	}
+	var planLeaseID sql.NullString
+	if err := pool.QueryRow(ctx, `SELECT lease_id FROM endpoint_keys WHERE id = $1`, planKey.KeyID).Scan(&planLeaseID); err != nil {
+		t.Fatalf("query plan pool key: %v", err)
+	}
+	if planLeaseID.Valid {
+		t.Fatalf("plan pool key lease_id = %v, want NULL", planLeaseID)
+	}
+	planList, err := svc.ListPoolKeys(ctx, endpointkeys.ListPoolKeysInput{
+		ContractID: planID, AgentID: f.agentID, WalletID: f.walletID,
+	})
+	if err != nil || planList.ScopeKind != "plan" || len(planList.Keys) != 1 || planList.Keys[0].ID != planKey.KeyID {
+		t.Fatalf("plan ListPoolKeys = %+v err=%v, want the one key with scope plan", planList, err)
+	}
+
+	// Cross-agent on the signed plan: identical generic not-found as an
+	// unknown contract (no existence oracle) — create, list and revoke alike.
+	if _, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: planID, AgentID: other.agentID, WalletID: other.walletID,
+	}); !errors.Is(err, endpointkeys.ErrPoolContractNotFound) {
+		t.Fatalf("foreign plan CreatePoolKey err = %v, want ErrPoolContractNotFound", err)
 	}
 	if _, err := svc.ListPoolKeys(ctx, endpointkeys.ListPoolKeysInput{
-		ContractID: planID, AgentID: f.agentID, WalletID: f.walletID,
-	}); !errors.Is(err, endpointkeys.ErrPoolContractKind) {
-		t.Fatalf("plan ListPoolKeys err = %v, want ErrPoolContractKind", err)
+		ContractID: planID, AgentID: other.agentID, WalletID: other.walletID,
+	}); !errors.Is(err, endpointkeys.ErrPoolContractNotFound) {
+		t.Fatalf("foreign plan ListPoolKeys err = %v, want ErrPoolContractNotFound", err)
+	}
+	if _, err := svc.RevokePoolKey(ctx, endpointkeys.RevokePoolKeyInput{
+		ContractID: planID, KeyID: planKey.KeyID, AgentID: other.agentID, WalletID: other.walletID,
+	}); !errors.Is(err, endpointkeys.ErrPoolContractNotFound) {
+		t.Fatalf("foreign plan RevokePoolKey err = %v, want ErrPoolContractNotFound", err)
+	}
+
+	// Unsigned plan (draft): create rejected as not signed; list stays
+	// readable (empty) — the same semantics as a draft flow contract.
+	planDraftID := "ct_plandraft_" + suffix
+	seedPlanContract(t, ctx, pool, planDraftID, f.walletID, f.agentID, false, nil, nil, now, false)
+	if _, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: planDraftID, AgentID: f.agentID, WalletID: f.walletID,
+	}); !errors.Is(err, endpointkeys.ErrPoolContractUnsigned) {
+		t.Fatalf("unsigned plan CreatePoolKey err = %v, want ErrPoolContractUnsigned", err)
+	}
+	if list, err := svc.ListPoolKeys(ctx, endpointkeys.ListPoolKeysInput{
+		ContractID: planDraftID, AgentID: f.agentID, WalletID: f.walletID,
+	}); err != nil || len(list.Keys) != 0 {
+		t.Fatalf("unsigned plan ListPoolKeys = %+v err=%v, want empty list", list, err)
+	}
+
+	// Expired plan (valid_until <= now): new keys and rotations are rejected
+	// fail closed (ErrPoolContractNotServiceable), while listing and
+	// revocation stay available so the plan can be cleaned up. The boundary
+	// is strict: valid_until exactly now counts as expired.
+	expID := "ct_planexp_" + suffix
+	seedPlanContract(t, ctx, pool, expID, f.walletID, f.agentID, true, &planValid, nil, now, false)
+	expKey, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: expID, AgentID: f.agentID, WalletID: f.walletID,
+	})
+	if err != nil {
+		t.Fatalf("pre-expiry CreatePoolKey: %v", err)
+	}
+	expiredUntil := now.Add(-time.Hour)
+	if _, err := pool.Exec(ctx, `UPDATE plan_quotas SET valid_until = $1 WHERE contract_id = $2`,
+		expiredUntil, expID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: expID, AgentID: f.agentID, WalletID: f.walletID,
+	}); !errors.Is(err, endpointkeys.ErrPoolContractNotServiceable) {
+		t.Fatalf("expired plan CreatePoolKey err = %v, want ErrPoolContractNotServiceable", err)
+	}
+	// Revoke and list keep working after expiry.
+	if _, err := svc.RevokePoolKey(ctx, endpointkeys.RevokePoolKeyInput{
+		ContractID: expID, KeyID: expKey.KeyID, AgentID: f.agentID, WalletID: f.walletID,
+	}); err != nil {
+		t.Fatalf("post-expiry RevokePoolKey: %v", err)
+	}
+	if list, err := svc.ListPoolKeys(ctx, endpointkeys.ListPoolKeysInput{
+		ContractID: expID, AgentID: f.agentID, WalletID: f.walletID,
+	}); err != nil || len(list.Keys) != 1 || list.Keys[0].Status != "revoked" {
+		t.Fatalf("post-expiry ListPoolKeys = %+v err=%v, want the revoked key", list, err)
+	}
+
+	// Refunded plan: the same fail-closed rejection for new keys.
+	refID := "ct_planref_" + suffix
+	refundedAt := now
+	seedPlanContract(t, ctx, pool, refID, f.walletID, f.agentID, true, &planValid, &refundedAt, now, false)
+	if _, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: refID, AgentID: f.agentID, WalletID: f.walletID,
+	}); !errors.Is(err, endpointkeys.ErrPoolContractNotServiceable) {
+		t.Fatalf("refunded plan CreatePoolKey err = %v, want ErrPoolContractNotServiceable", err)
+	}
+
+	// Boundary: valid_until exactly now is expired (strictly after required).
+	bndID := "ct_planbnd_" + suffix
+	seedPlanContract(t, ctx, pool, bndID, f.walletID, f.agentID, true, &now, nil, now, false)
+	if _, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: bndID, AgentID: f.agentID, WalletID: f.walletID,
+	}); !errors.Is(err, endpointkeys.ErrPoolContractNotServiceable) {
+		t.Fatalf("boundary (valid_until = now) CreatePoolKey err = %v, want ErrPoolContractNotServiceable", err)
+	}
+
+	// Signed plan without a plan_quotas row: data corruption (the sign tx
+	// creates the row atomically) — fail closed as invalid contract data,
+	// never as a serviceability or not-found error.
+	noQID := "ct_plannoq_" + suffix
+	seedPlanContract(t, ctx, pool, noQID, f.walletID, f.agentID, true, &planValid, nil, now, true)
+	if _, err := svc.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: noQID, AgentID: f.agentID, WalletID: f.walletID,
+	}); !errors.Is(err, endpointkeys.ErrPoolContractInvalid) {
+		t.Fatalf("no-quotas plan CreatePoolKey err = %v, want ErrPoolContractInvalid", err)
 	}
 
 	// Lease-kind contract id: invisible to the pool routes (kind pinning).

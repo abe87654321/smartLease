@@ -39,6 +39,15 @@ var (
 	// ErrPoolContractKind is returned for token contract kinds that do not
 	// support pool keys (lease-kind ids only; flow and plan both qualify).
 	ErrPoolContractKind = errors.New("endpointkeys: contract kind does not support pool keys")
+	// ErrPoolContractNotServiceable is returned when the contract is a signed
+	// plan whose plan_quotas row says the plan has expired (valid_until <=
+	// now) or been refunded (refunded_at set). New pool keys (and therefore
+	// rotations) for an expired or refunded plan are rejected fail closed —
+	// the same predicate session admission applies (DESIGN.md §4.1) — while
+	// listing and revocation stay available so expired plans can be cleaned
+	// up (B2-04 fix round 1). The API maps it to 409
+	// INVALID_STATE_TRANSITION, like the session-side ErrPlanNotServiceable.
+	ErrPoolContractNotServiceable = errors.New("endpointkeys: pool key plan contract is expired or refunded")
 	// ErrPoolContractInvalid is returned when stored contract data is
 	// inconsistent (server integrity failure, fails closed).
 	ErrPoolContractInvalid = errors.New("endpointkeys: pool key contract data invalid")
@@ -291,7 +300,9 @@ func (s *Service) loadPoolContractContext(ctx context.Context, q *db.Queries, co
 // keys) for a signed flow or plan token contract and returns the plaintext
 // once. The database stores only the SHA-256 hash + last4; events and audit
 // rows carry the additive contract_id + scope_kind (the contract's kind) and
-// never the secret.
+// never the secret. For plan contracts the plan must still be serviceable
+// (not expired, not refunded — plan_quotas checked under lock); see
+// ErrPoolContractNotServiceable.
 func (s *Service) CreatePoolKey(ctx context.Context, in PoolKeyCreateInput) (PoolKeyCreateResult, error) {
 	in.ContractID = strings.TrimSpace(in.ContractID)
 	in.AgentID = strings.TrimSpace(in.AgentID)
@@ -329,6 +340,29 @@ func (s *Service) CreatePoolKey(ctx context.Context, in PoolKeyCreateInput) (Poo
 	}
 	if !ref.Signed {
 		return PoolKeyCreateResult{}, ErrPoolContractUnsigned
+	}
+	// Plan serviceability guard (B2-04 fix round 1, DESIGN.md §4.1): an
+	// expired or refunded plan stops serving, so it stops accepting new pool
+	// keys and rotations too — the same valid_until / refunded_at predicate
+	// session admission applies, checked under the plan_quotas row lock in
+	// this transaction. Lock order is contract -> agent -> plan_quotas: the
+	// session path locks contract -> plan_quotas -> endpoint_keys and the
+	// revoke path never locks plan_quotas, so no lock cycle can form. A
+	// signed plan without the row is data corruption (the sign tx creates it
+	// atomically with the signatures) and fails closed as invalid data.
+	// Revoke and List deliberately skip the guard: cleanup and inspection of
+	// an expired plan must always work.
+	if ref.Kind == tokencontract.KindPlan {
+		pq, err := q.GetPlanQuotasForUpdate(ctx, ref.ID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return PoolKeyCreateResult{}, fmt.Errorf("%w: signed plan has no plan_quotas row", ErrPoolContractInvalid)
+			}
+			return PoolKeyCreateResult{}, err
+		}
+		if pq.RefundedAt.Valid || !pq.ValidUntil.Time.After(now) {
+			return PoolKeyCreateResult{}, ErrPoolContractNotServiceable
+		}
 	}
 
 	gen, err := GenerateKey(ref.RegionID)

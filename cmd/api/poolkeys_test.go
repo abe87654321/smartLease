@@ -394,6 +394,7 @@ func TestPoolKeyEndpointValidationAndErrors(t *testing.T) {
 		{"pool key not found", endpointkeys.ErrPoolKeyNotFound, http.StatusNotFound, apierr.CodeInternal},
 		{"contract unsigned", endpointkeys.ErrPoolContractUnsigned, http.StatusConflict, apierr.CodeInvalidStateTransition},
 		{"contract kind", endpointkeys.ErrPoolContractKind, http.StatusConflict, apierr.CodeInvalidStateTransition},
+		{"plan expired or refunded", endpointkeys.ErrPoolContractNotServiceable, http.StatusConflict, apierr.CodeInvalidStateTransition},
 		{"agent inactive", endpointkeys.ErrAgentNotActive, http.StatusForbidden, apierr.CodeAgentFrozen},
 		{"region mismatch", &region.RegionMismatchError{Expected: "cn-gd", Got: "us-east"}, http.StatusUnprocessableEntity, apierr.CodeRegionMismatch},
 		{"currency mismatch", &money.CurrencyMismatchError{Expected: "CNY", Got: "USD"}, http.StatusUnprocessableEntity, apierr.CodeRegionMismatch},

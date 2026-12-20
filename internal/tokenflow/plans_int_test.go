@@ -212,11 +212,22 @@ func TestInt_PlanCreateSignPurchaseLifecycle(t *testing.T) {
 		t.Fatalf("charge window = %v..%v, want %v..%v (start = end = sign time)", windowStart, windowEnd, clockNow, clockNow)
 	}
 
-	// The ledger anchor: billing.plan_purchase ref'd to the contract.
-	var entryKind string
-	if err := pool.QueryRow(ctx, `SELECT kind FROM ledger_entries WHERE region_id = 'cn-gd' AND ref_id = $1`,
-		res.ContractID).Scan(&entryKind); err != nil || entryKind != tokenflow.LedgerPlanPurchase {
+	// The ledger anchor: billing.plan_purchase ref'd to the contract, with a
+	// body carrying the plan terms of the purchase (IMPLEMENTATION.md §6.13).
+	var entryKind, entryBody string
+	if err := pool.QueryRow(ctx, `SELECT kind, body::text FROM ledger_entries WHERE region_id = 'cn-gd' AND ref_id = $1`,
+		res.ContractID).Scan(&entryKind, &entryBody); err != nil || entryKind != tokenflow.LedgerPlanPurchase {
 		t.Fatalf("ledger entry = %q err=%v, want %s", entryKind, err, tokenflow.LedgerPlanPurchase)
+	}
+	for _, frag := range []string{
+		`"contract_id":"` + res.ContractID + `"`, `"kind":"plan_purchase"`,
+		`"amount":"500.00"`, `"currency":"CNY"`,
+		`"quota_in":200000000`, `"quota_out":10000000`, `"quota_cache":40000000`,
+		`"valid_days":30`, `"overflow_policy":"flow"`,
+	} {
+		if !strings.Contains(entryBody, frag) {
+			t.Errorf("ledger body %s missing %q", entryBody, frag)
+		}
 	}
 
 	// The plan_quotas row: totals = remaining, lifetime from sign time,
@@ -556,5 +567,131 @@ func TestInt_PlanPoolKeyAndSessionAdmission(t *testing.T) {
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM token_sessions WHERE pool_key_id = $1`, pk.KeyID).
 		Scan(&sessionCount); err != nil || sessionCount != 2 {
 		t.Fatalf("sessions after non-serviceable rejections = %d err=%v, want 2", sessionCount, err)
+	}
+}
+
+// TestInt_PlanConcurrentSessionAdmission pins the concurrency guarantee under
+// real parallelism (the plan_quotas row lock serializes admissions): with
+// max_concurrency 2, N simultaneous CreateSession calls admit exactly 2 and
+// reject the rest with ErrPlanConcurrentLimitExceeded — no over-admission,
+// no partial writes from the losers.
+func TestInt_PlanConcurrentSessionAdmission(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("planrace_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 6, 0, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	setPolicyCaps(t, ctx, pool, f, "1000.00", "5000.00")
+	clockNow := now
+	svc, keys, _ := newFlowSessionService(t, pool, func() time.Time { return clockNow })
+
+	res, err := svc.CreatePlan(ctx, planTermInput(f)) // MaxConcurrency 2
+	if err != nil {
+		t.Fatalf("CreatePlan: %v", err)
+	}
+	sig := flowLesseeSignature(t, res.Contract, f.lesseePriv, clockNow)
+	if _, err := svc.Sign(ctx, tokenflow.SignInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID, LesseeSig: sig,
+	}); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	pk, err := keys.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePoolKey: %v", err)
+	}
+	seedPoolDeployment(t, ctx, pool, "pd_planrace_"+suffix, "nd_planrace_"+suffix, suffix, clockNow)
+
+	const n = 8
+	errCh := make(chan error, n)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			if _, e := svc.CreateSession(ctx, tokenflow.SessionInput{
+				AgentID: f.agentID, WalletID: f.walletID, PoolKey: pk.APIKey,
+			}); e != nil && !errors.Is(e, tokenflow.ErrPlanConcurrentLimitExceeded) {
+				errCh <- fmt.Errorf("CreateSession err = %v, want nil or ErrPlanConcurrentLimitExceeded", e)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	var sessionCount, createdEvents int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM token_sessions WHERE contract_id = $1`, res.ContractID).
+		Scan(&sessionCount); err != nil || sessionCount != 2 {
+		t.Fatalf("sessions = %d err=%v, want exactly 2 (max_concurrency 2, %d concurrent admissions)", sessionCount, err, n)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'token_session.created'
+		AND payload->>'contract_id' = $1`, res.ContractID).Scan(&createdEvents); err != nil || createdEvents != 2 {
+		t.Fatalf("token_session.created events = %d err=%v, want exactly 2", createdEvents, err)
+	}
+	// The losers wrote nothing else: quota counters untouched.
+	var inRemaining int64
+	if err := pool.QueryRow(ctx, `SELECT tokens_in_remaining FROM plan_quotas WHERE contract_id = $1`, res.ContractID).
+		Scan(&inRemaining); err != nil || inRemaining != 200_000_000 {
+		t.Fatalf("tokens_in_remaining = %d err=%v, want untouched 200000000", inRemaining, err)
+	}
+}
+
+// TestInt_PlanSessionCrossAgentNoOracle pins the no-existence-oracle rule for
+// plan pool keys and sessions: a plan pool key presented by another agent is
+// rejected with the exact same generic error as an unknown key (the lookup
+// is by key hash and ownership is checked after it), and the plan's session
+// route adds no distinguishable error.
+func TestInt_PlanSessionCrossAgentNoOracle(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("planxag_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 6, 30, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	other := seedFlowFixture(t, ctx, pool, suffix+"_other", "cn-gd", "CNY", "100.00", now)
+	setPolicyCaps(t, ctx, pool, f, "1000.00", "5000.00")
+	clockNow := now
+	svc, keys, _ := newFlowSessionService(t, pool, func() time.Time { return clockNow })
+
+	res, err := svc.CreatePlan(ctx, planTermInput(f))
+	if err != nil {
+		t.Fatalf("CreatePlan: %v", err)
+	}
+	sig := flowLesseeSignature(t, res.Contract, f.lesseePriv, clockNow)
+	if _, err := svc.Sign(ctx, tokenflow.SignInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID, LesseeSig: sig,
+	}); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	pk, err := keys.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePoolKey: %v", err)
+	}
+	seedPoolDeployment(t, ctx, pool, "pd_planxag_"+suffix, "nd_planxag_"+suffix, suffix, clockNow)
+
+	// A foreign agent presenting the plan's pool key gets the same generic
+	// not-found as any unknown key — no oracle that the key (or the plan)
+	// exists for someone else.
+	unknownKey := "qlk_cn-gd_" + strings.Repeat("x", 24)
+	for name, in := range map[string]tokenflow.SessionInput{
+		"foreign agent, valid plan key": {AgentID: other.agentID, WalletID: other.walletID, PoolKey: pk.APIKey},
+		"owner agent, unknown key":      {AgentID: f.agentID, WalletID: f.walletID, PoolKey: unknownKey},
+		"foreign agent, unknown key":    {AgentID: other.agentID, WalletID: other.walletID, PoolKey: unknownKey},
+	} {
+		if _, err := svc.CreateSession(ctx, in); !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
+			t.Fatalf("%s CreateSession err = %v, want ErrPoolKeyNotFound (no oracle)", name, err)
+		}
+	}
+	var sessionCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM token_sessions WHERE contract_id = $1`, res.ContractID).
+		Scan(&sessionCount); err != nil || sessionCount != 0 {
+		t.Fatalf("sessions after cross-agent attempts = %d err=%v, want 0", sessionCount, err)
 	}
 }

@@ -307,6 +307,23 @@ func TestSignPlanPurchaseOneShotUnit(t *testing.T) {
 	if entry[0] != "cn-gd" || entry[1] != int64(1) || entry[2] != tokenflow.LedgerPlanPurchase || entry[3] != "ct_1" {
 		t.Fatalf("ledger entry args = %v, want cn-gd / 1 / billing.plan_purchase / ct_1", entry[:4])
 	}
+	// The ledger body carries the plan terms of the purchase
+	// (IMPLEMENTATION.md §6.13: price, currency, quota, valid_days,
+	// overflow_policy) — money as exact decimal strings.
+	body, ok := entry[7].(string)
+	if !ok {
+		t.Fatalf("ledger entry body type = %T, want string", entry[7])
+	}
+	for _, frag := range []string{
+		`"contract_id":"ct_1"`, `"charge_id":"`, `"kind":"plan_purchase"`,
+		`"amount":"500.00"`, `"currency":"CNY"`,
+		`"quota_in":200000000`, `"quota_out":10000000`, `"quota_cache":40000000`,
+		`"valid_days":30`, `"overflow_policy":"flow"`,
+	} {
+		if !strings.Contains(body, frag) {
+			t.Errorf("ledger body %s missing %q", body, frag)
+		}
+	}
 	// The charge: kind plan_purchase, point-in-time window (start = end),
 	// exactly-one owner (contract, no lease), exact decimal amount.
 	charge := f.tx.args[11]

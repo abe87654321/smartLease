@@ -215,7 +215,8 @@ func writePoolKeyError(w http.ResponseWriter, err error) {
 		e.HTTP = http.StatusNotFound
 		apierr.Write(w, e)
 	case errors.Is(err, endpointkeys.ErrPoolContractUnsigned),
-		errors.Is(err, endpointkeys.ErrPoolContractKind):
+		errors.Is(err, endpointkeys.ErrPoolContractKind),
+		errors.Is(err, endpointkeys.ErrPoolContractNotServiceable):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "token contract is not in a state that accepts pool keys"))
 	case errors.Is(err, endpointkeys.ErrAgentNotActive):
 		apierr.WriteError(w, apierr.New(apierr.CodeAgentFrozen, "agent is not active"))

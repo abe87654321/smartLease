@@ -26,6 +26,11 @@ import (
 //     row lock and the endpoint_keys row lock, rejects expired/refunded
 //     plans and at/over the signed max_concurrency, and counts only
 //     non-revoked, unexpired sessions.
+//  6. Pool key creation for a plan applies the SAME serviceability
+//     predicate (valid_until > now, refunded_at NULL) under the plan_quotas
+//     row lock in the create transaction — an expired or refunded plan
+//     accepts no new keys or rotations (B2-04 fix round 1); listing and
+//     revocation stay available for cleanup.
 
 func TestSec_SI32_PlanSignOneShotPurchase(t *testing.T) {
 	src := readSource(t, "internal/tokenflow/plans.go")
@@ -86,6 +91,19 @@ func TestSec_SI32_PlanSignOneShotPurchase(t *testing.T) {
 	for _, frag := range []string{"Reserve(", "InsertHold"} {
 		if strings.Contains(body, frag) {
 			t.Errorf("signPlanPurchase must not open a hold (found %q)", frag)
+		}
+	}
+	// The ledger body carries the plan terms of the purchase
+	// (IMPLEMENTATION.md §6.13: contract_id, price, currency, quota,
+	// valid_days, overflow_policy).
+	for _, frag := range []string{
+		"OverflowPolicy: c.Plan.OverflowPolicy",
+		`json:"overflow_policy"`,
+		`json:"quota_in"`,
+		`json:"valid_days"`,
+	} {
+		if !strings.Contains(body, frag) {
+			t.Errorf("signPlanPurchase ledger body must carry the plan purchase terms (missing %q)", frag)
 		}
 	}
 	// The constants.
@@ -290,6 +308,13 @@ func TestSec_SI32_PlanPurchaseAPIErrorMapping(t *testing.T) {
 		!strings.Contains(body, "apierr.CodeInvalidStateTransition") {
 		t.Error("expired/refunded plan must map to 409 INVALID_STATE_TRANSITION")
 	}
+	// The pool key routes share the mapping: an expired/refunded plan
+	// rejects new keys (and rotations) with 409 INVALID_STATE_TRANSITION.
+	pk := readSource(t, "cmd/api/poolkeys.go")
+	if !strings.Contains(pk, "endpointkeys.ErrPoolContractNotServiceable") ||
+		!strings.Contains(pk, "apierr.CodeInvalidStateTransition") {
+		t.Error("pool key routes must map ErrPoolContractNotServiceable to 409 INVALID_STATE_TRANSITION")
+	}
 	// The sign endpoint documents the plan 402 (fail closed, no pending
 	// confirmation).
 	spec := readSource(t, "api/openapi.yaml")
@@ -301,5 +326,50 @@ func TestSec_SI32_PlanPurchaseAPIErrorMapping(t *testing.T) {
 	sign := spec[start : start+1+end]
 	if !strings.Contains(sign, "'402':") || !strings.Contains(sign, "ErrorResponse") {
 		t.Error("the sign endpoint must document a 402 INSUFFICIENT_BALANCE response for plan purchases")
+	}
+}
+
+// SI-32(9): plan pool key creation is serviceability-gated (B2-04 fix round
+// 1): for kind plan the create transaction locks the plan_quotas row and
+// rejects an expired (valid_until <= now) or refunded plan fail closed —
+// the same predicate session admission applies. A signed plan without the
+// row is data corruption (ErrPoolContractInvalid, never a silent admit).
+// Revoke and List skip the guard on purpose: an expired plan must still be
+// cleanable.
+func TestSec_SI32_PoolKeyPlanServiceability(t *testing.T) {
+	src := readSource(t, "internal/endpointkeys/pool.go")
+	create := funcBody(t, src, "func (s *Service) CreatePoolKey(")
+	// The guard runs on plan contracts only, under the plan_quotas row lock,
+	// with the exact session-admission predicate.
+	for _, frag := range []string{
+		"if ref.Kind == tokencontract.KindPlan {",
+		"q.GetPlanQuotasForUpdate(ctx, ref.ID)",
+		"pq.RefundedAt.Valid || !pq.ValidUntil.Time.After(now)",
+		"ErrPoolContractNotServiceable",
+	} {
+		if !strings.Contains(create, frag) {
+			t.Errorf("CreatePoolKey plan serviceability guard missing %q", frag)
+		}
+	}
+	// A signed plan without the plan_quotas row fails closed as invalid
+	// data (the sign tx creates the row atomically with the signatures).
+	if !strings.Contains(create, `fmt.Errorf("%w: signed plan has no plan_quotas row", ErrPoolContractInvalid)`) {
+		t.Error("CreatePoolKey must fail closed when a signed plan has no plan_quotas row")
+	}
+	// The guard sits after the signed check, before the key insert: no key
+	// material is generated for a non-serviceable plan.
+	signed := strings.Index(create, "if !ref.Signed {")
+	guard := strings.Index(create, "if ref.Kind == tokencontract.KindPlan {")
+	insert := strings.Index(create, "q.InsertPoolKey(")
+	if signed < 0 || guard < 0 || insert < 0 || signed > guard || guard > insert {
+		t.Errorf("CreatePoolKey guard order wrong: signed=%d guard=%d insert=%d", signed, guard, insert)
+	}
+	// Listing and revocation stay available for an expired/refunded plan
+	// (cleanup must never be blocked by serviceability).
+	for _, name := range []string{"ListPoolKeys", "RevokePoolKey"} {
+		body := funcBody(t, src, "func (s *Service) "+name+"(")
+		if strings.Contains(body, "GetPlanQuotasForUpdate") || strings.Contains(body, "ErrPoolContractNotServiceable") {
+			t.Errorf("%s must not apply the plan serviceability guard (cleanup stays available)", name)
+		}
 	}
 }
