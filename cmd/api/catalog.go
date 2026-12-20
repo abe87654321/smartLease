@@ -102,6 +102,20 @@ func (s *apiServer) ListCatalogMachines(w http.ResponseWriter, r *http.Request, 
 			NodeTrust:     &trust,
 			MemoryGb:      &memory,
 		}
+		if len(m.Accelerators) > 0 {
+			accelerators := make([]api.MachineAccelerator, 0, len(m.Accelerators))
+			for _, a := range m.Accelerators {
+				power := a.PowerW
+				accelerators = append(accelerators, api.MachineAccelerator{
+					Model:         a.Model,
+					Count:         a.Count,
+					VramGbPerCard: a.VRAMGB,
+					PowerW:        &power,
+					Interconnect:  a.Interconnect,
+				})
+			}
+			item.Accelerators = &accelerators
+		}
 		if m.Description != "" {
 			desc := m.Description
 			item.Description = &desc

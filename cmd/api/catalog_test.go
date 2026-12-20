@@ -135,6 +135,73 @@ func TestCatalogMachinesEndpoint(t *testing.T) {
 	}
 }
 
+// B0-02 (C-2): GET /v1/catalog/machines exposes each machine's structured
+// accelerators (model, count, vram_gb_per_card, power_w, interconnect).
+func TestCatalogMachinesAccelerators(t *testing.T) {
+	h := newCatalogTestHandler(t)
+
+	status, body := catalogGet(t, h, "/v1/catalog/machines?region=cn-gd")
+	if status != http.StatusOK {
+		t.Fatalf("GET cn-gd machines status = %d body=%s", status, body)
+	}
+	var cnGD api.CatalogMachinesResponse
+	if err := json.Unmarshal(body, &cnGD); err != nil {
+		t.Fatalf("decode cn-gd machines: %v (%s)", err, body)
+	}
+	if len(cnGD.Machines) != 2 {
+		t.Fatalf("cn-gd machines = %+v, want 2", cnGD.Machines)
+	}
+	want := map[string]struct {
+		model        string
+		count        int
+		vram         int
+		power        int
+		interconnect string
+	}{
+		"dgx-spark-128g": {"gb10", 1, 128, 0, "unified"},
+		"l40s-48g":       {"l40s", 1, 48, 350, "pcie"},
+	}
+	seen := map[string]bool{}
+	for _, m := range cnGD.Machines {
+		w, ok := want[m.NodeClass]
+		if !ok {
+			t.Fatalf("unexpected machine %q in cn-gd: %+v", m.NodeClass, m)
+		}
+		if m.Accelerators == nil || len(*m.Accelerators) != 1 {
+			t.Fatalf("machine %s accelerators = %v, want exactly 1 entry", m.NodeClass, m.Accelerators)
+		}
+		a := (*m.Accelerators)[0]
+		if a.Model != w.model || a.Count != w.count || a.VramGbPerCard != w.vram ||
+			a.Interconnect != w.interconnect || a.PowerW == nil || *a.PowerW != w.power {
+			t.Errorf("machine %s accelerator = %+v, want %+v", m.NodeClass, a, w)
+		}
+		seen[m.NodeClass] = true
+	}
+	for class := range want {
+		if !seen[class] {
+			t.Errorf("machine %s missing from cn-gd accelerators response", class)
+		}
+	}
+
+	// Every machine in the full catalog declares its accelerators.
+	status, body = catalogGet(t, h, "/v1/catalog/machines")
+	if status != http.StatusOK {
+		t.Fatalf("GET machines status = %d body=%s", status, body)
+	}
+	var all api.CatalogMachinesResponse
+	if err := json.Unmarshal(body, &all); err != nil {
+		t.Fatalf("decode machines: %v (%s)", err, body)
+	}
+	if len(all.Machines) != 7 {
+		t.Fatalf("machines = %+v, want 7", all.Machines)
+	}
+	for _, m := range all.Machines {
+		if m.Accelerators == nil || len(*m.Accelerators) == 0 {
+			t.Errorf("machine %s/%s missing accelerators", *m.Region, m.NodeClass)
+		}
+	}
+}
+
 func TestCatalogRecipesEndpoint(t *testing.T) {
 	h := newCatalogTestHandler(t)
 

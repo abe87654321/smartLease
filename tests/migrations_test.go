@@ -82,6 +82,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"sla_period_settlements",
 		"sla_evaluation_state",
 		"migration_offers",
+		"node_accelerators",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -165,6 +166,21 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status) VALUES ('nd_dup_cert', 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-fp', 'available')`); err == nil {
 		t.Fatal("duplicate node cert_fp was accepted, want UNIQUE violation")
 	}
+	// B0-02 schema: structured accelerator inventory (C-2, DESIGN §4.5).
+	mustExec(t, ctx, db, `INSERT INTO node_accelerators (node_class, model, count, vram_gb_per_card, power_w, interconnect) VALUES ('dgx-spark-128g', 'gb10', 1, 128, 0, 'unified')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_accelerators (node_class, model, count, vram_gb_per_card, power_w, interconnect) VALUES ('l40s-48g', 'l40s', 0, 48, 350, 'pcie')`); err == nil {
+		t.Fatal("node_accelerators row with count = 0 was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_accelerators (node_class, model, count, vram_gb_per_card, power_w, interconnect) VALUES ('l40s-48g', 'l40s', 1, 0, 350, 'pcie')`); err == nil {
+		t.Fatal("node_accelerators row with vram_gb_per_card = 0 was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_accelerators (node_class, model, count, vram_gb_per_card, power_w, interconnect) VALUES ('l40s-48g', 'l40s', 1, 48, -1, 'pcie')`); err == nil {
+		t.Fatal("node_accelerators row with negative power_w was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_accelerators (node_class, model, count, vram_gb_per_card, power_w, interconnect) VALUES ('dgx-spark-128g', 'gb10', 1, 128, 0, 'unified')`); err == nil {
+		t.Fatal("duplicate node_accelerators (node_class, model) row was accepted, want PRIMARY KEY violation")
+	}
+
 	mustExec(t, ctx, db, `INSERT INTO recipes (id, model, quant, engine, params, mem_required_gb) VALUES ('rc_1', 'DeepSeek-V4.1-Flash', 'fp8', 'vllm', '{}', 110)`)
 	mustExec(t, ctx, db, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end) VALUES ('ls_1', 'w_1', 'ag_1', 'cn-gd', 'nd_1', 'signed', now(), now() + interval '1 day')`)
 	if _, err := db.ExecContext(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state) VALUES ('ls_bad', 'w_1', 'ag_1', 'cn-gd', 'bogus')`); err == nil {

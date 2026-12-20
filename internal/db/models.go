@@ -204,6 +204,15 @@ type Node struct {
 	LastHeartbeat pgtype.Timestamptz
 }
 
+type NodeAccelerator struct {
+	NodeClass     string
+	Model         string
+	Count         int32
+	VramGbPerCard int32
+	PowerW        int32
+	Interconnect  string
+}
+
 type Passkey struct {
 	ID         []byte
 	UserID     string

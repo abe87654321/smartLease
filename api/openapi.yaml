@@ -2473,7 +2473,29 @@ components:
         free_count:
           type: integer
           minimum: 0
+        accelerators:
+          type: array
+          items:
+            $ref: '#/components/schemas/MachineAccelerator'
         description:
+          type: string
+    MachineAccelerator:
+      type: object
+      additionalProperties: false
+      required: [model, count, vram_gb_per_card, interconnect]
+      properties:
+        model:
+          type: string
+        count:
+          type: integer
+          minimum: 1
+        vram_gb_per_card:
+          type: integer
+          minimum: 1
+        power_w:
+          type: integer
+          minimum: 0
+        interconnect:
           type: string
     Recipe:
       type: object

@@ -25,15 +25,22 @@ var (
 	ErrWorkloadDoesNotFit = errors.New("workload does not fit")
 )
 
+// tpCandidates are the tensor-parallel degrees the fit check considers, in
+// preference order (DESIGN.md §4.5, C-2). Mixed or non-power-of-two card
+// classes are never fitted on summed VRAM alone — they fail closed when no
+// candidate degree fits.
+var tpCandidates = []int{1, 2, 4, 8, 16, 32}
+
 // FitError carries the memory/context fit failure details and remediation
 // options (API code WORKLOAD_DOES_NOT_FIT).
 type FitError struct {
-	NodeClass          string
-	RecipeID           string
-	RequiredMemoryGB   decimal.Decimal
-	AvailableMemoryGB  int
-	Reason             string
-	RemediationOptions []string
+	NodeClass            string
+	RecipeID             string
+	RequiredMemoryGB     decimal.Decimal
+	AvailableMemoryGB    int
+	TensorParallelDegree int
+	Reason               string
+	RemediationOptions   []string
 }
 
 func (e *FitError) Error() string { return e.Reason }
@@ -44,10 +51,12 @@ func (e *FitError) Unwrap() error { return ErrWorkloadDoesNotFit }
 // FitResult is the successful memory-fit evaluation (fits is true; fit
 // failures are returned as *FitError).
 type FitResult struct {
-	Fits              bool
-	RequiredMemoryGB  decimal.Decimal
-	AvailableMemoryGB int
-	Remediation       string
+	Fits                 bool
+	RequiredMemoryGB     decimal.Decimal
+	AvailableMemoryGB    int
+	TensorParallelDegree int
+	PerCardMemoryGB      decimal.Decimal
+	Remediation          string
 }
 
 // BenchmarkRef cites the benchmark backing every performance figure in a quote.
@@ -133,10 +142,54 @@ func (c *Catalog) machineOfferedInRegion(regionID, nodeClass string) bool {
 	return false
 }
 
+// tpDegreeFor returns the smallest tensor-parallel candidate that holds
+// required memory (smallest tp with tp <= totalCards and
+// required <= perCardVRAM * tp), or 0 when none fits.
+func tpDegreeFor(totalCards int, perCard decimal.Decimal, required decimal.Decimal) int {
+	for _, tp := range tpCandidates {
+		if tp > totalCards {
+			continue
+		}
+		if required.LessThanOrEqual(perCard.Mul(decimal.NewFromInt(int64(tp)))) {
+			return tp
+		}
+	}
+	return 0
+}
+
+// maxTPCandidate returns the largest tensor-parallel candidate usable by a
+// class with totalCards cards (0 when none), i.e. the degree the failure
+// context and ctx-reduction remediation are computed at.
+func maxTPCandidate(totalCards int) int {
+	max := 0
+	for _, tp := range tpCandidates {
+		if tp > totalCards {
+			break
+		}
+		max = tp
+	}
+	return max
+}
+
+// classFitsMemory reports whether required memory fits the node class under
+// the same TP rule as evaluateFit (smallest candidate tp with
+// required <= per-card VRAM * tp). It is the check remediation alternatives
+// must use, so they never suggest a class that would fail the fit check.
+func classFitsMemory(nc nodes.NodeClass, required decimal.Decimal) bool {
+	return tpDegreeFor(nc.TotalAcceleratorCount(), decimal.NewFromInt(int64(nc.MaxVRAMPerCardGB())), required) != 0
+}
+
 func (c *Catalog) evaluateFit(regionID string, nc nodes.NodeClass, recipe Recipe, ctxIn, ctxOut int) (FitResult, *FitError) {
 	required := recipe.RequiredMemoryAt(ctxIn)
-	available := decimal.NewFromInt(int64(nc.MemoryGB))
-	fit := FitResult{Fits: true, RequiredMemoryGB: required, AvailableMemoryGB: nc.MemoryGB}
+	totalCards := nc.TotalAcceleratorCount()
+	perCard := decimal.NewFromInt(int64(nc.MaxVRAMPerCardGB()))
+	fit := FitResult{
+		Fits:                 true,
+		RequiredMemoryGB:     required,
+		AvailableMemoryGB:    nc.MemoryGB,
+		PerCardMemoryGB:      perCard,
+		TensorParallelDegree: 0,
+	}
 	var reasons []string
 	if ctxIn > recipe.CtxIn {
 		reasons = append(reasons, fmt.Sprintf("ctx_in %d exceeds recipe %s maximum %d", ctxIn, recipe.RecipeID, recipe.CtxIn))
@@ -144,10 +197,13 @@ func (c *Catalog) evaluateFit(regionID string, nc nodes.NodeClass, recipe Recipe
 	if ctxOut > recipe.CtxOut {
 		reasons = append(reasons, fmt.Sprintf("ctx_out %d exceeds recipe %s maximum %d", ctxOut, recipe.RecipeID, recipe.CtxOut))
 	}
-	memoryShort := required.GreaterThan(available)
+	// TP-aware fit (DESIGN.md §4.5): the workload is sized per card across
+	// tensor-parallel degrees, never on summed VRAM alone.
+	fit.TensorParallelDegree = tpDegreeFor(totalCards, perCard, required)
+	memoryShort := fit.TensorParallelDegree == 0
 	if memoryShort {
-		reasons = append(reasons, fmt.Sprintf("recipe %s requires %s GB at ctx_in %d but node class %s has %d GB",
-			recipe.RecipeID, required.String(), ctxIn, nc.ID, nc.MemoryGB))
+		reasons = append(reasons, fmt.Sprintf("recipe %s requires %s GB at ctx_in %d but node class %s has %d GB total (%d cards, up to %s GB per card, tensor-parallel degrees up to %d) with no degree fitting",
+			recipe.RecipeID, required.String(), ctxIn, nc.ID, nc.MemoryGB, totalCards, perCard.String(), maxTPCandidate(totalCards)))
 	}
 	if len(reasons) == 0 {
 		return fit, nil
@@ -156,12 +212,13 @@ func (c *Catalog) evaluateFit(regionID string, nc nodes.NodeClass, recipe Recipe
 	options := c.remediationOptions(regionID, nc, recipe, ctxIn, ctxOut, required, memoryShort)
 	fit.Remediation = strings.Join(options, "; ")
 	return fit, &FitError{
-		NodeClass:          nc.ID,
-		RecipeID:           recipe.RecipeID,
-		RequiredMemoryGB:   required,
-		AvailableMemoryGB:  nc.MemoryGB,
-		Reason:             strings.Join(reasons, "; "),
-		RemediationOptions: options,
+		NodeClass:            nc.ID,
+		RecipeID:             recipe.RecipeID,
+		RequiredMemoryGB:     required,
+		AvailableMemoryGB:    nc.MemoryGB,
+		TensorParallelDegree: maxTPCandidate(totalCards),
+		Reason:               strings.Join(reasons, "; "),
+		RemediationOptions:   options,
 	}
 }
 
@@ -172,14 +229,19 @@ func (c *Catalog) remediationOptions(regionID string, nc nodes.NodeClass, recipe
 
 	if memoryShort {
 		needsCtxReduction = true
-		available := decimal.NewFromInt(int64(nc.MemoryGB))
-		if available.GreaterThan(recipe.WeightsGB) {
-			maxCtx := available.Sub(recipe.WeightsGB).Div(recipe.KVPerTokenGB).Floor().IntPart()
+		// Chosen capacity = per-card VRAM at the largest TP degree the class
+		// can actually run: a non-power-of-two or mixed class cannot use all
+		// of its cards (fail closed, DESIGN.md §4.5).
+		totalCards := nc.TotalAcceleratorCount()
+		perCard := decimal.NewFromInt(int64(nc.MaxVRAMPerCardGB()))
+		capacity := perCard.Mul(decimal.NewFromInt(int64(maxTPCandidate(totalCards))))
+		if capacity.GreaterThan(recipe.WeightsGB) {
+			maxCtx := capacity.Sub(recipe.WeightsGB).Div(recipe.KVPerTokenGB).Floor().IntPart()
 			if maxCtx < int64(minCtx) {
 				minCtx = int(maxCtx)
 			}
 		} else {
-			minCtx = 0 // weights alone exceed node memory
+			minCtx = 0 // weights alone exceed the class's TP capacity
 		}
 	}
 	if needsCtxReduction && minCtx >= 1 && minCtx < ctxIn {
@@ -191,8 +253,9 @@ func (c *Catalog) remediationOptions(regionID string, nc nodes.NodeClass, recipe
 	if memoryShort {
 		addedAlternative := false
 		// Machines are sorted by region then node class, so alternatives are
-		// deterministic. Only benchmarked classes are offered: no benchmark
-		// means no performance claim in a quote.
+		// deterministic. Only classes that pass the same TP fit check and are
+		// benchmarked are offered: no benchmark means no performance claim in
+		// a quote, and an unfitted class must not be suggested.
 		for _, m := range c.nodeCatalog.Machines(regionID) {
 			if m.NodeClass == nc.ID {
 				continue
@@ -201,7 +264,7 @@ func (c *Catalog) remediationOptions(regionID string, nc nodes.NodeClass, recipe
 			if err != nil {
 				continue
 			}
-			if decimal.NewFromInt(int64(alt.MemoryGB)).LessThan(required) {
+			if !classFitsMemory(alt, required) {
 				continue
 			}
 			if _, ok := c.benchmarkFor(alt.ID, recipe.RecipeID); !ok {

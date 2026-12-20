@@ -62,11 +62,23 @@ func (t Trust) Valid() bool {
 
 var nodeClassIDPattern = regexp.MustCompile(`^[a-z0-9]+(?:-[a-z0-9]+)*$`)
 
+// Accelerator is one model of accelerator card in a node class (DESIGN.md
+// §4.5, C-2). A class may declare several models (mixed card counts); the
+// sum of Count*VRAMGB over all entries must equal the class's MemoryGB.
+type Accelerator struct {
+	Model        string
+	Count        int
+	VRAMGB       int // per-card VRAM in GB
+	PowerW       int // per-card power in W; 0 when not separately metered
+	Interconnect string
+}
+
 // NodeClass is a hardware class offered for rent, e.g. dgx-spark-128g.
 type NodeClass struct {
-	ID          string
-	MemoryGB    int
-	Description string
+	ID           string
+	MemoryGB     int
+	Description  string
+	Accelerators []Accelerator
 }
 
 // Validate checks the node-class definition.
@@ -77,7 +89,61 @@ func (n NodeClass) Validate() error {
 	if n.MemoryGB <= 0 {
 		return fmt.Errorf("%w: %q memory_gb must be positive", ErrInvalidNodeClass, n.ID)
 	}
+	if len(n.Accelerators) == 0 {
+		return fmt.Errorf("%w: %q must declare at least one accelerator", ErrInvalidNodeClass, n.ID)
+	}
+	total := 0
+	for i, a := range n.Accelerators {
+		if a.Model == "" {
+			return fmt.Errorf("%w: %q accelerator %d has empty model", ErrInvalidNodeClass, n.ID, i)
+		}
+		if a.Count <= 0 {
+			return fmt.Errorf("%w: %q accelerator %d (%s) count must be positive", ErrInvalidNodeClass, n.ID, i, a.Model)
+		}
+		if a.VRAMGB <= 0 {
+			return fmt.Errorf("%w: %q accelerator %d (%s) vram_gb_per_card must be positive", ErrInvalidNodeClass, n.ID, i, a.Model)
+		}
+		if a.PowerW < 0 {
+			return fmt.Errorf("%w: %q accelerator %d (%s) power_w must not be negative", ErrInvalidNodeClass, n.ID, i, a.Model)
+		}
+		if a.Interconnect == "" {
+			return fmt.Errorf("%w: %q accelerator %d (%s) has empty interconnect", ErrInvalidNodeClass, n.ID, i, a.Model)
+		}
+		total += a.Count * a.VRAMGB
+	}
+	if total != n.MemoryGB {
+		return fmt.Errorf("%w: %q accelerators sum to %d GB, want %d GB (memory_gb)", ErrInvalidNodeClass, n.ID, total, n.MemoryGB)
+	}
 	return nil
+}
+
+// TotalAcceleratorCount returns the total number of accelerator cards in the
+// class (sum of Count over all accelerator entries).
+func (n NodeClass) TotalAcceleratorCount() int {
+	total := 0
+	for _, a := range n.Accelerators {
+		total += a.Count
+	}
+	return total
+}
+
+// MaxVRAMPerCardGB returns the largest per-card VRAM among the class's
+// accelerators; it is the per-card capacity the TP fit check sizes against.
+func (n NodeClass) MaxVRAMPerCardGB() int {
+	max := 0
+	for _, a := range n.Accelerators {
+		if a.VRAMGB > max {
+			max = a.VRAMGB
+		}
+	}
+	return max
+}
+
+// cloneClass returns nc with a private copy of its accelerator slice so
+// callers cannot mutate catalog storage through returned values.
+func cloneClass(nc NodeClass) NodeClass {
+	nc.Accelerators = append([]Accelerator(nil), nc.Accelerators...)
+	return nc
 }
 
 // Machine is a node class offered in one region.
@@ -105,11 +171,17 @@ func SeedNodeClasses() []NodeClass {
 			ID:          "dgx-spark-128g",
 			MemoryGB:    128,
 			Description: "NVIDIA DGX Spark with 128 GB unified memory (whole-node tenancy)",
+			Accelerators: []Accelerator{
+				{Model: "gb10", Count: 1, VRAMGB: 128, PowerW: 0, Interconnect: "unified"},
+			},
 		},
 		{
 			ID:          "l40s-48g",
 			MemoryGB:    48,
 			Description: "NVIDIA L40S with 48 GB GPU memory (whole-node tenancy)",
+			Accelerators: []Accelerator{
+				{Model: "l40s", Count: 1, VRAMGB: 48, PowerW: 350, Interconnect: "pcie"},
+			},
 		},
 	}
 }
@@ -143,7 +215,7 @@ func NewCatalog(regions *region.Registry, classes []NodeClass, machines []Machin
 		if _, exists := byID[nc.ID]; exists {
 			return nil, fmt.Errorf("%w: duplicate node class %q", ErrInvalidNodeClass, nc.ID)
 		}
-		byID[nc.ID] = nc
+		byID[nc.ID] = cloneClass(nc)
 	}
 
 	seenMachines := make(map[string]struct{}, len(machines))
@@ -196,7 +268,7 @@ func (c *Catalog) NodeClasses() []NodeClass {
 	}
 	out := make([]NodeClass, 0, len(c.classes))
 	for _, nc := range c.classes {
-		out = append(out, nc)
+		out = append(out, cloneClass(nc))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
@@ -211,7 +283,7 @@ func (c *Catalog) NodeClass(id string) (NodeClass, error) {
 	if !ok {
 		return NodeClass{}, fmt.Errorf("%w: node class %q", ErrNotFound, id)
 	}
-	return nc, nil
+	return cloneClass(nc), nil
 }
 
 // Machines returns machine offerings sorted by region then node class. An

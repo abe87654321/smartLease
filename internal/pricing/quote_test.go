@@ -319,6 +319,155 @@ func TestQuoteDeployTOUEstimateAndSelection(t *testing.T) {
 	}
 }
 
+// B0-02 (C-2): the fit check sizes per-card memory by tensor-parallel degree.
+// It picks the smallest tp in {1,2,4,8,16,32} with tp <= total card count and
+// required <= per-card VRAM * tp; mixed or non-power-of-two card classes are
+// never fitted on summed VRAM alone and fail closed (DESIGN.md §4.5).
+func TestTensorParallelFitCheck(t *testing.T) {
+	regions := region.DefaultRegistry()
+	nodeCat, err := nodes.NewCatalog(regions, []nodes.NodeClass{
+		{
+			ID: "gaudi2-8x96g", MemoryGB: 768, Description: "8x Gaudi 2 over RoCE",
+			Accelerators: []nodes.Accelerator{{Model: "gaudi2", Count: 8, VRAMGB: 96, PowerW: 400, Interconnect: "roce"}},
+		},
+		{
+			ID: "a10g-3x16g", MemoryGB: 48, Description: "3x 16 GB cards (non-power-of-two count)",
+			Accelerators: []nodes.Accelerator{{Model: "a10g", Count: 3, VRAMGB: 16, Interconnect: "pcie"}},
+		},
+		{
+			ID: "mixed-4x", MemoryGB: 232, Description: "2x 100 GB + 2x 16 GB (mixed cards)",
+			Accelerators: []nodes.Accelerator{
+				{Model: "big", Count: 2, VRAMGB: 100, Interconnect: "pcie"},
+				{Model: "small", Count: 2, VRAMGB: 16, Interconnect: "pcie"},
+			},
+		},
+	}, []nodes.Machine{
+		{NodeClass: "gaudi2-8x96g", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
+		{NodeClass: "a10g-3x16g", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
+		{NodeClass: "mixed-4x", Region: "cn-gd", LocationClass: nodes.LocationSameCity, NodeTrust: nodes.TrustPlatform},
+	})
+	if err != nil {
+		t.Fatalf("nodes.NewCatalog: %v", err)
+	}
+	cat, err := NewCatalog(regions, nodeCat, SeedModels(), []Recipe{
+		{RecipeID: "rc-150", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			CtxIn: 100000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(100), KVPerTokenGB: decimal.RequireFromString("0.0005"), MemRequiredGB: decimal.NewFromInt(150)},
+		{RecipeID: "rc-800", Model: "DeepSeek-V4.1-Flash", Quant: "fp8", Engine: "vllm",
+			CtxIn: 500000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(750), KVPerTokenGB: decimal.RequireFromString("0.0001"), MemRequiredGB: decimal.NewFromInt(800)},
+		{RecipeID: "rc-48", Model: "Qwen3-32B", Quant: "fp8", Engine: "vllm",
+			CtxIn: 40000, CtxOut: 8192, WeightsGB: decimal.NewFromInt(40), KVPerTokenGB: decimal.RequireFromString("0.0002"), MemRequiredGB: decimal.NewFromInt(48)},
+	}, nil, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("NewCatalog: %v", err)
+	}
+
+	tests := []struct {
+		name         string
+		nodeClass    string
+		recipeID     string
+		ctxIn        int
+		wantFit      bool
+		wantTP       int // on success: chosen degree; on failure: largest degree tried
+		wantPerCard  string
+		wantRequired string
+		wantOptions  []string
+	}{
+		{
+			name: "8x96g fits 150 GB at tp 2", nodeClass: "gaudi2-8x96g", recipeID: "rc-150", ctxIn: 100000,
+			wantFit: true, wantTP: 2, wantPerCard: "96", wantRequired: "150",
+		},
+		{
+			name: "8x96g fails closed on 800 GB", nodeClass: "gaudi2-8x96g", recipeID: "rc-800", ctxIn: 500000,
+			wantFit: false, wantTP: 8, wantPerCard: "96", wantRequired: "800",
+			wantOptions: []string{"reduce ctx_in to <= 180000"},
+		},
+		{
+			name: "3-card class fails closed at 48 GB (tp 4 > 3)", nodeClass: "a10g-3x16g", recipeID: "rc-48", ctxIn: 40000,
+			wantFit: false, wantTP: 2, wantPerCard: "16", wantRequired: "48",
+			wantOptions: []string{"at least 48 GB"},
+		},
+		{
+			name: "mixed 4-card class sizes per-card by largest VRAM at tp 2", nodeClass: "mixed-4x", recipeID: "rc-150", ctxIn: 100000,
+			wantFit: true, wantTP: 2, wantPerCard: "100", wantRequired: "150",
+		},
+		{
+			name: "mixed 4-card class fails closed on 800 GB", nodeClass: "mixed-4x", recipeID: "rc-800", ctxIn: 500000,
+			wantFit: false, wantTP: 4, wantPerCard: "100", wantRequired: "800",
+			wantOptions: []string{"at least 800 GB"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			nc, err := cat.NodeClass(tt.nodeClass)
+			if err != nil {
+				t.Fatalf("NodeClass(%s): %v", tt.nodeClass, err)
+			}
+			recipe, err := cat.Recipe(tt.recipeID)
+			if err != nil {
+				t.Fatalf("Recipe(%s): %v", tt.recipeID, err)
+			}
+			fit, fitErr := cat.evaluateFit("cn-gd", nc, recipe, tt.ctxIn, recipe.CtxOut)
+			if tt.wantFit {
+				if fitErr != nil {
+					t.Fatalf("evaluateFit error = %v, want fit", fitErr)
+				}
+				if !fit.Fits || fit.TensorParallelDegree != tt.wantTP ||
+					!fit.PerCardMemoryGB.Equal(decimal.RequireFromString(tt.wantPerCard)) ||
+					!fit.RequiredMemoryGB.Equal(decimal.RequireFromString(tt.wantRequired)) ||
+					fit.AvailableMemoryGB != nc.MemoryGB {
+					t.Errorf("fit = %+v, want fits tp=%d perCard=%s required=%s available=%d",
+						fit, tt.wantTP, tt.wantPerCard, tt.wantRequired, nc.MemoryGB)
+				}
+				return
+			}
+			if fitErr == nil {
+				t.Fatalf("evaluateFit fit = %+v, want WORKLOAD_DOES_NOT_FIT", fit)
+			}
+			if !errors.Is(fitErr, ErrWorkloadDoesNotFit) {
+				t.Fatalf("error = %v, want ErrWorkloadDoesNotFit", fitErr)
+			}
+			if fitErr.TensorParallelDegree != tt.wantTP ||
+				!fitErr.RequiredMemoryGB.Equal(decimal.RequireFromString(tt.wantRequired)) ||
+				fitErr.AvailableMemoryGB != nc.MemoryGB {
+				t.Errorf("fit error = %+v, want tp-tried=%d required=%s available=%d",
+					fitErr, tt.wantTP, tt.wantRequired, nc.MemoryGB)
+			}
+			joined := strings.Join(fitErr.RemediationOptions, " | ")
+			for _, want := range tt.wantOptions {
+				if !strings.Contains(joined, want) {
+					t.Errorf("remediation options %q missing %q", joined, want)
+				}
+			}
+		})
+	}
+
+	// The seed classes keep fitting at tp 1 (single-card classes).
+	defCat := mustDefaultQuoteCatalog(t)
+	for _, tc := range []struct {
+		nodeClass, recipeID, wantRequired, wantPerCard string
+	}{
+		{"dgx-spark-128g", "rc-12", "110", "128"},
+		{"l40s-48g", "rc-20", "40", "48"},
+	} {
+		t.Run("seed "+tc.nodeClass, func(t *testing.T) {
+			nc, err := defCat.NodeClass(tc.nodeClass)
+			if err != nil {
+				t.Fatal(err)
+			}
+			recipe, err := defCat.Recipe(tc.recipeID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fit, fitErr := defCat.evaluateFit("cn-gd", nc, recipe, recipe.CtxIn, recipe.CtxOut)
+			if fitErr != nil || !fit.Fits || fit.TensorParallelDegree != 1 ||
+				!fit.PerCardMemoryGB.Equal(decimal.RequireFromString(tc.wantPerCard)) ||
+				!fit.RequiredMemoryGB.Equal(decimal.RequireFromString(tc.wantRequired)) {
+				t.Errorf("fit = %+v err = %v, want fits tp=1 perCard=%s required=%s", fit, fitErr, tc.wantPerCard, tc.wantRequired)
+			}
+		})
+	}
+}
+
 func TestQuoteDeployNoFitValidationAndNoBenchmark(t *testing.T) {
 	cat := mustDefaultQuoteCatalog(t)
 

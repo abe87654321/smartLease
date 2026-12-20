@@ -175,13 +175,15 @@ type ListRate struct {
 	ValidFrom  time.Time
 }
 
-// MachineView joins a machine offering with its node-class memory.
+// MachineView joins a machine offering with its node-class memory and
+// structured accelerator inventory (DESIGN.md §4.5, C-2).
 type MachineView struct {
 	NodeClass     string
 	Region        string
 	LocationClass nodes.LocationClass
 	NodeTrust     nodes.Trust
 	MemoryGB      int
+	Accelerators  []nodes.Accelerator
 	Description   string
 }
 
@@ -698,6 +700,7 @@ func (c *Catalog) Machines(regionID string) ([]MachineView, error) {
 			LocationClass: m.LocationClass,
 			NodeTrust:     m.NodeTrust,
 			MemoryGB:      nc.MemoryGB,
+			Accelerators:  nc.Accelerators,
 			Description:   desc,
 		})
 	}
