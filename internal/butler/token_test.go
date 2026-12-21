@@ -998,6 +998,45 @@ func TestCLITokenPlanContractCreateSignGet(t *testing.T) {
 	}
 }
 
+// TestPlanStateMDThrottledCopy pins the B2-10 fix-round-1 copy: `throttled`
+// is GATEWAY-ONLY — session admission still accepts sessions for a throttled
+// plan (the admission predicate never reads plan_quotas.throttled), while the
+// gateway answers 429 CAP_REACHED to requests from the plan's sessions until
+// the plan is settled (the flag clears at settlement). The md must not claim
+// "sessions are rejected".
+func TestPlanStateMDThrottledCopy(t *testing.T) {
+	var r api.TokenContractResponse
+	body := `{
+		"plan_state": {
+			"purchased_at": "2026-12-20T04:00:00Z",
+			"valid_until": "2027-01-19T04:00:00Z",
+			"quota_in_remaining": 0, "quota_in_total": 100,
+			"quota_out_remaining": 0, "quota_out_total": 200,
+			"quota_cache_remaining": 0, "quota_cache_total": 300,
+			"overflow_policy": "hard_stop",
+			"max_concurrency": 4,
+			"max_context": 32768,
+			"throttled": true
+		}
+	}`
+	if err := json.Unmarshal([]byte(body), &r); err != nil {
+		t.Fatalf("decode plan state: %v", err)
+	}
+	if r.PlanState == nil || !r.PlanState.Throttled {
+		t.Fatalf("plan state = %+v, want throttled=true", &r)
+	}
+	var b strings.Builder
+	writePlanStateMD(&b, &r)
+	out := b.String()
+	const want = "- Throttled: yes (zero remaining; requests from this plan's sessions get 429 CAP_REACHED until settlement)"
+	if !strings.Contains(out, want) {
+		t.Fatalf("throttled md line missing %q in:\n%s", want, out)
+	}
+	if strings.Contains(out, "sessions are rejected") {
+		t.Fatalf("md still claims sessions are rejected:\n%s", out)
+	}
+}
+
 func TestCLITokenKeyLifecycle(t *testing.T) {
 	clock := &fakeClock{t: time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)}
 	fake := newFakeTokenAPI(t, clock)

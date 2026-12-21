@@ -663,7 +663,11 @@ func writePlanStateMD(b *strings.Builder, r *api.TokenContractResponse) {
 		ps.QuotaCacheRemaining, ps.QuotaCacheTotal)
 	throttled := "no"
 	if ps.Throttled {
-		throttled = "yes (zero remaining; sessions are rejected)"
+		// Gateway-only: session admission still accepts sessions for a
+		// throttled plan; the gateway answers 429 CAP_REACHED to requests
+		// from the plan's sessions until settlement (the flag clears at
+		// settlement — B2-05/B2-06).
+		throttled = "yes (zero remaining; requests from this plan's sessions get 429 CAP_REACHED until settlement)"
 	}
 	fmt.Fprintf(b, "- Throttled: %s\n- Overflow policy: %s\n- Max concurrency: %d\n- Max context: %d\n",
 		throttled, mdCell(string(ps.OverflowPolicy)), ps.MaxConcurrency, ps.MaxContext)
