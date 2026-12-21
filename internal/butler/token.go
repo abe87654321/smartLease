@@ -1,10 +1,14 @@
 package butler
 
-// Token flow CLI shim (v1.2 Tier 2, B1): flow token contracts, contract
-// pool keys and per-session inference resolution (DESIGN.md §3.5, §4.1,
-// §8.6, §10.3). Every write carries a fresh per-agent idempotency key;
-// show-once secrets (pool api_key, session key) are printed to stdout only
-// and are never logged or persisted by the CLI.
+// Token CLI shim (v1.2 Tier 2, B1+B2): token contracts (flow pay-per-token,
+// plan prepaid quota), contract pool keys and per-session inference
+// resolution (DESIGN.md §3.5, §4.1, §8.6, §10.3). Every write carries a
+// fresh per-agent idempotency key; show-once secrets (pool api_key, session
+// key) are printed to stdout only and are never logged or persisted by the
+// CLI. Plan contracts are created with the signed plan term (the price is
+// server-computed and never a client field), signed with the same local JCS
+// hash path as flow, and expose plan state (quota, lifetime, guarantee,
+// refund) on get.
 
 import (
 	"bytes"
@@ -57,70 +61,36 @@ func (c *Client) CreateTokenContract(ctx context.Context, req api.TokenContractC
 	return &out, nil
 }
 
-// GetTokenContract calls GET /v1/token-contracts/{id}.
-func (c *Client) GetTokenContract(ctx context.Context, contractID string) (*api.TokenContractResponse, error) {
+// GetTokenContract calls GET /v1/token-contracts/{id}. Besides the typed
+// response it returns the exact JSON bytes of the response's "contract"
+// field: a plan contract's signed term carries exact decimals (SI-1) that
+// the generated API struct stores as binary floats, so the CLI recomputes
+// the body hash over the raw bytes instead of a re-marshalled typed view.
+func (c *Client) GetTokenContract(ctx context.Context, contractID string) (*api.TokenContractResponse, []byte, error) {
 	creds, err := c.loadCredentials()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
 		return c.http.GetTokenContract(ctx, contractID, ed)
 	})
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if status != http.StatusOK {
-		return nil, &apiError{Status: status, Body: body}
+		return nil, nil, &apiError{Status: status, Body: body}
 	}
 	var out api.TokenContractResponse
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, &apiError{Status: status, Body: body}
+		return nil, nil, &apiError{Status: status, Body: body}
 	}
-	return &out, nil
-}
-
-// apiTokenContractToTokenContract maps the API contract body onto the
-// tokencontract package type so the CLI recomputes the exact RFC 8785 (JCS)
-// hash the platform uses. Signatures are dropped: the body hash excludes
-// the signatures object.
-func apiTokenContractToTokenContract(a api.TokenContract) tokencontract.TokenContract {
-	return tokencontract.TokenContract{
-		ContractID:  a.ContractId,
-		SpecVersion: a.SpecVersion,
-		Kind:        string(a.Kind),
-		Region:      a.Region,
-		Currency:    a.Currency,
-		Parties: tokencontract.Parties{
-			Wallet:     a.Parties.Wallet,
-			Agent:      a.Parties.Agent,
-			AgentKeyFP: a.Parties.AgentKeyFp,
-			Platform:   a.Parties.Platform,
-		},
-		Authorization: tokencontract.Authorization{
-			PolicyRef:     a.Authorization.PolicyRef,
-			PolicyVersion: a.Authorization.PolicyVersion,
-			PolicyHash:    a.Authorization.PolicyHash,
-			ApprovedBy:    a.Authorization.ApprovedBy,
-		},
-		Workload: tokencontract.Workload{
-			Model:         a.Workload.Model,
-			Quant:         a.Workload.Quant,
-			Engine:        a.Workload.Engine,
-			RecipeID:      a.Workload.RecipeId,
-			EngineImage:   a.Workload.EngineImage,
-			EngineVersion: a.Workload.EngineVersion,
-			CtxIn:         a.Workload.CtxIn,
-			CtxOut:        a.Workload.CtxOut,
-			BenchmarkID:   a.Workload.BenchmarkId,
-		},
-		Pricing: tokencontract.Pricing{
-			Usage: tokencontract.Usage{
-				Enabled:  a.Pricing.Usage.Enabled,
-				PriceRef: a.Pricing.Usage.PriceRef,
-				Unit:     a.Pricing.Usage.Unit,
-			},
-		},
+	var raw struct {
+		Contract json.RawMessage `json:"contract"`
 	}
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, nil, &apiError{Status: status, Body: body}
+	}
+	return &out, []byte(raw.Contract), nil
 }
 
 // SignTokenContract fetches the contract, recomputes the JCS body hash
@@ -128,9 +98,12 @@ func apiTokenContractToTokenContract(a api.TokenContract) tokencontract.TokenCon
 // the body does not validate) and POSTs the agent's Ed25519 lessee
 // signature over the 32-byte hash with a fresh idempotency key. The platform
 // verifies the signature, signs as lessor and anchors the contract in the
-// region ledger.
+// region ledger. The hash covers the full body including the signed plan
+// term (B2); the raw fetched bytes decode directly into the signing type so
+// the exact-decimal plan fields (SI-1) never round-trip through the
+// generated API struct's float fields.
 func (c *Client) SignTokenContract(ctx context.Context, contractID string) (*api.TokenContractResponse, error) {
-	detail, err := c.GetTokenContract(ctx, contractID)
+	detail, rawContract, err := c.GetTokenContract(ctx, contractID)
 	if err != nil {
 		return nil, err
 	}
@@ -142,7 +115,13 @@ func (c *Client) SignTokenContract(ctx context.Context, contractID string) (*api
 	if err != nil {
 		return nil, err
 	}
-	localHash, err := tokencontract.Hash(apiTokenContractToTokenContract(detail.Contract))
+	var tc tokencontract.TokenContract
+	if err := json.Unmarshal(rawContract, &tc); err != nil {
+		// Fixed message: the fetched body is server-supplied and its
+		// contents must never surface in CLI output (hard rule 7).
+		return nil, errors.New("butler: the fetched contract body does not validate; refusing to sign")
+	}
+	localHash, err := tokencontract.Hash(tc)
 	if err != nil {
 		// Fixed message: the fetched body is server-supplied and its
 		// contents must never surface in CLI output (hard rule 7).
@@ -295,17 +274,35 @@ func (c *Client) CreateTokenSession(ctx context.Context, poolKey string) (*api.T
 func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 	tokenCmd := &cobra.Command{
 		Use:   "token",
-		Short: "Flow token contracts, pool keys and inference sessions (pay per token)",
+		Short: "Token contracts (flow or plan), pool keys and inference sessions",
 	}
-	contractCmd := &cobra.Command{Use: "contract", Short: "Create, sign and inspect flow token contracts"}
+	contractCmd := &cobra.Command{Use: "contract", Short: "Create, sign and inspect flow or plan token contracts"}
 	keyCmd := &cobra.Command{Use: "key", Short: "Pool key lifecycle for token contracts"}
 
+	// Signed plan-term bounds (DESIGN §4.1, IMPLEMENTATION §6.13) — the same
+	// ranges the server enforces; checked locally so bad flags exit 2 before
+	// any request is signed and sent.
+	const (
+		planQuotaMin       int64 = 1
+		planQuotaCacheMin  int64 = 0
+		planQuotaMax       int64 = 1_000_000_000_000
+		planValidDaysMin         = 1
+		planValidDaysMax         = 365
+		planConcurrencyMin       = 1
+		planConcurrencyMax       = 1024
+		planContextMin           = 1
+	)
+
 	var (
-		createRegion, createRecipe, createModel string
+		createRegion, createRecipe, createModel                 string
+		createKind                                              string
+		createQuotaIn, createQuotaOut, createQuotaCache         int64
+		createValidDays, createMaxConcurrency, createMaxContext int
+		createOverflowPolicy, createBenchmarkID                 string
 	)
 	createCmd := &cobra.Command{
 		Use:   "create",
-		Short: "Create a draft flow token contract (no rental, no hold)",
+		Short: "Create a draft flow or plan token contract (no rental, no hold; plan price is server-computed and purchased at sign)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			format, err := opts.resolvedFormat()
@@ -321,16 +318,94 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 			if recipeID == "" {
 				return fmt.Errorf("--recipe is required")
 			}
+			kind := strings.TrimSpace(createKind)
+			if kind == "" {
+				kind = "flow"
+			}
+			// --benchmark-id is plan-only too, so it is part of the plan-flag
+			// combination check below.
+			planFlags := []struct {
+				name    string
+				changed bool
+			}{
+				{"quota-in", cmd.Flags().Changed("quota-in")},
+				{"quota-out", cmd.Flags().Changed("quota-out")},
+				{"quota-cache", cmd.Flags().Changed("quota-cache")},
+				{"valid-days", cmd.Flags().Changed("valid-days")},
+				{"max-concurrency", cmd.Flags().Changed("max-concurrency")},
+				{"max-context", cmd.Flags().Changed("max-context")},
+				{"overflow-policy", cmd.Flags().Changed("overflow-policy")},
+				{"benchmark-id", cmd.Flags().Changed("benchmark-id")},
+			}
+			switch kind {
+			case "flow":
+				for _, pf := range planFlags {
+					if pf.changed {
+						return errors.New(`plan flags (--quota-in, --quota-out, --quota-cache, --valid-days, --max-concurrency, --max-context, --overflow-policy, --benchmark-id) require --kind plan`)
+					}
+				}
+			case "plan":
+				for _, pf := range planFlags {
+					if pf.name == "benchmark-id" {
+						continue // optional: absent uses the workload's pinned benchmark
+					}
+					if !pf.changed {
+						return fmt.Errorf("--%s is required with --kind plan", pf.name)
+					}
+				}
+				if createQuotaIn < planQuotaMin || createQuotaIn > planQuotaMax {
+					return fmt.Errorf("--quota-in must be between %d and %d", planQuotaMin, planQuotaMax)
+				}
+				if createQuotaOut < planQuotaMin || createQuotaOut > planQuotaMax {
+					return fmt.Errorf("--quota-out must be between %d and %d", planQuotaMin, planQuotaMax)
+				}
+				if createQuotaCache < planQuotaCacheMin || createQuotaCache > planQuotaMax {
+					return fmt.Errorf("--quota-cache must be between %d and %d", planQuotaCacheMin, planQuotaMax)
+				}
+				if createValidDays < planValidDaysMin || createValidDays > planValidDaysMax {
+					return fmt.Errorf("--valid-days must be between %d and %d", planValidDaysMin, planValidDaysMax)
+				}
+				if createMaxConcurrency < planConcurrencyMin || createMaxConcurrency > planConcurrencyMax {
+					return fmt.Errorf("--max-concurrency must be between %d and %d", planConcurrencyMin, planConcurrencyMax)
+				}
+				if createMaxContext < planContextMin {
+					return fmt.Errorf("--max-context must be at least %d (the server caps it at the workload's ctx_in)", planContextMin)
+				}
+				if createOverflowPolicy != tokencontract.OverflowFlow && createOverflowPolicy != tokencontract.OverflowHardStop {
+					return fmt.Errorf(`--overflow-policy must be %q or %q`, tokencontract.OverflowFlow, tokencontract.OverflowHardStop)
+				}
+			default:
+				return fmt.Errorf(`--kind must be "flow" or "plan"`)
+			}
 			client, err := a.newClient(*opts)
 			if err != nil {
 				return err
 			}
 			req := api.TokenContractCreateRequest{
-				Kind: api.TokenContractCreateRequestKindFlow, Region: regionID, RecipeId: recipeID,
+				Kind: api.TokenContractCreateRequestKind(kind), Region: regionID, RecipeId: recipeID,
 			}
 			if model != "" {
 				m := model
 				req.Model = &m
+			}
+			if kind == "plan" {
+				// The request carries the signed plan term only — the price
+				// is server-computed and signed in (the client can never set
+				// it), so no price field exists in the request.
+				qin, qout, qcache := createQuotaIn, createQuotaOut, createQuotaCache
+				vd, mc, mctx := createValidDays, createMaxConcurrency, createMaxContext
+				op := api.TokenContractCreateRequestOverflowPolicy(createOverflowPolicy)
+				req.QuotaIn = &qin
+				req.QuotaOut = &qout
+				req.QuotaCache = &qcache
+				req.ValidDays = &vd
+				req.MaxConcurrency = &mc
+				req.MaxContext = &mctx
+				req.OverflowPolicy = &op
+				if benchmark := strings.TrimSpace(createBenchmarkID); benchmark != "" {
+					b := benchmark
+					req.BenchmarkId = &b
+				}
 			}
 			res, err := client.CreateTokenContract(cmd.Context(), req)
 			if err != nil {
@@ -342,6 +417,15 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 	createCmd.Flags().StringVar(&createRegion, "region", "", "region (must match the agent's wallet region)")
 	createCmd.Flags().StringVar(&createRecipe, "recipe", "", "recipe id, e.g. rc-12")
 	createCmd.Flags().StringVar(&createModel, "model", "", "optional model pin (must match the recipe's model)")
+	createCmd.Flags().StringVar(&createKind, "kind", "flow", `contract kind: "flow" (pay per token) or "plan" (prepaid quota; purchase happens at sign)`)
+	createCmd.Flags().Int64Var(&createQuotaIn, "quota-in", 0, "plan only: signed input-token quota (1..1000000000000)")
+	createCmd.Flags().Int64Var(&createQuotaOut, "quota-out", 0, "plan only: signed output-token quota (1..1000000000000)")
+	createCmd.Flags().Int64Var(&createQuotaCache, "quota-cache", 0, "plan only: signed cache-token quota, 0 when unused (0..1000000000000)")
+	createCmd.Flags().IntVar(&createValidDays, "valid-days", 0, "plan only: quota lifetime in days from signing (1..365)")
+	createCmd.Flags().IntVar(&createMaxConcurrency, "max-concurrency", 0, "plan only: maximum active concurrent token sessions (1..1024)")
+	createCmd.Flags().IntVar(&createMaxContext, "max-context", 0, "plan only: signed per-request context bound (capped by the workload's ctx_in)")
+	createCmd.Flags().StringVar(&createOverflowPolicy, "overflow-policy", "", `plan only: overflow policy, "flow" (charge at the pinned usage price) or "hard_stop" (absorbed, plan throttled at zero remaining)`)
+	createCmd.Flags().StringVar(&createBenchmarkID, "benchmark-id", "", "plan only: optional benchmark pin for the throughput guarantee (must match the workload's pinned benchmark; absent uses the workload's)")
 
 	signCmd := &cobra.Command{
 		Use:   "sign <contract_id>",
@@ -385,7 +469,7 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			res, err := client.GetTokenContract(cmd.Context(), contractID)
+			res, _, err := client.GetTokenContract(cmd.Context(), contractID)
 			if err != nil {
 				return a.fail(err)
 			}
@@ -543,6 +627,69 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 	return tokenCmd
 }
 
+// writePlanTermMD renders the signed plan term of a kind-plan contract
+// (present in the body from draft — the server-computed price is shown in
+// the draft and signed in at sign; DESIGN §4.1/§10.3). Money stays an exact
+// decimal string (SI-1); the guarantee floors in the contract body are the
+// signed values.
+func writePlanTermMD(b *strings.Builder, r *api.TokenContractResponse) {
+	p := r.Contract.Plan
+	fmt.Fprintf(b, "\n## Plan term (signed)\n\n- Price: %s %s (server-computed, signed at sign; purchase happens at sign)\n",
+		mdCell(p.Price.Amount), mdCell(p.Price.Currency))
+	fmt.Fprintf(b, "- Quota: in %d / out %d / cache %d\n- Valid days: %d\n- Max concurrency: %d\n- Max context: %d\n- Overflow policy: %s\n",
+		p.Quota.In, p.Quota.Out, p.Quota.Cache, p.ValidDays, p.MaxConcurrency, p.MaxContext, mdCell(string(p.OverflowPolicy)))
+	fmt.Fprintf(b, "- Throughput guarantee: window %d min, benchmark %s (min decode %s tok/s, max TTFT %s ms)\n",
+		p.ThroughputGuarantee.WindowMinutes, mdCell(p.ThroughputGuarantee.BenchmarkId),
+		strconv.FormatFloat(float64(p.ThroughputGuarantee.MinDecodeTokS), 'f', -1, 32),
+		strconv.FormatFloat(float64(p.ThroughputGuarantee.MaxTtftMs), 'f', -1, 32))
+}
+
+// writePlanStateMD renders the purchased plan state of a signed kind-plan
+// contract (plan_quotas counters, lifetime, guarantee, refund — DESIGN
+// §10.3). All money and guarantee figures are exact decimal strings (SI-1).
+func writePlanStateMD(b *strings.Builder, r *api.TokenContractResponse) {
+	ps := r.PlanState
+	fmt.Fprintf(b, "\n## Plan state\n\n- Purchased at: %s\n- Valid until: %s\n",
+		ps.PurchasedAt.UTC().Format(time.RFC3339), ps.ValidUntil.UTC().Format(time.RFC3339))
+	fmt.Fprintf(b, "- Quota remaining: in %d/%d, out %d/%d, cache %d/%d\n",
+		ps.QuotaInRemaining, ps.QuotaInTotal, ps.QuotaOutRemaining, ps.QuotaOutTotal,
+		ps.QuotaCacheRemaining, ps.QuotaCacheTotal)
+	throttled := "no"
+	if ps.Throttled {
+		throttled = "yes (zero remaining; sessions are rejected)"
+	}
+	fmt.Fprintf(b, "- Throttled: %s\n- Overflow policy: %s\n- Max concurrency: %d\n- Max context: %d\n",
+		throttled, mdCell(string(ps.OverflowPolicy)), ps.MaxConcurrency, ps.MaxContext)
+	if g := ps.Guarantee; g != nil {
+		line := fmt.Sprintf("- Guarantee: window %d min", g.WindowMinutes)
+		if g.BenchmarkId != nil {
+			line += fmt.Sprintf(", benchmark %s", mdCell(*g.BenchmarkId))
+		}
+		if g.MinDecodeTokS != nil {
+			line += fmt.Sprintf(", min decode %s tok/s", mdCell(*g.MinDecodeTokS))
+		}
+		if g.MaxTtftMs != nil {
+			line += fmt.Sprintf(", max TTFT %s ms", mdCell(*g.MaxTtftMs))
+		}
+		if g.CreditTiers != nil {
+			tiers := make([]string, 0, len(*g.CreditTiers))
+			for _, t := range *g.CreditTiers {
+				tiers = append(tiers, fmt.Sprintf("%s≥%s→%d%%", mdCell(string(t.Metric)), mdCell(t.Threshold), t.CreditPct))
+			}
+			line += "; credit tiers " + strings.Join(tiers, ", ")
+		}
+		b.WriteString(line + "\n")
+	}
+	if ps.RefundedAt != nil {
+		amount := ""
+		if ps.RefundAmount != nil {
+			amount = fmt.Sprintf(" — %s %s", mdCell(ps.RefundAmount.Amount), mdCell(ps.RefundAmount.Currency))
+		}
+		fmt.Fprintf(b, "- Refunded at: %s%s (unused quota refunded pro-rata)\n",
+			ps.RefundedAt.UTC().Format(time.RFC3339), amount)
+	}
+}
+
 func (a *App) writeTokenContract(format string, r *api.TokenContractResponse) error {
 	if format == "md" {
 		ledgerSeq := int64(0)
@@ -555,6 +702,12 @@ func (a *App) writeTokenContract(format string, r *api.TokenContractResponse) er
 			mdCell(r.Contract.Workload.Model), mdCell(r.Contract.Workload.RecipeId),
 			mdCell(r.Contract.Pricing.Usage.PriceRef), mdCell(r.Contract.Pricing.Usage.Unit),
 			mdCell(r.ContractHash), ledgerSeq)
+		if r.Contract.Plan != nil {
+			writePlanTermMD(&b, r)
+		}
+		if r.PlanState != nil {
+			writePlanStateMD(&b, r)
+		}
 		if r.State == "draft" {
 			fmt.Fprintf(&b, "\nNext: `butler token contract sign %s`\n", mdCell(r.ContractId))
 		}

@@ -23,10 +23,41 @@ import (
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/contract"
+	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/tokencontract"
 )
 
 const tokenTestToken = "qla_token_cli_access_token"
+
+// fakeWorkloadBenchmark is the pinned benchmark of the fake recipe workload.
+const fakeWorkloadBenchmark = "bm-2026-12-dgxspark-dsv41f-fp8"
+
+// fakeBuildInput is the server-side build input the fake uses for both flow
+// and plan creates (the same valid token-contract/1.0 context).
+func (f *fakeTokenAPI) fakeBuildInput(model, recipeID string) tokencontract.BuildInput {
+	return tokencontract.BuildInput{
+		ContractID: "ct_test01",
+		Region:     "cn-gd",
+		Parties: tokencontract.Parties{
+			Wallet: "w_1", Agent: "ag_1",
+			AgentKeyFP: "ed25519:1111111111111111",
+			Platform:   contract.Platform,
+		},
+		Authorization: tokencontract.Authorization{
+			PolicyRef: "pol_1", PolicyVersion: 1,
+			PolicyHash: "sha256:" + strings.Repeat("22", 32),
+			ApprovedBy: "human_token (passkey) 2026-12-20T09:00:00+08:00",
+		},
+		Workload: tokencontract.Workload{
+			Model: model, Quant: "fp8", Engine: "vllm",
+			RecipeID:    recipeID,
+			EngineImage: "ghcr.io/vllm/vllm-openai", EngineVersion: "0.9.0",
+			CtxIn: 300000, CtxOut: 32768,
+			BenchmarkID: fakeWorkloadBenchmark,
+		},
+		UsagePriceRef: "usage-cn-gd-dsv41f-2026-12",
+	}
+}
 
 type tokenRequest struct {
 	method    string
@@ -132,7 +163,49 @@ func (f *fakeTokenAPI) contractResponse(state string, ledgerSeq *int) map[string
 	if ledgerSeq != nil {
 		resp["ledger_seq"] = *ledgerSeq
 	}
+	// Plan state is present only for a signed kind-plan contract (B2-04).
+	if state == "signed" && f.contract.Kind == tokencontract.KindPlan {
+		resp["plan_state"] = f.planStateResponse()
+	}
 	return resp
+}
+
+// planStateResponse renders the purchased state of the stored signed plan
+// contract in the API's plan_state shape (B2-04): plan_quotas counters at
+// purchase (remaining == total), lifetime purchased_at + valid_days, and the
+// signed guarantee with exact decimal strings (SI-1).
+func (f *fakeTokenAPI) planStateResponse() map[string]any {
+	f.mu.Lock()
+	plan := f.contract.Plan
+	purchased := f.clock.Now()
+	f.mu.Unlock()
+	tiers := make([]map[string]any, 0, len(plan.ThroughputGuarantee.CreditTiers))
+	for _, t := range plan.ThroughputGuarantee.CreditTiers {
+		tiers = append(tiers, map[string]any{
+			"metric": t.Metric, "threshold": t.Threshold.String(), "credit_pct": t.CreditPct,
+		})
+	}
+	return map[string]any{
+		"quota_in_total":        plan.Quota.In,
+		"quota_in_remaining":    plan.Quota.In,
+		"quota_out_total":       plan.Quota.Out,
+		"quota_out_remaining":   plan.Quota.Out,
+		"quota_cache_total":     plan.Quota.Cache,
+		"quota_cache_remaining": plan.Quota.Cache,
+		"valid_until":           purchased.AddDate(0, 0, plan.ValidDays).UTC().Format(time.RFC3339),
+		"purchased_at":          purchased.UTC().Format(time.RFC3339),
+		"throttled":             false,
+		"overflow_policy":       plan.OverflowPolicy,
+		"max_concurrency":       plan.MaxConcurrency,
+		"max_context":           plan.MaxContext,
+		"guarantee": map[string]any{
+			"benchmark_id":     plan.ThroughputGuarantee.BenchmarkID,
+			"min_decode_tok_s": plan.ThroughputGuarantee.MinDecodeTokS.String(),
+			"max_ttft_ms":      plan.ThroughputGuarantee.MaxTTFTMs.String(),
+			"window_minutes":   plan.ThroughputGuarantee.WindowMinutes,
+			"credit_tiers":     tiers,
+		},
+	}
 }
 
 func (f *fakeTokenAPI) handleCreateTokenContract(w http.ResponseWriter, r *http.Request) {
@@ -145,40 +218,62 @@ func (f *fakeTokenAPI) handleCreateTokenContract(w http.ResponseWriter, r *http.
 		writeFakeQuoteError(w, http.StatusBadRequest, apierr.CodeInternal, "invalid JSON request body", nil)
 		return
 	}
-	if string(req.Kind) != "flow" {
-		writeFakeQuoteError(w, http.StatusBadRequest, apierr.CodeInternal, `kind must be "flow"`, nil)
+	kind := string(req.Kind)
+	if kind != "flow" && kind != "plan" {
+		writeFakeQuoteError(w, http.StatusBadRequest, apierr.CodeInternal, `kind must be "flow" or "plan"`, nil)
 		return
 	}
 	if req.Region != "cn-gd" || strings.TrimSpace(req.RecipeId) == "" {
 		writeFakeQuoteError(w, http.StatusBadRequest, apierr.CodeInternal, "region cn-gd and recipe_id are required", nil)
 		return
 	}
+	if kind == "plan" && (req.QuotaIn == nil || req.QuotaOut == nil || req.QuotaCache == nil ||
+		req.ValidDays == nil || req.MaxConcurrency == nil || req.MaxContext == nil || req.OverflowPolicy == nil) {
+		writeFakeQuoteError(w, http.StatusBadRequest, apierr.CodeInternal, "the plan term fields are required for kind=plan", nil)
+		return
+	}
 	model := "DeepSeek-V4.1-Flash"
 	if req.Model != nil && strings.TrimSpace(*req.Model) != "" {
 		model = *req.Model
 	}
-	c, err := tokencontract.Build(tokencontract.BuildInput{
-		ContractID: "ct_test01",
-		Region:     "cn-gd",
-		Parties: tokencontract.Parties{
-			Wallet: "w_1", Agent: "ag_1",
-			AgentKeyFP: "ed25519:1111111111111111",
-			Platform:   contract.Platform,
-		},
-		Authorization: tokencontract.Authorization{
-			PolicyRef: "pol_1", PolicyVersion: 1,
-			PolicyHash: "sha256:" + strings.Repeat("22", 32),
-			ApprovedBy: "human_token (passkey) 2026-12-20T09:00:00+08:00",
-		},
-		Workload: tokencontract.Workload{
-			Model: model, Quant: "fp8", Engine: "vllm",
-			RecipeID:    req.RecipeId,
-			EngineImage: "ghcr.io/vllm/vllm-openai", EngineVersion: "0.9.0",
-			CtxIn: 300000, CtxOut: 32768,
-			BenchmarkID: "bm-2026-12-dgxspark-dsv41f-fp8",
-		},
-		UsagePriceRef: "usage-cn-gd-dsv41f-2026-12",
-	})
+	var (
+		c   tokencontract.TokenContract
+		err error
+	)
+	switch kind {
+	case "flow":
+		c, err = tokencontract.Build(f.fakeBuildInput(model, req.RecipeId))
+	default: // plan
+		benchmarkID := fakeWorkloadBenchmark
+		if req.BenchmarkId != nil && strings.TrimSpace(*req.BenchmarkId) != "" {
+			benchmarkID = strings.TrimSpace(*req.BenchmarkId)
+			if benchmarkID != fakeWorkloadBenchmark {
+				writeFakeQuoteError(w, http.StatusBadRequest, apierr.CodeInternal, "benchmark_id does not match the workload's pinned benchmark", nil)
+				return
+			}
+		}
+		// The price is server-computed (the client can never set it) — here
+		// a fixed catalog-style value, signed into the plan term.
+		c, err = tokencontract.BuildPlan(tokencontract.PlanBuildInput{
+			BuildInput: f.fakeBuildInput(model, req.RecipeId),
+			Plan: tokencontract.Plan{
+				Quota:          tokencontract.Quota{In: *req.QuotaIn, Out: *req.QuotaOut, Cache: *req.QuotaCache},
+				ValidDays:      *req.ValidDays,
+				MaxConcurrency: *req.MaxConcurrency,
+				MaxContext:     *req.MaxContext,
+				Price:          money.MustParse("69.00", "CNY"),
+				OverflowPolicy: string(*req.OverflowPolicy),
+				ThroughputGuarantee: tokencontract.ThroughputGuarantee{
+					BenchmarkID:   benchmarkID,
+					MinDecodeTokS: contract.MustDecimal("98.5"),
+					MaxTTFTMs:     contract.MustDecimal("12.5"),
+					// WindowMinutes 0: BuildPlan signs in the default (60),
+					// like the real service.
+					CreditTiers: tokencontract.StandardCreditTiers,
+				},
+			},
+		})
+	}
 	if err != nil {
 		writeFakeQuoteError(w, http.StatusBadRequest, apierr.CodeInternal, err.Error(), nil)
 		return
@@ -301,13 +396,14 @@ func (f *fakeTokenAPI) handleCreatePoolKey(w http.ResponseWriter, r *http.Reques
 	seq := f.poolKeySeq
 	key := fmt.Sprintf("qlk_cn-gd_FAKE_POOL_KEY_%04d", seq)
 	f.poolKeys[key] = true
+	scopeKind := f.contract.Kind // the pool key's scope equals the contract's kind (B2-04)
 	f.mu.Unlock()
 	resp := map[string]any{
 		"spec_version": "1.1",
 		"key_id":       fmt.Sprintf("ek_%04d", seq),
 		"api_key":      key,
 		"last4":        "4321",
-		"scope_kind":   "flow",
+		"scope_kind":   scopeKind,
 		"contract_id":  "ct_test01",
 		"region":       "cn-gd",
 		"created_at":   f.clock.Now().UTC().Format(time.RFC3339),
@@ -330,13 +426,14 @@ func (f *fakeTokenAPI) handleListPoolKeys(w http.ResponseWriter, r *http.Request
 	}
 	f.mu.Lock()
 	seq := f.poolKeySeq
+	scopeKind := f.contract.Kind // the pool key's scope equals the contract's kind (B2-04)
 	f.mu.Unlock()
 	keys := []map[string]any{}
 	for i := 1; i <= seq; i++ {
 		keys = append(keys, map[string]any{
 			"key_id":     fmt.Sprintf("ek_%04d", i),
 			"last4":      "4321",
-			"scope_kind": "flow",
+			"scope_kind": scopeKind,
 			"status":     "active",
 			"created_at": f.clock.Now().UTC().Format(time.RFC3339),
 		})
@@ -345,7 +442,7 @@ func (f *fakeTokenAPI) handleListPoolKeys(w http.ResponseWriter, r *http.Request
 		"spec_version": "1.1",
 		"contract_id":  "ct_test01",
 		"region":       "cn-gd",
-		"scope_kind":   "flow",
+		"scope_kind":   scopeKind,
 		"keys":         keys,
 	})
 }
@@ -598,6 +695,305 @@ func TestCLITokenContractCreateSignGet(t *testing.T) {
 	}
 	if strings.TrimSpace(errOut.String()) != "" {
 		t.Errorf("API error also written to stderr: %s", errOut.String())
+	}
+}
+
+func TestCLITokenPlanContractCreateSignGet(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 20, 16, 0, 0, 0, time.UTC)}
+	fake := newFakeTokenAPI(t, clock)
+	defer fake.Close()
+	var out, errOut bytes.Buffer
+	app := newSignedInTokenApp(t, fake, clock, &out, &errOut)
+	ctx := context.Background()
+
+	planArgs := []string{
+		"--kind", "plan", "--region", "cn-gd", "--recipe", "rc-12",
+		"--quota-in", "100000000", "--quota-out", "10000000", "--quota-cache", "3000",
+		"--valid-days", "30", "--max-concurrency", "4", "--max-context", "300000",
+		"--overflow-policy", "hard_stop", "--benchmark-id", fakeWorkloadBenchmark,
+	}
+
+	// Create (JSON): signed POST carrying the signed plan term; the request
+	// never carries a price or plan-object field (the price is
+	// server-computed and signed in at create).
+	code := app.Run(ctx, append([]string{"--api", fake.URL(), "token", "contract", "create"}, planArgs...))
+	if code != ExitOK {
+		t.Fatalf("plan create exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var created api.TokenContractResponse
+	if err := json.Unmarshal(out.Bytes(), &created); err != nil {
+		t.Fatalf("decode plan create JSON: %v (%s)", err, out.String())
+	}
+	if string(created.Kind) != "plan" || created.State != "draft" ||
+		created.PlanState != nil || created.LedgerSeq != nil {
+		t.Fatalf("plan create result = %+v", created)
+	}
+	p := created.Contract.Plan
+	if p == nil {
+		t.Fatalf("plan create response has no plan term: %+v", created)
+	}
+	if p.Quota.In != 100000000 || p.Quota.Out != 10000000 || p.Quota.Cache != 3000 ||
+		p.ValidDays != 30 || p.MaxConcurrency != 4 || p.MaxContext != 300000 ||
+		string(p.OverflowPolicy) != "hard_stop" ||
+		p.Price.Amount != "69.00" || p.Price.Currency != "CNY" ||
+		p.ThroughputGuarantee.BenchmarkId != fakeWorkloadBenchmark ||
+		p.ThroughputGuarantee.WindowMinutes != 60 ||
+		len(p.ThroughputGuarantee.CreditTiers) != 5 {
+		t.Fatalf("plan term = %+v", p)
+	}
+	reqs := fake.take()
+	if len(reqs) != 1 || reqs[0].method != http.MethodPost || reqs[0].path != "/v1/token-contracts" {
+		t.Fatalf("plan create requests = %+v", reqs)
+	}
+	assertTokenIdemKey(t, reqs[0].idem)
+	var bodyMap map[string]any
+	if err := json.Unmarshal(reqs[0].body, &bodyMap); err != nil {
+		t.Fatalf("decode plan create body: %v", err)
+	}
+	for _, banned := range []string{"price", "plan"} {
+		if _, ok := bodyMap[banned]; ok {
+			t.Fatalf("plan create request body carries a %q key: %s", banned, reqs[0].body)
+		}
+	}
+	var createBody api.TokenContractCreateRequest
+	if err := json.Unmarshal(reqs[0].body, &createBody); err != nil {
+		t.Fatalf("decode plan create body into struct: %v", err)
+	}
+	if string(createBody.Kind) != "plan" || createBody.Region != "cn-gd" || createBody.RecipeId != "rc-12" ||
+		createBody.QuotaIn == nil || *createBody.QuotaIn != 100000000 ||
+		createBody.QuotaOut == nil || *createBody.QuotaOut != 10000000 ||
+		createBody.QuotaCache == nil || *createBody.QuotaCache != 3000 ||
+		createBody.ValidDays == nil || *createBody.ValidDays != 30 ||
+		createBody.MaxConcurrency == nil || *createBody.MaxConcurrency != 4 ||
+		createBody.MaxContext == nil || *createBody.MaxContext != 300000 ||
+		createBody.OverflowPolicy == nil || string(*createBody.OverflowPolicy) != "hard_stop" ||
+		createBody.BenchmarkId == nil || *createBody.BenchmarkId != fakeWorkloadBenchmark {
+		t.Fatalf("plan create body = %+v", createBody)
+	}
+
+	// Create (md): draft plan, plan-term section with the server-computed
+	// price, sign instructions; a draft has no plan state section.
+	out.Reset()
+	errOut.Reset()
+	code = app.Run(ctx, append([]string{"--api", fake.URL(), "--format", "md", "token", "contract", "create"}, planArgs...))
+	if code != ExitOK {
+		t.Fatalf("plan create md exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	md := out.String()
+	for _, want := range []string{
+		"# Token contract ct_test01", "- Kind: plan", "- State: draft",
+		"## Plan term (signed)",
+		"- Price: 69.00 CNY (server-computed, signed at sign; purchase happens at sign)",
+		"- Quota: in 100000000 / out 10000000 / cache 3000",
+		"- Valid days: 30", "- Max concurrency: 4", "- Max context: 300000",
+		"- Overflow policy: hard_stop",
+		"window 60 min, benchmark " + fakeWorkloadBenchmark,
+		"min decode 98.5 tok/s, max TTFT 12.5 ms",
+		"butler token contract sign ct_test01",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("plan create md missing %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "## Plan state") {
+		t.Fatalf("draft plan md must not show a plan state section:\n%s", md)
+	}
+	fake.take()
+
+	// Sign: the local JCS hash recomputed over the fetched plan body must
+	// match the server-reported hash (fail-closed otherwise); the plan
+	// purchase happens at sign, so the response carries the plan state.
+	out.Reset()
+	errOut.Reset()
+	code = app.Run(ctx, []string{"--api", fake.URL(), "token", "contract", "sign", "ct_test01"})
+	if code != ExitOK {
+		t.Fatalf("plan sign exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var signed api.TokenContractResponse
+	if err := json.Unmarshal(out.Bytes(), &signed); err != nil {
+		t.Fatalf("decode plan sign JSON: %v (%s)", err, out.String())
+	}
+	signOut := out.String()
+	if signed.State != "signed" || signed.LedgerSeq == nil || int64(*signed.LedgerSeq) != 1 {
+		t.Fatalf("plan sign result = %+v", signed)
+	}
+	ps := signed.PlanState
+	if ps == nil {
+		t.Fatalf("plan sign response has no plan_state: %+v", signed)
+	}
+	if ps.QuotaInTotal != 100000000 || ps.QuotaInRemaining != 100000000 ||
+		ps.QuotaOutTotal != 10000000 || ps.QuotaOutRemaining != 10000000 ||
+		ps.QuotaCacheTotal != 3000 || ps.QuotaCacheRemaining != 3000 ||
+		!ps.ValidUntil.Equal(clock.Now().AddDate(0, 0, 30)) ||
+		!ps.PurchasedAt.Equal(clock.Now()) || ps.Throttled ||
+		string(ps.OverflowPolicy) != "hard_stop" || ps.MaxConcurrency != 4 || ps.MaxContext != 300000 {
+		t.Fatalf("plan state = %+v", ps)
+	}
+	g := ps.Guarantee
+	if g == nil || g.WindowMinutes != 60 || g.BenchmarkId == nil || *g.BenchmarkId != fakeWorkloadBenchmark ||
+		g.MinDecodeTokS == nil || *g.MinDecodeTokS != "98.5" ||
+		g.MaxTtftMs == nil || *g.MaxTtftMs != "12.5" ||
+		g.CreditTiers == nil || len(*g.CreditTiers) != 5 {
+		t.Fatalf("plan guarantee = %+v", ps.Guarantee)
+	}
+	reqs = fake.take()
+	if len(reqs) != 2 || reqs[0].method != http.MethodGet || reqs[0].path != "/v1/token-contracts/ct_test01" ||
+		reqs[1].method != http.MethodPost || reqs[1].path != "/v1/token-contracts/ct_test01/sign" {
+		t.Fatalf("plan sign requests = %+v", reqs)
+	}
+	assertTokenIdemKey(t, reqs[1].idem)
+	var signBody api.TokenContractSignRequest
+	if err := json.Unmarshal(reqs[1].body, &signBody); err != nil {
+		t.Fatalf("decode plan sign body: %v", err)
+	}
+	rawSig, err := base64.RawURLEncoding.DecodeString(signBody.LesseeSig)
+	if err != nil || len(rawSig) != ed25519.SignatureSize {
+		t.Fatalf("plan lessee_sig malformed: %v", err)
+	}
+	// Independent re-verification: the lessee signature must cover the JCS
+	// hash of the FULL plan body (quota, limits, price, guarantee included).
+	fake.mu.Lock()
+	planBody, pub := fake.contract, fake.pub
+	fake.mu.Unlock()
+	planHash, err := tokencontract.Hash(planBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !ed25519.Verify(ed25519.PublicKey(pub), planHash[:], rawSig) {
+		t.Fatal("plan lessee_sig does not verify over the JCS hash of the plan body")
+	}
+
+	// Get (JSON): raw response including plan_state.
+	out.Reset()
+	code = app.Run(ctx, []string{"--api", fake.URL(), "token", "contract", "get", "ct_test01"})
+	if code != ExitOK {
+		t.Fatalf("plan get exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var got api.TokenContractResponse
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("decode plan get JSON: %v (%s)", err, out.String())
+	}
+	getOut := out.String()
+	if got.ContractId != "ct_test01" || got.State != "signed" ||
+		got.PlanState == nil || got.Contract.Plan == nil ||
+		got.PlanState.QuotaInRemaining != 100000000 || got.PlanState.QuotaCacheRemaining != 3000 {
+		t.Fatalf("plan get result = %+v", got)
+	}
+
+	// Get (md): plan term + plan state sections (quota remaining, valid_until,
+	// throttled, guarantee).
+	out.Reset()
+	code = app.Run(ctx, []string{"--api", fake.URL(), "--format", "md", "token", "contract", "get", "ct_test01"})
+	if code != ExitOK {
+		t.Fatalf("plan get md exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	md = out.String()
+	for _, want := range []string{
+		"# Token contract ct_test01", "- Kind: plan", "- State: signed",
+		"## Plan term (signed)", "- Price: 69.00 CNY",
+		"## Plan state",
+		"- Purchased at: " + clock.Now().UTC().Format(time.RFC3339),
+		"- Valid until: " + clock.Now().AddDate(0, 0, 30).UTC().Format(time.RFC3339),
+		"- Quota remaining: in 100000000/100000000, out 10000000/10000000, cache 3000/3000",
+		"- Throttled: no", "- Overflow policy: hard_stop",
+		"- Max concurrency: 4", "- Max context: 300000",
+		"- Guarantee: window 60 min, benchmark " + fakeWorkloadBenchmark + ", min decode 98.5 tok/s, max TTFT 12.5 ms",
+		"decode_shortfall_pct≥0→10%", "ttft_ratio≥1.1→25%", "ttft_ratio≥1.25→50%",
+	} {
+		if !strings.Contains(md, want) {
+			t.Fatalf("plan get md missing %q:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "Refunded at") {
+		t.Fatalf("live plan md must not show a refund:\n%s", md)
+	}
+	fake.take()
+
+	// Plan pool keys/sessions use the unchanged B1 commands: the key scope
+	// equals the contract kind.
+	out.Reset()
+	code = app.Run(ctx, []string{"--api", fake.URL(), "token", "key", "create", "ct_test01"})
+	if code != ExitOK {
+		t.Fatalf("plan key create exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var issued api.PoolKeyIssuedResponse
+	if err := json.Unmarshal(out.Bytes(), &issued); err != nil {
+		t.Fatalf("decode plan key create: %v (%s)", err, out.String())
+	}
+	if issued.ApiKey != "qlk_cn-gd_FAKE_POOL_KEY_0001" || string(issued.ScopeKind) != "plan" || issued.ContractId != "ct_test01" {
+		t.Fatalf("plan key create result = %+v", issued)
+	}
+	poolKey := issued.ApiKey
+	reqs = fake.take()
+	assertTokenIdemKey(t, reqs[0].idem)
+
+	out.Reset()
+	code = app.Run(ctx, []string{"--api", fake.URL(), "token", "session", "--pool-key", poolKey})
+	if code != ExitOK {
+		t.Fatalf("plan session exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var sess api.TokenSessionResponse
+	if err := json.Unmarshal(out.Bytes(), &sess); err != nil {
+		t.Fatalf("decode plan session: %v (%s)", err, out.String())
+	}
+	if sess.SessionId != "ts_0001" || sess.ContractId != "ct_test01" || sess.SessionKey != "qls_cn-gd_FAKE_SESSION_KEY_0001" {
+		t.Fatalf("plan session result = %+v", sess)
+	}
+	if n := strings.Count(out.String(), sess.SessionKey); n != 1 {
+		t.Fatalf("plan session_key appears %d times, want exactly 1:\n%s", n, out.String())
+	}
+	fake.take()
+
+	// No secret material in the contract outputs (pool keys and session
+	// keys are show-once values of their own commands).
+	for name, stream := range map[string]string{
+		"sign": signOut, "get": getOut, "get md": md,
+	} {
+		for _, prefix := range []string{"qlk_", "qls_"} {
+			if strings.Contains(stream, prefix) {
+				t.Fatalf("plan %s output leaked secret material %q:\n%s", name, prefix, stream)
+			}
+		}
+	}
+	if strings.Contains(errOut.String(), "qlk_") || strings.Contains(errOut.String(), "qls_") {
+		t.Fatalf("plan stderr leaked secret material: %s", errOut.String())
+	}
+
+	// Plan create with the minimal combination: explicit --quota-cache 0,
+	// no --benchmark-id (server uses the workload's pinned benchmark),
+	// overflow flow.
+	out.Reset()
+	errOut.Reset()
+	code = app.Run(ctx, []string{
+		"--api", fake.URL(), "token", "contract", "create",
+		"--kind", "plan", "--region", "cn-gd", "--recipe", "rc-12",
+		"--quota-in", "1000", "--quota-out", "100", "--quota-cache", "0",
+		"--valid-days", "1", "--max-concurrency", "1", "--max-context", "1",
+		"--overflow-policy", "flow",
+	})
+	if code != ExitOK {
+		t.Fatalf("plan create minimal exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	var created2 api.TokenContractResponse
+	if err := json.Unmarshal(out.Bytes(), &created2); err != nil {
+		t.Fatalf("decode minimal plan create: %v (%s)", err, out.String())
+	}
+	if created2.Contract.Plan == nil || created2.Contract.Plan.Quota.Cache != 0 ||
+		string(created2.Contract.Plan.OverflowPolicy) != "flow" ||
+		created2.Contract.Plan.ThroughputGuarantee.BenchmarkId != fakeWorkloadBenchmark ||
+		created2.Contract.Plan.Price.Amount != "69.00" {
+		t.Fatalf("minimal plan create result = %+v", created2)
+	}
+	reqs = fake.take()
+	var bodyMap2 map[string]any
+	if err := json.Unmarshal(reqs[0].body, &bodyMap2); err != nil {
+		t.Fatalf("decode minimal plan body: %v", err)
+	}
+	if _, ok := bodyMap2["benchmark_id"]; ok {
+		t.Fatalf("minimal plan create sent a benchmark_id: %s", reqs[0].body)
+	}
+	if v, ok := bodyMap2["quota_cache"]; !ok || v != float64(0) {
+		t.Fatalf("minimal plan create quota_cache = %v (%s), want 0 present", v, reqs[0].body)
 	}
 }
 
@@ -885,6 +1281,36 @@ func TestCLITokenLocalValidationExitCodes(t *testing.T) {
 	app := newTestApp(t, store, clock, &out, &errOut)
 	ctx := context.Background()
 
+	// Plan-flag combinations (B2-09): the base plan flag set plus helpers to
+	// drop one required flag or override one value.
+	planFlags := []string{"--quota-in", "100", "--quota-out", "100", "--quota-cache", "0",
+		"--valid-days", "30", "--max-concurrency", "1", "--max-context", "100",
+		"--overflow-policy", "flow"}
+	planBase := []string{"token", "contract", "create", "--region", "cn-gd", "--recipe", "rc-1", "--kind", "plan"}
+	dropFlag := func(name string) []string {
+		out := append([]string(nil), planBase...)
+		for i := 0; i < len(planFlags); i++ {
+			if planFlags[i] == name {
+				i++
+				continue
+			}
+			out = append(out, planFlags[i])
+		}
+		return out
+	}
+	withFlag := func(name, value string) []string {
+		out := append([]string(nil), planBase...)
+		for i := 0; i < len(planFlags); i++ {
+			if planFlags[i] == name {
+				out = append(out, name, value)
+				i++
+				continue
+			}
+			out = append(out, planFlags[i])
+		}
+		return out
+	}
+
 	cases := []struct {
 		name    string
 		args    []string
@@ -906,6 +1332,28 @@ func TestCLITokenLocalValidationExitCodes(t *testing.T) {
 		{"session empty pool key", []string{"token", "session", "--pool-key", "  "}, "--pool-key is required"},
 		{"session not a pool key", []string{"token", "session", "--pool-key", "qla_notapoolkey_1234567890"}, "qlk_"},
 		{"session not logged in", []string{"token", "session", "--pool-key", "qlk_cn-gd_VALIDLOOKING_0123456789"}, "not logged in"},
+		// B2-09: plan kind + plan flag validation (all exit 2, no request sent).
+		{"bad kind", []string{"token", "contract", "create", "--region", "cn-gd", "--recipe", "rc-1", "--kind", "rental"}, `--kind must be "flow" or "plan"`},
+		{"plan missing quota-in", dropFlag("--quota-in"), "--quota-in is required with --kind plan"},
+		{"plan missing quota-out", dropFlag("--quota-out"), "--quota-out is required with --kind plan"},
+		{"plan missing quota-cache", dropFlag("--quota-cache"), "--quota-cache is required with --kind plan"},
+		{"plan missing valid-days", dropFlag("--valid-days"), "--valid-days is required with --kind plan"},
+		{"plan missing max-concurrency", dropFlag("--max-concurrency"), "--max-concurrency is required with --kind plan"},
+		{"plan missing max-context", dropFlag("--max-context"), "--max-context is required with --kind plan"},
+		{"plan missing overflow-policy", dropFlag("--overflow-policy"), "--overflow-policy is required with --kind plan"},
+		{"plan quota-in zero", withFlag("--quota-in", "0"), "--quota-in must be between 1 and 1000000000000"},
+		{"plan quota-in too big", withFlag("--quota-in", "1000000000001"), "--quota-in must be between 1 and 1000000000000"},
+		{"plan quota-out zero", withFlag("--quota-out", "0"), "--quota-out must be between 1 and 1000000000000"},
+		{"plan quota-cache negative", withFlag("--quota-cache", "-1"), "--quota-cache must be between 0 and 1000000000000"},
+		{"plan valid-days zero", withFlag("--valid-days", "0"), "--valid-days must be between 1 and 365"},
+		{"plan valid-days too big", withFlag("--valid-days", "366"), "--valid-days must be between 1 and 365"},
+		{"plan max-concurrency zero", withFlag("--max-concurrency", "0"), "--max-concurrency must be between 1 and 1024"},
+		{"plan max-concurrency too big", withFlag("--max-concurrency", "1025"), "--max-concurrency must be between 1 and 1024"},
+		{"plan max-context zero", withFlag("--max-context", "0"), "--max-context must be at least 1"},
+		{"plan bad overflow policy", withFlag("--overflow-policy", "bounce"), `--overflow-policy must be "flow" or "hard_stop"`},
+		{"plan flag with flow kind", []string{"token", "contract", "create", "--region", "cn-gd", "--recipe", "rc-1", "--kind", "flow", "--quota-in", "100"}, "require --kind plan"},
+		{"plan flag with default kind", []string{"token", "contract", "create", "--region", "cn-gd", "--recipe", "rc-1", "--quota-in", "100"}, "require --kind plan"},
+		{"benchmark-id with flow kind", []string{"token", "contract", "create", "--region", "cn-gd", "--recipe", "rc-1", "--benchmark-id", "bm-1"}, "require --kind plan"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
