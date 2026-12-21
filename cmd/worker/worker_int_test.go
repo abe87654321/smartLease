@@ -550,3 +550,53 @@ func TestInt_RunPlanExpireTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 		t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
 	}
 }
+
+// TestInt_RunPlanGuaranteeTickSkipsWhenAdvisoryLockHeld pins the worker job
+// wiring (B2-07/B2-08): plan.guarantee runs under its own advisory lock
+// (worker:plan.guarantee), so a second worker instance skips the tick —
+// the twin of the plan.expire test above.
+func TestInt_RunPlanGuaranteeTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{})
+	if err != nil {
+		t.Fatalf("billing.NewService: %v", err)
+	}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, planGuaranteeJobLockKey).Scan(&locked); err != nil {
+		t.Fatalf("acquire test advisory lock: %v", err)
+	}
+	if !locked {
+		t.Fatal("test advisory lock was not acquired")
+	}
+	if err := runPlanGuaranteeTick(ctx, pool, svc, logger); err != nil {
+		t.Fatalf("runPlanGuaranteeTick while locked: %v", err)
+	}
+	if !strings.Contains(buf.String(), "plan.guarantee skipped") {
+		t.Fatalf("locked tick did not log skip: %s", buf.String())
+	}
+	var unlocked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, planGuaranteeJobLockKey).Scan(&unlocked); err != nil {
+		t.Fatalf("release test advisory lock: %v", err)
+	}
+	if !unlocked {
+		t.Fatal("test advisory lock was not released")
+	}
+	buf.Reset()
+	if err := runPlanGuaranteeTick(ctx, pool, svc, logger); err != nil {
+		t.Fatalf("runPlanGuaranteeTick unlocked: %v", err)
+	}
+	if strings.Contains(buf.String(), "plan.guarantee skipped") {
+		t.Fatalf("unlocked tick unexpectedly skipped: %s", buf.String())
+	}
+}

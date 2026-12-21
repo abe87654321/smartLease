@@ -21,6 +21,7 @@ package billing_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -561,6 +562,58 @@ func TestInt_PlanGuaranteeFloorDriftFailsClosed(t *testing.T) {
 	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
 	if n := countPlanGuaranteeCredits(t, ctx, pool, planID); n != 0 {
 		t.Fatalf("credit rows = %d, want 0", n)
+	}
+	if n := countPlanGuaranteeLedger(t, ctx, pool, planID); n != 0 {
+		t.Fatalf("ledger anchors = %d, want 0", n)
+	}
+}
+
+// TestInt_PlanGuaranteeDownwardFloorDriftFailsClosed pins the B2-08 scan-
+// level drift check (B2-07 review low): the lock-free pre-filter computes
+// breach tiers from the STORED plan_quotas floors, so a floor tampered DOWN
+// (here: min decode lowered from 52 to 40) would make a truly breached
+// window look healthy and silently suppress the credit — the under-lock
+// drift guards would never run for a window the pre-filter dropped. The
+// scan now cross-checks the stored floors against the verified signed body
+// before trusting them: the worker reports the drift, moves no money, and
+// writes no row (the signed 52 floor means the 50 tok/s window breaches at
+// tier 10 — the tamper would have hidden an owed credit).
+func TestInt_PlanGuaranteeDownwardFloorDriftFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	now := time.Date(2026, 12, 20, 12, 30, 0, 0, time.UTC)
+	purchase := now.Add(-150 * time.Minute)
+	suffix := fmt.Sprintf("plang9_%d", time.Now().UnixNano())
+	f, platform, planID := seedPlanGuaranteeFixture(t, ctx, pool, suffix, purchase)
+	cleanupPlanGuaranteeRows(t, ctx, pool, planID)
+	svc := newFlowBillingService(t, pool, platform, now)
+
+	// Tamper: stored floor 40 vs signed 52. Against 40 the window's 50
+	// tok/s is healthy (no breach, pre-filter would drop it silently);
+	// against the signed 52 it breaches at tier 10.
+	if _, err := pool.Exec(ctx, `UPDATE plan_quotas SET guarantee_min_decode_tok_s = 40 WHERE contract_id = $1`, planID); err != nil {
+		t.Fatalf("tamper floor down: %v", err)
+	}
+	insertPlanGuaranteeBatch(t, ctx, pool, "nd_plang9", "ub_g9", planID,
+		now.Add(-90*time.Minute), now.Add(-90*time.Minute).Add(time.Second),
+		250_000, 5_000_000, 1400, now.Add(-89*time.Minute))
+
+	results, err := svc.RunPlanGuarantee(ctx)
+	if err == nil {
+		t.Fatal("RunPlanGuarantee = nil error, want the downward floor drift reported fail closed")
+	}
+	if !errors.Is(err, billing.ErrContractInvalid) {
+		t.Fatalf("drift error = %v, want ErrContractInvalid", err)
+	}
+	if len(results) != 0 {
+		t.Fatalf("results = %+v, want none (drifted plan never credits)", results)
+	}
+	assertFlowWallet(t, ctx, pool, f.walletID, "72.000000", "0.000000")
+	if n := countPlanGuaranteeCredits(t, ctx, pool, planID); n != 0 {
+		t.Fatalf("credit rows = %d, want 0", n)
+	}
+	if n := countPlanGuaranteeCharges(t, ctx, pool, planID); n != 0 {
+		t.Fatalf("credit charges = %d, want 0", n)
 	}
 	if n := countPlanGuaranteeLedger(t, ctx, pool, planID); n != 0 {
 		t.Fatalf("ledger anchors = %d, want 0", n)

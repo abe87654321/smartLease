@@ -699,6 +699,9 @@ func (s *Service) Get(ctx context.Context, in GetInput) (Detail, error) {
 	if state == StateSigned && row.Kind == tokencontract.KindPlan {
 		// The sign transaction creates the plan_quotas row atomically with
 		// the signatures; a signed plan without it is data corruption.
+		if c.Plan == nil {
+			return Detail{}, fmt.Errorf("%w: signed plan body carries no plan term", ErrContractInvalid)
+		}
 		pq, err := q.GetPlanQuotas(ctx, row.ID)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -706,7 +709,9 @@ func (s *Service) Get(ctx context.Context, in GetInput) (Detail, error) {
 			}
 			return Detail{}, err
 		}
-		planState, err = planStateFromRow(pq)
+		// The guarantee fields (benchmark_id, credit tiers) come from the
+		// verified signed body — the row carries only the numeric floors.
+		planState, err = planStateFromRow(pq, &c.Plan.ThroughputGuarantee)
 		if err != nil {
 			return Detail{}, fmt.Errorf("%w: %v", ErrContractInvalid, err)
 		}

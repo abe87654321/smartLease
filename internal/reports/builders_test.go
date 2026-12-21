@@ -891,16 +891,19 @@ func TestFlowContractReportShape(t *testing.T) {
 	}
 }
 
-// TestPlanContractReportShape pins the B2-05 additive plan report shape
-// (DECISIONS B2-05, DESIGN.md §6.1):
+// TestPlanContractReportShape pins the additive plan report shape
+// (DECISIONS B2-05, B2-08, DESIGN.md §6.1):
 //   - summary month_to_date.plan_purchase is PRESENT-CONDITIONAL: the key
 //     appears only when the wallet has plan_purchase charges in the window;
 //     net stays rental + usage − credits − refunds (the purchase is not net
 //     cost);
+//   - cost totals carry plan_purchase as the same present-conditional key
+//     (the B2-05 deferral, completed by B2-08); net excludes the purchase;
 //   - cost by_contract entries gain additive plan_purchase/credits/refunds
 //     keys only when that contract has charges of that kind; flow-only
 //     entries stay byte-identical (no additive keys);
-//   - cost totals carry NO plan_purchase key (deferred to B2-08);
+//   - the markdown renders the plan rows/columns only when the figures are
+//     present, so lease/flow-only markdown stays byte-identical;
 //   - usage token totals and the cost_per_1k_tokens denominator already
 //     include contract (plan) rows (B1-08 merge) — verified, not changed.
 func TestPlanContractReportShape(t *testing.T) {
@@ -938,7 +941,7 @@ func TestPlanContractReportShape(t *testing.T) {
 	}
 	c0 := build(TypeCost, leaseOnly)
 	if v, _ := lookup(c0.Data, "totals/plan_purchase"); v != nil {
-		t.Fatalf("lease-only cost totals have plan_purchase (deferred to B2-08)")
+		t.Fatalf("lease-only cost totals have plan_purchase (present-conditional)")
 	}
 
 	// One flow contract (usage only) plus one plan contract (purchase +
@@ -992,14 +995,15 @@ func TestPlanContractReportShape(t *testing.T) {
 	assertInt(t, u.Data, "by_contract/ct_p1/batches", 1)
 	assertString(t, u.Data, "by_contract/ct_p1/model", "DeepSeek-V4.1-Flash")
 
-	// Cost: totals are byte-identical in shape (no plan_purchase key —
-	// B2-08), usage/net merge the plan overflow charge; by_contract/ct_p1
-	// gains the three additive keys (all present in this window), and its
-	// net stays the flow formula usage − credits − refunds (the purchase is
-	// not net cost).
+	// Cost: totals carry the present-conditional plan_purchase key (B2-08,
+	// the B2-05 deferral); usage/net merge the plan overflow charge;
+	// by_contract/ct_p1 gains the three additive keys (all present in this
+	// window), and its net stays the flow formula usage − credits − refunds
+	// (the purchase is not net cost).
 	c := build(TypeCost, d)
-	if v, _ := lookup(c.Data, "totals/plan_purchase"); v != nil {
-		t.Fatalf("cost totals gained plan_purchase before B2-08")
+	assertMoney(t, c.Data, "totals/plan_purchase", "290.00", "CNY")
+	if ref := c.SourceRefs["totals/plan_purchase"]; ref != "ledger:cn-gd:61" {
+		t.Errorf("totals plan_purchase source_ref = %q, want ledger:cn-gd:61", ref)
 	}
 	assertMoney(t, c.Data, "totals/usage", "193.50", "CNY")
 	assertMoney(t, c.Data, "totals/net", "624.50", "CNY")
@@ -1010,6 +1014,24 @@ func TestPlanContractReportShape(t *testing.T) {
 	assertMoney(t, c.Data, "by_contract/ct_p1/net", "7.50", "CNY") // 14.50 − 5.00 − 2.00
 	if ref := c.SourceRefs["by_contract/ct_p1/plan_purchase"]; ref != "ledger:cn-gd:61" {
 		t.Errorf("by_contract plan_purchase source_ref = %q, want ledger:cn-gd:61", ref)
+	}
+	// Markdown: the plan rows/columns appear because the figures are present.
+	cMd, err := RenderMarkdown(c)
+	if err != nil {
+		t.Fatalf("RenderMarkdown(cost): %v", err)
+	}
+	if !strings.Contains(string(cMd), "| Plan purchases | 290.00 CNY |") ||
+		!strings.Contains(string(cMd), "| Contract | Model | Usage | Plan purchase | Credits | Refunds | Net |") ||
+		!strings.Contains(string(cMd), "| ct_p1 | DeepSeek-V4.1-Flash | 14.50 CNY | 290.00 CNY | 5.00 CNY | 2.00 CNY | 7.50 CNY |") ||
+		!strings.Contains(string(cMd), "| ct_f1 | Qwen3-32B | 20.00 CNY | n/a | n/a | n/a | 20.00 CNY |") {
+		t.Errorf("cost markdown missing the plan columns/rows:\n%s", cMd)
+	}
+	sMd, err := RenderMarkdown(s)
+	if err != nil {
+		t.Fatalf("RenderMarkdown(summary): %v", err)
+	}
+	if !strings.Contains(string(sMd), "| Plan purchases | 290.00 CNY |") {
+		t.Errorf("summary markdown missing the Plan purchases row:\n%s", sMd)
 	}
 
 	// The flow-only entry stays byte-identical: no additive keys.

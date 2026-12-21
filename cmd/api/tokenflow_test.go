@@ -560,7 +560,14 @@ func TestTokenContractPlanStateShape(t *testing.T) {
 		QuotaCacheTotal: 40000000, QuotaCacheRemaining: 40000000,
 		ValidUntil: env.now.AddDate(0, 0, 30), PurchasedAt: env.now,
 		Throttled: false, OverflowPolicy: "flow", MaxConcurrency: 4, MaxContext: 300000,
-		Guarantee: &tokenflow.PlanGuarantee{WindowMinutes: 60, MinDecodeTokS: "52", MaxTTFTMs: "1500"},
+		Guarantee: &tokenflow.PlanGuarantee{
+			BenchmarkID:   "bm-2026-12-dgxspark-dsv41f-fp8",
+			MinDecodeTokS: "52", MaxTTFTMs: "1500", WindowMinutes: 60,
+			CreditTiers: []tokenflow.PlanCreditTier{
+				{Metric: "decode_shortfall_pct", Threshold: "0", CreditPct: 10},
+				{Metric: "ttft_ratio", Threshold: "1.25", CreditPct: 50},
+			},
+		},
 	}
 
 	// Signed plan sign response carries plan_state.
@@ -590,8 +597,20 @@ func TestTokenContractPlanStateShape(t *testing.T) {
 		t.Fatalf("plan_state = %v", got)
 	}
 	g, ok := got["guarantee"].(map[string]any)
-	if !ok || g["window_minutes"] != float64(60) || g["min_decode_tok_s"] != "52" || g["max_ttft_ms"] != "1500" {
+	if !ok || g["window_minutes"] != float64(60) || g["min_decode_tok_s"] != "52" ||
+		g["max_ttft_ms"] != "1500" || g["benchmark_id"] != "bm-2026-12-dgxspark-dsv41f-fp8" {
 		t.Fatalf("plan_state guarantee = %v", got["guarantee"])
+	}
+	// credit_tiers mirrors the signed standard tiers (exact decimal strings).
+	tiers, ok := g["credit_tiers"].([]any)
+	if !ok || len(tiers) != 2 {
+		t.Fatalf("plan_state guarantee credit_tiers = %v", g["credit_tiers"])
+	}
+	t0 := tiers[0].(map[string]any)
+	t1 := tiers[1].(map[string]any)
+	if t0["metric"] != "decode_shortfall_pct" || t0["threshold"] != "0" || t0["credit_pct"] != float64(10) ||
+		t1["metric"] != "ttft_ratio" || t1["threshold"] != "1.25" || t1["credit_pct"] != float64(50) {
+		t.Fatalf("plan_state guarantee credit_tiers = %v %v", t0, t1)
 	}
 	if _, ok := got["refunded_at"]; ok {
 		t.Fatalf("unrefunded plan_state must omit refunded_at: %v", got)

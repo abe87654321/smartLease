@@ -28,6 +28,16 @@ import (
 	"github.com/ql/compute-lease/internal/tokenflow"
 )
 
+// standardPlanCreditTiers is the plan-state mirror of
+// tokencontract.StandardCreditTiers (exact decimal threshold strings).
+var standardPlanCreditTiers = []tokenflow.PlanCreditTier{
+	{Metric: tokencontract.MetricDecodeShortfallPct, Threshold: "0", CreditPct: 10},
+	{Metric: tokencontract.MetricDecodeShortfallPct, Threshold: "10", CreditPct: 25},
+	{Metric: tokencontract.MetricDecodeShortfallPct, Threshold: "20", CreditPct: 50},
+	{Metric: tokencontract.MetricTTFTRatio, Threshold: "1.1", CreditPct: 25},
+	{Metric: tokencontract.MetricTTFTRatio, Threshold: "1.25", CreditPct: 50},
+}
+
 // planTermInput is the standard B2-04 test term for the seeded cn-gd catalog
 // (rc-12 / DeepSeek-V4.1-Flash, per-1M in/out/cache 2.00/8.00/0.50 CNY):
 // 200M in + 10M out + 40M cache = 400.00 + 80.00 + 20.00 = 500.00 CNY.
@@ -191,6 +201,12 @@ func TestInt_PlanCreateSignPurchaseLifecycle(t *testing.T) {
 		ps.Guarantee.MinDecodeTokS != "52" || ps.Guarantee.MaxTTFTMs != "1500" {
 		t.Fatalf("plan state guarantee = %+v", ps.Guarantee)
 	}
+	// B2-08: the plan-state guarantee mirrors the signed term — the pinned
+	// benchmark and the standard credit tiers (exact decimal thresholds).
+	if ps.Guarantee.BenchmarkID != "bm-2026-12-dgxspark-dsv41f-fp8" ||
+		!reflect.DeepEqual(ps.Guarantee.CreditTiers, standardPlanCreditTiers) {
+		t.Fatalf("plan state guarantee = %+v", ps.Guarantee)
+	}
 
 	// The exact debit: 1000.00 - 500.00, nothing held.
 	assertFlowWallet(t, ctx, pool, f.walletID, "500.000000", "0.000000")
@@ -296,6 +312,12 @@ func TestInt_PlanCreateSignPurchaseLifecycle(t *testing.T) {
 		!gps.ValidUntil.Equal(clockNow.AddDate(0, 0, 30)) ||
 		gps.Guarantee == nil || gps.Guarantee.MinDecodeTokS != "52" || gps.Guarantee.MaxTTFTMs != "1500" {
 		t.Fatalf("get plan state = %+v", gps)
+	}
+	// B2-08: the read-back guarantee carries the signed benchmark + standard
+	// credit tiers (from the verified body, not the row).
+	if gps.Guarantee.BenchmarkID != "bm-2026-12-dgxspark-dsv41f-fp8" ||
+		!reflect.DeepEqual(gps.Guarantee.CreditTiers, standardPlanCreditTiers) {
+		t.Fatalf("get plan state guarantee = %+v", gps.Guarantee)
 	}
 	// A cross-agent read is a no-op (no existence oracle).
 	other := seedFlowFixture(t, ctx, pool, suffix+"_other", "cn-gd", "CNY", "100.00", now)

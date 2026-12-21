@@ -3722,12 +3722,14 @@ components:
               type: integer
               minimum: 1
             guarantee:
+              description: The signed plan.throughput_guarantee term (DESIGN §4.1) — the benchmark floors and the standard credit tiers, so the agent can read its guarantee without parsing the contract body.
               type: object
               additionalProperties: false
               required: [window_minutes]
               properties:
-                window_minutes:
-                  type: integer
+                benchmark_id:
+                  type: string
+                  description: The workload's pinned benchmark the floors were copied from (equals plan.throughput_guarantee.benchmark_id).
                 min_decode_tok_s:
                   type: string
                   pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
@@ -3736,6 +3738,26 @@ components:
                   type: string
                   pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
                   description: Exact decimal string (SI-1); floor copied from the pinned benchmark at sign time.
+                window_minutes:
+                  type: integer
+                credit_tiers:
+                  type: array
+                  description: The standard breach tiers signed into every plan (DECISIONS B2-04); thresholds are exact decimal strings (SI-1), consistent with the plan-state floor strings.
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [metric, threshold, credit_pct]
+                    properties:
+                      metric:
+                        type: string
+                        enum: [decode_shortfall_pct, ttft_ratio]
+                      threshold:
+                        type: string
+                        pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
+                      credit_pct:
+                        type: integer
+                        minimum: 0
+                        maximum: 100
     PendingConfirmationResponse:
       type: object
       additionalProperties: false

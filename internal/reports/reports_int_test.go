@@ -469,3 +469,175 @@ func TestInt_ReportsFlowContractInclusion(t *testing.T) {
 	}
 	clock = now
 }
+
+// TestInt_ReportsPlanContractInclusion pins DESIGN.md §6.1 for B2-08: wallet
+// summary/usage/cost reports include plan contract figures — the purchase
+// (summary month_to_date.plan_purchase and cost totals.plan_purchase,
+// present-conditional, never in net), the overflow usage charge, the
+// guarantee credit and the expiry refund (cost by_contract additive keys) —
+// all typed money with exact ledger source_refs, wallet-scoped, and the SLA
+// credits section stays lease-only (plan guarantee credits never appear
+// there).
+func TestInt_ReportsPlanContractInclusion(t *testing.T) {
+	ctx := context.Background()
+	pool := openReportsTestPool(t)
+	suffix := fmt.Sprintf("rptp_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) // 2026-12-18 18:00 Asia/Shanghai
+	w1, w2 := "w_p1_"+suffix, "w_p2_"+suffix
+	u1, u2 := "u_p1_"+suffix, "u_p2_"+suffix
+	ag1, ag2 := "ag_p1_"+suffix, "ag_p2_"+suffix
+	ct1, ctOther := "ctp1_"+suffix, "ctpo_"+suffix
+
+	mustExec(t, pool, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`)
+	mustExec(t, pool, `INSERT INTO users (id, created_at) VALUES ($1, $2), ($3, $2)`, u1, now, u2)
+	mustExec(t, pool, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES
+		($1, $2, 'cn-gd', 'CNY', 500, 0), ($3, $4, 'cn-gd', 'CNY', 500, 0)`, w1, u1, w2, u2)
+	mustExec(t, pool, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at) VALUES
+		($1, $2, 'plan rep agent', '\x01', $3, 'active', $4),
+		($5, $6, 'plan rep agent 2', '\x02', $7, 'active', $4)`,
+		ag1, w1, "fpp1_"+suffix, now, ag2, w2, "fpp2_"+suffix)
+
+	winStart := time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC)
+	planContract := func(id, wallet, agent, model string) {
+		body := fmt.Sprintf(`{"workload": {"model": %q, "recipe_id": "rc-12", "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8"},
+			"plan": {"quota": {"in": 200000000, "out": 10000000, "cache": 40000000}}}`, model)
+		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, NULL, 'plan', $2, $3, 'cn-gd', $4::jsonb, sha256($4::bytea))`, id, wallet, agent, body)
+	}
+	planContract(ct1, w1, ag1, "DeepSeek-V4.1-Flash")
+	planContract(ctOther, w2, ag2, "DeepSeek-V4.1-Flash")
+
+	insertCharge := func(id, contractID, kind, amount string, seq int64) {
+		mustExec(t, pool, `INSERT INTO charges (id, lease_id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
+			VALUES ($1, NULL, $2, $3, $4::numeric, 'CNY', $5, $6, $7)`,
+			id, contractID, kind, amount, winStart, winStart.Add(time.Hour), seq)
+	}
+	// w1: purchase (seq 1), overflow usage (seq 2), guarantee credit (seq 3),
+	// expiry refund (seq 4). w2: a purchase that must not leak into w1.
+	insertCharge("ch_p_buy_"+suffix, ct1, "plan_purchase", "290.00", 1)
+	insertCharge("ch_p_use_"+suffix, ct1, "usage", "14.50", 2)
+	insertCharge("ch_p_cred_"+suffix, ct1, "credit", "5.00", 3)
+	insertCharge("ch_p_ref_"+suffix, ct1, "refund", "2.00", 4)
+	insertCharge("ch_p_other_"+suffix, ctOther, "plan_purchase", "999.00", 5)
+
+	insertContractBatch := func(batch, contractID string, in, out, cache int64, ingested *time.Time) {
+		mustExec(t, pool, `INSERT INTO usage_batches
+			(node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, ingested_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+			"nd_p", batch, contractID, in, out, cache, winStart, winStart.Add(time.Minute), ingested)
+	}
+	ingestedAt := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
+	insertContractBatch("b_p1", ct1, 400, 300, 100, &ingestedAt)
+	insertContractBatch("b_p2", ct1, 100, 50, 0, nil) // pending
+	insertContractBatch("b_po", ctOther, 900000, 800000, 0, &ingestedAt)
+
+	cat := pricing.DefaultCatalog()
+	clock := now
+	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	gen := func(typ Type, wallet string) Report {
+		t.Helper()
+		r, err := svc.Generate(ctx, Query{WalletID: wallet, Type: typ})
+		if err != nil {
+			t.Fatalf("Generate(%s, %s): %v", typ, wallet, err)
+		}
+		return r
+	}
+
+	// Summary: the present-conditional plan_purchase key appears; usage/
+	// credits/refunds merge the plan charges; net excludes the purchase.
+	summary := gen(TypeSummary, w1)
+	assertMoney(t, summary.Data, "month_to_date/plan_purchase", "290.00", "CNY")
+	assertMoney(t, summary.Data, "month_to_date/usage", "14.50", "CNY")
+	assertMoney(t, summary.Data, "month_to_date/credits", "5.00", "CNY")
+	assertMoney(t, summary.Data, "month_to_date/refunds", "2.00", "CNY")
+	assertMoney(t, summary.Data, "month_to_date/net", "7.50", "CNY") // 14.50 − 5.00 − 2.00
+	if ref := summary.SourceRefs["month_to_date/plan_purchase"]; ref != "ledger:cn-gd:1" {
+		t.Errorf("summary plan_purchase source_ref = %q, want ledger:cn-gd:1", ref)
+	}
+	if ref := summary.SourceRefs["month_to_date/usage"]; ref != "ledger:cn-gd:2" {
+		t.Errorf("summary usage source_ref = %q, want ledger:cn-gd:2", ref)
+	}
+
+	// Usage: totals include the plan batches; by_contract is keyed by
+	// contract_id; the other wallet's contract never appears.
+	usageRep := gen(TypeUsage, w1)
+	assertInt(t, usageRep.Data, "tokens/in", 500)
+	assertInt(t, usageRep.Data, "tokens/out", 350)
+	assertInt(t, usageRep.Data, "tokens/cache", 100)
+	assertInt(t, usageRep.Data, "tokens/batches", 2)
+	assertInt(t, usageRep.Data, "tokens/pending_batches", 1)
+	assertInt(t, usageRep.Data, "by_contract/"+ct1+"/tokens_in", 500)
+	assertInt(t, usageRep.Data, "by_contract/"+ct1+"/batches", 2)
+	assertInt(t, usageRep.Data, "by_contract/"+ct1+"/pending_batches", 1)
+	assertString(t, usageRep.Data, "by_contract/"+ct1+"/model", "DeepSeek-V4.1-Flash")
+	if v, _ := lookup(usageRep.Data, "by_contract/"+ctOther); v != nil {
+		t.Fatal("usage report leaked other wallet contract")
+	}
+	if ref := usageRep.SourceRefs["by_contract/"+ct1+"/tokens_in"]; !strings.HasPrefix(ref, "metric:usage:"+ct1+":") {
+		t.Errorf("by_contract tokens source_ref = %q, want metric:usage:<contract>:...", ref)
+	}
+
+	// Cost: totals carry plan_purchase with its exact ledger ref; by_contract
+	// gains the three additive keys with exact refs; net excludes the
+	// purchase; the other wallet's contract never appears.
+	costRep := gen(TypeCost, w1)
+	assertMoney(t, costRep.Data, "totals/plan_purchase", "290.00", "CNY")
+	assertMoney(t, costRep.Data, "totals/usage", "14.50", "CNY")
+	assertMoney(t, costRep.Data, "totals/credits", "5.00", "CNY")
+	assertMoney(t, costRep.Data, "totals/refunds", "2.00", "CNY")
+	assertMoney(t, costRep.Data, "totals/net", "7.50", "CNY")
+	if ref := costRep.SourceRefs["totals/plan_purchase"]; ref != "ledger:cn-gd:1" {
+		t.Errorf("totals plan_purchase source_ref = %q, want ledger:cn-gd:1", ref)
+	}
+	assertMoney(t, costRep.Data, "by_contract/"+ct1+"/plan_purchase", "290.00", "CNY")
+	assertMoney(t, costRep.Data, "by_contract/"+ct1+"/usage", "14.50", "CNY")
+	assertMoney(t, costRep.Data, "by_contract/"+ct1+"/credits", "5.00", "CNY")
+	assertMoney(t, costRep.Data, "by_contract/"+ct1+"/refunds", "2.00", "CNY")
+	assertMoney(t, costRep.Data, "by_contract/"+ct1+"/net", "7.50", "CNY")
+	if ref := costRep.SourceRefs["by_contract/"+ct1+"/plan_purchase"]; ref != "ledger:cn-gd:1" {
+		t.Errorf("by_contract plan_purchase source_ref = %q, want ledger:cn-gd:1", ref)
+	}
+	if ref := costRep.SourceRefs["by_contract/"+ct1+"/credits"]; ref != "ledger:cn-gd:3" {
+		t.Errorf("by_contract credits source_ref = %q, want ledger:cn-gd:3", ref)
+	}
+	if ref := costRep.SourceRefs["by_contract/"+ct1+"/refunds"]; ref != "ledger:cn-gd:4" {
+		t.Errorf("by_contract refunds source_ref = %q, want ledger:cn-gd:4", ref)
+	}
+	if v, _ := lookup(costRep.Data, "by_contract/"+ctOther); v != nil {
+		t.Fatal("cost report leaked other wallet contract")
+	}
+	// Markdown: the plan rows/columns render because the figures are present.
+	costMd, err := RenderMarkdown(costRep)
+	if err != nil {
+		t.Fatalf("RenderMarkdown(cost): %v", err)
+	}
+	if !strings.Contains(string(costMd), "| Plan purchases | 290.00 CNY |") ||
+		!strings.Contains(string(costMd), "| Contract | Model | Usage | Plan purchase | Credits | Refunds | Net |") ||
+		!strings.Contains(string(costMd), "| "+ct1+" | DeepSeek-V4.1-Flash | 14.50 CNY | 290.00 CNY | 5.00 CNY | 2.00 CNY | 7.50 CNY |") {
+		t.Errorf("cost markdown missing the plan rows/columns:\n%s", costMd)
+	}
+
+	// SLA: the credits section is lease-only — the plan guarantee credit
+	// (a contract charge, no lease) never appears in SLA credits.
+	sla := gen(TypeSLA, w1)
+	assertMoney(t, sla.Data, "credits/total", "0.00", "CNY")
+	assertInt(t, sla.Data, "credits/count", 0)
+	if items := findSlice(t, sla.Data, "credits/items"); len(items) != 0 {
+		t.Fatalf("SLA credits items = %v, want none (plan credits are not SLA credits)", items)
+	}
+
+	// Wallet 2 sees its own purchase and none of w1's rows.
+	w2Summary := gen(TypeSummary, w2)
+	assertMoney(t, w2Summary.Data, "month_to_date/plan_purchase", "999.00", "CNY")
+	assertMoney(t, w2Summary.Data, "month_to_date/usage", "0.00", "CNY") // none of w1's
+	w2Cost := gen(TypeCost, w2)
+	if v, _ := lookup(w2Cost.Data, "by_contract/"+ct1); v != nil {
+		t.Fatal("wallet 2 cost report leaked wallet 1 contract")
+	}
+	assertMoney(t, w2Cost.Data, "totals/plan_purchase", "999.00", "CNY")
+	assertMoney(t, w2Cost.Data, "totals/credits", "0.00", "CNY") // none of w1's
+}

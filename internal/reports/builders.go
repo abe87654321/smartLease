@@ -1130,15 +1130,30 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 		baseline["below_baseline"] = diff.IsPositive()
 	}
 
+	totals := map[string]any{
+		"rental":  f.money("totals/rental", rental, kt.kindRef(meta.Region, "rental_hour", w)),
+		"usage":   f.money("totals/usage", usage, kt.kindRef(meta.Region, "usage", w)),
+		"credits": f.money("totals/credits", credits, kt.kindRef(meta.Region, "credit", w)),
+		"refunds": f.money("totals/refunds", refunds, kt.kindRef(meta.Region, "refund", w)),
+		"net":     f.money("totals/net", netAmt, netRef),
+	}
+	// B2-08 (DESIGN.md §6.1): the cost totals carry the plan purchases
+	// (the B2-05 deferral). Additive present-conditional key, like
+	// month_to_date.plan_purchase in the summary: shown only when the
+	// wallet has plan_purchase charges in the window, so lease/flow-only
+	// output stays byte-identical, and the net formula stays rental +
+	// usage − credits − refunds (the purchase is not net cost).
+	if kt.has("plan_purchase") {
+		planPurchase, err := amountOf(meta.Currency, kt.amount("plan_purchase"))
+		if err != nil {
+			return Report{}, err
+		}
+		totals["plan_purchase"] = f.money("totals/plan_purchase", planPurchase, kt.kindRef(meta.Region, "plan_purchase", w))
+	}
+
 	data := map[string]any{
-		"window": windowMap(w),
-		"totals": map[string]any{
-			"rental":  f.money("totals/rental", rental, kt.kindRef(meta.Region, "rental_hour", w)),
-			"usage":   f.money("totals/usage", usage, kt.kindRef(meta.Region, "usage", w)),
-			"credits": f.money("totals/credits", credits, kt.kindRef(meta.Region, "credit", w)),
-			"refunds": f.money("totals/refunds", refunds, kt.kindRef(meta.Region, "refund", w)),
-			"net":     f.money("totals/net", netAmt, netRef),
-		},
+		"window":   windowMap(w),
+		"totals":   totals,
 		"by_lease": byLease,
 		"baseline": baseline,
 	}

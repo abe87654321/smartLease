@@ -966,7 +966,11 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 	// B2-07: firstData is when the first SSE data event (content start)
 	// arrives from upstream — the streaming ttft_ms. It is read-time on the
 	// gateway clock, captured whether or not the client is still attached:
-	// metering must not be lost to a client disconnect.
+	// metering must not be lost to a client disconnect. B2-08 (B2-07
+	// review): the stamp is taken IMMEDIATELY after the line is read from
+	// upstream, before the client write below — a slow client
+	// backpressuring w.Write/Flush must not inflate ttft_ms (the stamp
+	// measures the upstream, not the client).
 	var firstData time.Time
 
 	for {
@@ -976,6 +980,9 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 			if total > g.maxResponseBody {
 				break
 			}
+			if firstData.IsZero() && isSSEContentLine(line) {
+				firstData = g.now().UTC()
+			}
 			if !clientGone {
 				if r.Context().Err() != nil {
 					clientGone = true
@@ -984,9 +991,6 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 				} else if flusher != nil {
 					flusher.Flush()
 				}
-			}
-			if firstData.IsZero() && isSSEContentLine(line) {
-				firstData = g.now().UTC()
 			}
 			if in, out, cache, ok := parseSSEUsage(line); ok {
 				tokensIn, tokensOut, tokensCache, hasUsage = in, out, cache, true

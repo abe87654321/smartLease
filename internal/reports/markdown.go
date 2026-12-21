@@ -144,6 +144,41 @@ func costPer1KV(v any) string {
 	return "n/a (no output tokens)"
 }
 
+// costKindRows renders the summary/cost "Item, Amount" table rows. The plan
+// purchases row is present-conditional (B2-08): it appears only when the
+// report carries a plan_purchase figure, so lease/flow-only markdown stays
+// byte-identical to the pre-plan shape.
+func costKindRows(m map[string]any) [][]string {
+	rows := [][]string{
+		{"Rental", fmtMoney(m["rental"])},
+		{"Usage", fmtMoney(m["usage"])},
+	}
+	if m["plan_purchase"] != nil {
+		rows = append(rows, []string{"Plan purchases", fmtMoney(m["plan_purchase"])})
+	}
+	return append(rows,
+		[]string{"Credits", fmtMoney(m["credits"])},
+		[]string{"Refunds", fmtMoney(m["refunds"])},
+		[]string{"Net", fmtMoney(m["net"])},
+	)
+}
+
+// anyEntryHas reports whether any entry of a by-contract (or by-lease) map
+// carries the key (B2-08: the conditional cost columns appear only when the
+// wallet has contract charges of that kind in the window).
+func anyEntryHas(entries map[string]any, key string) bool {
+	for _, raw := range entries {
+		e, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if v, ok := e[key]; ok && v != nil {
+			return true
+		}
+	}
+	return false
+}
+
 func sortedMapKeys(m map[string]any) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -184,13 +219,9 @@ func summarySections(data map[string]any) []mdSection {
 		perfBody = mdTable([]string{"Model", "Leases", "Decode tok/s", "TTFT ms", "Benchmark"}, rows)
 	}
 
-	costBody := mdTable([]string{"Item", "Amount"}, [][]string{
-		{"Rental", fmtMoney(mtd["rental"])},
-		{"Usage", fmtMoney(mtd["usage"])},
-		{"Credits", fmtMoney(mtd["credits"])},
-		{"Refunds", fmtMoney(mtd["refunds"])},
-		{"Net", fmtMoney(mtd["net"])},
-	})
+	// B2-08: the Cost breakdown rows carry a present-conditional "Plan
+	// purchases" row (the month_to_date figure added by B2-05).
+	costBody := mdTable([]string{"Item", "Amount"}, costKindRows(mtd))
 
 	slaBody := strings.Join([]string{
 		fmt.Sprintf("- Platform samples: %s", fmtAny(sla["samples"])),
@@ -306,14 +337,10 @@ func numericLess(a, b string) bool {
 // --- cost ---
 
 func costSections(data map[string]any) []mdSection {
+	// B2-08: the Totals rows carry a present-conditional "Plan purchases"
+	// row (the totals figure added by B2-08).
 	totals := asMap(data["totals"])
-	totalsBody := mdTable([]string{"Item", "Amount"}, [][]string{
-		{"Rental", fmtMoney(totals["rental"])},
-		{"Usage", fmtMoney(totals["usage"])},
-		{"Credits", fmtMoney(totals["credits"])},
-		{"Refunds", fmtMoney(totals["refunds"])},
-		{"Net", fmtMoney(totals["net"])},
-	})
+	totalsBody := mdTable([]string{"Item", "Amount"}, costKindRows(totals))
 
 	byLease := asMap(data["by_lease"])
 	var leaseBody string
@@ -360,20 +387,36 @@ func costSections(data map[string]any) []mdSection {
 		{"By lease", leaseBody},
 	}
 	// B1-08: flow contract charges, keyed by contract_id; rendered only when
-	// the wallet has contract charges in the window.
+	// the wallet has contract charges in the window. B2-08: plan contracts
+	// carry the extra figures (purchase, credits, refunds) — the columns are
+	// present-conditional, appearing only when some entry has the key, so
+	// lease/flow-only markdown stays byte-identical.
 	byContract := asMap(data["by_contract"])
 	if len(byContract) > 0 {
+		headers := []string{"Contract", "Model", "Usage"}
+		var cols []struct{ key, label string }
+		for _, c := range []struct{ key, label string }{
+			{"plan_purchase", "Plan purchase"},
+			{"credits", "Credits"},
+			{"refunds", "Refunds"},
+		} {
+			if anyEntryHas(byContract, c.key) {
+				headers = append(headers, c.label)
+				cols = append(cols, c)
+			}
+		}
+		headers = append(headers, "Net")
 		rows := make([][]string, 0, len(byContract))
 		for _, id := range sortedMapKeys(byContract) {
 			m := asMap(byContract[id])
-			rows = append(rows, []string{
-				id, fmtAny(m["model"]), fmtMoney(m["usage"]), fmtMoney(m["net"]),
-			})
+			row := []string{id, fmtAny(m["model"]), fmtMoney(m["usage"])}
+			for _, c := range cols {
+				row = append(row, fmtMoney(m[c.key]))
+			}
+			row = append(row, fmtMoney(m["net"]))
+			rows = append(rows, row)
 		}
-		sections = append(sections, mdSection{
-			"By contract",
-			mdTable([]string{"Contract", "Model", "Usage", "Net"}, rows),
-		})
+		sections = append(sections, mdSection{"By contract", mdTable(headers, rows)})
 	}
 	sections = append(sections, mdSection{"Baseline comparison", baselineBody.String()})
 	return sections

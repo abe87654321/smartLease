@@ -242,7 +242,10 @@ func TestGuaranteeWindowEvals(t *testing.T) {
 		tier   int
 	}) {
 		t.Helper()
-		got := guaranteeWindowEvals(rows, purchasedAt, latestEnd, 60, minDecode, maxTTFT)
+		got, err := guaranteeWindowEvals(rows, purchasedAt, latestEnd, 60, minDecode, maxTTFT)
+		if err != nil {
+			t.Fatalf("%s: evals: %v", name, err)
+		}
 		if len(got) != len(want) {
 			t.Fatalf("%s: evals = %+v, want %d", name, got, len(want))
 		}
@@ -254,6 +257,20 @@ func TestGuaranteeWindowEvals(t *testing.T) {
 			if got[i].TierPercent != w.tier {
 				t.Fatalf("%s[%d]: tier = %d, want %d", name, i, got[i].TierPercent, w.tier)
 			}
+		}
+	}
+
+	// B2-08 (B2-07 review): a row that violates the measurement invariants
+	// (end before start, negative tokens_out or duration_ms) fails the
+	// evaluation CLOSED — it is never dropped, because a dropped row could
+	// change the tier (and a downward drift would suppress credits).
+	for _, bad := range []guaranteeRowSample{
+		row("2026-12-20T11:00:00Z", "2026-12-20T10:59:00Z", 100_000, 1_000_000, ""), // end before start
+		row("2026-12-20T11:00:00Z", "2026-12-20T11:00:01Z", -1, 1_000_000, ""),      // negative tokens
+		row("2026-12-20T11:00:00Z", "2026-12-20T11:00:01Z", 100_000, -5, ""),        // negative duration
+	} {
+		if _, err := guaranteeWindowEvals([]guaranteeRowSample{bad}, purchasedAt, latestEnd, 60, minDecode, maxTTFT); err == nil {
+			t.Fatalf("invalid row %+v did not fail the evaluation closed", bad)
 		}
 	}
 

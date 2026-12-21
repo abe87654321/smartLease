@@ -109,16 +109,52 @@ type PlanState struct {
 	Guarantee           *PlanGuarantee `json:"guarantee,omitempty"`
 }
 
-// PlanGuarantee is the signed throughput-guarantee state of a purchased
-// plan. The floors are exact decimal strings (SI-1) copied from the pinned
-// benchmark at sign time.
-type PlanGuarantee struct {
-	WindowMinutes int    `json:"window_minutes"`
-	MinDecodeTokS string `json:"min_decode_tok_s,omitempty"`
-	MaxTTFTMs     string `json:"max_ttft_ms,omitempty"`
+// PlanCreditTier is one signed throughput-guarantee breach tier as exposed
+// in plan state (DESIGN.md §4.1 credit_tiers). The threshold is an exact
+// decimal string (SI-1), consistent with the plan-state floor strings.
+type PlanCreditTier struct {
+	Metric    string `json:"metric"`
+	Threshold string `json:"threshold"`
+	CreditPct int    `json:"credit_pct"`
 }
 
-func planStateFromRow(row db.GetPlanQuotasRow) (*PlanState, error) {
+// PlanGuarantee is the signed throughput-guarantee state of a purchased
+// plan, mirroring the signed plan.throughput_guarantee body term (DESIGN.md
+// §4.1: benchmark_id, min_decode_tok_s, max_ttft_ms, window_minutes,
+// credit_tiers). The floors are exact decimal strings (SI-1) copied from the
+// pinned benchmark at sign time.
+type PlanGuarantee struct {
+	BenchmarkID   string           `json:"benchmark_id"`
+	MinDecodeTokS string           `json:"min_decode_tok_s,omitempty"`
+	MaxTTFTMs     string           `json:"max_ttft_ms,omitempty"`
+	WindowMinutes int              `json:"window_minutes"`
+	CreditTiers   []PlanCreditTier `json:"credit_tiers"`
+}
+
+// planCreditTiers mirrors the signed standard credit tiers into plan-state
+// form (exact decimal threshold strings, SI-1).
+func planCreditTiers(tiers []tokencontract.CreditTier) []PlanCreditTier {
+	if tiers == nil {
+		return nil
+	}
+	out := make([]PlanCreditTier, 0, len(tiers))
+	for _, t := range tiers {
+		out = append(out, PlanCreditTier{
+			Metric:    t.Metric,
+			Threshold: t.Threshold.String(),
+			CreditPct: t.CreditPct,
+		})
+	}
+	return out
+}
+
+// planStateFromRow builds the PlanState from the plan_quotas row (quota
+// counters, lifetime, throttling, refund) plus the VERIFIED signed body's
+// guarantee term (benchmark_id, credit tiers — DESIGN.md §10.1 "guarantee"):
+// the row carries only the numeric floors, the body is the source of
+// the full guarantee, and the caller has already re-verified the body hash
+// and (when signed) both signatures.
+func planStateFromRow(row db.GetPlanQuotasRow, g *tokencontract.ThroughputGuarantee) (*PlanState, error) {
 	ps := &PlanState{
 		QuotaInTotal:        row.TokensInTotal,
 		QuotaInRemaining:    row.TokensInRemaining,
@@ -151,12 +187,17 @@ func planStateFromRow(row db.GetPlanQuotasRow) (*PlanState, error) {
 	if row.GuaranteeMaxTtftMs != "" {
 		ps.Guarantee.MaxTTFTMs = row.GuaranteeMaxTtftMs
 	}
+	if g != nil {
+		ps.Guarantee.BenchmarkID = g.BenchmarkID
+		ps.Guarantee.CreditTiers = planCreditTiers(g.CreditTiers)
+	}
 	return ps, nil
 }
 
 // planStateAtPurchase builds the PlanState the sign transaction just wrote,
 // without a read-back, for the Sign response.
 func planStateAtPurchase(c tokencontract.TokenContract, now time.Time) *PlanState {
+	tg := c.Plan.ThroughputGuarantee
 	return &PlanState{
 		QuotaInTotal:        c.Plan.Quota.In,
 		QuotaInRemaining:    c.Plan.Quota.In,
@@ -171,9 +212,11 @@ func planStateAtPurchase(c tokencontract.TokenContract, now time.Time) *PlanStat
 		MaxConcurrency:      c.Plan.MaxConcurrency,
 		MaxContext:          c.Plan.MaxContext,
 		Guarantee: &PlanGuarantee{
-			WindowMinutes: c.Plan.ThroughputGuarantee.WindowMinutes,
-			MinDecodeTokS: c.Plan.ThroughputGuarantee.MinDecodeTokS.String(),
-			MaxTTFTMs:     c.Plan.ThroughputGuarantee.MaxTTFTMs.String(),
+			BenchmarkID:   tg.BenchmarkID,
+			MinDecodeTokS: tg.MinDecodeTokS.String(),
+			MaxTTFTMs:     tg.MaxTTFTMs.String(),
+			WindowMinutes: tg.WindowMinutes,
+			CreditTiers:   planCreditTiers(tg.CreditTiers),
 		},
 	}
 }

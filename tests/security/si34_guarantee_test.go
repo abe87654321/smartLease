@@ -200,3 +200,41 @@ func TestSec_SI34_GuaranteeWorkerJobWired(t *testing.T) {
 		}
 	}
 }
+
+// SI-34(9) (B2-08, B2-07 review low): the lock-free candidate evaluation
+// cross-checks the STORED plan_quotas guarantee fields (window minutes +
+// both floors) against the verified signed body BEFORE the pre-filter
+// trusts them. The pre-filter computes breach tiers from the stored floors,
+// so a floor tampered DOWN would otherwise make a truly breached window look
+// healthy and silently suppress the credit (the under-lock drift guards
+// would never run for a window the pre-filter dropped). The cross-check is
+// lock-free (plain SELECT + JCS body hash recompute) and fails the plan
+// closed for the tick on any mismatch; the under-lock re-verification stays
+// the authority for the credit itself.
+func TestSec_SI34_GuaranteeScanCrossChecksSignedBody(t *testing.T) {
+	src := readSource(t, "internal/billing/plan_guarantee.go")
+	body := funcBody(t, src, "func (s *Service) planGuaranteeWindows(")
+	scanCheck := strings.Index(body, "checkStoredGuaranteeAgainstSigned")
+	samples := strings.Index(body, "GetGuaranteeWindowSamples")
+	if scanCheck < 0 || samples < 0 || scanCheck > samples {
+		t.Fatalf("the scan must cross-check the signed body BEFORE the sample pre-filter: check=%d samples=%d", scanCheck, samples)
+	}
+	// The cross-check itself is lock-free: a plain GetTokenContract (never a
+	// FOR UPDATE variant) plus the JCS body hash recompute.
+	checkBody := funcBody(t, src, "func (s *Service) checkStoredGuaranteeAgainstSigned(")
+	if strings.Contains(checkBody, "ForUpdate") {
+		t.Errorf("the signed-body scan cross-check must be lock-free (no row locks): %s", checkBody)
+	}
+	if !strings.Contains(checkBody, "GetTokenContract") || !strings.Contains(checkBody, "tokencontract.Hash") {
+		t.Error("the scan cross-check must re-verify the stored body (plain SELECT + JCS hash)")
+	}
+	for _, fragment := range []string{
+		"GuaranteeWindowMinutes",
+		"GuaranteeMinDecodeTokS",
+		"GuaranteeMaxTtftMs",
+	} {
+		if !strings.Contains(checkBody, fragment) {
+			t.Errorf("the scan cross-check lost the stored guarantee field %s", fragment)
+		}
+	}
+}

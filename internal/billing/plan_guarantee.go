@@ -31,6 +31,16 @@ package billing
 // never count against the agent's caps: the charge kind 'credit' stays
 // out of the monthly cap union (caps.sql).
 //
+// B2-08 (B2-07 review): the lock-free pre-filter computes breach tiers
+// from the STORED plan_quotas floors, so a floor tampered DOWN in the row
+// would silently suppress credits before the under-lock guards could ever
+// run for the affected windows. The scan therefore cross-checks every
+// candidate's stored guarantee fields (window minutes + both floors)
+// against the verified signed body (plain SELECT + JCS body hash) before
+// trusting them; any mismatch fails the plan closed for the tick (left
+// uncredited, reported via the joined error). The under-lock re-
+// verification remains the authority for the credit itself.
+//
 // DECISIONS B2-07 (documented rulings): a window's metrics aggregate only
 // INGESTED rows (ingested_at IS NOT NULL) so uncredited reruns are stable
 // and a stuck pending batch can neither create nor suppress a credit; a
@@ -60,6 +70,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/ledger"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/tokencontract"
 )
 
 const (
@@ -233,6 +244,12 @@ func (s *Service) planGuaranteeWindows(ctx context.Context, q *db.Queries, cand 
 	if err != nil {
 		return nil, err
 	}
+	// The pre-filter tiers run on the stored floors; before trusting them,
+	// cross-check them against the verified signed body (lock-free) — a
+	// downward-tampered stored floor must not suppress credits (B2-08).
+	if err := s.checkStoredGuaranteeAgainstSigned(ctx, q, cand); err != nil {
+		return nil, err
+	}
 	purchasedAt := billingTimeFrom(cand.PurchasedAt)
 	latestEnd := guaranteeWindowEnd(now, w)
 	oldestEnd := latestEnd.Add(-guaranteeCatchUp)
@@ -248,7 +265,11 @@ func (s *Service) planGuaranteeWindows(ctx context.Context, q *db.Queries, cand 
 	if err != nil {
 		return nil, fmt.Errorf("billing: plan %s: %w", cand.ContractID, err)
 	}
-	return guaranteeWindowEvals(samples, purchasedAt, latestEnd, w, minDecode, maxTTFT), nil
+	evals, err := guaranteeWindowEvals(samples, purchasedAt, latestEnd, w, minDecode, maxTTFT)
+	if err != nil {
+		return nil, fmt.Errorf("billing: plan %s: %w", cand.ContractID, err)
+	}
+	return evals, nil
 }
 
 // parseGuaranteeFloors parses the scan row's signed floors (exact decimal
@@ -263,6 +284,63 @@ func parseGuaranteeFloors(cand db.ListGuaranteeCandidatePlansRow) (minDecode, ma
 		return minDecode, maxTTFT, fmt.Errorf("%w: guarantee_max_ttft_ms %q", ErrContractInvalid, cand.GuaranteeMaxTtftMs)
 	}
 	return minDecode, maxTTFT, nil
+}
+
+// checkStoredGuaranteeAgainstSigned verifies, lock-free, that the stored
+// plan_quotas guarantee fields (window minutes + both floors) agree with
+// the signed contract body (B2-08, B2-07 review). The body hash is
+// recomputed from the stored body exactly as the under-lock verification
+// does, so a stored floor that drifted from the signed floor — which the
+// lock-free pre-filter would otherwise trust and which a downward tamper
+// would use to suppress credits — fails the plan closed for the tick.
+// No row locks are taken (plain SELECT); the under-lock re-verification
+// in applyPlanGuaranteeCredit remains the authority for the credit.
+func (s *Service) checkStoredGuaranteeAgainstSigned(
+	ctx context.Context,
+	q *db.Queries,
+	cand db.ListGuaranteeCandidatePlansRow,
+) error {
+	row, err := q.GetTokenContract(ctx, cand.ContractID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return fmt.Errorf("%w: contract %s no longer a flow/plan contract", ErrContractInvalid, cand.ContractID)
+		}
+		return err
+	}
+	if row.Kind != tokencontract.KindPlan {
+		return fmt.Errorf("%w: contract kind %q is not a plan", ErrContractInvalid, row.Kind)
+	}
+	var c tokencontract.TokenContract
+	if err := json.Unmarshal(row.Body, &c); err != nil {
+		return fmt.Errorf("%w: decode body: %v", ErrContractInvalid, err)
+	}
+	c.Signatures = nil
+	recomputedHash, err := tokencontract.Hash(c)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrContractInvalid, err)
+	}
+	if len(row.BodyHash) != 32 || !constantTimeEqual(recomputedHash[:], row.BodyHash) {
+		return fmt.Errorf("%w: contract %s body_hash mismatch", ErrContractInvalid, row.ID)
+	}
+	if c.Plan == nil {
+		return fmt.Errorf("%w: plan contract body carries no plan term", ErrContractInvalid)
+	}
+	g := c.Plan.ThroughputGuarantee
+	if w := int(cand.GuaranteeWindowMinutes); w != g.WindowMinutes {
+		return fmt.Errorf("%w: stored guarantee window minutes %d drifted from signed %d",
+			ErrContractInvalid, w, g.WindowMinutes)
+	}
+	storedMin, err := decimal.NewFromString(cand.GuaranteeMinDecodeTokS)
+	if err != nil || !storedMin.Equal(g.MinDecodeTokS.Decimal()) {
+		return fmt.Errorf("%w: stored guarantee_min_decode_tok_s %s drifted from signed %s",
+			ErrContractInvalid, cand.GuaranteeMinDecodeTokS, g.MinDecodeTokS.String())
+	}
+	storedMax, err := decimal.NewFromString(cand.GuaranteeMaxTtftMs)
+	if err != nil || !storedMax.Equal(g.MaxTTFTMs.Decimal()) {
+		return fmt.Errorf("%w: stored guarantee_max_ttft_ms %s drifted from signed %s",
+			ErrContractInvalid, cand.GuaranteeMaxTtftMs, g.MaxTTFTMs.String())
+	}
+	return nil
 }
 
 func parseGuaranteeRows(rows []db.GetGuaranteeWindowSamplesRow) ([]guaranteeRowSample, error) {
@@ -289,8 +367,14 @@ func parseGuaranteeRows(rows []db.GetGuaranteeWindowSamplesRow) ([]guaranteeRowS
 // aligned window it fits FULLY inside: a batch straddling two windows is
 // counted in neither (deterministic, no double count). Windows without
 // >= guaranteeActiveTrafficTokens tokens_out or without any breached tier
-// are dropped (no credit, no row — IMPLEMENTATION.md §6.14).
-func guaranteeWindowEvals(rows []guaranteeRowSample, purchasedAt, latestEnd time.Time, windowMinutes int, minDecode, maxTTFT decimal.Decimal) []guaranteeWindowEval {
+// are dropped (no credit, no row — IMPLEMENTATION.md §6.14). A row that
+// violates the measurement invariants (end before start, negative
+// tokens_out or duration_ms) is a schema-bypass drift: dropping it would
+// change the tier (a dropped tokens_out row can idle a window out of
+// creditability, a dropped duration can raise the observed rate), so the
+// evaluation FAILS CLOSED — the plan/window is left uncredited and the
+// error is reported (B2-08, B2-07 review).
+func guaranteeWindowEvals(rows []guaranteeRowSample, purchasedAt, latestEnd time.Time, windowMinutes int, minDecode, maxTTFT decimal.Decimal) ([]guaranteeWindowEval, error) {
 	type windowAgg struct {
 		start      time.Time
 		end        time.Time
@@ -302,7 +386,8 @@ func guaranteeWindowEvals(rows []guaranteeRowSample, purchasedAt, latestEnd time
 	wNs := int64(time.Duration(windowMinutes) * time.Minute)
 	for _, r := range rows {
 		if r.End.Before(r.Start) || r.TokensOut < 0 || r.DurationMS < 0 {
-			continue // drift cannot exist through the schema; fail open per-row
+			return nil, fmt.Errorf("%w: usage row %s..%s violates measurement invariants (tokens_out %d, duration_ms %d)",
+				ErrContractInvalid, r.Start.Format(time.RFC3339), r.End.Format(time.RFC3339), r.TokensOut, r.DurationMS)
 		}
 		// The containing aligned window: the smallest grid-aligned end >=
 		// row.End (integer-ceiling, exact ns arithmetic).
@@ -357,7 +442,7 @@ func guaranteeWindowEvals(rows []guaranteeRowSample, purchasedAt, latestEnd time
 		out = append(out, ev)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].WindowStart.Before(out[j].WindowStart) })
-	return out
+	return out, nil
 }
 
 // guaranteeWindowEnd is the most recent COMPLETED aligned window end at
@@ -571,8 +656,14 @@ func (s *Service) applyPlanGuaranteeCredit(ctx context.Context, cand db.ListGuar
 	}
 	// Only THIS window can survive the containment + latestEnd filters
 	// above (the previous window's rows are excluded by window_end >
-	// WindowStart, later ones by latestEnd = WindowEnd).
-	nevals := guaranteeWindowEvals(samples, purchasedAt, ev.WindowEnd, g.WindowMinutes, g.MinDecodeTokS.Decimal(), g.MaxTTFTMs.Decimal())
+	// WindowStart, later ones by latestEnd = WindowEnd). A row that
+	// violates the measurement invariants fails the evaluation closed:
+	// the transaction rolls back and the plan is left uncredited (the
+	// error is reported by the caller, B2-08).
+	nevals, err := guaranteeWindowEvals(samples, purchasedAt, ev.WindowEnd, g.WindowMinutes, g.MinDecodeTokS.Decimal(), g.MaxTTFTMs.Decimal())
+	if err != nil {
+		return PlanGuaranteeResult{}, err
+	}
 	locked := guaranteeWindowEval{}
 	found := false
 	for _, e := range nevals {
