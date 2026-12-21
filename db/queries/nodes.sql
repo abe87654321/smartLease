@@ -8,17 +8,18 @@ INSERT INTO nodes (
 );
 
 -- name: GetNodeByCertFp :one
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+-- B3-02: selects the full node row (owner_id, 0024) so the result maps to the Node model.
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE cert_fp = $1;
 
 -- name: GetNodeByID :one
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE id = $1;
 
 -- name: GetNodeByIDForUpdate :one
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE id = $1
 FOR UPDATE;

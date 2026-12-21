@@ -89,6 +89,13 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"token_sessions",
 		"plan_quotas",
 		"plan_guarantee_credits",
+		"user_roles",
+		"lessor_profiles",
+		"node_availability",
+		"lessor_reputation_events",
+		"lessor_accounts",
+		"payouts",
+		"node_retirements",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -463,32 +470,185 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		}
 	}
 
+	// B3-02 schema: lessor supply — roles, profiles, node ownership, sale
+	// calendar, reputation, owner revenue account, ledger owner index, payout
+	// stub and retirement (IMPLEMENTATION.md §5, migration 0024). All rows
+	// below seed the 0024 down path: every new table is dropped WITH its rows.
+	// decision L: the lessor is an existing user (u_1), not a new principal.
+	mustExec(t, ctx, db, `INSERT INTO user_roles (user_id, role, granted_at, granted_by) VALUES ('u_1', 'lessor', now(), 'u_1')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO user_roles (user_id, role, granted_at) VALUES ('u_1', 'bogus', now())`); err == nil {
+		t.Fatal("user_roles row with invalid role was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO user_roles (user_id, role, granted_at) VALUES ('u_1', 'lessor', now())`); err == nil {
+		t.Fatal("duplicate user_roles (user_id, role) row was accepted, want PRIMARY KEY violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO user_roles (user_id, role, granted_at) VALUES ('u_missing', 'lessor', now())`); err == nil {
+		t.Fatal("user_roles row for a missing user was accepted, want FOREIGN KEY violation")
+	}
+	// u_2 has no profile yet: its rows exercise the profile CHECKs without a
+	// same-PK collision with the valid u_1 profile inserted below.
+	mustExec(t, ctx, db, `INSERT INTO users (id, created_at) VALUES ('u_2', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status) VALUES ('u_2', 'Lessor Two', 'cn-gd', 'bogus')`); err == nil {
+		t.Fatal("lessor_profile with invalid status was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO lessor_profiles (user_id, display_name, region_id, reputation_score, uptime_pct) VALUES ('u_2', 'Lessor Two', 'cn-gd', 150, 100)`); err == nil {
+		t.Fatal("lessor_profile with reputation_score > 100 was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO lessor_profiles (user_id, display_name, region_id, uptime_pct) VALUES ('u_2', 'Lessor Two', 'cn-gd', -1)`); err == nil {
+		t.Fatal("lessor_profile with uptime_pct < 0 was accepted, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, hardware_summary, created_at, updated_at)
+		VALUES ('u_1', 'Lessor One', 'cn-gd', 'active', '2x DGX Spark, 128 GB each', now(), now())`)
+	// Node ownership: the community node belongs to u_1; platform nodes (nd_1/nd_2)
+	// keep owner_id NULL — today's behaviour.
+	mustExec(t, ctx, db, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ('nd_3', 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-owner', 'active', 'u_1')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ('nd_bad_owner', 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-bad', 'active', 'u_missing')`); err == nil {
+		t.Fatal("node with owner_id of a missing user was accepted, want FOREIGN KEY violation")
+	}
+	var ownerCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM nodes WHERE owner_id IS NULL`).Scan(&ownerCount); err != nil {
+		t.Fatalf("count platform nodes: %v", err)
+	}
+	if ownerCount != 2 {
+		t.Fatalf("nodes with NULL owner_id = %d, want 2 (platform nodes untouched)", ownerCount)
+	}
+	// Sale calendar: weekly recurring window + ad-hoc self_use and sold
+	// windows on the owned node.
+	mustExec(t, ctx, db, `INSERT INTO node_availability (id, node_id, owner_id, kind, weekday, start_local, end_local, min_lead_hours, created_at, updated_at)
+		VALUES ('na_weekly', 'nd_3', 'u_1', 'weekly', 1, '09:00', '17:00', 24, now(), now())`)
+	mustExec(t, ctx, db, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, min_lead_hours, created_at, updated_at)
+		VALUES ('na_self', 'nd_3', 'u_1', 'self_use', now() + interval '48 hours', now() + interval '50 hours', 24, now(), now())`)
+	mustExec(t, ctx, db, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, created_at, updated_at)
+		VALUES ('na_sold', 'nd_3', 'u_1', 'sold', now() + interval '72 hours', now() + interval '78 hours', now(), now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, created_at, updated_at)
+		VALUES ('na_bad_kind', 'nd_3', 'u_1', 'bogus', now(), now())`); err == nil {
+		t.Fatal("node_availability row with invalid kind was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, weekday, start_local, end_local, status, created_at, updated_at)
+		VALUES ('na_bad_status', 'nd_3', 'u_1', 'weekly', 2, '09:00', '10:00', 'bogus', now(), now())`); err == nil {
+		t.Fatal("node_availability row with invalid status was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, weekday, start_local, end_local, created_at, updated_at)
+		VALUES ('na_bad_weekday', 'nd_3', 'u_1', 'weekly', 7, '09:00', '10:00', now(), now())`); err == nil {
+		t.Fatal("node_availability row with weekday 7 was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, created_at, updated_at)
+		VALUES ('na_weekly_nocal', 'nd_3', 'u_1', 'weekly', now(), now())`); err == nil {
+		t.Fatal("weekly node_availability row without weekday/start_local/end_local was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, created_at, updated_at)
+		VALUES ('na_self_reversed', 'nd_3', 'u_1', 'self_use', now() + interval '5 hours', now(), now(), now())`); err == nil {
+		t.Fatal("self_use window with ends_at <= starts_at was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, created_at, updated_at)
+		VALUES ('na_sold_no_end', 'nd_3', 'u_1', 'sold', now(), now(), now())`); err == nil {
+		t.Fatal("sold window without ends_at was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, created_at, updated_at)
+		VALUES ('na_bad_node', 'nd_missing', 'u_1', 'self_use', now(), now() + interval '2 hours', now(), now())`); err == nil {
+		t.Fatal("node_availability row for a missing node was accepted, want FOREIGN KEY violation")
+	}
+	// Reputation event with the fixed B3-01 weights (no_show = -5).
+	mustExec(t, ctx, db, `INSERT INTO lessor_reputation_events (owner_id, node_id, kind, delta, ref_id, created_at)
+		VALUES ('u_1', 'nd_3', 'no_show', -5, 'na_self', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO lessor_reputation_events (owner_id, node_id, kind, delta, created_at)
+		VALUES ('u_1', 'nd_3', 'bogus', 1, now())`); err == nil {
+		t.Fatal("lessor_reputation_events row with invalid kind was accepted, want CHECK violation")
+	}
+	// Owner revenue account: NO zero floor — a negative balance is a tracked
+	// owner liability (DECISIONS B3-01 ruling 3), so this INSERT must succeed.
+	mustExec(t, ctx, db, `INSERT INTO lessor_accounts (owner_id, region_id, currency, balance, updated_at)
+		VALUES ('u_1', 'cn-gd', 'CNY', -5.123456, now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO lessor_accounts (owner_id, region_id, currency, balance, updated_at)
+		VALUES ('u_1', 'cn-gd', 'CNY', 1, now())`); err == nil {
+		t.Fatal("duplicate lessor_accounts (owner_id, region_id, currency) row was accepted, want PRIMARY KEY violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO lessor_accounts (owner_id, region_id, currency, balance, updated_at)
+		VALUES ('u_1', 'xx-00', 'CNY', 1, now())`); err == nil {
+		t.Fatal("lessor_accounts row for a missing region was accepted, want FOREIGN KEY violation")
+	}
+	// Ledger owner attribution: additive-nullable, append-only trigger intact.
+	mustExec(t, ctx, db, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id)
+		VALUES ('cn-gd', 2, 'owner.revenue_accrual', 'ch_1', '{}', '\x01', '\x02', now(), 'u_1')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id)
+		VALUES ('cn-gd', 3, 'owner.revenue_accrual', 'ch_1', '{}', '\x02', '\x03', now(), 'u_missing')`); err == nil {
+		t.Fatal("ledger entry with owner_id of a missing user was accepted, want FOREIGN KEY violation")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE ledger_entries SET ref_id = ref_id WHERE region_id = 'cn-gd' AND seq = 1`); err == nil {
+		t.Fatal("ledger_entries UPDATE was accepted after 0024, want the append-only trigger to reject it")
+	}
+	// Payout stub: records requests only (pending), amount non-negative.
+	mustExec(t, ctx, db, `INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
+		VALUES ('po_1', 'u_1', 'cn-gd', 'CNY', 42.50, 'pending', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
+		VALUES ('po_neg', 'u_1', 'cn-gd', 'CNY', -1, 'pending', now())`); err == nil {
+		t.Fatal("payout with negative amount was accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
+		VALUES ('po_bad', 'u_1', 'cn-gd', 'CNY', 1, 'bogus', now())`); err == nil {
+		t.Fatal("payout with invalid status was accepted, want CHECK violation")
+	}
+	// Retirement: 30-day notice, server-computed effective_at.
+	mustExec(t, ctx, db, `INSERT INTO node_retirements (node_id, announced_at, effective_at, status, created_at, updated_at)
+		VALUES ('nd_3', now(), now() + interval '30 days', 'notice', now(), now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_retirements (node_id, announced_at, effective_at, status, created_at, updated_at)
+		VALUES ('nd_2', now(), now() + interval '30 days', 'bogus', now(), now())`); err == nil {
+		t.Fatal("node_retirements row with invalid status was accepted, want CHECK violation")
+	}
+	// The 0024 indexes exist.
+	var lessorIdxCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_indexes WHERE schemaname = 'public' AND indexname IN (
+		'nodes_owner_region_idx',
+		'node_availability_node_window_idx', 'node_availability_owner_idx',
+		'lessor_reputation_events_owner_idx',
+		'ledger_entries_owner_region_seq_idx',
+		'payouts_owner_idx')`).Scan(&lessorIdxCount); err != nil {
+		t.Fatalf("count 0024 indexes: %v", err)
+	}
+	if lessorIdxCount != 6 {
+		t.Fatalf("0024 indexes present = %d, want 6", lessorIdxCount)
+	}
+	assertLessorSupplyColumns(t, ctx, db, true)
+
 	// 0023 down with a surviving plan_purchase row: the guarded DO block must
 	// skip restoring the pre-0023 kind CHECK (the restored CHECK would reject
 	// the row) and leave the five-kind CHECK in place. DownContext rolls back
 	// a SINGLE migration (pinned goose v3.30.2), so DownToContext is used for
-	// every rollback below.
+	// every rollback below. The 0024 down runs first and must succeed with
+	// every new table seeded above.
 	if err := goose.DownToContext(ctx, db, dir, 22); err != nil {
-		t.Fatalf("goose down to 22 (plan_purchase row present): %v", err)
+		t.Fatalf("goose down to 22 (plan_purchase + lessor rows present): %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 22)
 	assertTableExists(t, ctx, db, "plan_quotas", false)
 	assertTableExists(t, ctx, db, "plan_guarantee_credits", false)
+	assertTableExists(t, ctx, db, "user_roles", false)
+	assertTableExists(t, ctx, db, "lessor_profiles", false)
+	assertTableExists(t, ctx, db, "node_availability", false)
+	assertTableExists(t, ctx, db, "lessor_reputation_events", false)
+	assertTableExists(t, ctx, db, "lessor_accounts", false)
+	assertTableExists(t, ctx, db, "payouts", false)
+	assertTableExists(t, ctx, db, "node_retirements", false)
+	assertLessorSupplyColumns(t, ctx, db, false)
 	assertUsageBatchMeasurementColumns(t, ctx, db, false)
 	assertChargesKindCheck(t, ctx, db, true)
 
-	// Re-apply 0023, remove the plan_purchase row, then down again: the guard
-	// must now restore the 0005 four-kind CHECK.
+	// Re-apply 0023+0024, remove the plan_purchase row, then down again: the
+	// guard must now restore the 0005 four-kind CHECK.
 	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to 23: %v", err)
+		t.Fatalf("goose up to 24: %v", err)
 	}
 	assertUsageBatchMeasurementColumns(t, ctx, db, true)
+	assertLessorSupplyColumns(t, ctx, db, true)
 	mustExec(t, ctx, db, `DELETE FROM charges WHERE id = 'ch_pp'`)
 	if err := goose.DownToContext(ctx, db, dir, 22); err != nil {
 		t.Fatalf("goose down to 22 (restore branch): %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 22)
 	assertChargesKindCheck(t, ctx, db, false)
+	assertLessorSupplyColumns(t, ctx, db, false)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
@@ -577,5 +737,27 @@ func assertUsageBatchMeasurementColumns(t *testing.T, ctx context.Context, db *s
 	}
 	if n != 0 {
 		t.Fatalf("usage_batches still has %d of duration_ms/ttft_ms after 0023 down, want 0", n)
+	}
+}
+
+// assertLessorSupplyColumns pins the 0024 column additions (nodes.owner_id,
+// ledger_entries.owner_id, lessor_profiles.reputation_score + uptime_pct):
+// present after up, all gone after the 0024 down.
+func assertLessorSupplyColumns(t *testing.T, ctx context.Context, db *sql.DB, want bool) {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM information_schema.columns
+		WHERE table_schema = 'public' AND (
+			(table_name = 'nodes' AND column_name = 'owner_id')
+			OR (table_name = 'ledger_entries' AND column_name = 'owner_id')
+			OR (table_name = 'lessor_profiles' AND column_name IN ('reputation_score', 'uptime_pct')))
+	`).Scan(&n); err != nil {
+		t.Fatalf("count 0024 supply columns: %v", err)
+	}
+	if want && n != 4 {
+		t.Fatalf("0024 supply columns present = %d, want 4", n)
+	}
+	if !want && n != 0 {
+		t.Fatalf("0024 supply columns still present after down = %d, want 0", n)
 	}
 }

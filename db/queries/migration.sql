@@ -1,7 +1,8 @@
 -- Site-outage sweeper and same-region migration offer queries.
 
 -- name: ListStaleNodesForOffline :many
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+-- B3-02: selects the full node row (owner_id, 0024) so the result maps to the Node model.
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE status IN ('available', 'assigned', 'active')
   AND last_heartbeat IS NOT NULL
@@ -49,7 +50,7 @@ INSERT INTO migration_offers (
 ON CONFLICT (lease_id, node_id, outage_started_at) DO NOTHING;
 
 -- name: FindReplacementNodeForOutage :one
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE region_id = sqlc.arg(region_id)::text
   AND node_class = sqlc.arg(node_class)::text

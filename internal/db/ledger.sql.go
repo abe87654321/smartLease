@@ -12,7 +12,7 @@ import (
 )
 
 const getLastLedgerEntryForUpdate = `-- name: GetLastLedgerEntryForUpdate :one
-SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id
 FROM ledger_entries
 WHERE region_id = $1
 ORDER BY seq DESC
@@ -20,6 +20,7 @@ LIMIT 1
 FOR UPDATE
 `
 
+// B3-02: selects the full ledger row (owner_id, 0024) so the result maps to the LedgerEntry model.
 func (q *Queries) GetLastLedgerEntryForUpdate(ctx context.Context, regionID string) (LedgerEntry, error) {
 	row := q.db.QueryRow(ctx, getLastLedgerEntryForUpdate, regionID)
 	var i LedgerEntry
@@ -32,12 +33,13 @@ func (q *Queries) GetLastLedgerEntryForUpdate(ctx context.Context, regionID stri
 		&i.PrevHash,
 		&i.Hash,
 		&i.CreatedAt,
+		&i.OwnerID,
 	)
 	return i, err
 }
 
 const getLedgerEntryBySeq = `-- name: GetLedgerEntryBySeq :one
-SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id
 FROM ledger_entries
 WHERE region_id = $1 AND seq = $2
 `
@@ -59,6 +61,7 @@ func (q *Queries) GetLedgerEntryBySeq(ctx context.Context, arg GetLedgerEntryByS
 		&i.PrevHash,
 		&i.Hash,
 		&i.CreatedAt,
+		&i.OwnerID,
 	)
 	return i, err
 }
@@ -110,7 +113,7 @@ func (q *Queries) InsertLedgerEntry(ctx context.Context, arg InsertLedgerEntryPa
 }
 
 const listLedgerEntries = `-- name: ListLedgerEntries :many
-SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id
 FROM ledger_entries
 WHERE region_id = $1 AND seq >= $2 AND seq <= $3
 ORDER BY seq ASC
@@ -140,6 +143,7 @@ func (q *Queries) ListLedgerEntries(ctx context.Context, arg ListLedgerEntriesPa
 			&i.PrevHash,
 			&i.Hash,
 			&i.CreatedAt,
+			&i.OwnerID,
 		); err != nil {
 			return nil, err
 		}

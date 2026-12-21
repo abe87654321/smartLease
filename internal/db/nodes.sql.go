@@ -210,11 +210,12 @@ func (q *Queries) GetAssignmentForNode(ctx context.Context, nodeID pgtype.Text) 
 }
 
 const getNodeByCertFp = `-- name: GetNodeByCertFp :one
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE cert_fp = $1
 `
 
+// B3-02: selects the full node row (owner_id, 0024) so the result maps to the Node model.
 func (q *Queries) GetNodeByCertFp(ctx context.Context, certFp string) (Node, error) {
 	row := q.db.QueryRow(ctx, getNodeByCertFp, certFp)
 	var i Node
@@ -227,12 +228,13 @@ func (q *Queries) GetNodeByCertFp(ctx context.Context, certFp string) (Node, err
 		&i.CertFp,
 		&i.Status,
 		&i.LastHeartbeat,
+		&i.OwnerID,
 	)
 	return i, err
 }
 
 const getNodeByID = `-- name: GetNodeByID :one
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE id = $1
 `
@@ -249,12 +251,13 @@ func (q *Queries) GetNodeByID(ctx context.Context, id string) (Node, error) {
 		&i.CertFp,
 		&i.Status,
 		&i.LastHeartbeat,
+		&i.OwnerID,
 	)
 	return i, err
 }
 
 const getNodeByIDForUpdate = `-- name: GetNodeByIDForUpdate :one
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE id = $1
 FOR UPDATE
@@ -272,6 +275,7 @@ func (q *Queries) GetNodeByIDForUpdate(ctx context.Context, id string) (Node, er
 		&i.CertFp,
 		&i.Status,
 		&i.LastHeartbeat,
+		&i.OwnerID,
 	)
 	return i, err
 }

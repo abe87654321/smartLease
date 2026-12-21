@@ -193,6 +193,37 @@ type LedgerEntry struct {
 	PrevHash  []byte
 	Hash      []byte
 	CreatedAt pgtype.Timestamptz
+	OwnerID   pgtype.Text
+}
+
+type LessorAccount struct {
+	OwnerID   string
+	RegionID  string
+	Currency  string
+	Balance   pgtype.Numeric
+	UpdatedAt pgtype.Timestamptz
+}
+
+type LessorProfile struct {
+	UserID          string
+	DisplayName     string
+	RegionID        string
+	Status          string
+	HardwareSummary pgtype.Text
+	ReputationScore pgtype.Numeric
+	UptimePct       pgtype.Numeric
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
+}
+
+type LessorReputationEvent struct {
+	ID        int64
+	OwnerID   string
+	NodeID    pgtype.Text
+	Kind      string
+	Delta     pgtype.Numeric
+	RefID     pgtype.Text
+	CreatedAt pgtype.Timestamptz
 }
 
 type MaintenanceWindow struct {
@@ -223,6 +254,7 @@ type Node struct {
 	CertFp        string
 	Status        string
 	LastHeartbeat pgtype.Timestamptz
+	OwnerID       pgtype.Text
 }
 
 type NodeAccelerator struct {
@@ -234,6 +266,31 @@ type NodeAccelerator struct {
 	Interconnect  string
 }
 
+type NodeAvailability struct {
+	ID           string
+	NodeID       string
+	OwnerID      string
+	Kind         string
+	Weekday      pgtype.Int2
+	StartLocal   pgtype.Time
+	EndLocal     pgtype.Time
+	StartsAt     pgtype.Timestamptz
+	EndsAt       pgtype.Timestamptz
+	Status       string
+	MinLeadHours int32
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
+}
+
+type NodeRetirement struct {
+	NodeID      string
+	AnnouncedAt pgtype.Timestamptz
+	EffectiveAt pgtype.Timestamptz
+	Status      string
+	CreatedAt   pgtype.Timestamptz
+	UpdatedAt   pgtype.Timestamptz
+}
+
 type Passkey struct {
 	ID         []byte
 	UserID     string
@@ -241,6 +298,18 @@ type Passkey struct {
 	SignCount  int64
 	CreatedAt  pgtype.Timestamptz
 	Credential []byte
+}
+
+type Payout struct {
+	ID          string
+	OwnerID     string
+	RegionID    string
+	Currency    string
+	Amount      pgtype.Numeric
+	Status      string
+	ProviderRef pgtype.Text
+	CreatedAt   pgtype.Timestamptz
+	PaidAt      pgtype.Timestamptz
 }
 
 type PlanGuaranteeCredit struct {
@@ -411,6 +480,13 @@ type UsageBatch struct {
 type User struct {
 	ID        string
 	CreatedAt pgtype.Timestamptz
+}
+
+type UserRole struct {
+	UserID    string
+	Role      string
+	GrantedAt pgtype.Timestamptz
+	GrantedBy pgtype.Text
 }
 
 type Wallet struct {

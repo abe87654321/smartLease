@@ -12,7 +12,7 @@ import (
 )
 
 const findReplacementNodeForOutage = `-- name: FindReplacementNodeForOutage :one
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE region_id = $1::text
   AND node_class = $2::text
@@ -54,6 +54,7 @@ func (q *Queries) FindReplacementNodeForOutage(ctx context.Context, arg FindRepl
 		&i.CertFp,
 		&i.Status,
 		&i.LastHeartbeat,
+		&i.OwnerID,
 	)
 	return i, err
 }
@@ -167,7 +168,7 @@ func (q *Queries) ListActiveLeasesOnOutageNodesForOffer(ctx context.Context) ([]
 
 const listStaleNodesForOffline = `-- name: ListStaleNodesForOffline :many
 
-SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat
+SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE status IN ('available', 'assigned', 'active')
   AND last_heartbeat IS NOT NULL
@@ -177,6 +178,7 @@ FOR UPDATE SKIP LOCKED
 `
 
 // Site-outage sweeper and same-region migration offer queries.
+// B3-02: selects the full node row (owner_id, 0024) so the result maps to the Node model.
 func (q *Queries) ListStaleNodesForOffline(ctx context.Context, cutoff pgtype.Timestamptz) ([]Node, error) {
 	rows, err := q.db.Query(ctx, listStaleNodesForOffline, cutoff)
 	if err != nil {
@@ -195,6 +197,7 @@ func (q *Queries) ListStaleNodesForOffline(ctx context.Context, cutoff pgtype.Ti
 			&i.CertFp,
 			&i.Status,
 			&i.LastHeartbeat,
+			&i.OwnerID,
 		); err != nil {
 			return nil, err
 		}
