@@ -542,6 +542,67 @@ CREATE TABLE node_retirements (
 
 The 0024 down migration reverses cleanly (drop `node_retirements`, `payouts`, the `ledger_entries.owner_id` index + column, `lessor_accounts`, `lessor_reputation_events`, `node_availability` + indexes, `nodes.owner_id` + index, `lessor_profiles`, `user_roles` — guarded `DO` blocks where a column is dropped, same pattern as 0022/0023; no money rows depend on the new columns: `ledger_entries.owner_id` is additive-nullable and `charges`/`holds`/wallets are untouched). Deliberate non-columns: the public profile's `recipes` + `price` are NOT stored on `lessor_profiles` — they are derived read-time (§6.15: the union of the catalog recipes of the owner's active, non-retiring nodes' node class; the platform list price from the pricing catalog, decision C) so no cached supply/price column can drift from node/catalog state. (0024) indexes: `nodes(owner_id, region_id)`, `node_availability(node_id, starts_at, ends_at)` + `(owner_id, node_id)`, `lessor_reputation_events(owner_id, created_at)`, `ledger_entries(owner_id, region_id, seq)`, `payouts(owner_id, region_id, status)`.
 
+```sql
+-- v1.2 Tier 4 (migration 0028_routing_benchmarks.sql, B4-04): C-6 user-run
+-- benchmarks + C-7 market-data reference prices (DESIGN §0.4).
+
+-- C-6: user-run benchmark SUBMISSIONS (the platform validates + records).
+-- A submission is a measured result for an EXISTING node class + recipe +
+-- method; the platform validates it against the catalog (recipe, engine
+-- image/version, ctx, method) and processes it through the BenchmarkRunner
+-- interface (stub in B4: records without executing — no model download,
+-- no execution of untrusted input, no arbitrary code).
+CREATE TABLE benchmark_submissions (
+  id text PRIMARY KEY,                              -- 'bsm_…'
+  owner_id text REFERENCES users,                   -- NULL = platform-run
+  node_id text REFERENCES nodes,                    -- the node it ran on
+  node_class text NOT NULL,
+  recipe_id text NOT NULL REFERENCES recipes,
+  method text NOT NULL,                             -- the catalog method (e.g. 'vllm-bench-serving')
+  ctx_in int NOT NULL CHECK (ctx_in > 0),
+  decode_tok_s numeric,                             -- measured, exact decimal (never float)
+  ttft_ms numeric,                                  -- measured, exact decimal
+  status text NOT NULL DEFAULT 'submitted' CHECK (status IN ('submitted','validated','recorded','rejected')),
+  reject_reason text,                               -- server-built, allow-listed (no free text)
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL
+);
+CREATE INDEX benchmark_submissions_owner_idx ON benchmark_submissions (owner_id, created_at);
+CREATE INDEX benchmark_submissions_class_recipe_idx ON benchmark_submissions (node_class, recipe_id, created_at);
+
+-- C-6: the immutable benchmark RECORD extends the 0020 benchmarks table:
+-- one row per recorded measurement; the router only READS it (freshness-
+-- gated, §6.18); no UPDATE/DELETE query exists for recorded rows — a
+-- correction is a NEW record (append-only principle, table-local).
+ALTER TABLE benchmarks
+  ADD COLUMN engine_image text NOT NULL DEFAULT 'vllm/vllm-openai',
+  ADD COLUMN node_id text,                          -- the node it ran on (NULL = platform seed)
+  ADD COLUMN source text NOT NULL DEFAULT 'platform' CHECK (source IN ('platform','owner'));
+-- (0020 seed rows keep source='platform'; owner-submitted records require
+-- the platform's validation gate + owner consent, §6.20)
+
+-- C-7: versioned market-data REFERENCE PRICES (stubbed source in B4 — no
+-- live scraping, no live API keys). One version is an immutable import
+-- snapshot; a new import writes a new version (+ market_data.updated event),
+-- never mutating an existing one. REFERENCE DATA ONLY — never a billing
+-- input (billing keeps reading the signed contract's pinned prices).
+CREATE TABLE market_price_refs (
+  id text PRIMARY KEY,                              -- 'mpr_…'
+  version int NOT NULL CHECK (version >= 1),
+  source text NOT NULL,                             -- e.g. 'official-api-prices-2026-12' (untrusted: true in output)
+  as_of timestamptz NOT NULL,                       -- the data's as-of date (cited by reports)
+  region_id text NOT NULL REFERENCES regions,
+  model text NOT NULL,
+  price_in_1k numeric(20,6) NOT NULL CHECK (price_in_1k >= 0),
+  price_out_1k numeric(20,6) NOT NULL CHECK (price_out_1k >= 0),
+  imported_at timestamptz NOT NULL,
+  UNIQUE (version, region_id, model)
+);
+CREATE INDEX market_price_refs_region_model_idx ON market_price_refs (region_id, model, version DESC);
+```
+
+The 0028 down migration reverses cleanly (drop the `market_price_refs` index + table, the `benchmarks` added columns, the `benchmark_submissions` indexes + table — guarded `DO` blocks for the `benchmarks` columns, same pattern as 0022/0023/0024; no money rows depend on the new columns: `market_price_refs` is reference data and `benchmark_submissions`/`benchmarks` are ranking inputs, never billing inputs). Router-consumer contract: the router reads `benchmarks` (freshness-gated), `lessor_profiles.reputation_score`/`uptime_pct` (the B3-06 worker's output) and the active pool deployments only — 0028 adds no router state (B4-02 uses existing deployments/reputation/benchmarks/catalog; the submission/record and market-data writes live in B4-04's service, not in the session-creation hot path).
+
 ---
 
 ## 6. Key algorithms
@@ -1110,6 +1171,221 @@ At effective_at (the worker):
   mid-retirement retries on the next tick (guarded transitions)
 ```
 
+### 6.18 Strategy router — admission-first selection (v1.2 Tier 4, B4)
+
+```
+internal/router — pure service (no I/O beyond its Store seam; imports only
+money/canonjson-style exact-decimal arithmetic — the db layer implements
+the Store, same direction as lessor/policy/caps):
+
+  SelectDeployment(ctx, SelectInput{
+    Region, RecipeID, Model, Strategy,            -- cheapest | best_value | strongest
+    ContractKind, PlanState,                      -- plan serviceable? throttled? (B2 state)
+    DataClass,                                    -- the contract's data_class (§9.3)
+    Now,                                          -- server clock (internal/clock)
+  }) -> SelectResult{ DeploymentID, Strategy, ScoreComponents, Reasons } | ErrNoCapacity
+
+STEP 1 — ADMISSION (deterministic predicate, NO ranking; fail-closed):
+  candidate set = ACTIVE pool deployments (pool_deployments.status = 'active')
+  matching, in order:
+    1. region == input.Region (hard rule 10 — cross-region never a candidate)
+    2. recipe_id == input.RecipeID AND model == input.Model (the contract's
+       pinned workload — the B1 admission, unchanged)
+    3. node NOT retiring (the B3-07 predicate: no node_retirements row in
+       'notice'/'retiring' with effective_at > now — the §6.15 step-1 reuse)
+    4. node admission by calendar (B3-04 shared predicate, §6.15):
+       a deployment on an owned node is admitted only while its §6.15
+       check returns `allowed` at the session window — self_use/drain/
+       lead/no_capacity exclude the deployment (platform nodes short-
+       circuit after the health check, as in B3)
+    5. plan serviceable (kind plan): not expired/refunded, not throttled
+       (the B2 state read; a hard_stop plan at zero quota is excluded)
+    6. §9.3 data-class gate: DataClass == confidential AND node trust ==
+       community -> EXCLUDED (confidential + enterprise run on platform
+       nodes only; the community restriction is admission, never ranking)
+  NO candidates -> ErrNoCapacity (mapped to 409 NO_CAPACITY at the
+  session handler — the B1 error semantics, unchanged; nothing is leaked
+  about other owners' nodes — the predicate is per-deployment, and the
+  error is generic)
+
+STEP 2 — RANKING (only over admitted candidates; exact decimal, never
+float; deterministic; every component is server-built — no untrusted text):
+  per candidate gather (all read-time, no new stored state):
+    price      = the deployment's pinned usage price per 1k output tokens
+                 (the contract's usage price ref, TOU-adjusted with the
+                 region's current schedule multiplier where one applies —
+                 the same exact-decimal path as billing.HourlyCharge's
+                 multiplier math, rounded to 6 places)
+    decode     = the FRESHEST admitted benchmark record for (node_class,
+                 recipe_id) with ctx_in <= the contract's ctx_in,
+                 source in ('platform','owner'), measured_at >= Now −
+                 BENCH_FRESHNESS (default 90 days — DECISIONS B4-01);
+                 none fresh -> decode = nil (unscored, see DEGRADE)
+    ttft       = the ttft_ms of that same record
+    reputation = the owning lessor's lessor_profiles.reputation_score
+                 (NULL for platform nodes / no history)
+    uptime     = lessor_profiles.uptime_pct (NULL = no history)
+
+  strategy scores (exact decimal; lower rank number = better; a candidate
+  missing a component degrades per the strategy's rule, never errors):
+    cheapest:
+      rank = price                                    (per-1k output)
+      (TOU-adjusted, so off-peak placements rank ahead at the current
+      hour; exact decimal comparison, no normalization)
+    strongest:
+      rank = (−decode, ttft) as a lexicographic pair — highest decode_tok_s
+      first, lowest ttft_ms second; a candidate with NO fresh benchmark
+      degrades to the END of the ranking (decode floor is the point of the
+      strategy; it is never promoted above a benchmarked candidate) and
+      its reasons component says "no fresh benchmark"
+    best_value (the pinned composite — DECISIONS B4-01 weights):
+      value = w_price × (1/price) + w_perf × (decode/decode_max)
+              + w_reputation × (reputation/100) + w_uptime × (uptime/100)
+      with weights w_price = 0.40, w_perf = 0.35, w_reputation = 0.15,
+      w_uptime = 0.10 (exact decimals; weights are server config, sum
+      exactly 1, validated); decode_max = the MAX decode over the admitted
+      candidate set (so performance is relative within the admitted set —
+      no cross-region/recipe comparison); each missing component contributes
+      0 for ITS term only and its weight is redistributed proportionally
+      over the present components (exact rational redistribution — the
+      score never inflates a thin candidate above a fully-scored one at
+      equal present terms; redistribution is exact, not float)
+      platform nodes (reputation NULL) get w_reputation redistributed the
+      same way — reputation NEVER disqualifies and NEVER changes the
+      revenue share (the flat OWNER_REVENUE_SHARE_BPS is untouched)
+  TIE-BREAK (every strategy, after all score/tie components are equal):
+    deployment id ascending (deterministic, stable across reruns with the
+    same inputs — the B1 "first deployment" behaviour recovered as a
+    special case; SI-41 pins determinism on a fixed input fixture)
+  return: the selected deployment id + strategy + score_components
+  (per-candidate scores for the TOP-3, exact decimal strings) + reasons
+  (server-built: e.g. "admitted 3, 1 stale benchmark excluded from perf
+  term", "platform node — reputation/uptime terms redistributed")
+
+INTEGRATION — POST /v1/token/sessions (B4-02):
+  the session-creation transaction (existing B1 locks: wallet -> agent ->
+  contract/plan -> endpoint key -> pool deployments) calls
+  router.SelectDeployment INSTEAD of the B1 ORDER-BY-id first-deployment
+  pick, using the SAME already-locked candidate rows (no extra query
+  races); the chosen strategy + deployment are stored on the token session
+  (additive session fields: strategy, deployment score snapshot for
+  reporting — the session stays sticky: the deployment is fixed for the
+  session's TTL, no per-request re-route in B4 v1); the route.selected
+  event (additive) is written in the session transaction; usage/billing
+  attribution is UNCHANGED (the session/contract id is the metering key —
+  the strategy never touches money paths)
+  no money caps bypass: session admission never writes holds/charges (flow/
+  plan billing is unchanged — the monthly cap + wallet bound exposure,
+  the plan quota counters are untouched by routing)
+  NO ORACLE: a failed selection returns the generic 409 NO_CAPACITY
+  (the B1 semantics); the response of a SUCCESSFUL selection reveals only
+  the selected deployment's own price/benchmark/reputation components
+  (all server data; the lessor display name in reasons, when present, is
+  untrusted: true — hard rule 7)
+```
+
+### 6.19 Comparison reports (v1.2 Tier 4, B4)
+
+```
+GET /v1/reports/comparison?region=&model= (?format=json|md) — wallet-scoped
+(like every report: the acting agent's wallet rows only; region isolation
+hard rule 10; typed Money; ETags):
+
+  wallet figures (the wallet's own money — source_refs = ledger seq refs,
+  as in reports/summary):
+    cost_per_1k_tokens for the model over the current local month (the C-3
+    basis: rental + usage − credits, exact decimal — the §6.1 formula)
+    current effective per-1k price (the wallet's active flow/plan contract
+    usage price ref, TOU-adjusted — the same price the router ranks on)
+  baseline (C-7 market data — REFERENCE ONLY, never a billing input):
+    the NEWEST market_price_refs version for (region, model) whose as_of
+    is within MARKET_DATA_MAX_AGE (default 90 days — DECISIONS B4-01);
+    the response cites the entry's source + as_of + version; the source
+    text is untrusted: true; a missing or stale entry -> the baseline
+    section is OMITTED with a note ("no fresh official-API baseline for
+    region/model — last entry … is N days old") — never a silent mix of
+    vintages, never a fabricated baseline (no misleading comparison)
+  offerings (the region's alternatives from the catalog — read-time, exact
+  decimals):
+    per recipe/plan/node-class in the region: the pinned per-1k in/out
+    prices (catalog), the plan price pro-rata per 1k (the B2 server-
+    computed price / quota, exact decimal), and the savings vs. the
+    wallet's current effective cost (exact Money, may be negative — an
+    honest comparison, not marketing); a lessor-owned offering line
+    carries the lessor display name in an untrusted: true note (hard rule
+    7) + the lessor's public reputation_score/uptime_pct (the B3 public
+    profile fields — objective, server-computed)
+  every figure carries a source_ref (ledger ref for wallet money,
+  market_price_refs id for baseline, catalog ref for offerings);
+  markdown follows the existing ?format=md additive pattern
+  wallet/region isolation: a wallet without rows for the model gets an
+  empty wallet section (still a 200 — the offerings/baseline are public
+  catalog data; the wallet figures are the isolated part)
+```
+
+### 6.20 C-6 user benchmarks + C-7 market data (v1.2 Tier 4, B4)
+
+```
+C-6 — POST /v1/benchmarks/run (signed + Idempotency-Key; owner or platform):
+  request: node_class, recipe_id, method, ctx_in, node_id (the node it
+  ran on), measured decode_tok_s/ttft_ms (exact decimal strings; the
+  platform does NOT trust a client-asserted measurement for the RECORD —
+  the runner validates/re-measures before recording; a submission whose
+  runner cannot validate is 'rejected' with an allow-listed reason)
+  preconditions (fail-closed, per the platform's own catalog):
+    - the node exists, region-scoped to the acting principal's wallet
+      region (owner submissions: the node is the owner's OR a platform
+      node the owner may use — "platform node or owner consent" per the
+      plan: consent = the submission is signed by the owner principal
+      AND the node is theirs; platform submissions = platform agent
+      context), cross-region/foreign node -> 404 no oracle
+    - recipe + node_class + method are catalog-valid (the recipe's
+      engine_image/engine_version are PINNED on the record — a benchmark
+      is always "on exactly this engine" — C-4); ctx_in > 0, <= the
+      recipe's max context
+  processing (B4): the BenchmarkRunner interface — the STUB records the
+  submission 'validated' and writes the record WITHOUT executing anything
+  (no model download, no container, no execution of untrusted input; a
+  real runner is a later task behind the same interface); the record:
+    benchmarks row (0028: engine_image + node_id + source
+    platform|owner), measured_at = the runner clock, decode_tok_s/ttft_ms
+    exact decimal — IMMUTABLE after insert (no UPDATE/DELETE query exists
+    for benchmarks; a correction = a new row with a newer measured_at —
+    the router reads the FRESHEST admitted record, §6.18)
+  events/audit: benchmark.submitted (accepted) / benchmark.recorded
+  (record written) + audit row (principal = the acting agent/user); the
+  idempotency store dedupes replays (same key + same body -> the recorded
+  result; different body -> 409 — hard rule 9)
+  consumers: the router's freshness gate (§6.18), GET /v1/catalog/
+  benchmarks (cites source + measured_at — additive response fields),
+  reports (benchmark citations)
+
+C-7 — market data feed (stubbed source in B4; no live scraping):
+  the MarketDataSource interface (a seed implementation in B4: a
+  versioned JSON fixture imported by an explicit operator action — a
+  worker tick `marketdata.import` gated off by default, or a seed
+  migration; NO live API keys, NO scraping, NO network calls in the
+  default config)
+  import: writes ONE new market_price_refs version (version = MAX+1 per
+  region/model set, imported_at = the import clock, as_of = the source's
+  claimed as-of date, source = the source label — untrusted: true in
+  output) + the market_data.updated event (platform-scoped) — existing
+  versions are NEVER mutated (versioning = the freshness story: reports
+  use the newest version within MARKET_DATA_MAX_AGE, §6.19)
+  GET /v1/catalog/market-data?region= — PUBLIC catalog read (credential-
+  free, like the other catalog GETs — it is reference data, not wallet
+  data): the region's newest version's entries (model, price_in_1k,
+  price_out_1k, source, as_of, version) — every row carries source +
+  as_of (the citation IS the response shape); external text untrusted:
+  true; region isolation is trivial (one region per request); an unknown
+  region -> the existing 400 INTERNAL catalog error (A0-11 semantics)
+  money note: market_price_refs prices are REFERENCE data — the
+  comparison/cost reports cite them, billing NEVER reads them (billing
+  reads the signed contract's pinned usage prices — the A0 invariant
+  that "money is exact decimal, never a float, never a third-party
+  number" is preserved by construction)
+```
+
 ---
 
 ## 7. Security invariants (tested in `tests/security`)
@@ -1308,6 +1584,20 @@ B3 adds machine-owner (lessor) supply on top of B1/B2: decision L (owner-confirm
 
 **B3 status (2026-12-21, B3-10):** B3-01 done (docs synced to Tier 3); B3-02 done (migration 0024 lessor/supply schema, guarded down); B3-03 done (lessor onboarding — `Apply` + human_token-bound `ApproveOnboarding` granting the role and activating the profile in one tx — plus profiles with untrusted public fields, node claim/ownership and the owner revenue read; migration 0025 widens the confirmation kind CHECK, guarded down; SI-35); B3-04 done (sale calendar + self-use drain + admission — owner-only weekly/ad-hoc `self_use`/`sold` windows with 1 h alignment, the authoritative overlap/lead re-checks under the node row lock and the lead-boundary cancel lock, the shared §6.15 fail-closed admission predicate (platform short-circuit) wired into lease renewal (hard 409 `NO_CAPACITY`, never `pending_confirmation`), token session creation (per-node gate) and the node desired-state drain carriage, the `calendar.drain` worker with its guarded idempotent transitions + platform events/owner audit, the nodeagent drain reconciliation, the gateway 503 `NODE_DRAINING` gate (post-auth, all valid keys, no upstream/metering, in-flight finish) and the strict cert-identity `drain-complete` control route, undeclared self-use as ONE deduped `violation` reputation event — SI-36); B3-05 done (short-slot whole-node rentals — the additive `start` + `period_hours` (exactly one of `period_days`/`period_hours`) on create/quote; below-threshold (`< LEASE_MIN_SLOT_HOURS`, default 4 h) / mis-shaped slots are 400 `INVALID_INPUT` at the boundary (calendar never an oracle) while a no-capacity slot is a HARD 409 `NO_CAPACITY` at create AND sign (lock-free in-tx pre-check over owned declared sellable windows, after the agent/wallet locks, before caps — hard rule 2 caps stay same-tx; the authoritative double-booking gate stays the heartbeat pickup under the node row lock: partly-elapsed window or overlapping lease → deterministic skip, stays signed — then resolved by the lease timer (signed → failed, prepay hold released in full, no charge; B3-05 fix round 1); migration 0026 `leases.period_hours` (NULL or ≥ 1, guarded down); signed `lease-contract/1.3` `term.period_hours` (only 1.3 may carry it; stored 1.1/1.2 bodies byte-identical — SI-12 pin extended to triple acceptance); the hold at the `pricing.SlotHold` pro-rated list rate (same operation order as `billing.HourlyCharge`); renewal extends by the SAME H under the B3-04 gate (calendar collision = hard 409 `NO_CAPACITY` / `RENEWAL_CALENDAR_BLOCKED`); REST only — MCP + butler stay day-based; SI-37; B3-07→SI-38, B3-08→SI-39 renumber (docs-only, DECISIONS B3-05(10)); the DECISIONS B3-05 ruling row); B3-06 done (lessor reputation events + the 15-min from-scratch recompute worker — the fixed (eventType, pre-transition status) mapping recorded in the drain transition tx, 30-day window, exact-decimal clamped score + uptime, guarded no-change write; DECISIONS B3-06); B3-07 done (node retirement — body-less `POST /v1/lessors/nodes/{node_id}/retire` with the server-computed `effective_at = now + 30 d` (`NODE_RETIREMENT_NOTICE_DAYS`), the no-oracle 404 family + in-flight 409, no admission during notice (the §6.15 retiring predicate + the pool-deployment listing exclusion) while active leases keep running, the `node.retire` worker (advisory lock `worker:node.retire`, default 5 m) running the effective-time fan-out in ONE idempotent transaction (same-region migration offers, node disabled, pool deployment disabled, lease endpoint keys + live token sessions cascade-revoked, row closed `retired`, `node.retired` event) — no un-retire route; SI-38; DECISIONS B3-07); B3-08 done (owner revenue accounting — `internal/billing/revenue.go`: the split is ONE exact rational division `round(charged × share_bps/10000)` half-away-from-zero to the currency's minor units and the platform keeps the RESIDUAL (`charged − owner`), so owner + platform == charged exactly (no second rounding; SI-1 float-free); every billable money path on an owned node attributes in the SAME transaction as the charge — `settleLeaseInTx` (rental_hour), `ingestUsageBatch`/`ingestFlowUsageBatch` (usage), `ingestPlanUsageBatch` (the CHARGED overflow only — the quota portion is prepaid and never attributed) and `settlePeriod` (SLA credit → `owner.revenue_reversal`, the same rounding on the reversed amount, ref = the credit charge id) — each after the renter-side ledger append (advisory lock already held) with the `lessor_accounts` upsert as the last lock; only the charged amount accrues (absorbed/unbilled were never money), a zero share/amount or a platform/unassigned node is an ok=false no-op (renter billing is never blocked by attribution; a missing node row fails closed), and prepaid plan money (plan_purchase, expiry refund, guarantee credit) is never attributed or reversed (no node accrual exists to reverse — DECISIONS B3-08); ledger entries carry `owner_id` (additive-nullable `sqlc.narg`, NOT part of the entry hash — pre-B3 chains verify unchanged) with a bare-decimal body (`owner_amount` — the B3-03 read sums `body->>'owner_amount'::numeric` by region-local month); the owner entry's seq is deliberately NOT in `Settlement.LedgerSeqs` (renter money movement only); `lessor_accounts.balance` has NO zero floor (reversals drive it negative — tracked owner liability; 0024 has no CHECK, the upsert is a plain `balance += delta`); the share is server-owned: `OWNER_REVENUE_SHARE_BPS` (default 7000, 0..10000, both endpoints legal) read at each process entry point and passed explicitly into the billing/lease/SLA configs (zero is never re-defaulted); reports: additive `?group_by=lessor` on the usage + cost operations ONLY (enum `[lessor]`, any other value/type a 400) — the `by_lessor` section (exact Money + source_refs + the display name in an `untrusted: true` note, hard rule 7) appears only when requested AND owner rows exist, while the additive per-owner line on owner-attributed `by_lease`/`by_contract` rows is present with or without the parameter — no-owner wallets stay byte-identical; `PayoutRail` interface + `PayoutStub` (one `payouts` row hardcoded `'pending'` + `payout.requested` event + audit in one tx — never touching the account/ledger/wallets; NO statement transitions a payout out of `pending`, NO payout worker job, NO API payout route in B3-08 — B3-09 wires the owner-console route); SI-39 (7 static pins) + unit (exact split/rounding table 0/7000/10000 bps, tiny amounts, half-away, CNY/JPY/KWD, bare-decimal body pin) + CI-gated int (`TestInt_OwnerRevenueAccrualOnOwnedNode`, `TestInt_OwnerRevenueUnassignedAndPlatformNodesAccruesNothing`, `TestInt_LessorAccountBalanceNoZeroFloor`, `TestInt_SLAOwnerRevenueReversal`, `TestInt_ReportsGroupByLessor`); DECISIONS B3-08); B3-09 done (lessor owner console + audited admin actions + butler CLI — **the console is a HUMAN surface**: new server-rendered routes in the approval-web server (`internal/approval`) reusing the existing passkey session (`ql_session` cookie, SameSite Strict) + human identity — NO agent-signature verification anywhere in the console code path (hard rule 3), CSRF on every console POST, CSP + `X-Frame-Options: DENY`, pages render server-side data only (hard rule 8: no agent text except the registered agent display name on the admin listing — HTML-escaped, labelled "agent-supplied"); **owner isolation**: every owner read gates on the profile FIRST (non-lessor = the no-oracle `ErrProfileNotFound`; another owner's rows are simply absent from the owner-scoped queries), every owner write resolves the owner's OWN region wallet from the profile region (`GetOwnerWalletByRegion` — never a form field) and scopes its event to it with `AgentID` EMPTY (a human session has no agent wallet); pages: profile (the derived public view), owned nodes (+ a BODY-LESS retirement REQUEST — effective_at stays server-computed, §6.17), calendar (declare/cancel self-use — the same store tx + lead-boundary lock as the agent path, SI-36), revenue (+ the payout stub request — ONE server-issued `co_` Idempotency-Key per rendered revenue form in a hidden `payout_idem` field); **the four admin actions are human passkey-only** — onboarding deny, suspend lessor, emergency node-retirement shortening (a whole-DAYS count 0..365, `new = now + days·24h` computed server-side — never a client timestamp; the guarded UPDATE pins new strictly earlier than old, old still in the future, new >= now), dispute/reputation adjustment — each behind a passkey step-up (the `console_action` ceremony: BEGIN binds the acting admin + action + target to the ceremony; FINISH re-validates the ceremony (kind, same session user, same action) BEFORE `FinishAssertion` and RE-CHECKS the admin role at finish — a step-up begun before a role revocation does not run), and each is ONE db transaction = exactly one event + one audit row whose principal is the ACTING ADMIN with pairwise-distinct action names (`lessor.onboarding_denied` / `lessor.suspended` / `node.retirement_shortened` / `lessor.reputation_disputed` — DECISIONS B3-01 ruling 8); every `Admin*` service method fails closed on the role check as its FIRST statement (`ErrNotAdmin` before ANY store read or mutation); **migration 0027**: `payouts.idempotency_key` (nullable — pre-0027 NULL keys never collide) + the UNIQUE `payouts_owner_idem_idx (owner_id, idempotency_key)` — the payout stub dedupes IN THE DATABASE (fast-path read returns the recorded row; a racing insert surfaces as a 23505 on the index and is answered by RE-READING the recorded row — one row per (owner, key), never a 500, never a second row; the stub still moves no money and the `/v1` spec still never mentions payouts — SI-39(e) stays green, `api/openapi.yaml` untouched) + `rejected` on `lessor_profiles.status` (guarded down restores the three-value CHECK only when no `rejected` rows exist, like 0025): the deny tx marks the confirmation `denied` (kind-pinned, guarded) + the profile `rejected` (guarded, one winner), and a re-Apply RE-OPENS a rejected profile (guarded `rejected → pending`, one winner — a racing re-apply loses with the same no-oracle `ErrAlreadyLessor`); **B3-08 low fixes**: the dispute audit principal is now the acting admin (`AdminID` required on `lessor.DisputeParams`, fail-closed on blank) and `ListWalletLeaseNodeOwners` is WINDOW-scoped (`le.created_at` in the report window — a lease with no in-window owner accrual/reversal rows has no per-lease owner line); **`butler lessor` CLI** (DESIGN §10.3): `apply|profile|nodes|calendar|retire|revenue` — signed writes with a FRESH per-agent Idempotency-Key per write (`<agent_id>:<uuidv7>` — a rerun is a new request, never a replay), `apply` exits 3 (pending passkey confirmation — the /confirm URI is shown; the human approve/deny paths are the only ones), `retire` is body-less, reads render JSON + markdown with the agent-supplied fields labelled `untrusted` (hard rule 7) and no secrets; **SI-40** (7 static pins) + approval console handler units + butler CLI units + lessor console service units + CI-gated int (the dispute audit principal; the 0027 up/down migration smoke); DECISIONS B3-09); B3-10 done (verification + docs closeout — local gates green with the exact outputs in the PROGRESS B3-10 row and the "v1.2 Tier 3 (B3) verification status" bullet; safe review-ledger lows fixed — the real gofmt violation, the dead declare-on-retiring flag, the env-config tests and the console adapter test; the CI-gated B3 test list + deferred items recorded in PROGRESS/DECISIONS; the independent whole-B3 `security-reviewer` review is owed to the controller — no subagents this session). Decisions C (platform price + owner share) and L (`users` + `lessor` role) are owner-confirmed (DECISIONS B1-01 rows); the concrete B3 defaults/rulings (min lead 24 h configurable, 1 h granularity, short slot 4 h, owner share 70 % default configurable bps, reputation 30 d, retirement 30 d, drain lead 15 m, payout stub, admin audit separate) are recorded in the DECISIONS B3-01 row.
 
+### B4 — v1.2 Tier 4: strategy routing, comparison reports, user benchmarks (C-6), market data (C-7) (target 2 weeks; per `docs/superpowers/plans/2026-12-20-v1.2-b4-routing.md`)
+
+B4 adds the routing brain on top of B1 session resolution, B2 plans and B3 lessor supply: **decision D2 (owner-confirmed: session-sticky default — one deployment per session; per-request ranking is the deferred opt-in, out of scope for B4 v1)** takes effect as `internal/router` — a pure admission-first ranking service (admission per §6.18 step 1 reuses the B3 §6.15 calendar predicate + the B3-07 retiring predicate + the §9.3 confidential gate; ranking per §6.18 step 2 with the exact-decimal strategy scores, pinned weights and the deployment-id tie-break). `POST /v1/token/sessions` gains an additive `strategy` (default `cheapest`) + response `strategy`/`score_components`/`reasons`; B1's order-by-id first-deployment pick is superseded by `cheapest` ranking (deterministic; B1's session tests update to the new order). **Comparison reports** (§6.19) reuse `cost_per_1k_tokens` (C-3) + the C-7 baseline (cited source/as-of, stale/missing never silently mixed). **C-6 user benchmarks** (§6.20): signed + idempotent submission for existing catalog node class/recipe/method, `BenchmarkRunner` interface stub (records without executing — no untrusted code/model), immutable `benchmarks` record (0028: `engine_image`/`node_id`/`source`), freshness-gated router input. **C-7 market data** (§6.20): versioned `market_price_refs` (0028) behind a stubbed `MarketDataSource` (no live scraping/API keys), public `GET /v1/catalog/market-data?region=`, report baseline citations — reference data only, never a billing input. No protocol/TLS changes (hard rule 11 preserved); no money-path changes (flow/plan billing, caps and attribution unchanged); reputation never changes the revenue share. All `/v1` changes are additive (A0 freeze: fields/params only). Every task touching `internal/router`, `internal/tokenflow`, `internal/reports`, `internal/nodes`, `db/queries`, `api/openapi.yaml` or `cmd/*` gets a `security-reviewer` PASS before done.
+
+| ID | Task | Main files | Acceptance |
+|---|---|---|---|
+| B4-01 | Sync DESIGN/IMPLEMENTATION to v1.2 Tier 4 + record decision D2 concrete rules | `docs/DESIGN.md`, `docs/IMPLEMENTATION.md`, `docs/DECISIONS.md`, `docs/PROGRESS.md` | DESIGN carries the §0.4 Tier 4 table (strategies + exact semantics, admission-before-ranking criteria incl. §9.3 confidential, session-sticky default + additive `strategy` on session create + response `strategy`/`score_components`/`reasons`, comparison report endpoint + fields, C-6 `POST /v1/benchmarks/run` + immutable record + runner interface stub, C-7 `GET /v1/catalog/market-data?region=` versioned reference prices, events `benchmark.submitted`/`benchmark.recorded`/`market_data.updated`/`route.selected`, untrusted flags, out-of-scope incl. per-request opt-in); IMPLEMENTATION §5 (0028 DDL), §6.18 router algorithm (admission order, exact ranking formulas/weights/tie-breakers, session-tx integration), §6.19 comparison reports, §6.20 C-6/C-7, §9 (this table), §10 (B4 suites) updated; DECISIONS B4-01 rows with the concrete D2 rulings (session-sticky one-deployment-per-session + per-request opt-in scope deferred, exact strategy formulas/weights/defaults, benchmark freshness threshold, market-data stub/versioning/citation rules, C-6 runner stub/no execution, no revenue-share change) |
+| B4-02 | `internal/router` + session routing integration | `internal/router/{router.go,score.go,store.go,…}` + unit/table tests, `internal/tokenflow/sessions.go` (session creation uses the router), `db/queries/*.sql` (+gen), `api/openapi.yaml` (+gen), `cmd/api`, `tests/security/si41_router_test.go`, docs | `SelectDeployment(ctx, SelectInput{Region, RecipeID, Model, Strategy, ContractKind, PlanState, DataClass, Now})` per §6.18: admission first (active pool deployments; region/recipe/model exact; NOT retiring; §6.15 calendar `allowed`; plan serviceable — not expired/refunded/throttled; §9.3 confidential excludes community), then exact-decimal ranking (`cheapest` = lowest TOU-adjusted per-1k output price; `best_value` = the pinned 0.40/0.35/0.15/0.10 composite with relative decode_max + proportional exact redistribution of missing terms; `strongest` = lexicographic (−decode, ttft), no-fresh-benchmark candidates degrade to the end); deterministic deployment-id tie-break; no candidates → `ErrNoCapacity` (generic 409, no oracle); missing ranking data degrades per strategy (never fails an admitted session, `reasons` says so); session-creation tx calls the router instead of ORDER-BY-id (same locked candidate rows), stores additive strategy + score snapshot on the session, writes `route.selected` in the tx; `POST /v1/token/sessions` additive `strategy` (enum, default `cheapest`) + response `strategy`/`score_components`/`reasons` (server-built, no free text; lessor display name `untrusted: true`); usage/billing attribution unchanged; no money caps bypass; **SI-41**: admission-before-ranking (confidential/retiring/draining/self-use never ranked, only ever admitted), deterministic (fixed-input fixture → identical selection across reruns), no cross-tenant oracle (failed selection = generic 409; successful response reveals only the selected deployment's own components), route auth + Idempotency-Key on the write; B1 session tests updated to the new deterministic order |
+| B4-03 | Comparison/recommendation reports | `internal/reports/{comparison.go,builders.go,…}`, `api/openapi.yaml` (+gen), `cmd/api`, `cmd/butler/reports.go` + tests | `GET /v1/reports/comparison?region=&model=` per §6.19: wallet's `cost_per_1k_tokens` (C-3 basis, exact decimal, ledger `source_refs`) + current effective per-1k price; official-API baseline from the newest C-7 version within `MARKET_DATA_MAX_AGE` (source + as_of + version cited, `untrusted: true`; missing/stale → section omitted + note — never a silent mix); regional alternatives (recipes/plans/node classes, exact Money, catalog refs) with per-1k savings vs. the wallet's effective cost (honest — may be negative); public lessor text `untrusted: true`; wallet/region isolation (the wallet section is the isolated part — a wallet without rows gets an empty section, 200); markdown additive; unit + int-compile tests + md snapshot; existing report shapes unchanged (additive endpoint only) |
+| B4-04 | C-6 user-run benchmarks + C-7 market data feed | `db/migrations/0028_routing_benchmarks.sql`, `tests/migrations_test.go`, `internal/benchmarks` (or `internal/pricing` service) + `db/queries/*.sql` (+gen), `api/openapi.yaml` (+gen), `cmd/{api,worker}`, `cmd/butler`, `tests/security/si42_benchmarks_marketdata_test.go` | C-6: `POST /v1/benchmarks/run` (signed + Idempotency-Key; preconditions — node owner/platform-consent + region-scoped 404 no oracle, catalog-valid recipe/node class/method, engine image+version pinned, ctx bounds) → `BenchmarkRunner` interface (B4 stub: records WITHOUT executing — no model download/execution of untrusted input; a real runner is a later task behind the same interface) → immutable `benchmarks` record (0028: `engine_image`/`node_id`/`source` platform\|owner; no UPDATE/DELETE query exists — correction = new row) + `benchmark.submitted`/`benchmark.recorded` events + audit; replay dedupe (same key+body → recorded result, 409 on body mismatch — hard rule 9); `GET /v1/catalog/benchmarks` additive `source`/`node_id`/`measured_at` citations. C-7: `market_price_refs` (0028) + `MarketDataSource` interface (B4 = stubbed seed import — explicit operator action, NO live scraping/API keys/network in default config) writing one new immutable version + `market_data.updated`; public `GET /v1/catalog/market-data?region=` (credential-free; newest version; every row carries `source`/`as_of`/`version` — the citation IS the shape; `untrusted: true` on source text; unknown region → the existing catalog 400); reports baseline citations switch to this feed (§6.19); **money invariant pinned**: billing never reads `market_price_refs` (static pin — no billing import/query of the table) |
+| B4-05 | Verification, final security review, docs/handoff | `docs/PROGRESS.md`, `docs/DECISIONS.md`, `docs/IMPLEMENTATION.md` | `make gen` + lint + unit + `tests/security` + repo compile green locally; CI-gated int/migration list recorded (0028, router admission/ranking table incl. SI-41 pins, comparison report, C-6 submission/record/runner-stub/immutability, C-7 import/versioning/catalog endpoint/baseline citation); `security-reviewer` PASS on the full B4 diff (or recorded owed to the controller per the B2-10/B3-10 precedent); B4 rulings + handoff notes (per-request routing opt-in — deferred post-B4 product decision; real benchmark runner; live market-data sources; longer reputation history; owner-set pricing) recorded in DECISIONS/PROGRESS; launch-gate items (external security review, compliance, real payouts/rails, production frps, CA) restated |
+
+**B4 status (2026-12-21, B4-01):** B4-01 done (docs synced to Tier 4: DESIGN §0.4/§6.1/§6.3/§8.8/§10.1/§10.3/§11, IMPLEMENTATION §5 0028 DDL + §6.18/§6.19/§6.20 + this table + §10 suite, DECISIONS B4-01 rulings, PROGRESS B4 rows); B4-02…B4-05 pending — execute per `docs/superpowers/plans/2026-12-20-v1.2-b4-routing.md`.
+
 ### Launch gate (humans, not the build agent)
 External security review + pen test; regional compliance checklist (DESIGN §9.4); production frps fleet; real payment rails.
 
@@ -1324,6 +1614,7 @@ External security review + pen test; regional compliance checklist (DESIGN §9.4
 - **v1.2 Tier 2 (B1) suites**: token contract JCS/signature tamper + no-rental/no-hold guard (`token-contract/1.0`, SI-12 style, 1.1/1.2 lease suites stay green); pool keys show-once/hashed/rotation/revoke (SI-9 style; `scope_kind`/`contract_id` in event payloads; lease keys unaffected; cross-agent 404 no oracle); session resolution (TTL default 1 h + 60..86400 bounds, deployment admission by region/recipe/model, `NO_CAPACITY`, idempotent replay redacts `session_key` and creates one session, unknown/revoked/expired/cross-agent pool key rejected without oracle); gateway pool mode (`qls_` session key accepted, `qlk_` pool key 401, expired session 401 gateway-side, SNI isolation, usage batch carries `contract_id`/`session_id`, no usage on 401, lease gateway unchanged); flow billing (exact decimals, no hold, wallet never negative, monthly cap includes lease + flow with credits/refunds excluded, overage absorbed, idempotent batch replay, fail-closed on tampered contract/price ref/region/model); migration 0022 up/down constraint smoke (exactly-one-owner CHECKs, bad `scope_kind`/`kind` rejected, `pool_deployments`/`token_sessions` shape). All B1 `TestInt_*` suites above are the CI gate (`make test-int` — testcontainers Postgres; not runnable locally without Docker): local unit/security/lint/compile gates are green as of B1-10 (PROGRESS "v1.2 Tier 2 (B1) verification status" bullet carries the full CI-gated test list).
 - **v1.2 Tier 2b (B2) suites**: plan contract JCS/signature tamper + plan-term validation (`token-contract/1.0` kind plan: exact `plan` term set, quota/price/overflow/guarantee rules, price = exact quota × per-1M sum; flow pins and cross-spec non-replay unchanged — SI-27 extension); plan purchase at sign (exact wallet debit + `plan_purchase` charge + `plan_quotas` row + ledger `billing.plan_purchase` + signatures in one tx; caps edges — over-cap/insufficient → zero writes, fail closed, no confirmation; concurrent sign one winner, no double purchase; no hold anywhere on the plan path); quota drawdown (no-overflow no-charge, overflow exact-decimal + absorbed bounded by monthly headroom + wallet, hard_stop throttle fail-closed + gateway 429 with no usage batch, no double charge, idempotent batch replay); expiry refund (partial/full/zero exact pro-rata, idempotent worker rerun, pool key/session revocation in the same tx, refund excluded from caps; settle-every-overdue — no 24 h lower bound, DESIGN's 24 h is an SLO bound superseded by DECISIONS B2-06(8), the one-shot `refunded_at` guard is the safety mechanism); throughput guarantee (gateway `duration_ms`/`ttft_ms` streaming/non-streaming measurement, exact p95 + tier math, ≥ 100k active-traffic gate, PK dedupe per contract/window, wallet + ledger + event atomic, no low-traffic/no-breach credit, idempotent rerun); migration 0023 up/down constraint smoke (`plan_quotas`/`plan_guarantee_credits` shape, bad `overflow_policy`/`kind`, `remaining ≤ total`). All B2 `TestInt_*` suites are the CI gate (`make test-int` — not runnable locally without Docker); local unit/security/lint/compile gates are recorded per task in PROGRESS, and the complete CI-gated B2 test list (added or updated by B2-02…B2-10) is recorded in the PROGRESS "v1.2 Tier 2b (B2) verification status" bullet (B2-10).
 - **v1.2 Tier 3 (B3) suites**: lessor onboarding/profiles (agent credentials cannot approve — hard rule 3; `untrusted: true` marking on public display name/hardware summary; cross-owner 404 no oracle; node ownership region match; approval pages server-rendered with no agent text); sale calendar (owner-only writes, 1 h granularity, min-lead creation + lock at the lead boundary, overlap rejection, cancel subject to lead time, cross-owner 404); admission (the shared §6.15 predicate on lease create/sign + renewal + token session creation — self_use/drain/lead/retiring rejections deterministic, no declared calendar = not sellable); drain handshake (draining at `starts_at − 15 m`, desired-state drain flag + deadline, gateway 503 `NODE_DRAINING` with no usage batch on rejected requests, in-flight finish, `drained` on control report, idempotent transitions, undeclared self-use violation once); short-slot rental (≥ 4 h window fits, proration + min billable hour, hold in the same tx as the caps, renewal respects the calendar, occupied/self-use/drain/lead rejections, platform nodes unchanged); reputation (30-day window recompute deterministic/idempotent, event kinds `lead_time`/`accuracy`/`no_show`/`violation`, no money-history change, public profile exposure); retirement (30-day notice server-computed, no admission during notice, active leases keep running then same-region migration offer, frpc/cert revocation + pool-deployment/key/session fan-out at effective, idempotent worker, no silent un-retire); owner revenue (exact split rounding to minor units — owner + platform sum exactly to the charged amount, same-tx atomicity with the charge, reversal math incl. negative-balance tracked liability, absorbed/unbilled accrue nothing, renter wallet untouched, platform nodes accrue nothing, cross-region/owner isolation, `?group_by=lessor` + per-owner line byte-identical when no owner rows); payout stub (records `pending` only — no rail, no real money, no automatic debit of the owner balance); owner console (passkey session, admin money actions individually audited and separate from usage logs); migration 0024 up/down constraint smoke (`user_roles`/`lessor_profiles`/`node_availability`/`lessor_reputation_events`/`lessor_accounts`/`payouts`/`node_retirements` shape, bad kind/status/weekday/window-validity, `ledger_entries.owner_id` additive-nullable + index, guarded down). All B3 `TestInt_*` suites are the CI gate (`make test-int` — testcontainers Postgres; not runnable locally without Docker). Local unit/security/lint/compile gates are recorded per task in PROGRESS, and the complete CI-gated B3 test list (added or updated by B3-02…B3-10) is recorded in the PROGRESS "v1.2 Tier 3 (B3) verification status" bullet (B3-10).
+- **v1.2 Tier 4 (B4) suites**: strategy router (admission-before-ranking — retiring/draining/self-use/expired-plan/confidential-on-community candidates are EXCLUDED, never ranked; region/recipe/model exact; no candidates → `ErrNoCapacity` generic 409 no oracle; the exact-decimal strategy table — `cheapest` lowest TOU-adjusted per-1k price, `strongest` lexicographic (−decode, ttft) with no-fresh-benchmark candidates degrading to the end, `best_value` the pinned 0.40/0.35/0.15/0.10 composite with relative `decode_max` + proportional exact redistribution of missing terms — reputation never disqualifies, never touches the revenue share); deterministic deployment-id tie-break + fixed-input determinism pin (SI-41); session-creation integration (router called instead of ORDER-BY-id under the same locks, strategy + score snapshot stored, `route.selected` in the tx, idempotent replay redacts the session key, usage/billing attribution unchanged, no caps bypass); comparison reports (wallet/region isolation, exact Money + `source_refs` on every figure, baseline cited with source/as_of/version and `untrusted: true`, missing/stale baseline → omitted + note never mixed, alternatives with honest (possibly negative) savings, md snapshot, additive endpoint — existing report shapes byte-identical); C-6 benchmarks (signed + Idempotency-Key preconditions — owner/platform consent, region-scoped 404 no oracle, catalog-valid recipe/node class/method, engine image+version pinned, ctx bounds; `BenchmarkRunner` stub records WITHOUT executing — static pin: no exec/network/model-download in the stub; immutable record — no UPDATE/DELETE query exists for `benchmarks` (static pin) + correction = new row; `benchmark.submitted`/`benchmark.recorded` events + audit; replay dedupe 409 on body mismatch); C-7 market data (stubbed `MarketDataSource` — no live scraping/API keys/network in default config, static pin; one new immutable version per import + `market_data.updated`, existing versions never mutated; public `GET /v1/catalog/market-data?region=` newest-version shape with per-row `source`/`as_of`/`version` citation + `untrusted: true` + unknown-region 400; **money invariant: billing never reads `market_price_refs`** (static pin — no billing import/query of the table)); migration 0028 up/down constraint smoke (`benchmark_submissions` shape + status CHECK + indexes, `benchmarks` added columns `engine_image`/`node_id`/`source` + CHECK + seed rows keep `source='platform'`, `market_price_refs` shape + UNIQUE (version, region_id, model) + index, guarded down). All B4 `TestInt_*` suites are the CI gate (`make test-int` — testcontainers Postgres; not runnable locally without Docker). Local unit/security/lint/compile gates are recorded per task in PROGRESS, and the complete CI-gated B4 test list (added or updated by B4-02…B4-05) is recorded in the PROGRESS "v1.2 Tier 4 (B4) verification status" bullet (B4-05).
 - **Golden files**: md reports, contract JSON, approval page HTML.
 
 ## 11. Definition of done (per task)
