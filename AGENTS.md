@@ -1,4 +1,4 @@
-# Project instructions — Agent-Native Compute Lease Platform
+# Project instructions — smartLease
 
 You are building the platform specified in `docs/DESIGN.md` (product/API spec, v1.1).
 How to build it (stack, layout, data model, tasks) is in `docs/IMPLEMENTATION.md`.

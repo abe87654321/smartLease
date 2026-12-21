@@ -1,4 +1,4 @@
-// Command butler is the Compute Lease agent CLI.
+// Command butler is the smartLease agent CLI.
 package main
 
 import (

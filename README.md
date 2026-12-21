@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/readme-hero.svg" alt="Compute Lease — Rent the machine. Keep the receipt." width="100%">
+<img src="docs/assets/readme-hero.svg" alt="smartLease — Rent the machine. Keep the receipt." width="100%">
 
 <br>
 
@@ -14,13 +14,13 @@
 
 </div>
 
-> **Bring Your Own Agent (BYOA).** The website is not the front end — your agent is. Compute Lease is a headless service, a machine-readable lease contract, and an append-only trust layer for renting compute from an agent.
+> **Bring Your Own Agent (BYOA).** The website is not the front end — your agent is. smartLease is a headless service, a machine-readable lease contract, and an append-only trust layer for renting compute from an agent.
 
 ---
 
 ## Why this feels different
 
-| Most compute platforms | Compute Lease |
+| Most compute platforms | smartLease |
 |---|---|
 | A dashboard for humans to click | A CLI + REST/OpenAPI surface built for agents |
 | Price shown in a browser; trust implied | Every quote cites a measured `benchmark_id` |

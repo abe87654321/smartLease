@@ -1,12 +1,12 @@
 openapi: 3.1.0
 info:
-  title: Compute Lease API
+  title: smartLease API
   version: 1.1.0
   license:
     name: Proprietary
     identifier: LicenseRef-Proprietary
   description: |
-    Agent-Native Compute Lease Platform API (v1).
+    smartLease API (v1), for agent-native compute leasing.
     All money values use the typed Money object with a decimal string amount
     and an ISO 4217 currency. Errors carry a machine-readable code and
     remediation. Authenticated agent routes require both an opaque Bearer

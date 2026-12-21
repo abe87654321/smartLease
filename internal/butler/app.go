@@ -144,7 +144,7 @@ func (a *App) newRootCommand() *cobra.Command {
 	opts := &globalOptions{}
 	root := &cobra.Command{
 		Use:           "butler",
-		Short:         "Compute Lease agent CLI",
+		Short:         "smartLease agent CLI",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}

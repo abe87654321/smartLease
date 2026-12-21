@@ -50,7 +50,7 @@ func (u *User) WebAuthnID() []byte { return []byte(u.ID) }
 func (u *User) WebAuthnName() string { return u.ID }
 
 // WebAuthnDisplayName returns the human-palatable account label.
-func (u *User) WebAuthnDisplayName() string { return "Compute Lease user" }
+func (u *User) WebAuthnDisplayName() string { return "smartLease user" }
 
 // WebAuthnCredentials returns the user's registered passkeys.
 func (u *User) WebAuthnCredentials() []webauthn.Credential { return u.Credentials }
@@ -118,7 +118,7 @@ func NewService(store Store, cfg Config) (*Service, error) {
 		return nil, errors.New("approval: RPID and RPOrigins are required")
 	}
 	if cfg.RPDisplayName == "" {
-		cfg.RPDisplayName = "Compute Lease"
+		cfg.RPDisplayName = "smartLease"
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

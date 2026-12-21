@@ -1,4 +1,4 @@
-# Agent-Native Compute Lease API Design — v1.2
+# smartLease API Design — v1.2
 
 > Core thesis: **Bring Your Own Agent (BYOA).** The user's home agent (Claude Code / Codex / Devin / OpenClaw / opencode / pi / hermes / workbuddy…) **is** the front end. The website is demoted from "experience entrance" to a **headless service + trustworthy contract ledger + reporting surface**.
 > What we build is four things: **an MCP server, a CLI, a machine-readable lease contract, and a reporting + trust layer.**

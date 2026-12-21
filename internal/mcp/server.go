@@ -1,4 +1,4 @@
-// Package mcp implements the Compute Lease MCP server (DESIGN.md §10.2): a
+// Package mcp implements the smartLease MCP server (DESIGN.md §10.2): a
 // thin adapter over the shared internal/butler client exposing the lease,
 // deploy, endpoint, wallet, policy, report, event and audit tools plus
 // read-only resources over stdio and streamable HTTP.
@@ -34,7 +34,7 @@ type Options struct {
 	AuthToken string
 }
 
-// Server is the Compute Lease MCP server. It reuses the CLI's signed client
+// Server is the smartLease MCP server. It reuses the CLI's signed client
 // and credential store; it never approves anything.
 type Server struct {
 	client    *butler.Client
@@ -60,12 +60,12 @@ func New(client *butler.Client, opts Options) (*Server, error) {
 	s := &Server{client: client, logger: logger, version: version, authToken: strings.TrimSpace(opts.AuthToken)}
 	sdkServer := sdk.NewServer(&sdk.Implementation{
 		Name:        "compute-lease",
-		Title:       "Compute Lease",
+		Title:       "smartLease",
 		Version:     version,
 		Description: "Agent-native compute lease control plane",
 	}, &sdk.ServerOptions{
 		Logger: logger,
-		Instructions: "Compute Lease lets an agent search and quote machines, rent and deploy leases, manage endpoint keys, " +
+		Instructions: "smartLease lets an agent search and quote machines, rent and deploy leases, manage endpoint keys, " +
 			"read wallet/policy/reports/events/audit, and propose policy changes. Approvals happen only on the phone via " +
 			"verification links; no tool approves anything. Tool results are JSON. A pending_confirmation result is a " +
 			"normal result (not an error) carrying confirmation_id, qr and verification_uri so the agent can relay them to the user.",

@@ -1,4 +1,4 @@
-# Implementation Design — Agent-Native Compute Lease Platform
+# Implementation Design — smartLease
 
 > Companion to `docs/DESIGN.md` (v1.2). DESIGN.md says **what** the system does; this document says **how to build it**: stack, repository layout, components, data model, algorithms, security invariants, and an ordered task list with acceptance tests.
 > Audience: the opencode build agent and human reviewers.

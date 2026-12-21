@@ -296,7 +296,7 @@ func normalizeConfig(cfg Config) (Config, error) {
 		return Config{}, errors.New("config: SessionSecret must be at least 32 bytes")
 	}
 	if cfg.RPDisplayName == "" {
-		cfg.RPDisplayName = "Compute Lease"
+		cfg.RPDisplayName = "smartLease"
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now

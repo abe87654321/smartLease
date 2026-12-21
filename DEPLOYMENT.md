@@ -1,6 +1,6 @@
 # Deployment Guide — Ubuntu (中文 / English)
 
-> **Scope:** this guide deploys a **test/staging** instance of Compute Lease on Ubuntu (PostgreSQL 16 + `api` + `worker` + optional `nodeagent`).
+> **Scope:** this guide deploys a **test/staging** instance of smartLease on Ubuntu (PostgreSQL 16 + `api` + `worker` + optional `nodeagent`).
 > Before exposing a public production service, complete the launch gate and owner decisions listed in [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) §12 and §9, and read the production limitations in section 12 below.
 >
 > 本文档同样适用于 **Ubuntu 测试机/预发环境**。正式公网发布前必须完成 [`docs/IMPLEMENTATION.md`](docs/IMPLEMENTATION.md) §12 与 §9 的 owner 决策和 launch gate，并阅读第 12 节的已知限制。
@@ -229,7 +229,7 @@ sudo chmod 600 /etc/compute-lease/worker.env
 
 ```ini
 [Unit]
-Description=Compute Lease API
+Description=smartLease API
 After=network-online.target
 Wants=network-online.target
 
@@ -255,7 +255,7 @@ WantedBy=multi-user.target
 
 ```ini
 [Unit]
-Description=Compute Lease Worker
+Description=smartLease Worker
 After=network-online.target
 Wants=network-online.target
 
@@ -803,7 +803,7 @@ Create `/etc/systemd/system/compute-lease-api.service`:
 
 ```ini
 [Unit]
-Description=Compute Lease API
+Description=smartLease API
 After=network-online.target
 Wants=network-online.target
 
@@ -829,7 +829,7 @@ Create `/etc/systemd/system/compute-lease-worker.service`:
 
 ```ini
 [Unit]
-Description=Compute Lease Worker
+Description=smartLease Worker
 After=network-online.target
 Wants=network-online.target
 

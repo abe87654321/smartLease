@@ -1,4 +1,4 @@
-// Command mcp is the Compute Lease MCP server (stdio + streamable HTTP).
+// Command mcp is the smartLease MCP server (stdio + streamable HTTP).
 // It is a thin wrapper over the same internal/butler client and credential
 // store as cmd/butler and exposes DESIGN.md §10.2 tools/resources with no
 // approval tool.

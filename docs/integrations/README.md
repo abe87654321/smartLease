@@ -1,6 +1,6 @@
 # Agent client integrations — opencode & Claude Code
 
-Compute Lease exposes one MCP server, `compute-lease` (DESIGN §10.2), with
+smartLease exposes one MCP server, `compute-lease` (DESIGN §10.2), with
 20 tools and 5 resources. opencode and Claude Code both connect to the same
 `bin/mcp` binary (stdio or streamable HTTP), which wraps the shared signed
 client and credential store used by `butler`. There is no separate OAuth
