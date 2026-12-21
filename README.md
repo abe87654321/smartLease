@@ -43,16 +43,16 @@ flowchart LR
 
   subgraph AgentHost["Agent host"]
     Agent["Your agent<br/>Claude Code / Codex / opencode / scripts"]
-    CLI["butler CLI<br/>Ed25519 key + signed requests"]
+    CLI["butler CLI<br/>agent key + signed requests"]
     MCPServer["MCP server — cmd/mcp<br/>stdio / streamable HTTP, no approval tool"]
   end
 
   subgraph Control["Control plane — cmd/api"]
-    Auth["auth + nonce + Ed25519<br/>tokens, rate limit, idempotency"]
+    Auth["auth + nonce + request signatures<br/>tokens, rate limit, idempotency"]
     Approval["passkey /link + /confirm<br/>owner + admin console"]
     Policy["policy versions + proposals<br/>caps enforced in the money tx"]
     Catalog["catalog + quotes<br/>models, machines, recipes, benchmarks, market data"]
-    Lease["leases + contracts<br/>state machine, holds, JCS, Ed25519"]
+    Lease["leases + contracts<br/>state machine, holds, JCS, signatures"]
     Router["strategy router<br/>admission first → cheapest / best_value / strongest"]
     TokenFlow["token flow<br/>sessions, pool keys, plans, quota"]
     Lessor["lessor supply<br/>onboarding, calendar, reputation, retirement"]
