@@ -782,7 +782,7 @@ func TestCLITokenPlanContractCreateSignGet(t *testing.T) {
 	md := out.String()
 	for _, want := range []string{
 		"# Token contract ct_test01", "- Kind: plan", "- State: draft",
-		"## Plan term (signed)",
+		"## Plan term (draft)",
 		"- Price: 69.00 CNY (server-computed, signed at sign; purchase happens at sign)",
 		"- Quota: in 100000000 / out 10000000 / cache 3000",
 		"- Valid days: 30", "- Max concurrency: 4", "- Max context: 300000",
@@ -890,7 +890,8 @@ func TestCLITokenPlanContractCreateSignGet(t *testing.T) {
 	md = out.String()
 	for _, want := range []string{
 		"# Token contract ct_test01", "- Kind: plan", "- State: signed",
-		"## Plan term (signed)", "- Price: 69.00 CNY",
+		"## Plan term (signed)",
+		"- Price: 69.00 CNY (server-computed; signed and purchased at sign)",
 		"## Plan state",
 		"- Purchased at: " + clock.Now().UTC().Format(time.RFC3339),
 		"- Valid until: " + clock.Now().AddDate(0, 0, 30).UTC().Format(time.RFC3339),

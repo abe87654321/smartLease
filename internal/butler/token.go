@@ -627,15 +627,22 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 	return tokenCmd
 }
 
-// writePlanTermMD renders the signed plan term of a kind-plan contract
-// (present in the body from draft — the server-computed price is shown in
-// the draft and signed in at sign; DESIGN §4.1/§10.3). Money stays an exact
-// decimal string (SI-1); the guarantee floors in the contract body are the
-// signed values.
+// writePlanTermMD renders the plan term of a kind-plan contract (present in
+// the body from draft — the server-computed price is shown in the draft and
+// signed in at sign; purchase happens at sign; DESIGN §4.1/§10.3). The
+// heading reflects the contract state: drafts are not signed yet. Money
+// stays an exact decimal string (SI-1); the guarantee floors in the contract
+// body are the signed values.
 func writePlanTermMD(b *strings.Builder, r *api.TokenContractResponse) {
 	p := r.Contract.Plan
-	fmt.Fprintf(b, "\n## Plan term (signed)\n\n- Price: %s %s (server-computed, signed at sign; purchase happens at sign)\n",
-		mdCell(p.Price.Amount), mdCell(p.Price.Currency))
+	state := "signed"
+	priceNote := " (server-computed; signed and purchased at sign)"
+	if r.State == "draft" {
+		state = "draft"
+		priceNote = " (server-computed, signed at sign; purchase happens at sign)"
+	}
+	fmt.Fprintf(b, "\n## Plan term (%s)\n\n- Price: %s %s%s\n",
+		state, mdCell(p.Price.Amount), mdCell(p.Price.Currency), priceNote)
 	fmt.Fprintf(b, "- Quota: in %d / out %d / cache %d\n- Valid days: %d\n- Max concurrency: %d\n- Max context: %d\n- Overflow policy: %s\n",
 		p.Quota.In, p.Quota.Out, p.Quota.Cache, p.ValidDays, p.MaxConcurrency, p.MaxContext, mdCell(string(p.OverflowPolicy)))
 	fmt.Fprintf(b, "- Throughput guarantee: window %d min, benchmark %s (min decode %s tok/s, max TTFT %s ms)\n",

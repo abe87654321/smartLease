@@ -31,8 +31,10 @@ import (
 
 const (
 	// EventPlanQuotaExhausted is emitted exactly once, by the ingest
-	// transaction that first exhausts the plan's total remaining quota
-	// (DESIGN.md §6.3: "emitted once per exhaustion").
+	// transaction that first exhausts a HARD_STOP plan's total remaining
+	// quota (DESIGN.md §6.3: "emitted once per exhaustion"; only hard_stop
+	// plans throttle, so a flow plan's exhaustion — its overflow keeps
+	// being charged — emits nothing).
 	EventPlanQuotaExhausted = "plan.quota_exhausted"
 	// EventPlanThrottled is emitted when a hard_stop plan is marked
 	// throttled; deduped like cap events (DESIGN.md §6.3). The gateway

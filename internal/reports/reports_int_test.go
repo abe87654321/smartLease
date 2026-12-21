@@ -488,6 +488,34 @@ func TestInt_ReportsPlanContractInclusion(t *testing.T) {
 	ag1, ag2 := "ag_p1_"+suffix, "ag_p2_"+suffix
 	ct1, ctOther := "ctp1_"+suffix, "ctpo_"+suffix
 
+	// Shared-pool hygiene (B2-10, B2-08 review low): this test inserts a
+	// PENDING usage batch (b_p2) and contracts/charges that the unscoped
+	// whole-table sweeps (billing RunUsageIngest / RunPlanExpiry) would pick
+	// up in a LATER test on the same TEST_DATABASE_URL — a leftover pending
+	// batch would be ingested by a later tick (breaking its len(results)
+	// assertion). Remove every row this test creates (children first).
+	// The region row is a shared seed (ON CONFLICT DO NOTHING) and stays.
+	t.Cleanup(func() {
+		for _, stmt := range []string{
+			`DELETE FROM usage_batches WHERE contract_id IN ($1, $2)`,
+			`DELETE FROM charges WHERE contract_id IN ($1, $2)`,
+			`DELETE FROM contracts WHERE id IN ($1, $2)`,
+		} {
+			if _, err := pool.Exec(ctx, stmt, ct1, ctOther); err != nil {
+				t.Logf("cleanup report plan contract rows: %v", err)
+			}
+		}
+		if _, err := pool.Exec(ctx, `DELETE FROM agents WHERE id IN ($1, $2)`, ag1, ag2); err != nil {
+			t.Logf("cleanup report plan agents: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `DELETE FROM wallets WHERE id IN ($1, $2)`, w1, w2); err != nil {
+			t.Logf("cleanup report plan wallets: %v", err)
+		}
+		if _, err := pool.Exec(ctx, `DELETE FROM users WHERE id IN ($1, $2)`, u1, u2); err != nil {
+			t.Logf("cleanup report plan users: %v", err)
+		}
+	})
+
 	mustExec(t, pool, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
 		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`)
 	mustExec(t, pool, `INSERT INTO users (id, created_at) VALUES ($1, $2), ($3, $2)`, u1, now, u2)

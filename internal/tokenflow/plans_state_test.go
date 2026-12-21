@@ -6,6 +6,8 @@ package tokenflow
 // from the verified signed body (exact decimal threshold strings, SI-1).
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,4 +145,76 @@ func TestPlanStateFromRowJoinsRowAndSignedGuarantee(t *testing.T) {
 		ps2.Guarantee.MinDecodeTokS != "52.5" || ps2.RefundedAt != nil || ps2.RefundAmount != nil {
 		t.Fatalf("row-only plan state = %+v", ps2)
 	}
+}
+
+// TestPlanStateGuaranteeCreditTiersNeverNullOnTheWire pins the B2-10
+// (B2-08 review low) wire-format guarantee: every plan state the API can
+// produce — the Sign response (planStateAtPurchase) and Get
+// (planStateFromRow with the verified signed body) — marshals
+// `guarantee.credit_tiers` as the five-element standard tier array, never
+// `"credit_tiers": null`. The row-only fallback (nil signed body, which
+// would render null) is unreachable from the API: Get passes the
+// hash-verified ThroughputGuarantee and Sign passes the just-signed body,
+// and tokencontract.Validate rejects a plan body whose credit_tiers are not
+// the closed standard set — so a nil tier slice cannot reach the wire
+// through a valid signed plan. This pin fails closed if that invariant is
+// ever weakened (e.g. a future optional guarantee term).
+func TestPlanStateGuaranteeCreditTiersNeverNullOnTheWire(t *testing.T) {
+	c := tokencontract.TokenContract{
+		Plan: &tokencontract.Plan{
+			Quota:          tokencontract.Quota{In: 100, Out: 200, Cache: 300},
+			ValidDays:      30,
+			MaxConcurrency: 4,
+			MaxContext:     32768,
+			OverflowPolicy: tokencontract.OverflowFlow,
+			ThroughputGuarantee: tokencontract.ThroughputGuarantee{
+				BenchmarkID:   "bm-unit",
+				MinDecodeTokS: contract.MustDecimal("52.5"),
+				MaxTTFTMs:     contract.MustDecimal("1500.25"),
+				WindowMinutes: 45,
+				CreditTiers:   tokencontract.StandardCreditTiers,
+			},
+		},
+	}
+	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	check := func(name string, ps *PlanState) {
+		t.Helper()
+		if ps == nil || ps.Guarantee == nil {
+			t.Fatalf("%s: no plan state / guarantee", name)
+		}
+		b, err := json.Marshal(ps)
+		if err != nil {
+			t.Fatalf("%s: marshal: %v", name, err)
+		}
+		s := string(b)
+		if strings.Contains(s, `:null`) {
+			t.Fatalf("%s: JSON carries a null field: %s", name, s)
+		}
+		if n := strings.Count(s, `"credit_pct"`); n != len(standardPlanCreditTiersInternal) {
+			t.Fatalf("%s: %d credit_pct fields, want %d: %s", name, n, len(standardPlanCreditTiersInternal), s)
+		}
+	}
+	check("sign response", planStateAtPurchase(c, now))
+
+	ts := func(tm time.Time) pgtype.Timestamptz { return pgtype.Timestamptz{Time: tm, Valid: true} }
+	row := db.GetPlanQuotasRow{
+		ContractID:    "ct_unit",
+		TokensInTotal: 100, TokensInRemaining: 100,
+		TokensOutTotal: 200, TokensOutRemaining: 200,
+		TokensCacheTotal: 300, TokensCacheRemaining: 300,
+		ValidUntil:     ts(now.AddDate(0, 0, 30)),
+		MaxConcurrency: 4,
+		MaxContext:     32768,
+		OverflowPolicy: "flow",
+		Price:          "10.00", Currency: "CNY",
+		PurchasedAt:            ts(now),
+		GuaranteeWindowMinutes: 45,
+		GuaranteeMinDecodeTokS: "52.5",
+		GuaranteeMaxTtftMs:     "1500.25",
+	}
+	ps, err := planStateFromRow(row, &c.Plan.ThroughputGuarantee)
+	if err != nil {
+		t.Fatalf("planStateFromRow: %v", err)
+	}
+	check("get response", ps)
 }

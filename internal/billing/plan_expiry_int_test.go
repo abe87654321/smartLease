@@ -130,16 +130,22 @@ func setPlanExpiryRemaining(t *testing.T, ctx context.Context, pool *pgxpool.Poo
 }
 
 // cleanupPlanContractRows removes a plan contract's rows (usage batches,
-// token sessions, pool keys, plan_quotas, contract) at test end so a
-// FAIL-CLOSED test — which deliberately leaves an expired-unsettled plan or
-// a pending batch behind — cannot poison a LATER test on a shared
-// TEST_DATABASE_URL pool: ListExpiredUnsettledPlans and
+// token sessions, pool keys, plan_quotas, charges, guarantee credits,
+// contract) at test end so a FAIL-CLOSED test — which deliberately leaves an
+// expired-unsettled plan or a pending batch behind — cannot poison a LATER
+// test on a shared TEST_DATABASE_URL pool: ListExpiredUnsettledPlans and
 // ListPendingUsageBatches are unscoped whole-table sweeps, so a leftover
 // expired-unsettled plan (healthy or tampered) would be settled or
 // re-errored by a later RunPlanExpiry, and a leftover pending batch would be
 // ingested by a later RunUsageIngest (breaking its len(results) assertion).
-// The fail-closed paths write no money rows, so no charge/ledger cleanup is
-// needed. Children are deleted before the contract (0022 FKs). Registered
+// The current fail-closed call sites write no money rows, so the charge and
+// plan_guarantee_credits deletes are no-ops there; they are included so a
+// future test that leaves money rows behind cannot orphan an FK reference
+// into the deleted contract (0022: charges.contract_id, 0023:
+// plan_guarantee_credits.contract_id). Ledger entries are append-only
+// (hard rule 5 — the DB trigger forbids UPDATE/DELETE) and are left in place;
+// they are wallet/region scoped and never swept by the plan workers.
+// Children are deleted before the contract (0022 FKs). Registered
 // via t.Cleanup so the rows are removed even when the test fails.
 func cleanupPlanContractRows(t *testing.T, ctx context.Context, pool *pgxpool.Pool, contractID string) {
 	t.Helper()
@@ -149,6 +155,8 @@ func cleanupPlanContractRows(t *testing.T, ctx context.Context, pool *pgxpool.Po
 			`DELETE FROM token_sessions WHERE contract_id = $1`,
 			`DELETE FROM endpoint_keys WHERE contract_id = $1`,
 			`DELETE FROM plan_quotas WHERE contract_id = $1`,
+			`DELETE FROM charges WHERE contract_id = $1`,
+			`DELETE FROM plan_guarantee_credits WHERE contract_id = $1`,
 			`DELETE FROM contracts WHERE id = $1`,
 		} {
 			if _, err := pool.Exec(ctx, stmt, contractID); err != nil {

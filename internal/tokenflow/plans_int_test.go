@@ -717,3 +717,45 @@ func TestInt_PlanSessionCrossAgentNoOracle(t *testing.T) {
 		t.Fatalf("sessions after cross-agent attempts = %d err=%v, want 0", sessionCount, err)
 	}
 }
+
+// TestInt_GetSignedPlanWithoutQuotasFailsClosed pins the B2-10 (B2-04
+// ruling 2) data-corruption branch: the sign transaction creates the
+// plan_quotas row atomically with the signatures, so a signed plan missing
+// it is corruption — Get must fail closed with ErrContractInvalid (never a
+// nil plan_state, never a silent success). CI gate (TestInt_*).
+func TestInt_GetSignedPlanWithoutQuotasFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("plnnoqu_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 7, 0, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	setPolicyCaps(t, ctx, pool, f, "1000.00", "5000.00")
+	clockNow := now
+	svc, _ := newFlowService(t, pool, func() time.Time { return clockNow })
+
+	res, err := svc.CreatePlan(ctx, planTermInput(f))
+	if err != nil {
+		t.Fatalf("CreatePlan: %v", err)
+	}
+	sig := flowLesseeSignature(t, res.Contract, f.lesseePriv, clockNow)
+	if _, err := svc.Sign(ctx, tokenflow.SignInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID, LesseeSig: sig,
+	}); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM plan_quotas WHERE contract_id = $1`, res.ContractID).
+		Scan(&n); err != nil || n != 1 {
+		t.Fatalf("plan_quotas rows = %d err=%v, want 1 before corruption", n, err)
+	}
+	// Simulate the corruption: remove the row the sign tx created atomically
+	// with the signatures.
+	if _, err := pool.Exec(ctx, `DELETE FROM plan_quotas WHERE contract_id = $1`, res.ContractID); err != nil {
+		t.Fatalf("delete plan_quotas: %v", err)
+	}
+	if _, err := svc.Get(ctx, tokenflow.GetInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID,
+	}); !errors.Is(err, tokenflow.ErrContractInvalid) {
+		t.Fatalf("Get on a signed plan without plan_quotas err = %v, want ErrContractInvalid (fail closed)", err)
+	}
+}
