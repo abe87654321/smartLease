@@ -1,0 +1,546 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>漫画看懂 smartLease</title>
+<meta name="claude:search" content="漫画风格的 smartLease 介绍页：让用户自己的 AI 智能体在用户设定的限额内租 GPU 机器。按步骤讲一次完整的租用，带限额和按小时计费两个互动演示，并介绍机主、安全、项目进度、常见疑问和词汇表。">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" media="print" onload="this.media='all'" href="https://fonts.googleapis.com/css2?family=ZCOOL+KuaiLe&family=Noto+Sans+SC:wght@400;500;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Comic-book long page, one light paper theme on purpose. Colours come from the smartLease avatar. */
+:root{
+  color-scheme:light;
+  --paper:#e5f5f2; --panel:#ffffff; --ink:#0e2b30; --muted:#4b666a; --rule:#c4dcd7;
+  --amber:#ffb000; --amber-d:#b87400; --coral:#ff6b5b; --teal:#0f8f86; --blue:#2f6fc9; --green:#1d8a56; --silver:#8fa5a6; --mint:#b5dad3;
+  --f-body:"Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --f-comic:"ZCOOL KuaiLe","Noto Sans SC","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  --f-mono:"JetBrains Mono",ui-monospace,Menlo,Consolas,"PingFang SC","Microsoft YaHei",monospace;
+}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--paper);color:var(--ink);font-family:var(--f-body);font-size:16px;line-height:1.75;padding:0 16px 72px;overflow-x:clip;
+  background-image:radial-gradient(rgba(14,43,48,.08) 1px,transparent 1.2px);background-size:14px 14px}
+.wrap{max-width:1100px;margin:0 auto}
+h1,h2,h3{margin:0;line-height:1.25;text-wrap:balance}
+p{margin:0}
+.scroll{overflow-x:auto}
+
+/* cover */
+.cover{padding-block:32px 20px;display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,.9fr);gap:28px;align-items:center}
+.brand{display:flex;align-items:center;gap:14px}
+.brand svg{width:clamp(58px,9vw,84px);height:auto;flex:none}
+.cover h1{font-family:var(--f-comic);font-size:clamp(42px,7.4vw,78px);font-weight:400;line-height:1.05}
+.cover h1 .hl{background:linear-gradient(transparent 60%,var(--amber) 60%);padding:0 .06em}
+.cover .tag1{font-family:var(--f-comic);font-size:clamp(22px,3vw,30px);margin-top:14px;line-height:1.25}
+.cover .sub{font-size:17px;color:var(--muted);margin-top:10px;max-width:36em}
+.statusline{display:inline-block;margin-top:14px;font-size:14px;background:var(--panel);border:2px dashed var(--ink);border-radius:8px;padding:4px 12px}
+.cast{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:12px;margin-top:8px}
+.castcard{background:var(--panel);border:2.5px solid var(--ink);border-radius:12px;padding:8px 12px;display:grid;grid-template-columns:52px minmax(0,1fr);gap:10px;align-items:center;font-size:13.5px;line-height:1.4;box-shadow:3px 3px 0 var(--ink)}
+.castcard b{display:block;font-size:15px}
+.castcard svg{width:52px;height:auto}
+.coverart{background:var(--panel);border:3px solid var(--ink);border-radius:18px;box-shadow:6px 6px 0 var(--ink);padding:10px}
+.coverart svg{display:block;width:100%;height:auto}
+.toc{display:flex;flex-wrap:wrap;gap:8px;margin-top:22px}
+.toc a,.lang{font-size:14px;color:var(--ink);text-decoration:none;background:var(--panel);border:2px solid var(--ink);border-radius:999px;padding:4px 13px}
+.toc a:hover,.lang:hover{background:var(--amber)}
+a:focus-visible,.btn:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.topbar{display:flex;justify-content:flex-end;padding-top:16px}
+@media (max-width:1000px){.cast{grid-template-columns:repeat(auto-fit,minmax(200px,1fr))}}
+@media (max-width:820px){.cover{grid-template-columns:1fr}}
+
+/* chapters */
+.chapter{padding-block:56px 8px;display:grid;gap:20px;grid-template-columns:minmax(0,1fr)}
+.chap-h{display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.chap-h .no{font-family:var(--f-comic);font-size:19px;background:var(--ink);color:var(--amber);border-radius:8px;padding:2px 12px;transform:rotate(-3deg)}
+.chap-h h2{font-family:var(--f-comic);font-weight:400;font-size:clamp(27px,4vw,38px)}
+.lead{max-width:44em;font-size:16.5px}
+.lead b{background:linear-gradient(transparent 62%,var(--amber) 62%)}
+.sub2{font-family:var(--f-comic);font-weight:400;font-size:24px;margin-top:10px}
+
+/* panels */
+.strip{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:14px}
+.strip.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (max-width:860px){.strip,.strip.two{grid-template-columns:minmax(0,1fr)}}
+.panel{background:var(--panel);border:3px solid var(--ink);border-radius:6px;box-shadow:4px 4px 0 var(--ink);display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr auto;margin:0;overflow:hidden}
+.panel .bubbles{display:grid;gap:14px;padding:12px 12px 6px}
+.panel svg.art{display:block;width:100%;height:auto;align-self:end}
+.panel figcaption{background:var(--amber);border-top:3px solid var(--ink);padding:6px 12px;font-size:14px;font-weight:600}
+.bubble{position:relative;background:#fff;border:2.5px solid var(--ink);border-radius:16px;padding:6px 12px;font-size:14.5px;line-height:1.5;max-width:92%}
+.bubble .who{font-family:var(--f-comic);font-size:13px;color:var(--muted);display:block;line-height:1.3}
+.bubble::after{content:"";position:absolute;bottom:-9px;width:14px;height:14px;background:inherit;border-right:2.5px solid var(--ink);border-bottom:2.5px solid var(--ink);transform:rotate(45deg)}
+.bubble.l{justify-self:start}.bubble.l::after{left:22px}
+.bubble.r{justify-self:end}.bubble.r::after{right:22px}
+.bubble.think{border-style:dashed;border-radius:24px}.bubble.think::after{display:none}
+.bubble.bot{background:#e3efff}
+.bubble.slip{background:#fff0cc}
+.bubble.rig{background:#def3e8}
+.narr{background:var(--ink);color:#fff;border-radius:6px;padding:12px 16px;max-width:46em;box-shadow:4px 4px 0 var(--coral)}
+.narr b{color:var(--amber)}
+
+/* cards */
+.cards{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:12px}
+.cards.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+.cards.four{grid-template-columns:repeat(4,minmax(0,1fr))}
+@media (max-width:960px){.cards.four{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:760px){.cards,.cards.two{grid-template-columns:minmax(0,1fr)}}
+@media (max-width:560px){.cards.four{grid-template-columns:minmax(0,1fr)}}
+.card{background:var(--panel);border:2.5px solid var(--ink);border-radius:12px;padding:14px;display:grid;gap:6px;align-content:start}
+.card h3{font-size:17px}
+.card p{font-size:14.5px;color:var(--muted)}
+.card p b{color:var(--ink)}
+.tag{display:inline-block;justify-self:start;font-family:var(--f-comic);font-size:14px;color:#fff;border-radius:6px;padding:0 9px;line-height:1.75}
+code{font-family:var(--f-mono);font-size:.88em;background:var(--paper);border-radius:4px;padding:1px 5px;overflow-wrap:anywhere}
+.figure{background:var(--panel);border:3px solid var(--ink);border-radius:14px;box-shadow:5px 5px 0 var(--ink);padding:12px}
+.figure svg{display:block;width:100%;min-width:660px;height:auto}
+
+/* steps */
+.step{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start;padding-top:10px}
+@media (max-width:860px){.step{grid-template-columns:minmax(0,1fr)}}
+.stepno{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.stepno .n{font-family:var(--f-comic);font-size:28px;width:52px;height:52px;border-radius:50%;background:var(--coral);color:var(--ink);border:3px solid var(--ink);display:grid;place-items:center;flex:none}
+.stepno h3{font-family:var(--f-comic);font-weight:400;font-size:25px}
+.stepno .dir{font-size:13px;font-weight:700;border:2px solid var(--ink);border-radius:999px;padding:0 9px;background:var(--panel)}
+.explain{display:grid;gap:10px;grid-template-columns:minmax(0,1fr)}
+ul.dots{margin:0;padding-left:20px;display:grid;gap:4px}
+
+/* receipts: the brand's own form for anything with a number in it */
+.receipt{--z:9px;font-family:var(--f-mono);font-size:13.5px;line-height:1.7;background:#fffdf5;border:2.5px solid var(--ink);border-bottom:0;border-radius:8px 8px 0 0;padding:12px 14px 20px;position:relative;margin-bottom:10px}
+.receipt::after{content:"";position:absolute;left:-2.5px;right:-2.5px;bottom:-8px;height:10px;background:
+  linear-gradient(135deg,#fffdf5 5px,var(--ink) 5px,var(--ink) 7px,transparent 7px) 0 0/14px 10px repeat-x,
+  linear-gradient(-135deg,#fffdf5 5px,var(--ink) 5px,var(--ink) 7px,transparent 7px) 0 0/14px 10px repeat-x}
+.receipt h4{margin:0 0 6px;font:400 17px var(--f-comic);border-bottom:2px dashed var(--ink);padding-bottom:4px}
+.receipt div{display:flex;justify-content:space-between;gap:14px}
+.receipt div span:last-child{text-align:right;font-weight:600}
+.receipt div.sum{border-top:2px dashed var(--ink);margin-top:6px;padding-top:6px}
+.receipt small{display:block;margin-top:6px;font:13px/1.5 var(--f-body);color:var(--muted)}
+
+/* labs */
+.lab{background:var(--panel);border:3px solid var(--ink);border-radius:14px;box-shadow:5px 5px 0 var(--ink);padding:16px;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:18px;align-items:start}
+@media (max-width:860px){.lab{grid-template-columns:minmax(0,1fr)}}
+.ctrls{display:grid;gap:12px}
+#billCtrls{align-self:stretch;align-content:space-evenly}
+.ctrl{display:grid;gap:6px}
+.ctrl>span{font-size:14.5px;font-weight:700}
+.row{display:flex;flex-wrap:wrap;gap:8px}
+.btn{font:inherit;font-size:15px;font-weight:600;cursor:pointer;background:var(--panel);border:2.5px solid var(--ink);border-radius:10px;padding:7px 14px;min-height:44px;box-shadow:3px 3px 0 var(--ink);color:var(--ink)}
+.btn:active{transform:translate(2px,2px);box-shadow:1px 1px 0 var(--ink)}
+.btn[aria-pressed="true"]{background:var(--ink);color:var(--amber)}
+.btn.go{background:var(--amber);font-family:var(--f-comic);font-weight:400;font-size:17px}
+.btn:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}
+.out{display:grid;gap:14px;grid-template-columns:minmax(0,1fr)}
+.meter{display:grid;gap:3px;font-size:14px}
+.meter .top{display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.meter .bar{height:20px;border:2.5px solid var(--ink);border-radius:6px;background:var(--paper);overflow:hidden;display:flex}
+.meter .bar i{display:block;height:100%}
+.verdict{display:grid;gap:8px;border-radius:10px;padding:12px;border:2.5px solid var(--ink);min-height:150px;align-content:start;justify-items:start}
+.verdict .st{font-family:var(--f-comic);font-size:19px;padding:2px 11px;border-radius:8px;color:#fff}
+.hours{display:block;width:100%;height:auto}
+.key{display:flex;flex-wrap:wrap;gap:4px 16px;font-size:13.5px;color:var(--muted)}
+.key span{display:inline-flex;gap:6px;align-items:center}
+.key i{width:14px;height:14px;border:2px solid var(--ink);border-radius:3px;display:block}
+
+/* tables */
+.datatable{background:var(--panel);border:2.5px solid var(--ink);border-radius:12px;overflow:hidden}
+table{border-collapse:collapse;width:100%;font-size:14.5px}
+th,td{text-align:left;padding:9px 13px;border-bottom:1.5px solid var(--rule);vertical-align:top}
+th{background:var(--ink);color:#fff;font-weight:600;font-size:14px}
+tr:last-child td{border-bottom:0}
+td:first-child{font-weight:700;width:30%}
+
+/* faq */
+.faq{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px}
+@media (max-width:760px){.faq{grid-template-columns:minmax(0,1fr)}}
+.qa{display:grid;gap:14px;background:var(--panel);border:2.5px solid var(--ink);border-radius:12px;padding:14px 14px 20px;align-content:start}
+.qa .bubble{max-width:96%}
+.glossary{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+@media (max-width:960px){.glossary{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media (max-width:480px){.glossary{grid-template-columns:minmax(0,1fr)}}
+.term{background:var(--panel);border:2px solid var(--ink);border-radius:8px;padding:10px 12px;font-size:14px}
+.term b{font-family:var(--f-comic);font-weight:400;font-size:18px;display:block}
+pre{margin:0;overflow-x:auto;font-family:var(--f-mono);font-size:13.5px;line-height:1.75;background:#fffdf5;border:2.5px dashed var(--ink);border-radius:10px;padding:12px 14px}
+footer{margin-top:44px;font-size:13.5px;color:var(--muted);border-top:2px solid var(--ink);padding-top:12px}
+@media (prefers-reduced-motion:reduce){html{scroll-behavior:auto}}
+@media print{body{background:#fff}.panel,.step,.card,.qa{break-inside:avoid}.topbar{display:none}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<div class="topbar"><a class="lang" href="smartLease-intro.en.html" lang="en">English version</a></div>
+<header>
+  <div class="cover">
+    <div>
+      <div class="brand">
+        <svg viewBox="0 0 512 512" aria-hidden="true"><rect x="8" y="8" width="496" height="496" rx="101" fill="#fff" stroke="#0E2B30" stroke-width="14"/><path d="M88 108 L162 201 L162 404 L152.75 391 L143.5 404 L134.25 391 L125 404 L115.75 391 L106.5 404 L97.25 391 L88 404 Z M350 201 L424 108 L424 404 L414.75 391 L405.5 404 L396.25 391 L387 404 L377.75 391 L368.5 404 L359.25 391 L350 404 Z" fill="#0E2B30"/><path d="M88 108 L180 108 L256 215.9 L256 346.5 Z" fill="#FFB000"/><path d="M424 108 L332 108 L256 215.9 L256 346.5 Z" fill="#D98E00"/></svg>
+        <h1>smart<span class="hl">Lease</span></h1>
+      </div>
+      <p class="tag1">机器放心租，小票都留着。</p>
+      <p class="sub">用一套漫画讲清楚：怎么让你自己的 AI 智能体替你租 GPU 机器，花钱不越过你定的限额，每次都有签名合同，账单每一行都能查。</p>
+      <p class="statusline">开发中，尚未对外开放。文中价格都是示例。</p>
+    </div>
+    <div class="coverart"><svg viewBox="0 0 420 300" id="coverSvg" role="img" aria-label="封面：机器人智能体带来一台 GPU 机器，小票举着合同，小林在一旁看手机"></svg></div>
+  </div>
+  <div class="cast" id="cast"></div>
+  <nav class="toc" aria-label="目录">
+    <a href="#c1">1 租机器有多麻烦</a><a href="#c2">2 smartLease 登场</a><a href="#c3">3 租一次，走六步</a><a href="#c4">4 动手：限额会不会拦</a><a href="#c5">5 动手：账单怎么算</a><a href="#c6">6 有机器的人</a><a href="#c7">7 万一出事呢</a><a href="#c8">8 现在做到哪了</a><a href="#c9">9 常见疑问和词汇</a>
+  </nav>
+</header>
+
+<!-- 1 -->
+<section class="chapter" id="c1">
+  <div class="chap-h"><span class="no">第 1 话</span><h2>小林只是想跑个模型</h2></div>
+  <div class="strip" id="strip1"></div>
+  <div class="narr"><b>两个问题。</b>租机器的网站是给人点的，智能体用起来很别扭。而把银行卡直接交给智能体，等于完全没有上限。</div>
+</section>
+
+<!-- 2 -->
+<section class="chapter" id="c2">
+  <div class="chap-h"><span class="no">第 2 话</span><h2>小票来了，还带着规矩</h2></div>
+  <div class="strip two" id="strip2"></div>
+  <p class="lead">一句话：<b>smartLease 是一个 GPU 租用服务，它的“前台”就是你自己的 AI 智能体。</b>没有逛来逛去的购物网站，只有必须由人来做的事才有网页，比如批准一笔超出限额的支出。</p>
+  <div class="figure scroll"><svg viewBox="0 0 900 330" id="mapSvg" role="img" aria-label="你在手机上设限额、做批准；智能体向 smartLease 发送签名请求；smartLease 保管合同和账本并启动机器；智能体通过加密连接直接使用机器。"></svg></div>
+  <p class="lead">智能体可以从三扇门中的任意一扇进来，门后是同一套规则：</p>
+  <div class="cards">
+    <div class="card"><span class="tag" style="background:var(--teal)">命令行</span><h3><code>butler</code></h3><p>一个小程序，能运行命令的智能体都能用。给机器看输出 JSON，给人看输出 Markdown。</p></div>
+    <div class="card"><span class="tag" style="background:var(--blue)">MCP</span><h3>20 个工具，唯独没有“批准”</h3><p>适合 Claude Code、opencode 等 MCP 客户端。智能体能查、能报价、能租、能出报表，但不能批准自己的申请。</p></div>
+    <div class="card"><span class="tag" style="background:var(--amber-d)">REST API</span><h3>给脚本和自研智能体</h3><p>有完整文档的 OpenAPI 3.1 接口，另外两扇门都建在它上面。</p></div>
+  </div>
+</section>
+
+<!-- 3 -->
+<section class="chapter" id="c3">
+  <div class="chap-h"><span class="no">第 3 话</span><h2>租一次，走六步</h2></div>
+  <p class="lead">小林说：“帮我租台机器跑 DeepSeek-V4.1-Flash，一天不超过 69 块，先试一天。”接下来发生的事都在这里。<b>需要小林动手的只有第 1 步。</b></p>
+
+  <div class="step">
+    <div class="explain">
+      <div class="stepno"><span class="n">1</span><h3>绑定智能体</h3><span class="dir">只做一次</span></div>
+      <p>小智给出一个验证码。小林用手机打开页面，用指纹或人脸（通行密钥）登录，选好小智能做什么。</p>
+      <div class="receipt"><h4>小林给小智定的规矩</h4>
+        <div><span>单次租用上限</span><span>200 元</span></div>
+        <div><span>每月上限</span><span>3,000 元</span></div>
+        <div><span>同时租用</span><span>2</span></div>
+        <div><span>单台每天用量费</span><span>50 元</span></div>
+        <small>只有小林能改。小智可以提建议，小林批准前会看到具体改了哪几项。</small></div>
+    </div>
+    <div class="panel"><div class="bubbles"><div class="bubble bot l"><span class="who">小智</span>请打开这个页面，输入 ABCD-1234。</div><div class="bubble r"><span class="who">小林</span>一次 200，一个月 3000，就这么多。</div></div><svg class="art" viewBox="0 0 320 150" id="s1art" aria-hidden="true"></svg></div>
+  </div>
+
+  <div class="step">
+    <div class="explain">
+      <div class="stepno"><span class="n">2</span><h3>拿一份老实的报价</h3><span class="dir">不花钱</span></div>
+      <p>小票先核对模型放不放得进机器的显存，放不下就直接说不行，并给出建议。报价里的每个速度都对应一条测试记录，没测过就不写速度。</p>
+      <div class="receipt"><h4>报价单</h4>
+        <div><span>机器</span><span>DGX Spark 128 GB</span></div>
+        <div><span>放得下吗</span><span>放得下，110 / 128 GB</span></div>
+        <div><span>速度</span><span>52 token/秒</span></div>
+        <div><span>每天最高</span><span>69.00 元</span></div>
+        <div><span>预计每天</span><span>58.65 元</span></div>
+        <small>低谷时段更便宜，所以预计价低于最高价。数据来自开发用的示例目录。</small></div>
+    </div>
+    <div class="panel"><div class="bubbles"><div class="bubble bot l"><span class="who">小智</span>放得下吗？多快？多少钱？</div><div class="bubble slip r"><span class="who">小票</span>放得下，每秒 52 个 token，这是测试记录。</div></div><svg class="art" viewBox="0 0 320 150" id="s2art" aria-hidden="true"></svg></div>
+  </div>
+
+  <div class="step">
+    <div class="explain">
+      <div class="stepno"><span class="n">3</span><h3>签合同</h3><span class="dir">冻结 69 元</span></div>
+      <p>69 元没超过小林定的 200 元，小智可以直接签。小票在小林的钱包里先冻结 69 元，<b>只是冻结，还没花掉</b>。</p>
+      <ul class="dots">
+        <li>双方都签名，之后改动一个字，签名就对不上。</li>
+        <li>合同写明小林批准的是哪一版规矩、价格、数据留在哪里、怎么处理。</li>
+        <li>签约记进账本。账本只能往后添，不能回头改。</li>
+      </ul>
+    </div>
+    <div class="panel"><div class="bubbles"><div class="bubble bot l"><span class="who">小智</span>在限额内，我签了！</div><div class="bubble slip r"><span class="who">小票</span>我也签好了。冻结 69 元，已入账。</div></div><svg class="art" viewBox="0 0 320 150" id="s3art" aria-hidden="true"></svg></div>
+  </div>
+
+  <div class="step">
+    <div class="explain">
+      <div class="stepno"><span class="n">4</span><h3>机器开工</h3><span class="dir">整台独享</span></div>
+      <p>机器装好模型，通过健康检查，报告就绪。整台归小林用，不会和别的租客共用。</p>
+      <ul class="dots">
+        <li>小智拿到一个地址和一把密钥。<b>密钥只显示一次</b>，小票只留它的指纹。丢了就换一把新的。</li>
+        <li>地址兼容 OpenAI 接口格式，多数现有应用换上地址和密钥就能用。</li>
+        <li>提示词全程加密送到机器，中间的隧道看不到内容。</li>
+      </ul>
+    </div>
+    <div class="panel"><div class="bubbles"><div class="bubble rig l"><span class="who">铁柱</span>模型装好，体检通过，可以开工！</div><div class="bubble bot r"><span class="who">小智</span>密钥已存进小林的密钥库。</div></div><svg class="art" viewBox="0 0 320 150" id="s4art" aria-hidden="true"></svg></div>
+  </div>
+
+  <div class="step">
+    <div class="explain">
+      <div class="stepno"><span class="n">5</span><h3>盯着，并且汇报</h3><span class="dir">随时可查</span></div>
+      <p>机器运行期间，小票每分钟从同一地区探测一次。小林想看，小智随时能拿报表。</p>
+      <ul class="dots">
+        <li>报表包括费用、token 用量、速度、在线率和异常情况，数字都标明出自哪条记录。</li>
+        <li>用到限额的 80% 会预警；到 100% 机器就停止应答，直到限额重置或小林调高。</li>
+        <li>一个租期里在线率低于 99%，就按已收租金的 10%、25% 或 50% 返还到钱包。</li>
+      </ul>
+    </div>
+    <div class="panel"><div class="bubbles"><div class="bubble r"><span class="who">小林</span>今天怎么样？</div><div class="bubble bot l"><span class="who">小智</span>全天在线，每秒 52 个 token，没有异常。</div></div><svg class="art" viewBox="0 0 320 150" id="s5art" aria-hidden="true"></svg></div>
+  </div>
+
+  <div class="step">
+    <div class="explain">
+      <div class="stepno"><span class="n">6</span><h3>续租，或者还机器</h3><span class="dir">怎么续由小林定</span></div>
+      <p>小林可以选三种续租方式：<b>不续</b>、<b>每次问我</b>、<b>自动续</b>（价格和在线率都达标才续）。第一次续租一定会先问。租期结束，没用完的冻结款退回。</p>
+      <div class="receipt"><h4>结账小票</h4>
+        <div><span>签约时冻结</span><span>69.00 元</span></div>
+        <div><span>实收 24 小时</span><span>58.72 元</span></div>
+        <div class="sum"><span>退回钱包</span><span>10.28 元</span></div>
+        <small>比报价多几分钱，是因为每小时都四舍五入到分。租整台机器时，token 用量费另计。</small></div>
+    </div>
+    <div class="panel"><div class="bubbles"><div class="bubble slip l"><span class="who">小票</span>用了 58.72，退你 10.28，小票收好。</div><div class="bubble r"><span class="who">小林</span>我一个网页都没翻。</div></div><svg class="art" viewBox="0 0 320 150" id="s6art" aria-hidden="true"></svg></div>
+  </div>
+</section>
+
+<!-- 4 -->
+<section class="chapter" id="c4">
+  <div class="chap-h"><span class="no">第 4 话</span><h2>动手试试：限额会放小智过去吗？</h2></div>
+  <p class="lead">现在你是小林，限额是<b>单次 200 元</b>、<b>每月 3000 元</b>。选一选小智要租什么，看小票怎么答复。检查顺序和真实系统一致。</p>
+  <div class="lab">
+    <div class="ctrls" id="capCtrls"></div>
+    <div class="out"><div class="out" id="capMeters"></div><div class="verdict" id="capVerdict" aria-live="polite"></div></div>
+  </div>
+  <div class="narr"><b>唯一的铁律：</b>超出限额的支出，光凭智能体的凭证绝对办不成。这条规则由服务器执行，智能体就算糊涂了、被骗了，也绕不过去。</div>
+</section>
+
+<!-- 5 -->
+<section class="chapter" id="c5">
+  <div class="chap-h"><span class="no">第 5 话</span><h2>动手试试：账单是怎么算出来的</h2></div>
+  <p class="lead">租金按小时算，跟着当地电价走，半夜更便宜。小林按 69 元预订一天，可以提前停。<b>机器掉线的那个小时不收钱。</b></p>
+  <div class="lab">
+    <div class="ctrls" id="billCtrls"></div>
+    <div class="out"><div><svg class="hours" viewBox="0 0 480 190" id="hoursSvg" role="img" aria-label="一天中每小时的价格，已租时段填色"></svg><div class="key" id="billKey"></div></div><div class="receipt" id="billOut" aria-live="polite"></div></div>
+  </div>
+  <h3 class="sub2">三种付费方式</h3>
+  <div class="cards">
+    <div class="card"><span class="tag" style="background:var(--teal)">整机租</span><h3>一整台机器</h3><p>按天租、按小时扣费。适合长时间用，或者想独享。可以<b>暂停</b>，暂停期间收日租的 20%，48 小时不恢复就自动释放。</p></div>
+    <div class="card"><span class="tag" style="background:var(--blue)">按量付</span><h3>用多少 token 付多少</h3><p>没有租金，也不冻结钱。使用平台的共享机器池，按 token 计费，照样受每月限额约束。</p></div>
+    <div class="card"><span class="tag" style="background:var(--amber-d)">套餐</span><h3>预付一包 token</h3><p>预先买好一定天数内的 token 额度。没用完的按比例退款，速度低于承诺会给补偿。</p></div>
+  </div>
+  <p class="lead">按量付和套餐还能指定怎么从机器池里挑机器：<b>最便宜</b>、<b>最划算</b>或<b>最强</b>，答复里会写明为什么选它。</p>
+</section>
+
+<!-- 6 -->
+<section class="chapter" id="c6">
+  <div class="chap-h"><span class="no">第 6 话</span><h2>老周的机器每晚都在睡觉</h2></div>
+  <div class="strip" id="strip6"></div>
+  <div class="cards four">
+    <div class="card"><h3>机主拿 70%</h3><p>价格由平台定，机主默认分得机器收入的 70%，扣费的同时就记好。</p></div>
+    <div class="card"><h3>你的日程优先</h3><p>机主至少提前 24 小时标出自用时段。开始前约 15 分钟，机器不再接新活，把手上的做完。</p></div>
+    <div class="card"><h3>信誉靠行动攒</h3><p>守日程加分，不打招呼就自用会扣分。分数影响挑选顺序，不影响分成比例。</p></div>
+    <div class="card"><h3>退出有序</h3><p>机器下线提前 30 天通知，期间不接新租客，现有租客会收到同地区换机的方案。</p></div>
+  </div>
+  <div class="narr"><b>有一点得说实话：</b>机器在谁手里，谁就有可能看到上面跑的东西。所以私人机器会在合同里标明，标为机密的任务只在平台自有的机器上跑。</div>
+</section>
+
+<!-- 7 -->
+<section class="chapter" id="c7">
+  <div class="chap-h"><span class="no">第 7 话</span><h2>万一出事呢？</h2></div>
+  <p class="lead">项目的优先级很明确：<b>先安全，再算对钱，然后才是智能体用着方便</b>。遇到倒霉事的时候是这样处理的：</p>
+  <div class="cards">
+    <div class="card"><h3>小智被人骗着乱花钱</h3><p>超限的支出都要等小林用指纹或人脸批准。批准页由服务器生成，写明具体金额，智能体没法美化。</p></div>
+    <div class="card"><h3>小智的登录凭证被偷</h3><p>每个请求都要用小智的私钥签名，光有凭证没用。旧的续期凭证一旦被重复使用，智能体立即冻结。</p></div>
+    <div class="card"><h3>机器密钥泄露</h3><p>小智可以立刻吊销，或换一把新的。每把密钥只能开一份租约。</p></div>
+    <div class="card"><h3>机器掉线</h3><p>掉线的小时不收费。超过 60 分钟，小票会提出免费换到同地区的另一台机器。</p></div>
+    <div class="card"><h3>有人想改账</h3><p>账本每条记录都和上一条相扣，数据库拒绝修改和删除，动过手脚一查便知。</p></div>
+    <div class="card"><h3>小林想马上叫停</h3><p>取消租用从来不需要批准。断开智能体立即生效，它的密钥和登录凭证马上作废。</p></div>
+  </div>
+</section>
+
+<!-- 8 -->
+<section class="chapter" id="c8">
+  <div class="chap-h"><span class="no">第 8 话</span><h2>现在做到哪了，还差什么</h2></div>
+  <p class="lead">截至 2026 年 12 月 21 日，<b>故事里这些功能的软件都已写好，但服务还没有开放</b>。目前在开发环境和一台测试服务器上运行，用的是测试资金。</p>
+  <div class="datatable"><table>
+    <thead><tr><th>部分</th><th>进度</th></tr></thead>
+    <tbody>
+      <tr><td>租用</td><td>已写好：绑定、报价、合同、限额、手机批准、按小时计费、续租、暂停、报表、在线率补偿。</td></tr>
+      <tr><td>按量付、套餐、机主</td><td>已写好：按 token 计费、预付套餐、挑选机器、机主日程和收入记录。</td></tr>
+      <tr><td>还没写</td><td>在手机页面上断开智能体（目前要用命令），以及把每日报表推送到聊天软件。</td></tr>
+      <tr><td>收付款</td><td>未接入。充值用的是仅供测试的替身，机主提现只登记、不打款。</td></tr>
+      <tr><td>价格和测速</td><td>都是示例值，正式价格表和实测速度还没有。</td></tr>
+      <tr><td>机器和网络</td><td>机器端软件和加密隧道已在开发环境打通，正式的隧道服务器和证书还没部署。</td></tr>
+      <tr><td>安全审查</td><td>内部审计已做，高危问题已修复。上线前还必须通过外部审查和渗透测试。</td></tr>
+      <tr><td>地区</td><td>测试数据覆盖广东、北京、美国东部、美国西部和新加坡，各用当地货币。首发地区和合规检查还未确定。</td></tr>
+    </tbody></table></div>
+</section>
+
+<!-- 9 -->
+<section class="chapter" id="c9">
+  <div class="chap-h"><span class="no">第 9 话</span><h2>大家常问的</h2></div>
+  <div class="faq" id="faq"></div>
+  <h3 class="sub2">几个词</h3>
+  <div class="glossary" id="glossary"></div>
+  <h3 class="sub2">给开发者：要一份报价</h3>
+  <p class="lead">按 README 在本地把项目跑起来后，下面几条命令依次列出机器、绑定智能体，并得到第 2 步里的那份报价：</p>
+  <pre>butler --format md catalog machines --region cn-gd
+butler auth login --name "my-agent"
+butler --format md quote deploy --region cn-gd --model DeepSeek-V4.1-Flash --period-days 1</pre>
+</section>
+
+<footer>本页用于讲解 smartLease 的工作方式。价格、速度和账目均为开发环境的示例数据，不构成报价。角色均为原创。</footer>
+</div>
+
+<script>
+{
+const INK='#0e2b30', $=id=>document.getElementById(id), COMIC=getComputedStyle(document.documentElement).getPropertyValue('--f-comic').replace(/"/g,"'");
+const set=(id,h)=>{$(id).innerHTML=h};
+const S=`stroke="${INK}" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"`;
+
+// ---------- characters: each about 100 x 150, origin top left ----------
+function face(m,cx,cy){
+  const a=cx-10,b=cx+10,l=(d,w=2.6,f='none')=>`<path d="${d}" stroke="${INK}" stroke-width="${w}" fill="${f}" stroke-linecap="round"/>`;
+  let s=m==='happy'?l(`M${a-4},${cy} q4,-6 8,0 M${b-4},${cy} q4,-6 8,0`):m==='sleep'?l(`M${a-4},${cy-1} q4,5 8,0 M${b-4},${cy-1} q4,5 8,0`):`<circle cx="${a}" cy="${cy}" r="3.2" fill="${INK}"/><circle cx="${b}" cy="${cy}" r="3.2" fill="${INK}"/>`;
+  if(m==='worried')s+=l(`M${a-5},${cy-8} l8,-4 M${b+5},${cy-8} l-8,-4`,2.4)+`<path d="M${cx+27},${cy-14} q-6,9 0,11 q6,-2 0,-11z" fill="#7fc4f5" stroke="${INK}" stroke-width="1.6"/>`;
+  if(m==='stern')s+=l(`M${a-5},${cy-11} l9,4 M${b+5},${cy-11} l-9,4`);
+  const y=cy+12;
+  s+=m==='happy'?l(`M${cx-8},${y-2} q8,10 16,0 Z`,2.4,'#ff8f80'):m==='talk'?`<ellipse cx="${cx}" cy="${y}" rx="5.5" ry="4.5" fill="${INK}"/>`:m==='worried'?l(`M${cx-8},${y+2} q4,-5 8,0 q4,5 8,0`,2.4):m==='sleep'?`<circle cx="${cx}" cy="${y}" r="3" fill="${INK}"/>`:l(`M${cx-6},${y} q6,3 12,0`,2.4);
+  return s;
+}
+const body=c=>`<path d="M20,150 L25,106 Q50,86 75,106 L80,150 Z" fill="${c}" ${S}/>`;
+const NECK=c=>`<path d="M42,76 h16 v28 h-16 z" fill="${c}" ${S}/>`;
+const CH={
+  lin:m=>`<circle cx="50" cy="13" r="11" fill="#5a3626" ${S}/>`+NECK('#f6cfa8')+body('#ff6b5b')+`<path d="M41,99 v15 M59,99 v15" stroke="#fff" stroke-width="3" stroke-linecap="round"/><circle cx="50" cy="52" r="30" fill="#f6cfa8" ${S}/><path d="M20,54 Q16,20 50,20 Q84,20 80,54 Q74,38 58,34 Q38,42 20,54Z" fill="#5a3626" ${S}/>`+face(m,50,58),
+  bolt:m=>NECK('#5d92d6')+`<rect x="24" y="100" width="52" height="48" rx="14" fill="#a9cbf5" ${S}/><path d="M50,108 L36,101 V117 Z M50,108 L64,101 V117 Z" fill="#ff6b5b" stroke="${INK}" stroke-width="2.4" stroke-linejoin="round"/><path d="M53,120 l-8,11 h6 l-3,10 l9,-12 h-6 z" fill="#ffb000" stroke="${INK}" stroke-width="1.8" stroke-linejoin="round"/><path d="M50,24 V10" ${S}/><circle cx="50" cy="9" r="5.5" fill="#ffb000" ${S}/><rect x="9" y="46" width="10" height="20" rx="4" fill="#5d92d6" ${S}/><rect x="81" y="46" width="10" height="20" rx="4" fill="#5d92d6" ${S}/><rect x="17" y="24" width="66" height="66" rx="26" fill="#d7e8ff" ${S}/>`+face(m,50,54),
+  slip:m=>`<path d="M20,92 l-13,-10 M80,92 l13,-10 M38,140 v10 M62,140 v10" ${S} fill="none"/><path d="M20,14 H80 V142 L74,134 L68,142 L62,134 L56,142 L50,134 L44,142 L38,134 L32,142 L26,134 L20,142 Z" fill="#fffdf5" ${S}/><path d="M29,25 H71" stroke="#b5dad3" stroke-width="4" stroke-linecap="round"/>`+face(m,50,48)+`<path d="M33,80 v36 M67,80 v36" stroke="${INK}" stroke-width="8"/><path d="M29,80 H42 L50,93 V110 Z" fill="#ffb000"/><path d="M71,80 H58 L50,93 V110 Z" fill="#d98e00"/>`,
+  zhou:m=>NECK('#ecbd92')+body('#0f8f86')+`<path d="M40,97 L50,112 L60,97" fill="#fff" ${S}/><circle cx="50" cy="52" r="30" fill="#ecbd92" ${S}/><path d="M20,50 Q14,22 40,20 Q62,12 78,28 Q84,38 80,50 Q74,34 50,34 Q28,34 20,50Z" fill="#c9d2d2" ${S}/><circle cx="39" cy="54" r="9" fill="none" stroke="${INK}" stroke-width="2.4"/><circle cx="61" cy="54" r="9" fill="none" stroke="${INK}" stroke-width="2.4"/><path d="M48,53 h4" stroke="${INK}" stroke-width="2.4"/>`+face(m,50,55)+(m==='happy'?'':`<path d="M41,63 q9,-5 18,0" stroke="#c9d2d2" stroke-width="5" fill="none" stroke-linecap="round"/>`),
+  rig:m=>`<path d="M26,142 v8 M74,142 v8" ${S}/><rect x="8" y="30" width="84" height="112" rx="10" fill="#3c6a70" ${S}/><rect x="17" y="39" width="66" height="44" rx="8" fill="#def3e8" ${S}/>`+face(m,50,55)+[34,66].map(x=>`<circle cx="${x}" cy="106" r="13" fill="#9fc6c4" ${S}/><path d="M${x},95 v22 M${x-11},106 h22" stroke="${INK}" stroke-width="2"/>`).join('')+`<circle cx="24" cy="131" r="3.4" fill="${m==='sleep'?'#8fa5a6':'#5fe0a0'}"/><path d="M36,131 h40" stroke="#9fc6c4" stroke-width="3" stroke-linecap="round"/>`
+};
+const put=(k,m,x,y,s=1)=>`<g transform="translate(${x},${y}) scale(${s})">${CH[k](m)}</g>`;
+const floor=(w,h)=>`<path d="M0,${h-3} H${w}" stroke="${INK}" stroke-width="4"/>`;
+const txt=(x,y,t,o='')=>`<text x="${x}" y="${y}" text-anchor="middle" fill="${INK}" ${o}>${t}</text>`;
+const paper=(x,y,w,h,inner='')=>`<g transform="translate(${x},${y})"><path d="M0,0 H${w} V${h} ${Array.from({length:Math.round(w/8)},(_,i)=>`l-4,${-5} l-4,5`).join(' ')} Z" fill="#fffdf5" ${S}/>${inner}</g>`;
+const lines=(x,y,ws,g=11,c='#8fa5a6')=>ws.map((w,i)=>`<path d="M${x},${y+i*g} h${w}" stroke="${c}" stroke-width="3.5" stroke-linecap="round"/>`).join('');
+const spark=(x,y)=>`<path d="M${x},${y-10} l3,7 l7,3 l-7,3 l-3,7 l-3,-7 l-7,-3 l7,-3z" fill="#ffb000" stroke="${INK}" stroke-width="1.6"/>`;
+const phone=(x,y,inner='')=>`<g transform="translate(${x},${y})"><rect width="46" height="78" rx="8" fill="${INK}" ${S}/><rect x="5" y="9" width="36" height="58" rx="3" fill="#fff"/>${inner}</g>`;
+const screen=(x,y,w,h,inner='')=>`<g transform="translate(${x},${y})"><path d="M${w/2},${h} v14 M${w/2-18},${h+14} h36" ${S}/><rect width="${w}" height="${h}" rx="6" fill="${INK}" ${S}/>${inner}</g>`;
+
+const CAST=[['lin','happy','小林','想跑模型的开发者'],['bolt','happy','小智','小林本来就在用的 AI 智能体'],['slip','happy','小票','smartLease：管限额、合同和账本'],['rig','happy','铁柱','等活干的 GPU 机器'],['zhou','plain','老周','家里有台闲置机器的机主']];
+set('cast',CAST.map(([k,m,n,d])=>`<div class="castcard"><svg viewBox="0 0 100 153" aria-hidden="true">${CH[k](m)}</svg><span><b>${n}</b>${d}</span></div>`).join(''));
+
+set('coverSvg',`<rect width="420" height="300" fill="#fff"/><circle cx="210" cy="140" r="128" fill="#ffb000" opacity=".28"/>
+${paper(160,14,100,80,txt(50,20,`合 同`,`font-size="14" font-family="${COMIC}"`)+lines(14,33,[72,58,66])+`<path d="M16,68 q8,-10 14,0 t16,-2" stroke="#2f6fc9" stroke-width="2.6" fill="none"/><path d="M58,68 q8,-10 14,0 t12,-2" stroke="#ff6b5b" stroke-width="2.6" fill="none"/>`)}
+${put('slip','happy',154,96,1.12)}
+${put('lin','happy',12,134,.97)}${phone(100,190,`<path d="M12,38 l8,9 l15,-18" stroke="#1d8a56" stroke-width="5" fill="none" stroke-linecap="round" stroke-linejoin="round"/>`)}
+${put('bolt','happy',258,142,.9)}${put('rig','happy',330,162,.8)}
+${spark(140,60)}${spark(284,44)}${spark(312,112)}${floor(420,284)}<rect y="284" width="420" height="16" fill="#b5dad3"/>`);
+
+const P=(b,art,cap)=>`<figure class="panel"><div class="bubbles">${b.map(([c,w,t])=>`<div class="bubble ${c}"><span class="who">${w}</span>${t}</div>`).join('')}</div><svg class="art" viewBox="0 0 320 170" aria-hidden="true">${art}${floor(320,170)}</svg><figcaption>${cap}</figcaption></figure>`;
+const LIN='小林',BOLT='小智',SLIP='小票',ZHOU='老周',RIG='铁柱';
+set('strip1',[
+ P([['l',LIN,`想自己租台机器跑这个模型。到底要多大的才够？`]],put('lin','worried',20,18)+screen(150,46,130,76,`<rect x="8" y="8" width="114" height="60" rx="3" fill="#def3e8"/>`+[0,1,2].map(i=>`<rect x="${15+i*36}" y="16" width="29" height="30" rx="3" fill="#fff" stroke="${INK}" stroke-width="2"/>`).join('')+txt(65,62,'48? 96? 128 GB?','font-size="11" font-weight="700"')),`看不出哪台装得下`),
+ P([['l bot',BOLT,`我可以帮你比，可这些网站都是给人点的。`]],put('bolt','worried',20,18)+[[128,24],[186,40],[142,84],[208,98]].map(([x,y],i)=>`<g transform="translate(${x},${y})"><rect width="92" height="48" rx="5" fill="#fff" ${S}/><path d="M0,13 H92" stroke="${INK}" stroke-width="2.5"/><rect x="10" y="22" width="${[50,60,44,56][i]}" height="16" rx="4" fill="${['#ffb000','#ff6b5b','#a9cbf5','#ffb000'][i]}" stroke="${INK}" stroke-width="2"/></g>`).join(''),`满屏按钮，智能体无从下手`),
+ P([['l',LIN,`要不我把银行卡给你？`],['r bot',BOLT,`那我花多少可就没人拦了。`]],put('lin','worried',14,18)+`<g transform="translate(122,82) rotate(-8)"><rect width="66" height="42" rx="6" fill="#ffb000" ${S}/><path d="M0,13 H66" stroke="${INK}" stroke-width="7"/><path d="M8,31 h22" stroke="${INK}" stroke-width="3"/></g>`+put('bolt','worried',208,18),`银行卡可不知道你同意了什么`)
+].join(''));
+set('strip2',[
+ P([['l slip',SLIP,`我是小票。租机器的活交给你的智能体，限额、合同和账本归我管。`],['r',LIN,`那我要做什么？`]],put('slip','talk',40,16)+paper(136,40,62,74,lines(10,16,[42,32,38,24]))+put('lin','plain',206,18),`小票就是 smartLease`),
+ P([['l slip',SLIP,`在手机上把限额定好，一次就行。只有超了我才找你。`],['r bot',BOLT,`跑腿的事都归我！`]],put('slip','happy',22,16)+phone(136,62,txt(23,34,'200',`font-size="15" font-family="${COMIC}"`)+`<path d="M10,42 h26" stroke="#8fa5a6" stroke-width="3"/>`+txt(23,60,'3000',`font-size="12" font-family="${COMIC}"`))+put('bolt','happy',206,18),`你拿主意，智能体干活`)
+].join(''));
+set('strip6',[
+ P([['l',ZHOU,`白天我自己用，晚上它就干放着。`]],put('zhou','plain',24,18)+put('rig','sleep',190,18)+txt(296,40,'z','font-size="22" font-weight="700"')+txt(308,24,'z','font-size="16" font-weight="700"'),`这么贵的机器，在睡觉`),
+ P([['l slip',SLIP,`你什么时候要用，告诉我。其余时间我帮你租出去。`]],put('slip','talk',18,16)+`<g transform="translate(122,30)"><rect width="104" height="92" rx="6" fill="#fff" ${S}/><path d="M0,20 H104" ${S}/><rect x="1.5" y="1.5" width="101" height="17" fill="#ff6b5b"/>${[0,1,2,3,4].map(i=>[0,1,2].map(j=>`<rect x="${9+i*18}" y="${28+j*20}" width="14" height="15" rx="2" fill="${j<1?'#ffb000':'#b5dad3'}" stroke="${INK}" stroke-width="1.6"/>`).join('')).join('')}</g>`+put('zhou','happy',222,18),`先留出机主自己的时间`),
+ P([['l rig',RIG,`昨晚我挣钱啦！`],['r',ZHOU,`早上又归我用了。`]],put('rig','happy',18,18)+paper(134,44,60,70,txt(30,30,'70%',`font-size="20" font-family="${COMIC}"`)+lines(10,42,[40,28]))+put('zhou','happy',208,18)+spark(128,34),`收入大头归机主`)
+].join(''));
+
+const art=(id,h)=>set(id,h+floor(320,150));
+art('s1art',put('bolt','talk',14,14,.88)+`<g transform="translate(116,40)"><rect width="76" height="76" rx="6" fill="#fff" ${S}/>${[[8,8],[50,8],[8,50]].map(([x,y])=>`<rect x="${x}" y="${y}" width="18" height="18" fill="none" stroke="${INK}" stroke-width="5"/>`).join('')}${[[34,10],[40,20],[34,34],[46,34],[58,36],[12,36],[22,34],[36,48],[48,52],[60,50],[54,62],[38,62],[64,64]].map(([x,y])=>`<rect x="${x}" y="${y}" width="6" height="6" fill="${INK}"/>`).join('')}</g>`+put('lin','happy',214,14,.88));
+art('s2art',put('bolt','plain',8,14,.88)+screen(108,22,110,88,`<rect x="12" y="12" width="86" height="26" rx="4" fill="#3c6a70"/><rect x="12" y="12" width="74" height="26" rx="4" fill="#ffb000"/>${txt(49,29,'110 / 128 GB','font-size="10" font-weight="700"')}<text x="55" y="68" text-anchor="middle" font-size="21" fill="#fff" font-family="${COMIC}">52 tok/s</text>`)+put('slip','happy',224,14,.88));
+art('s3art',put('bolt','happy',8,14,.88)+paper(112,16,98,108,txt(49,22,`合 同`,`font-size="14" font-family="${COMIC}"`)+lines(14,38,[70,56,64])+`<path d="M14,82 q8,-12 15,0 t17,-3" stroke="#2f6fc9" stroke-width="3" fill="none"/><path d="M56,82 q8,-12 15,0 t14,-3" stroke="#ff6b5b" stroke-width="3" fill="none"/><path d="M12,90 h32 M54,90 h32" stroke="${INK}" stroke-width="1.6"/>`)+put('slip','happy',224,14,.88));
+art('s4art',put('rig','happy',14,10,.92)+`<g transform="translate(116,62)"><path d="M0,14 H82" stroke="#0f8f86" stroke-width="16" stroke-linecap="round"/><path d="M4,14 H80" stroke="#b5dad3" stroke-width="4" stroke-dasharray="8 7"/><rect x="27" y="0" width="30" height="26" rx="5" fill="#ffb000" ${S}/><path d="M33,0 v-7 a9,9 0 0 1 18,0 v7" fill="none" ${S}/><circle cx="42" cy="13" r="3.5" fill="${INK}"/></g>`+put('bolt','happy',214,14,.88));
+art('s5art',put('bolt','happy',10,14,.88)+screen(108,24,104,84,[34,46,30,52,40,56].map((h,i)=>`<rect x="${13+i*14}" y="${70-h}" width="9" height="${h}" fill="${i===5?'#ffb000':'#9fc6c4'}"/>`).join(''))+put('lin','plain',220,14,.88));
+art('s6art',put('slip','happy',14,14,.88)+paper(118,24,78,94,txt(39,24,'69.00','font-size="13" font-weight="600"')+lines(12,36,[54],11)+txt(39,56,'58.72','font-size="13" font-weight="600"')+txt(39,78,'+10.28',`font-size="16" fill="#1d8a56" font-family="${COMIC}"`))+put('lin','happy',214,14,.88)+spark(206,30));
+
+// ---------- who talks to whom ----------
+{
+ const box=(x,y,w,c,k,t,d)=>`<g transform="translate(${x},${y})"><rect width="${w}" height="112" rx="14" fill="${c}" ${S}/><g transform="translate(12,16) scale(.55)">${CH[k]('happy')}</g><text x="80" y="42" font-size="19" fill="${INK}" font-family="${COMIC}">${t}</text>${d.map((q,i)=>`<text x="80" y="${64+i*19}" font-size="14" fill="${INK}">${q}</text>`).join('')}</g>`;
+ const arr=(d,c)=>`<path d="${d}" stroke="${c}" stroke-width="5" fill="none" marker-end="url(#ah-${c.slice(1)})" stroke-linecap="round"/>`;
+ const lab=(x,y,t,a='middle')=>t.map((q,i)=>`<text x="${x}" y="${y+i*18}" text-anchor="${a}" font-size="14" font-weight="700" fill="${INK}">${q}</text>`).join('');
+ set('mapSvg',`<defs>${['ff6b5b','2f6fc9','0f8f86'].map(c=>`<marker id="ah-${c}" viewBox="0 0 10 10" refX="6" refY="5" markerWidth="4" markerHeight="4" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10z" fill="#${c}"/></marker>`).join('')}</defs>
+ ${box(10,10,250,'#ffe3df','lin',`你`,[`设定限额`,`批准例外`])}
+ ${box(10,208,250,'#e3efff','bolt',`你的智能体`,[`找机器、签约`,`使用、汇报`])}
+ ${box(490,10,400,'#fff0cc','slip','smartLease',[`核对限额、签合同`,`保管账本`])}
+ ${box(490,208,400,'#def3e8','rig',`GPU 机器`,[`运行你的模型`,`整租期间归你独享`])}
+ ${arr('M266,50 H480','#ff6b5b')}${lab(373,36,[`限额和批准`])}
+ ${arr('M180,208 V130','#2f6fc9')}${lab(168,162,[`超限时`,`来找你`],'end')}
+ ${arr('M264,222 C370,206 380,112 480,96','#2f6fc9')}${lab(330,148,[`签名`,`请求`],'middle')}
+ ${arr('M690,126 V198','#0f8f86')}${lab(706,166,[`启动并巡检`],'start')}
+ ${arr('M266,282 H480','#0f8f86')}${lab(373,270,[`加密直连`])}`);
+}
+
+// ---------- shared control builder ----------
+const CUR='元', money=v=>v.toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2}), whole=v=>v.toLocaleString('en-US');
+function controls(host,defs,state,draw){
+  $(host).innerHTML=defs.map(d=>`<div class="ctrl" role="group" aria-label="${d.label}"><span>${d.label}</span><div class="row">${d.opts.map(([v,t])=>`<button type="button" class="btn" id="${host}-${d.key}-${v}" data-k="${d.key}" data-v="${v}">${t}</button>`).join('')}</div></div>`).join('');
+  const sync=()=>$(host).querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(+b.dataset.v===state[b.dataset.k])));
+  $(host).addEventListener('click',e=>{const b=e.target.closest('button');if(!b||b.disabled)return;state[b.dataset.k]=+b.dataset.v;state.approved=false;sync();draw();});
+  sync();draw();
+}
+
+// ---------- episode 4: same order as the server (per rental, per month, balance) ----------
+{
+ const st={rate:69,days:1,spent:0,bal:500,approved:false}, LEASE=200, MONTH=3000;
+ const meter=(name,parts,cap,note)=>{const max=Math.max(cap,parts.reduce((a,p)=>a+p[0],0)),over=parts.reduce((a,p)=>a+p[0],0)>cap;
+   return `<div class="meter"><div class="top"><b>${name}</b><span style="${over?'color:#b3261e;font-weight:700':''}">${note}</span></div><div class="bar">${parts.map(([v,c])=>`<i style="width:${v/max*100}%;background:${over&&c!=='#8fa5a6'?'#ff6b5b':c}"></i>`).join('')}</div></div>`;};
+ const say=(c,bg,t,p,btn)=>{$('capVerdict').style.background=bg;$('capVerdict').innerHTML=`<span class="st" style="background:${c}">${t}</span><p>${p}</p>${btn?`<button type="button" class="btn go" id="approve">${btn}</button>`:''}`;if(btn)$('approve').addEventListener('click',()=>{st.approved=true;draw();});};
+ function draw(){
+  const hold=st.rate*st.days, after=st.spent+hold;
+  $('capMeters').innerHTML=meter(`这次租用`,[[hold,'#0f8f86']],LEASE,`${whole(hold)} / ${LEASE} ${CUR}`)+meter(`这个月`,[[st.spent,'#8fa5a6'],[hold,'#0f8f86']],MONTH,`${whole(after)} / ${whole(MONTH)} ${CUR}`)+meter(`钱包`,[[hold,'#0f8f86']],st.bal,`需要 ${whole(hold)}, 现有 ${whole(st.bal)} ${CUR}`);
+  const overL=hold>LEASE, overM=after>MONTH, poor=hold>st.bal;
+  if((overL||overM)&&!st.approved)return say('#8a5700','#fff0cc',`等小林批准`,overL?`这次租用超过单次 200 元的上限，所以不冻结、不签约。小林会收到批准页，上面写着具体金额。`:`租了这台，这个月就会超过 3000 元，所以不冻结、不签约。小林会收到批准页，上面写着具体金额。`,`以小林的身份批准`);
+  if(poor)return say('#b3261e','#ffe3df',`拒绝：余额不足`,`钱包里的钱不够，批准也没用。小林可以充值，或者让小智少租几天。`);
+  say('#1d8a56','#def3e8',`已签约`,(st.approved?`小林批准了这一笔。批准只能用一次，不能重复使用。`:`都在限额之内，小智不用来问。`)+`冻结 ${whole(hold)} ${CUR}。`);
+ }
+ controls('capCtrls',[
+  {key:'rate',label:`机器`,opts:[[29,`L40S 48 GB，29 元/天`],[69,`DGX Spark，69 元/天`]]},
+  {key:'days',label:`租多久`,opts:[[1,`1 天`],[2,`2 天`],[7,`7 天`],[30,`30 天`]]},
+  {key:'spent',label:`这个月已花`,opts:[[0,'0'],[1500,'1,500'],[2950,'2,950']]},
+  {key:'bal',label:`钱包余额`,opts:[[50,'50'],[500,'500'],[5000,'5,000']]}],st,draw);
+}
+
+// ---------- episode 5: whole cents, each hour rounded like the server ----------
+{
+ const st={start:9,hours:12,down:0}, MULT=[60,95,100], COL=['#a9cbf5','#ffd27a','#ff9a8d'], NAME=[`低谷`,`平段`,`高峰`];
+ const band=h=>h<8?0:h<16?1:2, cents=MULT.map(m=>Math.round(6900*m/2400+1e-9));
+ $('billKey').innerHTML=NAME.map((n,i)=>`<span><i style="background:${COL[i]}"></i>${n} ${money(cents[i]/100)}</span>`).join('')+`<span><i style="background:repeating-linear-gradient(45deg,#fff 0 3px,${INK} 3px 5px)"></i>掉线</span>`;
+ function draw(){
+  document.querySelectorAll('#billCtrls [data-k="down"]').forEach(b=>b.disabled=st.hours<6&&b.dataset.v!=='0');
+  const down=st.hours<6?0:st.down, used=new Map();
+  for(let i=0;i<st.hours;i++)used.set((st.start+i)%24,i>=2&&i<2+down?'down':'on');
+  let s=`<defs><pattern id="hat" width="7" height="7" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="7" height="7" fill="#fff"/><rect width="2.6" height="7" fill="${INK}"/></pattern></defs>`;
+  for(let h=0;h<24;h++){const H=cents[band(h)]*.48,u=used.get(h);s+=`<rect x="${6+h*19.6}" y="${156-H}" width="16" height="${H}" rx="3" fill="${u==='down'?'url(#hat)':u?COL[band(h)]:'#fff'}" stroke="${u?INK:'#c4dcd7'}" stroke-width="2.2"/>`;}
+  for(const h of [0,8,16,23])s+=`<text x="${h===0?6:h===23?474:14+h*19.6}" y="178" text-anchor="${h===0?'start':h===23?'end':'middle'}" font-size="14" fill="#4b666a">${h}:00</text>`;
+  $('hoursSvg').innerHTML=s;
+  const n=[0,0,0];used.forEach((v,h)=>{if(v==='on')n[band(h)]++;});
+  const total=n.reduce((a,c,i)=>a+c*cents[i],0), hr=`小时`;
+  $('billOut').innerHTML=`<h4>小林的小票</h4><div><span>签约时冻结</span><span>69.00 ${CUR}</span></div>`+n.map((c,i)=>c?`<div><span>${NAME[i]} ${c} ${hr} × ${money(cents[i]/100)}</span><span>${money(c*cents[i]/100)}</span></div>`:'').join('')+(down?`<div><span>机器掉线 ${down} ${hr}</span><span>0.00</span></div>`:'')+`<div class="sum"><span>实收</span><span>${money(total/100)} ${CUR}</span></div><div><span>退回钱包</span><span>${money((6900-total)/100)} ${CUR}</span></div><small>提前停也至少收 1 小时。这里只算租金，token 用量费另列一行。</small>`;
+ }
+ controls('billCtrls',[
+  {key:'start',label:`几点开始`,opts:[[0,'0:00'],[9,'9:00'],[18,'18:00']]},
+  {key:'hours',label:`用多久`,opts:[[1,`1 小时`],[6,`6 小时`],[12,`12 小时`],[24,`24 小时`]]},
+  {key:'down',label:`机器出问题`,opts:[[0,`没有`],[2,`掉线 2 小时`]]}],st,draw);
+}
+
+// ---------- questions and glossary ----------
+set('faq',[
+ [`哪些智能体能用？`,`能运行命令、能发网络请求或支持 MCP 的都行。项目自带 Claude Code 和 opencode 的现成配置。`],
+ [`平台能看到我的提示词吗？`,`内容到达机器之前一直加密，隧道和控制服务都看不到。平台自有机器只记用量，不记正文。私人机器则靠机主的协议约束。`],
+ [`小智手抖，同一个请求发了两次呢？`,`只收一次钱。每个写操作都带唯一编号，24 小时内重复发送只会拿到第一次的结果。`],
+ [`数据会留在我所在的地区吗？`,`数据留在哪里是合同里签了名的条款。钱包、机器和价格都归属某一个地区，用当地货币。`]
+].map(([q,a])=>`<div class="qa"><div class="bubble l"><span class="who">${LIN}</span>${q}</div><div class="bubble slip r"><span class="who">${SLIP}</span>${a}</div></div>`).join(''));
+set('glossary',[
+ [`智能体`,`能替你动手办事的 AI 程序，不只是聊天。`],
+ [`Token（词元）`,`文字的小碎块，模型按它来读、写和计费。`],
+ [`冻结`,`先留出来、还没花掉的钱，像酒店押金。`],
+ [`限额`,`智能体不用问你就能花的最高金额。`],
+ [`通行密钥`,`用指纹或人脸登录，不用密码。`],
+ [`账本`,`记录每笔费用和签约。只能添新行，不能改旧行。`],
+ [`在线率`,`机器能正常访问的时间占比。`],
+ ['MCP',`让 AI 应用接上外部工具的通用插头。`]
+].map(([t,d])=>`<div class="term"><b>${t}</b>${d}</div>`).join(''));
+}
+</script>
+</body>
+</html>
