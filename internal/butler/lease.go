@@ -352,8 +352,9 @@ func (a *App) newLeaseCommand(opts *globalOptions) *cobra.Command {
 				}
 				regionID = wallet.Region
 			}
+			periodDays := days // day-based lease (B3-05 short slots are API-only)
 			req := api.CreateLeaseRequest{
-				Region: regionID, NodeClass: nodeClass, RecipeId: recipe, PeriodDays: days,
+				Region: regionID, NodeClass: nodeClass, RecipeId: recipe, PeriodDays: &periodDays,
 			}
 			if cmd.Flags().Changed("ctx-in") {
 				if ctxIn < 1 {

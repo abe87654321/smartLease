@@ -30,11 +30,18 @@ const (
 	// bodies (without the 1.2 terms) keep their signed meaning: validation
 	// and verification accept them unchanged (DESIGN.md §4.1).
 	SpecVersionV11 = "lease-contract/1.1"
+	// SpecVersionV12 is the v1.2 LeaseContract schema version: the signed
+	// pricing.billing.downtime term (C-5), the workload engine pin
+	// (workload.engine_image + engine_version, C-4) and pricing.retention
+	// (C-1). Stored 1.2 bodies keep their signed meaning and are accepted
+	// unchanged.
+	SpecVersionV12 = "lease-contract/1.2"
 	// SpecVersion is the current LeaseContract schema version (DESIGN.md §4.1).
-	// lease-contract/1.2 adds the signed pricing.billing.downtime term (C-5)
-	// and the workload engine pin (workload.engine_image + engine_version,
-	// C-4); pricing.retention (C-1) lands in 1.2 builds in a later v1.2 task.
-	SpecVersion = "lease-contract/1.2"
+	// lease-contract/1.3 adds the B3-05 short-slot term: term.period_hours
+	// (whole hours, omitempty; 0 = day-based lease). Slot contracts are
+	// whole-hour windows on the lessor sale calendar; period_days keeps
+	// ceil(period_hours/24) so every day-based consumer is unchanged.
+	SpecVersion = "lease-contract/1.3"
 	// DowntimeNotBilled is the v1.2 (C-5) signed billing term: a completed
 	// hour marked down by the platform probe is not billed.
 	DowntimeNotBilled = "not_billed"
@@ -197,7 +204,11 @@ type BuildInput struct {
 type TermInput struct {
 	Start      time.Time
 	PeriodDays int
-	Renewal    RenewalInput
+	// PeriodHours is the B3-05 short-slot length in whole hours (0 =
+	// day-based lease). When set, PeriodDays must equal CeilPeriodDays
+	// (PeriodHours) and Start must be hour-aligned (UTC).
+	PeriodHours int
+	Renewal     RenewalInput
 }
 
 // RenewalInput carries the policy renewal snapshot inputs.
@@ -310,9 +321,20 @@ type Workload struct {
 
 // Term is the lease period and renewal snapshot.
 type Term struct {
-	Start      string  `json:"start"`
-	PeriodDays int     `json:"period_days"`
-	Renewal    Renewal `json:"renewal"`
+	Start      string `json:"start"`
+	PeriodDays int    `json:"period_days"`
+	// PeriodHours is the B3-05 short-slot length in whole hours; 0 (omitted
+	// from the JSON) marks a day-based lease. Only lease-contract/1.3 bodies
+	// may carry it, and it pins the exact slot window (start is hour-aligned).
+	PeriodHours int     `json:"period_hours,omitempty"`
+	Renewal     Renewal `json:"renewal"`
+}
+
+// CeilPeriodDays maps a short-slot length in whole hours to the calendar-day
+// figure stored in period_days (>= 1, so every pre-existing day-based CHECK
+// and consumer is unchanged for slot leases).
+func CeilPeriodDays(hours int) int {
+	return (hours + 23) / 24
 }
 
 // Renewal is the signed renewal snapshot from the policy.
@@ -570,6 +592,18 @@ func Build(in BuildInput) (Contract, error) {
 	if in.Term.Start.IsZero() {
 		return Contract{}, fmt.Errorf("%w: term.start is required", ErrInvalidContract)
 	}
+	// B3-05 short slot: the build-time caller (lease service) sets both
+	// PeriodHours and the ceil PeriodDays; Build re-checks the invariant so
+	// a tampered or mis-built body can never reach Validate as 1.3.
+	if in.Term.PeriodHours > 0 {
+		if in.Term.Start.UTC().Truncate(time.Hour) != in.Term.Start.UTC() {
+			return Contract{}, fmt.Errorf("%w: short-slot term.start must be hour-aligned (UTC)", ErrInvalidContract)
+		}
+		if in.Term.PeriodDays != CeilPeriodDays(in.Term.PeriodHours) {
+			return Contract{}, fmt.Errorf("%w: period_days must be %d for a %d-hour slot",
+				ErrInvalidContract, CeilPeriodDays(in.Term.PeriodHours), in.Term.PeriodHours)
+		}
+	}
 
 	rate, err := checkAmount("rate_per_day_list", in.Pricing.RatePerDayList, in.Region, true)
 	if err != nil {
@@ -657,8 +691,9 @@ func Build(in BuildInput) (Contract, error) {
 		},
 		Workload: in.Workload,
 		Term: Term{
-			Start:      in.Term.Start.In(loc).Format(time.RFC3339),
-			PeriodDays: in.Term.PeriodDays,
+			Start:       in.Term.Start.In(loc).Format(time.RFC3339),
+			PeriodDays:  in.Term.PeriodDays,
+			PeriodHours: in.Term.PeriodHours,
 			Renewal: Renewal{
 				Mode:                           in.Term.Renewal.Mode,
 				RenewPeriodDays:                in.Term.Renewal.RenewPeriodDays,
@@ -713,10 +748,11 @@ func (c Contract) Validate() error {
 	if !contractIDPattern.MatchString(c.ContractID) {
 		return fmt.Errorf("%w: bad contract_id %q", ErrInvalidContract, c.ContractID)
 	}
-	// Dual spec-version acceptance (DESIGN.md §4.1): stored 1.1 bodies keep
-	// their signed meaning (no 1.2 terms), 1.2 bodies must carry the signed
-	// downtime term and the workload engine pin. Both versions hash/verify
-	// with the same JCS algorithm.
+	// Triple spec-version acceptance (DESIGN.md §4.1): stored 1.1 bodies
+	// keep their signed meaning (no 1.2+ terms), 1.2 bodies must carry the
+	// signed v1.2 terms, and 1.3 (B3-05) is 1.2 plus the optional
+	// whole-hour short-slot term (term.period_hours). All versions
+	// hash/verify with the same JCS algorithm.
 	switch c.SpecVersion {
 	case SpecVersionV11:
 		if c.Pricing.Billing.Downtime != "" {
@@ -728,23 +764,23 @@ func (c Contract) Validate() error {
 		if c.Workload.EngineVersion != "" || c.Workload.EngineImage != "" {
 			return fmt.Errorf("%w: spec_version %q must not set workload.engine_version or workload.engine_image", ErrInvalidContract, SpecVersionV11)
 		}
+		if c.Term.PeriodHours != 0 {
+			return fmt.Errorf("%w: spec_version %q must not set term.period_hours", ErrInvalidContract, SpecVersionV11)
+		}
+	case SpecVersionV12:
+		if err := c.validateV12Terms(); err != nil {
+			return err
+		}
+		if c.Term.PeriodHours != 0 {
+			return fmt.Errorf("%w: spec_version %q must not set term.period_hours", ErrInvalidContract, SpecVersionV12)
+		}
 	case SpecVersion:
-		if c.Pricing.Billing.Downtime != DowntimeNotBilled {
-			return fmt.Errorf("%w: spec_version %q requires pricing.billing.downtime %q, got %q",
-				ErrInvalidContract, SpecVersion, DowntimeNotBilled, c.Pricing.Billing.Downtime)
-		}
-		if c.Pricing.Retention == nil {
-			return fmt.Errorf("%w: spec_version %q requires pricing.retention", ErrInvalidContract, SpecVersion)
-		}
-		if strings.TrimSpace(c.Workload.EngineVersion) == "" {
-			return fmt.Errorf("%w: spec_version %q requires workload.engine_version", ErrInvalidContract, SpecVersion)
-		}
-		if strings.TrimSpace(c.Workload.EngineImage) == "" {
-			return fmt.Errorf("%w: spec_version %q requires workload.engine_image", ErrInvalidContract, SpecVersion)
+		if err := c.validateV12Terms(); err != nil {
+			return err
 		}
 	default:
-		return fmt.Errorf("%w: unsupported spec_version %q (want %s or %s)",
-			ErrInvalidContract, c.SpecVersion, SpecVersionV11, SpecVersion)
+		return fmt.Errorf("%w: unsupported spec_version %q (want %s, %s or %s)",
+			ErrInvalidContract, c.SpecVersion, SpecVersionV11, SpecVersionV12, SpecVersion)
 	}
 	if !regionIDPattern.MatchString(c.Region) {
 		return fmt.Errorf("%w: bad region %q", ErrInvalidContract, c.Region)
@@ -809,11 +845,24 @@ func (c Contract) Validate() error {
 		return fmt.Errorf("%w: workload.benchmark_id is required", ErrInvalidContract)
 	}
 
-	if _, err := time.Parse(time.RFC3339, c.Term.Start); err != nil {
+	start, err := time.Parse(time.RFC3339, c.Term.Start)
+	if err != nil {
 		return fmt.Errorf("%w: term.start must be RFC3339: %v", ErrInvalidContract, err)
 	}
 	if c.Term.PeriodDays < 1 {
 		return fmt.Errorf("%w: term.period_days must be >= 1", ErrInvalidContract)
+	}
+	if c.Term.PeriodHours > 0 {
+		// B3-05 short slot (lease-contract/1.3 only — the spec switch above
+		// rejects period_hours on 1.1/1.2): the window the renter paid for
+		// is whole-hour and pinned exactly.
+		if u := start.UTC(); u.Minute() != 0 || u.Second() != 0 || u.Nanosecond() != 0 {
+			return fmt.Errorf("%w: short-slot term.start must be hour-aligned (UTC)", ErrInvalidContract)
+		}
+		if c.Term.PeriodDays != CeilPeriodDays(c.Term.PeriodHours) {
+			return fmt.Errorf("%w: term.period_days must be %d for a %d-hour slot",
+				ErrInvalidContract, CeilPeriodDays(c.Term.PeriodHours), c.Term.PeriodHours)
+		}
 	}
 	if err := c.Term.Renewal.validate(); err != nil {
 		return err
@@ -864,6 +913,26 @@ func (n Network) validate(contractRegion string) error {
 		}
 	default:
 		return fmt.Errorf("%w: unknown network mode %q", ErrInvalidContract, n.Mode)
+	}
+	return nil
+}
+
+// validateV12Terms checks the signed terms that lease-contract/1.2 and later
+// bodies must carry: the C-5 downtime billing term, the C-4 workload engine
+// pin and the C-1 retention term.
+func (c Contract) validateV12Terms() error {
+	if c.Pricing.Billing.Downtime != DowntimeNotBilled {
+		return fmt.Errorf("%w: spec_version %q requires pricing.billing.downtime %q, got %q",
+			ErrInvalidContract, c.SpecVersion, DowntimeNotBilled, c.Pricing.Billing.Downtime)
+	}
+	if c.Pricing.Retention == nil {
+		return fmt.Errorf("%w: spec_version %q requires pricing.retention", ErrInvalidContract, c.SpecVersion)
+	}
+	if strings.TrimSpace(c.Workload.EngineVersion) == "" {
+		return fmt.Errorf("%w: spec_version %q requires workload.engine_version", ErrInvalidContract, c.SpecVersion)
+	}
+	if strings.TrimSpace(c.Workload.EngineImage) == "" {
+		return fmt.Errorf("%w: spec_version %q requires workload.engine_image", ErrInvalidContract, c.SpecVersion)
 	}
 	return nil
 }

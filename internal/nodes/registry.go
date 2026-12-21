@@ -513,9 +513,35 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 			if err != nil {
 				return NodeState{}, err
 			}
-			if lessor.EvaluateAdmission(in, timeFrom(leaseRow.PeriodStart), timeFrom(leaseRow.PeriodEnd), now) != lessor.AdmissionAllowed {
+			periodStart := timeFrom(leaseRow.PeriodStart)
+			periodEnd := timeFrom(leaseRow.PeriodEnd)
+			if lessor.EvaluateAdmission(in, periodStart, periodEnd, now) != lessor.AdmissionAllowed {
 				excluded = append(excluded, leaseRow.ID)
 				continue
+			}
+			// B3-05 short slot (OWNED nodes only — platform nodes and
+			// day-based leases keep the byte-identical path above): the
+			// slot window must not have already partly elapsed, and the
+			// node must hold no lease overlapping it. This transaction
+			// holds the node row lock, so both checks are consistent with
+			// concurrent scheduling (no partial booking, no double-booking
+			// of the same window). A skipped slot stays 'signed' and is
+			// excluded deterministically (B3-04 pickup semantics).
+			if leaseRow.PeriodHours.Valid && leaseRow.PeriodHours.Int32 > 0 {
+				if !now.Before(periodStart) {
+					excluded = append(excluded, leaseRow.ID)
+					continue
+				}
+				overlapping, err := q.NodeHasOverlappingLease(ctx, db.NodeHasOverlappingLeaseParams{
+					NodeID: node.ID, WindowStart: ts(periodStart), WindowEnd: ts(periodEnd),
+				})
+				if err != nil {
+					return NodeState{}, err
+				}
+				if overlapping {
+					excluded = append(excluded, leaseRow.ID)
+					continue
+				}
 			}
 		}
 		if leaseRow.RegionID != node.RegionID {

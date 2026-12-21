@@ -3908,7 +3908,11 @@ components:
     QuoteLeaseRequest:
       type: object
       additionalProperties: false
-      required: [region, node_class, recipe_id, period_days]
+      # B3-05 short slots: exactly one of period_days (day-based) and
+      # period_hours (short slot, with start) is required; period_days is no
+      # longer globally required (request relaxation only, A0 response freeze
+      # untouched).
+      required: [region, node_class, recipe_id]
       properties:
         region:
           type: string
@@ -3919,6 +3923,15 @@ components:
         period_days:
           type: integer
           minimum: 1
+        start:
+          type: string
+          format: date-time
+          description: B3-05 short-slot window start (UTC, hour-aligned, in the future). Required with period_hours.
+        period_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+          description: B3-05 short-slot length in whole hours (server enforces the configured minimum, default 4 h).
         ctx_in:
           type: integer
           minimum: 1
@@ -3944,6 +3957,11 @@ components:
         period_days:
           type: integer
           minimum: 1
+          description: Calendar-day figure; for B3-05 short slots this is ceil(period_hours/24).
+        period_hours:
+          type: integer
+          minimum: 0
+          description: B3-05 short-slot length in whole hours (0 = day-based lease).
         list_rate_per_day:
           $ref: '#/components/schemas/Money'
         tou_schedule_ref:
@@ -4055,7 +4073,11 @@ components:
     CreateLeaseRequest:
       type: object
       additionalProperties: false
-      required: [region, node_class, recipe_id, period_days]
+      # B3-05 short slots: exactly one of period_days (day-based) and
+      # period_hours (short slot, with start) is required; period_days is no
+      # longer globally required (request relaxation only, A0 response freeze
+      # untouched).
+      required: [region, node_class, recipe_id]
       properties:
         region:
           type: string
@@ -4072,6 +4094,15 @@ components:
         period_days:
           type: integer
           minimum: 1
+        start:
+          type: string
+          format: date-time
+          description: B3-05 short-slot window start (UTC, hour-aligned, in the future). Required with period_hours.
+        period_hours:
+          type: integer
+          minimum: 1
+          maximum: 168
+          description: B3-05 short-slot length in whole hours (server enforces the configured minimum, default 4 h).
         ctx_in:
           type: integer
           minimum: 1
@@ -4101,7 +4132,7 @@ components:
     LeaseContract:
       type: object
       additionalProperties: false
-      description: LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.2; lease-contract/1.1 is still accepted for stored contracts — 1.2 adds the signed terms pricing.billing.downtime, workload.engine_image/engine_version and pricing.retention).
+      description: LeaseContract JSON per DESIGN section 4.1 (spec_version lease-contract/1.3; lease-contract/1.1 and 1.2 are still accepted for stored contracts — 1.2 adds the signed terms pricing.billing.downtime, workload.engine_image/engine_version and pricing.retention, and 1.3 adds the B3-05 short-slot term term.period_hours, whole hours, 0 = day-based).
       required: [contract_id, spec_version, region, currency, parties, authorization, node, workload, term, pricing, sla, data_terms, termination]
       properties:
         contract_id:
@@ -4572,6 +4603,11 @@ components:
         period_days:
           type: integer
           minimum: 1
+          description: Calendar-day figure; for B3-05 short slots this is ceil(period_hours/24).
+        period_hours:
+          type: integer
+          minimum: 0
+          description: B3-05 short-slot length in whole hours (0 = day-based lease).
         version:
           type: integer
           minimum: 0
@@ -4640,6 +4676,11 @@ components:
         period_days:
           type: integer
           minimum: 1
+          description: Calendar-day figure; for B3-05 short slots this is ceil(period_hours/24).
+        period_hours:
+          type: integer
+          minimum: 0
+          description: B3-05 short-slot length in whole hours (0 = day-based lease).
         version:
           type: integer
           minimum: 0

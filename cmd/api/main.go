@@ -202,6 +202,16 @@ func configFromEnv() (Config, error) {
 		}
 		cfg.DevEphemeralPlatformSigner = enabled
 	}
+	// LEASE_MIN_SLOT_HOURS (B3-05): the minimum short-slot length in whole
+	// hours (DESIGN §9.3 default 4 h). normalizeConfig applies the default
+	// when left unset.
+	if raw := strings.TrimSpace(os.Getenv("LEASE_MIN_SLOT_HOURS")); raw != "" {
+		hours, err := strconv.Atoi(raw)
+		if err != nil || hours < 1 {
+			return Config{}, errors.New("LEASE_MIN_SLOT_HOURS must be a positive integer number of hours")
+		}
+		cfg.MinSlotHours = hours
+	}
 	if nodeAddr := strings.TrimSpace(os.Getenv("NODE_CONTROL_ADDR")); nodeAddr != "" {
 		certFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_CERT_FILE"))
 		keyFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_KEY_FILE"))

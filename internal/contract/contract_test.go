@@ -165,7 +165,7 @@ func TestBuildMatchesDesignSchema(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("Validate: %v", err)
 	}
-	if c.SpecVersion != "lease-contract/1.2" {
+	if c.SpecVersion != "lease-contract/1.3" {
 		t.Fatalf("spec_version = %q", c.SpecVersion)
 	}
 	if c.Region != "cn-gd" || c.Currency != "CNY" {
@@ -185,7 +185,7 @@ func TestBuildMatchesDesignSchema(t *testing.T) {
 		"authorization", "node", "workload", "term", "pricing", "sla",
 		"data_terms", "termination")
 
-	if root["contract_id"] != "ct_0199" || root["spec_version"] != "lease-contract/1.2" ||
+	if root["contract_id"] != "ct_0199" || root["spec_version"] != "lease-contract/1.3" ||
 		root["region"] != "cn-gd" || root["currency"] != "CNY" {
 		t.Fatalf("header fields = %v", root)
 	}
@@ -619,9 +619,12 @@ func TestValidateRejectsTamperedBody(t *testing.T) {
 	}
 }
 
-// TestContractSpecVersionsAndStoredV11Fixture covers the v1.2 dual-version
-// rule (DESIGN.md §4.1): new builds are lease-contract/1.2 with the signed
-// pricing.billing.downtime term, while stored 1.1 bodies (no downtime field)
+// TestContractSpecVersionsAndStoredV11Fixture covers the v1.2/v1.3
+// triple-version rule (DESIGN.md §4.1): new builds are lease-contract/1.3
+// with the signed pricing.billing.downtime term (the B3-05 slot term
+// term.period_hours is omitempty, so a day-based 1.3 body is byte-identical
+// to a 1.2 body except for spec_version — pinned in
+// TestShortSlotContractSpec13), while stored 1.1 bodies (no downtime field)
 // keep their signed meaning — same canonical bytes, same hash, validate and
 // verify unchanged.
 func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
@@ -632,8 +635,9 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 	if c12.SpecVersion != SpecVersion {
 		t.Fatalf("new build spec_version = %q, want %q", c12.SpecVersion, SpecVersion)
 	}
-	if c12.SpecVersion != "lease-contract/1.2" || SpecVersionV11 != "lease-contract/1.1" {
-		t.Fatalf("spec version constants = %q / %q", SpecVersion, SpecVersionV11)
+	if c12.SpecVersion != "lease-contract/1.3" || SpecVersionV11 != "lease-contract/1.1" ||
+		SpecVersionV12 != "lease-contract/1.2" {
+		t.Fatalf("spec version constants = %q / %q / %q", SpecVersion, SpecVersionV12, SpecVersionV11)
 	}
 	if c12.Pricing.Billing.Downtime != "not_billed" {
 		t.Fatalf("new build downtime = %q, want not_billed", c12.Pricing.Billing.Downtime)
@@ -682,7 +686,7 @@ func TestContractSpecVersionsAndStoredV11Fixture(t *testing.T) {
 	want11 := bytes.Replace(raw12, []byte(`,"downtime":"not_billed"`), nil, 1)
 	want11 = bytes.Replace(want11, []byte(`,"retention":{"rate_per_day":13.8,"release_after_hours":48}`), nil, 1)
 	want11 = bytes.Replace(want11, []byte(`,"engine_image":"vllm/vllm-openai","engine_version":"0.11.0"`), nil, 1)
-	want11 = bytes.Replace(want11, []byte(`"spec_version":"lease-contract/1.2"`), []byte(`"spec_version":"lease-contract/1.1"`), 1)
+	want11 = bytes.Replace(want11, []byte(`"spec_version":"lease-contract/1.3"`), []byte(`"spec_version":"lease-contract/1.1"`), 1)
 	if !bytes.Equal(raw11, want11) {
 		t.Fatalf("1.1 body changed shape vs pre-v1.2 1.1 body:\n got  %s\n want %s", raw11, want11)
 	}

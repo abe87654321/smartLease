@@ -379,7 +379,7 @@ func (s *Server) handleLeaseQuote(ctx context.Context, _ *sdk.CallToolRequest, i
 	}
 	quote, err := s.client.QuoteLease(ctx, api.QuoteLeaseRequest{
 		Region: region, NodeClass: nodeClass, RecipeId: recipeID,
-		PeriodDays: periodDays, CtxIn: in.CtxIn, CtxOut: in.CtxOut,
+		PeriodDays: &periodDays, CtxIn: in.CtxIn, CtxOut: in.CtxOut, // day-based; short slots are REST-only (B3-05)
 	})
 	if err != nil {
 		return s.fail(err)
@@ -457,7 +457,7 @@ func (s *Server) handleLeaseCreate(ctx context.Context, _ *sdk.CallToolRequest, 
 	}
 	req := api.CreateLeaseRequest{
 		Region: region, NodeClass: nodeClass, RecipeId: recipeID,
-		PeriodDays: periodDays, CtxIn: in.CtxIn, CtxOut: in.CtxOut, Renewal: renewal,
+		PeriodDays: &periodDays, CtxIn: in.CtxIn, CtxOut: in.CtxOut, Renewal: renewal, // day-based; short slots are REST-only (B3-05)
 	}
 	if v := strings.TrimSpace(in.ConfirmationID); v != "" {
 		req.ConfirmationId = &v

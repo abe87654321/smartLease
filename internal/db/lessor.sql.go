@@ -389,7 +389,7 @@ type GetNodeForCalendarUpdateRow struct {
 // Sale calendar, admission and self-use drain (B3-04, §6.15).
 // Window validity CHECKs live in migration 0024; every state transition
 // below is a guarded UPDATE (one winner, reruns are no-ops). weekday and the
-// wall-clock columns are exchanged as text (NULL <-> '' / 'HH24:MI:SS') so
+// wall-clock columns are exchanged as text (NULL <-> ” / 'HH24:MI:SS') so
 // the Go side never touches driver time-of-day types.
 // Declare tx: locks the node row so the owner, region and retirement
 // predicates are re-checked under the same lock the admission paths rely on
@@ -765,6 +765,76 @@ func (q *Queries) ListNodeCalendarWindows(ctx context.Context, nodeID string) ([
 			&i.MinLeadHours,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnedSlotCandidateNodes = `-- name: ListOwnedSlotCandidateNodes :many
+SELECT n.id AS node_id, n.status, n.owner_id, r.timezone,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM node_retirements rt
+           WHERE rt.node_id = n.id
+             AND rt.status IN ('notice', 'retiring')
+             AND rt.effective_at > $1::timestamptz
+       ) THEN true ELSE false END AS retiring
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.region_id = $2::text
+  AND n.node_class = $3::text
+  AND n.owner_id IS NOT NULL
+  AND n.status IN ('available', 'assigned', 'active')
+  AND NOT EXISTS (
+      SELECT 1 FROM pool_deployments pd
+      WHERE pd.node_id = n.id
+        AND pd.status IN ('provisioning', 'active')
+  )
+ORDER BY n.id ASC
+`
+
+type ListOwnedSlotCandidateNodesParams struct {
+	Now       pgtype.Timestamptz
+	RegionID  string
+	NodeClass string
+}
+
+type ListOwnedSlotCandidateNodesRow struct {
+	NodeID   string
+	Status   string
+	OwnerID  pgtype.Text
+	Timezone string
+	Retiring bool
+}
+
+// B3-05 short-slot create/sign pre-check (ADVISORY, lock-free): the owned
+// nodes of one region/node class that may sell a slot — sellable-status
+// (available/assigned/active; an assigned/active node whose current lease
+// ends before the slot can still sell it, so it is a candidate), not
+// retiring, and without a live pool deployment (a pool node can never serve
+// a whole-node lease). The region join carries the authoritative IANA zone
+// (hard rule 10). Region isolation is structural: the WHERE clause filters
+// by region_id (hard rule 10).
+func (q *Queries) ListOwnedSlotCandidateNodes(ctx context.Context, arg ListOwnedSlotCandidateNodesParams) ([]ListOwnedSlotCandidateNodesRow, error) {
+	rows, err := q.db.Query(ctx, listOwnedSlotCandidateNodes, arg.Now, arg.RegionID, arg.NodeClass)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnedSlotCandidateNodesRow{}
+	for rows.Next() {
+		var i ListOwnedSlotCandidateNodesRow
+		if err := rows.Scan(
+			&i.NodeID,
+			&i.Status,
+			&i.OwnerID,
+			&i.Timezone,
+			&i.Retiring,
 		); err != nil {
 			return nil, err
 		}

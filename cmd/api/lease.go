@@ -131,7 +131,20 @@ func (s *apiServer) CreateLease(w http.ResponseWriter, r *http.Request, params a
 		apierr.WriteError(w, badRequest("region, node_class and recipe_id are required"))
 		return
 	}
-	if req.PeriodDays < 1 {
+	// Exactly one of period_days (day-based) and period_hours (B3-05 short
+	// slot, with start) is required. Boundary failures are 400 INVALID_INPUT
+	// (below-threshold is a client error, never a calendar oracle).
+	isSlot := req.PeriodHours != nil && *req.PeriodHours > 0
+	if isSlot {
+		if intPtr0(req.PeriodDays) != 0 {
+			apierr.WriteError(w, badRequest("period_days and period_hours are mutually exclusive"))
+			return
+		}
+		if req.Start == nil {
+			apierr.WriteError(w, badRequest("start is required with period_hours"))
+			return
+		}
+	} else if intPtr0(req.PeriodDays) < 1 {
 		apierr.WriteError(w, badRequest("period_days must be at least 1"))
 		return
 	}
@@ -153,8 +166,12 @@ func (s *apiServer) CreateLease(w http.ResponseWriter, r *http.Request, params a
 		Region:     regionID,
 		NodeClass:  nodeClass,
 		RecipeID:   recipeID,
-		PeriodDays: req.PeriodDays,
+		PeriodDays: intPtr0(req.PeriodDays),
 		Renewal:    renewal,
+	}
+	if isSlot {
+		in.PeriodHours = *req.PeriodHours
+		in.Start = *req.Start
 	}
 	if req.CtxIn != nil {
 		in.CtxIn = *req.CtxIn
@@ -297,6 +314,13 @@ func writeLeaseError(w http.ResponseWriter, err error) {
 		// a HARD 409 — never pending_confirmation.
 		e := apierr.New(apierr.CodeNoCapacity, "the renewal period is blocked by the node's sale calendar",
 			"wait for the self-use window to end or ask the owner to cancel it")
+		e.HTTP = http.StatusConflict
+		apierr.Write(w, e)
+	case errors.Is(err, lease.ErrSlotNoCapacity):
+		// B3-05 (§6.15, Q2): no owned node admits the short-slot window —
+		// HARD 409, never pending_confirmation, nothing written.
+		e := apierr.New(apierr.CodeNoCapacity, "no sellable node admits the short-slot window on its sale calendar",
+			"check the lessor's declared sale windows (length >= minimum slot) or retry for a different window")
 		e.HTTP = http.StatusConflict
 		apierr.Write(w, e)
 	case errors.Is(err, lease.ErrRenewalDenied), errors.Is(err, billing.ErrLeaseNotActive):

@@ -18,24 +18,26 @@ FOR UPDATE OF a;
 -- name: GetLeaseByID :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled,
-       suspended_at, suspend_release_at
+       suspended_at, suspend_release_at, period_hours
 FROM leases
 WHERE id = $1;
 
 -- name: GetLeaseByIDForUpdate :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled,
-       suspended_at, suspend_release_at
+       suspended_at, suspend_release_at, period_hours
 FROM leases
 WHERE id = $1
 FOR UPDATE;
 
 -- name: InsertLease :exec
+-- period_hours is NULL for day-based leases; short-slot rows (B3-05) carry
+-- the slot length in whole hours (period_days keeps ceil(period_hours/24)).
 INSERT INTO leases (
     id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-    period_start, period_end, version, confirmation_id, created_at, period_days
+    period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 );
 
 -- name: MarkLeaseSigned :execrows
@@ -59,7 +61,7 @@ VALUES ($1, $2, 'lease', $3, $4, $5, sqlc.arg(body)::text::jsonb, $6);
 -- name: ListLeasesByAgent :many
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
        l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.usage_throttled,
-       l.suspended_at, l.suspend_release_at,
+       l.suspended_at, l.suspend_release_at, l.period_hours,
        c.body AS contract_body
 FROM leases l
 LEFT JOIN contracts c ON c.lease_id = l.id
@@ -135,7 +137,7 @@ WHERE id = $1
 
 -- name: ListActiveLeasesForRenewal :many
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
-       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days
+       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.period_hours
 FROM leases l
 JOIN contracts c ON c.lease_id = l.id
 WHERE l.state = 'active'
@@ -154,7 +156,7 @@ LIMIT 1;
 
 -- name: ListExpiringLeasesForTimers :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days
+       period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
 FROM leases
 WHERE state = 'expiring'
   AND period_end IS NOT NULL
@@ -165,7 +167,7 @@ ORDER BY id;
 -- been reached are settled at the retention rate and terminated by the lease
 -- timer (B0-07).
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days
+       period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
 FROM leases
 WHERE state = 'suspended'
   AND suspend_release_at IS NOT NULL

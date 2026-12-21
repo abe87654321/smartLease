@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/contract"
@@ -34,18 +35,20 @@ type LeaseInput struct {
 
 // Summary is the list view of a lease (no contract body).
 type Summary struct {
-	LeaseID        string
-	State          string
-	Region         string
-	NodeID         string
-	ContractID     string
-	ContractHash   string
-	NodeClass      string
-	Model          string
-	RecipeID       string
-	PeriodStart    time.Time
-	PeriodEnd      time.Time
-	PeriodDays     int
+	LeaseID      string
+	State        string
+	Region       string
+	NodeID       string
+	ContractID   string
+	ContractHash string
+	NodeClass    string
+	Model        string
+	RecipeID     string
+	PeriodStart  time.Time
+	PeriodEnd    time.Time
+	PeriodDays   int
+	// PeriodHours is the B3-05 short-slot length in whole hours (0 = day-based).
+	PeriodHours    int
 	Version        int
 	SLAStatus      string
 	UsageThrottled bool
@@ -57,20 +60,22 @@ type Summary struct {
 
 // Detail is the full agent-scoped lease read including the signed contract.
 type Detail struct {
-	LeaseID        string
-	State          string
-	Region         string
-	AgentID        string
-	WalletID       string
-	NodeID         string
-	ContractID     string
-	ContractHash   string
-	NodeClass      string
-	Model          string
-	RecipeID       string
-	PeriodStart    time.Time
-	PeriodEnd      time.Time
-	PeriodDays     int
+	LeaseID      string
+	State        string
+	Region       string
+	AgentID      string
+	WalletID     string
+	NodeID       string
+	ContractID   string
+	ContractHash string
+	NodeClass    string
+	Model        string
+	RecipeID     string
+	PeriodStart  time.Time
+	PeriodEnd    time.Time
+	PeriodDays   int
+	// PeriodHours is the B3-05 short-slot length in whole hours (0 = day-based).
+	PeriodHours    int
 	Version        int
 	SLAStatus      string
 	UsageThrottled bool
@@ -132,6 +137,15 @@ func contractHashString(hash [32]byte) string {
 	return "sha256:" + hex.EncodeToString(hash[:])
 }
 
+// periodHoursFrom decodes the nullable leases.period_hours column (B3-05
+// short slot; NULL = day-based lease → 0).
+func periodHoursFrom(p pgtype.Int4) int32 {
+	if !p.Valid {
+		return 0
+	}
+	return p.Int32
+}
+
 func decodeContractSummary(body []byte) (nodeClass, model, recipeID string) {
 	if len(body) == 0 {
 		return "", "", ""
@@ -187,6 +201,7 @@ func (s *Service) List(ctx context.Context, in ListInput) ([]Summary, error) {
 			PeriodStart:      timeFrom(row.PeriodStart),
 			PeriodEnd:        timeFrom(row.PeriodEnd),
 			PeriodDays:       int(row.PeriodDays),
+			PeriodHours:      int(periodHoursFrom(row.PeriodHours)),
 			Version:          int(row.Version),
 			SLAStatus:        row.SlaStatus,
 			UsageThrottled:   row.UsageThrottled,
@@ -318,6 +333,7 @@ func (s *Service) Get(ctx context.Context, in LeaseInput) (Detail, error) {
 		PeriodStart:      timeFrom(row.PeriodStart),
 		PeriodEnd:        timeFrom(row.PeriodEnd),
 		PeriodDays:       int(row.PeriodDays),
+		PeriodHours:      int(periodHoursFrom(row.PeriodHours)),
 		Version:          int(row.Version),
 		SLAStatus:        row.SlaStatus,
 		UsageThrottled:   row.UsageThrottled,

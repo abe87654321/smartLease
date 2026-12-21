@@ -105,13 +105,17 @@ func (f *fakeQuoteAPI) handleLease(w http.ResponseWriter, r *http.Request) {
 	required := float32(110)
 	available := float32(128)
 	gen := f.clock.Now().UTC()
+	periodDays := 1
+	if req.PeriodDays != nil {
+		periodDays = *req.PeriodDays
+	}
 	writeTestJSON(w, http.StatusOK, api.LeaseQuote{
 		SpecVersion:    api.N11,
 		Region:         req.Region,
 		Currency:       "CNY",
 		NodeClass:      req.NodeClass,
 		RecipeId:       req.RecipeId,
-		PeriodDays:     req.PeriodDays,
+		PeriodDays:     periodDays,
 		ListRatePerDay: api.Money{Amount: "69.00", Currency: "CNY"},
 		PrepayHold:     api.Money{Amount: "69.00", Currency: "CNY"},
 		TouScheduleRef: strPtr("tou-cn-gd-2026"),
@@ -226,7 +230,7 @@ func TestCLIQuoteJSONAndMD(t *testing.T) {
 		t.Fatal(err)
 	}
 	if sentLease.Region != "cn-gd" || sentLease.NodeClass != "dgx-spark-128g" || sentLease.RecipeId != "rc-12" ||
-		sentLease.PeriodDays != 1 || sentLease.CtxIn == nil || *sentLease.CtxIn != 100000 ||
+		sentLease.PeriodDays == nil || *sentLease.PeriodDays != 1 || sentLease.CtxIn == nil || *sentLease.CtxIn != 100000 ||
 		sentLease.CtxOut == nil || *sentLease.CtxOut != 16384 {
 		t.Errorf("sent lease request = %+v", sentLease)
 	}

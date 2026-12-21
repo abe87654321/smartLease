@@ -32,6 +32,42 @@ var (
 // single-model group fits.
 var tpCandidates = []int{1, 2, 4, 8, 16, 32}
 
+const (
+	// MaxSlotHours is the hard maximum short-slot length (7 days). A slot
+	// longer than this is a day-based lease (IMPLEMENTATION §6.15, B3-05).
+	MaxSlotHours = 168
+	// DefaultMinSlotHours is the default minimum short-slot length; a declared
+	// sale window shorter than this is not sellable as a slot (DESIGN §9.3:
+	// default 4 h, server-configurable via the lease service / LEASE_MIN_SLOT_HOURS).
+	DefaultMinSlotHours = 4
+)
+
+// SlotHold is the pro-rated list-rate prepay hold for a short slot
+// (IMPLEMENTATION §6.15, B3-05): rate_per_day × hours / 24, rounded
+// half-away-from-zero to the currency's minor units. Exact decimal
+// arithmetic throughout (hard rule 1: money is never a float). The operation
+// order mirrors billing.HourlyCharge — multiply first (exact), then divide
+// by 24, then round — so a slot's hold and its hourly settlement use the
+// same rate semantics; dividing the ratio first would leak finite-precision
+// error into the rounding (e.g. 69.00 × 5/24 = 14.375 must round to 14.38).
+func SlotHold(ratePerDay money.Amount, hours int) (money.Amount, error) {
+	if !ratePerDay.Valid() || !ratePerDay.IsPositive() {
+		return money.Amount{}, fmt.Errorf("%w: rate_per_day must be a positive valid amount", ErrInvalidQuote)
+	}
+	if hours < 1 || hours > MaxSlotHours {
+		return money.Amount{}, fmt.Errorf("%w: slot hours must be in %d..%d, got %d", ErrInvalidQuote, 1, MaxSlotHours, hours)
+	}
+	places, err := ratePerDay.Currency().Decimals()
+	if err != nil {
+		return money.Amount{}, fmt.Errorf("%w: %v", ErrInvalidQuote, err)
+	}
+	value := ratePerDay.Decimal().
+		Mul(decimal.NewFromInt(int64(hours))).
+		Div(decimal.NewFromInt(24)).
+		Round(places)
+	return money.FromDecimal(value, ratePerDay.Currency())
+}
+
 // FitError carries the memory/context fit failure details and remediation
 // options (API code WORKLOAD_DOES_NOT_FIT).
 type FitError struct {
@@ -69,23 +105,32 @@ type BenchmarkRef struct {
 	TtftMs      decimal.Decimal
 }
 
-// QuoteLeaseRequest is the input to QuoteLease.
+// QuoteLeaseRequest is the input to QuoteLease. Exactly one of PeriodDays
+// (day-based lease) and PeriodHours (B3-05 short slot, 1..MaxSlotHours) is
+// set; the configured minimum slot length is enforced by the caller (lease
+// service / quote handler), not here.
 type QuoteLeaseRequest struct {
-	Region     string
-	NodeClass  string
-	RecipeID   string
-	PeriodDays int
-	CtxIn      int // 0 = recipe default
-	CtxOut     int // 0 = recipe default
+	Region      string
+	NodeClass   string
+	RecipeID    string
+	PeriodDays  int
+	PeriodHours int
+	CtxIn       int // 0 = recipe default
+	CtxOut      int // 0 = recipe default
 }
 
 // LeaseQuote is the result of QuoteLease.
 type LeaseQuote struct {
-	Region         string
-	Currency       money.Currency
-	NodeClass      string
-	RecipeID       string
-	PeriodDays     int
+	Region    string
+	Currency  money.Currency
+	NodeClass string
+	RecipeID  string
+	// PeriodDays is the calendar-day figure (>= 1); for short slots it is
+	// ceil(PeriodHours/24) so every day-based consumer stays valid.
+	PeriodDays int
+	// PeriodHours is the B3-05 short-slot length in whole hours (0 =
+	// day-based lease).
+	PeriodHours    int
 	ListRatePerDay money.Amount
 	// RetentionRatePerDay is the v1.2 (C-1) suspended-lease daily rate signed
 	// into the lease contract (list rate x RetentionRateMultiplier, rounded to
@@ -374,7 +419,13 @@ func (c *Catalog) QuoteLease(req QuoteLeaseRequest, now time.Time) (LeaseQuote, 
 	if c == nil {
 		return LeaseQuote{}, fmt.Errorf("%w: catalog is nil", ErrInvalidQuote)
 	}
-	if req.PeriodDays < 1 {
+	isSlot := req.PeriodHours > 0
+	switch {
+	case isSlot && req.PeriodDays != 0:
+		return LeaseQuote{}, fmt.Errorf("%w: period_days and period_hours are mutually exclusive", ErrInvalidQuote)
+	case isSlot && (req.PeriodHours < 1 || req.PeriodHours > MaxSlotHours):
+		return LeaseQuote{}, fmt.Errorf("%w: period_hours must be in %d..%d, got %d", ErrInvalidQuote, 1, MaxSlotHours, req.PeriodHours)
+	case !isSlot && req.PeriodDays < 1:
 		return LeaseQuote{}, fmt.Errorf("%w: period_days must be at least 1", ErrInvalidQuote)
 	}
 	reg, err := c.regions.Get(req.Region)
@@ -419,16 +470,30 @@ func (c *Catalog) QuoteLease(req QuoteLeaseRequest, now time.Time) (LeaseQuote, 
 	if err != nil {
 		return LeaseQuote{}, err
 	}
-	prepay, err := rate.RatePerDay.MulInt(int64(req.PeriodDays))
+	// Day-based: rate_per_day x days (unchanged). Short slot (B3-05):
+	// pro-rated list rate, rate_per_day x hours / 24 rounded to minor units.
+	var prepay money.Amount
+	if isSlot {
+		prepay, err = SlotHold(rate.RatePerDay, req.PeriodHours)
+	} else {
+		prepay, err = rate.RatePerDay.MulInt(int64(req.PeriodDays))
+	}
 	if err != nil {
 		return LeaseQuote{}, err
+	}
+	periodDays := req.PeriodDays
+	if isSlot {
+		// ceil(hours/24) — keep in sync with contract.CeilPeriodDays (pinned
+		// by TestSlotQuoteProrationMatchesCeilPeriodDays).
+		periodDays = (req.PeriodHours + 23) / 24
 	}
 	out := LeaseQuote{
 		Region:              req.Region,
 		Currency:            reg.Currency,
 		NodeClass:           req.NodeClass,
 		RecipeID:            req.RecipeID,
-		PeriodDays:          req.PeriodDays,
+		PeriodDays:          periodDays,
+		PeriodHours:         req.PeriodHours,
 		ListRatePerDay:      rate.RatePerDay,
 		RetentionRatePerDay: retention,
 		SuspendReleaseHours: DefaultSuspendReleaseHours,

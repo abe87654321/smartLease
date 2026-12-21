@@ -702,6 +702,35 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	assertGooseVersion(t, ctx, db, 25)
 
+	// 0026: leases gains the nullable period_hours column (B3-05 short
+	// slots); the CHECK pins NULL (day-based) or >= 1, and the down drops
+	// the column.
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to 26: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 26)
+	assertLeasePeriodHoursColumn(t, ctx, db, true)
+	// A day-based lease (NULL period_hours) must still be insertable.
+	mustExec(t, ctx, db, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end, created_at)
+		VALUES ('ls_slotday', 'w_1', 'ag_1', 'cn-gd', 'draft', now(), now() + interval '1 day', now())`)
+	// The CHECK rejects 0 (a slot length is whole hours >= 1).
+	if _, err := db.ExecContext(ctx, `UPDATE leases SET period_hours = 0 WHERE id = 'ls_slotday'`); err == nil {
+		t.Fatal("period_hours = 0 accepted, want CHECK violation")
+	}
+	// A 1-hour slot is accepted.
+	mustExec(t, ctx, db, `UPDATE leases SET period_hours = 1 WHERE id = 'ls_slotday'`)
+	if err := goose.DownToContext(ctx, db, dir, 25); err != nil {
+		t.Fatalf("goose down to 25 (drop period_hours): %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 25)
+	assertLeasePeriodHoursColumn(t, ctx, db, false)
+	// Re-apply: the column and CHECK come back.
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to 26 again: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 26)
+	assertLeasePeriodHoursColumn(t, ctx, db, true)
+
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
 		t.Fatalf("goose down to 0: %v", err)
@@ -831,5 +860,31 @@ func assertLessorSupplyColumns(t *testing.T, ctx context.Context, db *sql.DB, wa
 	}
 	if !want && n != 0 {
 		t.Fatalf("0024 supply columns still present after down = %d, want 0", n)
+	}
+}
+
+// assertLeasePeriodHoursColumn pins the 0026 column addition
+// (leases.period_hours, B3-05 short slots): present with its NULL-or->=1
+// CHECK after up, gone after the 0026 down.
+func assertLeasePeriodHoursColumn(t *testing.T, ctx context.Context, db *sql.DB, want bool) {
+	t.Helper()
+	var col sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT column_name FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'leases' AND column_name = 'period_hours'`).Scan(&col); err != nil {
+		t.Fatalf("query leases.period_hours: %v", err)
+	}
+	if col.Valid != want {
+		t.Fatalf("leases.period_hours exists = %v, want %v", col.Valid, want)
+	}
+	if !want {
+		return
+	}
+	var def string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conrelid = 'public.leases'::regclass AND conname = 'leases_period_hours_check'`).Scan(&def); err != nil {
+		t.Fatalf("leases_period_hours_check missing: %v", err)
+	}
+	if !strings.Contains(def, "IS NULL OR") || !strings.Contains(def, ">= 1") {
+		t.Fatalf("leases_period_hours_check def = %q, want a nullable CHECK (>= 1)", def)
 	}
 }

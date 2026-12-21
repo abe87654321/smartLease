@@ -32,6 +32,7 @@ import (
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
@@ -85,6 +86,13 @@ var (
 	ErrInvalidSignature = errors.New("lease: contract signature invalid")
 	// ErrInsufficientBalance is shared with billing so callers can map one sentinel.
 	ErrInsufficientBalance = billing.ErrInsufficientBalance
+	// ErrSlotNoCapacity is the B3-05 short-slot create/sign sentinel: no
+	// owned node in the region/class admits the slot window (DESIGN §9.3,
+	// IMPLEMENTATION §6.15). It is a HARD 409 NO_CAPACITY (Q2: never
+	// pending_confirmation, never a 500, never an oracle) and nothing is
+	// written. The authoritative gate stays the heartbeat pickup under the
+	// node row lock; this is the advisory create/sign pre-check.
+	ErrSlotNoCapacity = errors.New("lease: no node admits the short slot window")
 )
 
 // TxBeginner starts a database transaction (satisfied by *pgxpool.Pool).
@@ -97,6 +105,10 @@ type Config struct {
 	AppBaseURL      string
 	Now             func() time.Time
 	ConfirmationTTL time.Duration
+	// MinSlotHours is the minimum B3-05 short-slot length in whole hours
+	// (DESIGN §9.3: default 4 h, server-configurable via LEASE_MIN_SLOT_HOURS).
+	// <= 0 uses pricing.DefaultMinSlotHours.
+	MinSlotHours int
 }
 
 // RenewalOverride optionally overrides the policy renewal snapshot for a lease.
@@ -110,13 +122,17 @@ type RenewalOverride struct {
 	NoticeHoursBeforeExpiry        *int
 }
 
-// CreateInput is the input to Service.Create.
+// CreateInput is the input to Service.Create. Exactly one of PeriodDays
+// (day-based lease) and PeriodHours (B3-05 short slot) is set; for a slot,
+// Start is the requested slot window start (UTC, hour-aligned, in the future).
 type CreateInput struct {
 	AgentID        string
 	Region         string
 	NodeClass      string
 	RecipeID       string
 	PeriodDays     int
+	Start          time.Time // zero = day-based (term starts at create time)
+	PeriodHours    int
 	CtxIn          int
 	CtxOut         int
 	Renewal        *RenewalOverride
@@ -164,6 +180,7 @@ type Service struct {
 	appBaseURL      string
 	now             func() time.Time
 	confirmationTTL time.Duration
+	minSlotHours    int
 }
 
 // NewService validates dependencies and builds the lease service.
@@ -197,6 +214,9 @@ func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 	if cfg.ConfirmationTTL <= 0 {
 		cfg.ConfirmationTTL = DefaultConfirmationTTL
 	}
+	if cfg.MinSlotHours <= 0 {
+		cfg.MinSlotHours = pricing.DefaultMinSlotHours
+	}
 	return &Service{
 		db:              beginner,
 		catalog:         catalog,
@@ -204,6 +224,7 @@ func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 		appBaseURL:      strings.TrimRight(cfg.AppBaseURL, "/"),
 		now:             cfg.Now,
 		confirmationTTL: cfg.ConfirmationTTL,
+		minSlotHours:    cfg.MinSlotHours,
 	}, nil
 }
 
@@ -240,6 +261,17 @@ func leasePeriod(start time.Time, periodDays int, loc *time.Location) (time.Time
 	}
 	end := start.In(loc).AddDate(0, 0, periodDays).UTC()
 	return start.UTC(), end, nil
+}
+
+// periodDaysForStore is the day-based figure stored in leases.period_days,
+// the contract term and the confirmation subject: the request's period_days
+// for day-based leases, ceil(period_hours/24) for B3-05 short slots (>= 1,
+// so every pre-existing period_days >= 1 check stays valid).
+func periodDaysForStore(in CreateInput) int {
+	if in.PeriodHours > 0 {
+		return contract.CeilPeriodDays(in.PeriodHours)
+	}
+	return in.PeriodDays
 }
 
 func renewalInputFor(pol policy.Policy, ov *RenewalOverride) (contract.RenewalInput, error) {
@@ -468,18 +500,19 @@ func walletContextFromRow(row db.GetWalletByIDForUpdateRow) (id, userID, regionI
 }
 
 type contractParams struct {
-	ContractID string
-	Agent      agentContext
-	Region     region.Region
-	Machine    pricing.MachineView
-	Recipe     pricing.Recipe
-	PolicyRow  db.Policy
-	Quote      pricing.LeaseQuote
-	TermStart  time.Time
-	PeriodDays int
-	CtxIn      int
-	CtxOut     int
-	Renewal    contract.RenewalInput
+	ContractID  string
+	Agent       agentContext
+	Region      region.Region
+	Machine     pricing.MachineView
+	Recipe      pricing.Recipe
+	PolicyRow   db.Policy
+	Quote       pricing.LeaseQuote
+	TermStart   time.Time
+	PeriodDays  int
+	PeriodHours int // B3-05 short slot (0 = day-based)
+	CtxIn       int
+	CtxOut      int
+	Renewal     contract.RenewalInput
 }
 
 func (s *Service) buildContract(p contractParams) (contract.Contract, [32]byte, string, error) {
@@ -536,9 +569,10 @@ func (s *Service) buildContract(p contractParams) (contract.Contract, [32]byte, 
 			BenchmarkID:   p.Quote.Benchmark.BenchmarkID,
 		},
 		Term: contract.TermInput{
-			Start:      p.TermStart,
-			PeriodDays: p.PeriodDays,
-			Renewal:    p.Renewal,
+			Start:       p.TermStart,
+			PeriodDays:  p.PeriodDays,
+			PeriodHours: p.PeriodHours,
+			Renewal:     p.Renewal,
 		},
 		Pricing: contract.PricingInput{
 			RatePerDayList:             p.Quote.ListRatePerDay,
@@ -564,15 +598,15 @@ func (s *Service) buildContract(p contractParams) (contract.Contract, [32]byte, 
 	return c, hash, "sha256:" + hex.EncodeToString(hash[:]), nil
 }
 
-func validateCreateInput(in CreateInput) error {
+func (s *Service) validateCreateInput(in CreateInput) error {
 	if strings.TrimSpace(in.AgentID) == "" {
 		return fmt.Errorf("%w: agent_id is required", ErrInvalidInput)
 	}
 	if strings.TrimSpace(in.Region) == "" || strings.TrimSpace(in.NodeClass) == "" || strings.TrimSpace(in.RecipeID) == "" {
 		return fmt.Errorf("%w: region, node_class and recipe_id are required", ErrInvalidInput)
 	}
-	if in.PeriodDays < 1 {
-		return fmt.Errorf("%w: period_days must be at least 1", ErrInvalidInput)
+	if err := s.validatePeriod(in.PeriodDays, in.Start, in.PeriodHours); err != nil {
+		return err
 	}
 	if in.CtxIn < 0 || in.CtxOut < 0 {
 		return fmt.Errorf("%w: ctx_in and ctx_out must not be negative", ErrInvalidInput)
@@ -583,11 +617,40 @@ func validateCreateInput(in CreateInput) error {
 	return nil
 }
 
+// validatePeriod enforces the day/slot period split (B3-05): exactly one of
+// period_days (>= 1) and period_hours (slot window) is set, and a slot window
+// is whole-hour, strictly in the future and within [MinSlotHours, 168] hours.
+// Boundary failures are 400 INVALID_INPUT, never NO_CAPACITY (no calendar
+// oracle); calendar admission is the separate create/sign pre-check.
+func (s *Service) validatePeriod(periodDays int, start time.Time, periodHours int) error {
+	isSlot := periodHours > 0
+	switch {
+	case isSlot && periodDays != 0:
+		return fmt.Errorf("%w: period_days and period_hours are mutually exclusive", ErrInvalidInput)
+	case isSlot:
+		if start.IsZero() {
+			return fmt.Errorf("%w: start is required with period_hours", ErrInvalidInput)
+		}
+		if u := start.UTC(); u.Truncate(time.Hour) != u {
+			return fmt.Errorf("%w: start must be hour-aligned (UTC)", ErrInvalidInput)
+		}
+		if !s.now().UTC().Before(start) {
+			return fmt.Errorf("%w: start must be in the future", ErrInvalidInput)
+		}
+		if periodHours < s.minSlotHours || periodHours > pricing.MaxSlotHours {
+			return fmt.Errorf("%w: period_hours must be in %d..%d, got %d", ErrInvalidInput, s.minSlotHours, pricing.MaxSlotHours, periodHours)
+		}
+	case periodDays < 1:
+		return fmt.Errorf("%w: period_days must be at least 1", ErrInvalidInput)
+	}
+	return nil
+}
+
 // Create builds a lease draft within caps, or returns a pending_confirmation
 // when a cap blocks it. An approved create_lease confirmation lets the same
 // request skip the cap failure exactly once (confirmation -> consumed).
 func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, error) {
-	if err := validateCreateInput(in); err != nil {
+	if err := s.validateCreateInput(in); err != nil {
 		return CreateResult{}, err
 	}
 	now := s.now().UTC()
@@ -684,6 +747,25 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 			return CreateResult{}, err
 		}
 	}
+	if in.PeriodHours > 0 {
+		// B3-05 short slot: the term starts at the requested slot window
+		// start (hour-aligned UTC, validated), not at create time. The slot
+		// window is pinned exactly by the signed contract term that follows
+		// (and by its hash in the confirmation subject).
+		termStart = in.Start.UTC()
+	}
+
+	// B3-05 short-slot create admission (advisory pre-check, lock-free):
+	// the window must be sellable on at least one owned node NOW, or the
+	// request is a HARD 409 NO_CAPACITY before anything is written (Q2:
+	// never pending_confirmation). Runs after the agent/wallet locks and
+	// before the caps check, so a no-capacity slot never mints a
+	// confirmation. The authoritative gate stays the pickup (node row lock).
+	if in.PeriodHours > 0 {
+		if err := s.slotFits(ctx, q, in.Region, in.NodeClass, termStart, termStart.Add(time.Duration(in.PeriodHours)*time.Hour), now); err != nil {
+			return CreateResult{}, err
+		}
+	}
 
 	policyRow, err := q.GetLatestPolicyForAgentForUpdate(ctx, in.AgentID)
 	if err != nil {
@@ -697,12 +779,13 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		return CreateResult{}, fmt.Errorf("%w: stored policy invalid: %v", ErrInvalidInput, err)
 	}
 	quote, err := s.catalog.QuoteLease(pricing.QuoteLeaseRequest{
-		Region:     in.Region,
-		NodeClass:  in.NodeClass,
-		RecipeID:   in.RecipeID,
-		PeriodDays: in.PeriodDays,
-		CtxIn:      in.CtxIn,
-		CtxOut:     in.CtxOut,
+		Region:      in.Region,
+		NodeClass:   in.NodeClass,
+		RecipeID:    in.RecipeID,
+		PeriodDays:  in.PeriodDays,
+		PeriodHours: in.PeriodHours,
+		CtxIn:       in.CtxIn,
+		CtxOut:      in.CtxOut,
 	}, now)
 	if err != nil {
 		return CreateResult{}, err
@@ -743,18 +826,19 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		return CreateResult{}, err
 	}
 	c, contractHash, contractHashStr, err := s.buildContract(contractParams{
-		ContractID: contractID,
-		Agent:      agent,
-		Region:     reg,
-		Machine:    machine,
-		Recipe:     recipe,
-		PolicyRow:  policyRow,
-		Quote:      quote,
-		TermStart:  termStart,
-		PeriodDays: in.PeriodDays,
-		CtxIn:      in.CtxIn,
-		CtxOut:     in.CtxOut,
-		Renewal:    renewal,
+		ContractID:  contractID,
+		Agent:       agent,
+		Region:      reg,
+		Machine:     machine,
+		Recipe:      recipe,
+		PolicyRow:   policyRow,
+		Quote:       quote,
+		TermStart:   termStart,
+		PeriodDays:  periodDaysForStore(in),
+		PeriodHours: in.PeriodHours,
+		CtxIn:       in.CtxIn,
+		CtxOut:      in.CtxOut,
+		Renewal:     renewal,
 	})
 	if err != nil {
 		return CreateResult{}, err
@@ -779,7 +863,7 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		NodeClass:          machine.NodeClass,
 		Model:              recipe.Model,
 		RecipeID:           recipe.RecipeID,
-		PeriodDays:         strconv.Itoa(in.PeriodDays),
+		PeriodDays:         strconv.Itoa(periodDaysForStore(in)),
 		Amount:             quote.PrepayHold.ValueString(),
 		MonthToDateAfter:   capsRes.MonthToDateAfter.ValueString(),
 		ContractID:         contractID,
@@ -933,13 +1017,27 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		}, nil
 	}
 
-	periodStart, periodEnd, err := leasePeriod(termStart, in.PeriodDays, loc)
-	if err != nil {
-		return CreateResult{}, err
+	// Day-based: the period runs region-local calendar days from termStart
+	// (unchanged). Short slot: the period is the exact UTC window
+	// [start, start+H) — no calendar-day math (hard rule 10: region time is
+	// only for billing-day/month boundaries, which settlement handles).
+	var periodStart, periodEnd time.Time
+	if in.PeriodHours > 0 {
+		periodStart = termStart
+		periodEnd = termStart.Add(time.Duration(in.PeriodHours) * time.Hour)
+	} else {
+		periodStart, periodEnd, err = leasePeriod(termStart, in.PeriodDays, loc)
+		if err != nil {
+			return CreateResult{}, err
+		}
 	}
 	leaseID, err := newID("ls", now)
 	if err != nil {
 		return CreateResult{}, err
+	}
+	var periodHours pgtype.Int4
+	if in.PeriodHours > 0 {
+		periodHours = pgtype.Int4{Int32: int32(in.PeriodHours), Valid: true}
 	}
 	if err := q.InsertLease(ctx, db.InsertLeaseParams{
 		ID:             leaseID,
@@ -955,7 +1053,8 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		Version:        0,
 		ConfirmationID: nullableText(confirmationID),
 		CreatedAt:      ts(now),
-		PeriodDays:     int32(in.PeriodDays),
+		PeriodDays:     int32(periodDaysForStore(in)),
+		PeriodHours:    periodHours,
 	}); err != nil {
 		return CreateResult{}, err
 	}
@@ -1011,6 +1110,52 @@ func (s *Service) Create(ctx context.Context, in CreateInput) (CreateResult, err
 		Contract:     c,
 		ContractHash: contractHashStr,
 	}, nil
+}
+
+// slotFits is the B3-05 advisory create/sign capacity pre-check: at least one
+// OWNED node in region/class (sellable status, not retiring, no live pool
+// deployment — see ListOwnedSlotCandidateNodes) whose §6.15 admission allows
+// the exact slot window [start, end) AND that holds no overlapping occupying
+// lease (NodeHasOverlappingLease). Lock-free on purpose: the authoritative
+// gate is the heartbeat pickup under the node row lock, and a lease that
+// passes here but loses the race stays signed and is skipped deterministically
+// (B3-04 semantics). No candidates → ErrSlotNoCapacity (HARD 409 NO_CAPACITY,
+// never pending_confirmation — Q2; the caller writes nothing).
+func (s *Service) slotFits(ctx context.Context, q *db.Queries, regionID, nodeClass string, start, end, now time.Time) error {
+	cands, err := q.ListOwnedSlotCandidateNodes(ctx, db.ListOwnedSlotCandidateNodesParams{
+		RegionID: regionID, NodeClass: nodeClass, Now: ts(now),
+	})
+	if err != nil {
+		return err
+	}
+	for _, n := range cands {
+		if n.Retiring {
+			continue
+		}
+		windows, err := q.ListNodeCalendarWindows(ctx, n.NodeID)
+		if err != nil {
+			return err
+		}
+		owner := ""
+		if n.OwnerID.Valid {
+			owner = n.OwnerID.String
+		}
+		in := lessor.AdmissionInputFromNodeRow(true, n.Status, owner, n.Timezone, n.Retiring, db.CalendarWindowsFromNodeRows(windows))
+		if lessor.EvaluateAdmission(in, start, end, now) != lessor.AdmissionAllowed {
+			continue
+		}
+		overlapping, err := q.NodeHasOverlappingLease(ctx, db.NodeHasOverlappingLeaseParams{
+			NodeID: n.NodeID, WindowStart: ts(start), WindowEnd: ts(end),
+		})
+		if err != nil {
+			return err
+		}
+		if overlapping {
+			continue
+		}
+		return nil
+	}
+	return ErrSlotNoCapacity
 }
 
 // Sign verifies the agent signature over the stored contract hash, re-checks
@@ -1131,6 +1276,23 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 	}
 	if !holdAmount.IsPositive() {
 		return SignResult{}, fmt.Errorf("%w: prepay hold must be positive", ErrContractInvalid)
+	}
+
+	// B3-05 short slot: the exact slot window must still be sellable on at
+	// least one owned node at sign time (same advisory pre-check as at
+	// create; the authoritative gate is the pickup). A calendar change since
+	// create is a HARD 409 NO_CAPACITY (Q2): the hold is NOT reserved (the
+	// transaction rolls back) and the draft survives for a retry once the
+	// window is sellable again.
+	if c.Term.PeriodHours > 0 {
+		periodStart := timeFrom(leaseRow.PeriodStart)
+		periodEnd := timeFrom(leaseRow.PeriodEnd)
+		if periodStart.IsZero() || periodEnd.IsZero() || !periodEnd.After(periodStart) {
+			return SignResult{}, fmt.Errorf("%w: invalid lease period", ErrContractInvalid)
+		}
+		if err := s.slotFits(ctx, q, leaseRow.RegionID, c.Parties.Lessor.NodeClass, periodStart, periodEnd, now); err != nil {
+			return SignResult{}, err
+		}
 	}
 
 	c.Signatures = &contract.Signatures{

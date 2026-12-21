@@ -182,6 +182,7 @@ type Lease struct {
 	UsageThrottled   bool
 	SuspendedAt      pgtype.Timestamptz
 	SuspendReleaseAt pgtype.Timestamptz
+	PeriodHours      pgtype.Int4
 }
 
 type LedgerEntry struct {

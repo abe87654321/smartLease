@@ -104,7 +104,8 @@ func (a *App) newQuoteCommand(opts *globalOptions) *cobra.Command {
 			if recipe == "" && model == "" {
 				return errors.New("--recipe or --model is required")
 			}
-			baseReq := api.QuoteLeaseRequest{Region: region, NodeClass: nodeClass, RecipeId: recipe, PeriodDays: leasePeriod}
+			periodDays := leasePeriod // day-based lease (B3-05 short slots are API-only)
+			baseReq := api.QuoteLeaseRequest{Region: region, NodeClass: nodeClass, RecipeId: recipe, PeriodDays: &periodDays}
 			if cmd.Flags().Changed("ctx-in") {
 				if leaseCtxIn < 1 {
 					return errors.New("--ctx-in must be at least 1")

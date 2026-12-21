@@ -153,9 +153,11 @@ func TestSec_SI12_ContractHashAndSignatureUseJCS(t *testing.T) {
 	}
 }
 
-// SI-12 (v1.2): dual spec-version acceptance must not weaken tamper detection.
-// Stored lease-contract/1.1 bodies (no downtime field) keep their signed
-// meaning, and any cross-version rewrite or stripped 1.2 downtime term breaks
+// SI-12 (v1.2, extended for B3-05 triple acceptance): spec-version
+// acceptance must not weaken tamper detection. Stored lease-contract/1.1
+// bodies (no downtime field) keep their signed meaning, 1.2 bodies keep
+// their signed v1.2 terms, 1.3 (B3-05) is 1.2 plus the optional
+// term.period_hours, and any cross-version rewrite or stripped term breaks
 // validation or the signatures over the JCS body hash.
 func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 	in := contract.BuildInput{
@@ -219,28 +221,29 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 	}
 	ts := time.Date(2026, 12, 18, 10, 30, 0, 0, time.UTC)
 
-	// New builds are 1.2 with the signed downtime term and verify cleanly.
-	c12, err := contract.Build(in)
+	// New builds are 1.3 (B3-05) with the signed downtime term and verify
+	// cleanly.
+	c13, err := contract.Build(in)
 	if err != nil {
 		t.Fatalf("Build: %v", err)
 	}
-	if c12.SpecVersion != "lease-contract/1.2" || c12.Pricing.Billing.Downtime != "not_billed" {
-		t.Fatalf("build = spec %q downtime %q, want 1.2 / not_billed", c12.SpecVersion, c12.Pricing.Billing.Downtime)
+	if c13.SpecVersion != "lease-contract/1.3" || c13.Pricing.Billing.Downtime != "not_billed" {
+		t.Fatalf("build = spec %q downtime %q, want 1.3 / not_billed", c13.SpecVersion, c13.Pricing.Billing.Downtime)
 	}
-	if err := contract.SignAsLessee(&c12, lesseePriv, ts); err != nil {
+	if err := contract.SignAsLessee(&c13, lesseePriv, ts); err != nil {
 		t.Fatal(err)
 	}
-	if err := contract.SignAsLessor(context.Background(), &c12, platform, ts); err != nil {
+	if err := contract.SignAsLessor(context.Background(), &c13, platform, ts); err != nil {
 		t.Fatal(err)
 	}
-	if err := contract.VerifyContract(c12, lesseePub, platformPub); err != nil {
-		t.Fatalf("1.2 VerifyContract: %v", err)
+	if err := contract.VerifyContract(c13, lesseePub, platformPub); err != nil {
+		t.Fatalf("1.3 VerifyContract: %v", err)
 	}
 
 	// A stored 1.1 contract (pre-v1.2, no downtime field, no pricing
 	// retention term, no workload engine terms) still validates and verifies
-	// under dual-version acceptance.
-	c11 := c12
+	// under triple-version acceptance.
+	c11 := c13
 	c11.SpecVersion = "lease-contract/1.1"
 	c11.Pricing.Billing.Downtime = ""
 	c11.Pricing.Retention = nil
@@ -280,41 +283,54 @@ func TestSec_SI12_ContractSpecVersionDualAcceptanceAndTamper(t *testing.T) {
 	if err := contract.VerifyContract(silentlyUpgraded, lesseePub, platformPub); err == nil {
 		t.Fatal("1.1 signatures verified against a silently upgraded 1.2 body")
 	}
-	stripped12 := c12
-	stripped12.Pricing.Billing.Downtime = ""
-	if err := contract.VerifyContract(stripped12, lesseePub, platformPub); err == nil {
-		t.Fatal("1.2 signatures verified against a body with the downtime term stripped")
+	stripped13 := c13
+	stripped13.Pricing.Billing.Downtime = ""
+	if err := contract.VerifyContract(stripped13, lesseePub, platformPub); err == nil {
+		t.Fatal("1.3 signatures verified against a body with the downtime term stripped")
 	} else if !errors.Is(err, contract.ErrInvalidContract) && !errors.Is(err, contract.ErrSignatureInvalid) {
-		t.Fatalf("stripped 1.2 verify = %v, want contract/signature rejection", err)
+		t.Fatalf("stripped 1.3 verify = %v, want contract/signature rejection", err)
 	}
-	strippedRetention12 := c12
-	strippedRetention12.Pricing.Retention = nil
-	if err := contract.VerifyContract(strippedRetention12, lesseePub, platformPub); err == nil {
-		t.Fatal("1.2 signatures verified against a body with the retention term stripped")
+	strippedRetention13 := c13
+	strippedRetention13.Pricing.Retention = nil
+	if err := contract.VerifyContract(strippedRetention13, lesseePub, platformPub); err == nil {
+		t.Fatal("1.3 signatures verified against a body with the retention term stripped")
 	} else if !errors.Is(err, contract.ErrInvalidContract) && !errors.Is(err, contract.ErrSignatureInvalid) {
-		t.Fatalf("retention-stripped 1.2 verify = %v, want contract/signature rejection", err)
+		t.Fatalf("retention-stripped 1.3 verify = %v, want contract/signature rejection", err)
 	}
 
-	// 1.2 without its required term, with a different value, 1.1 carrying the
-	// 1.2 term, or any other version must all be rejected by Validate.
+	// 1.3 without its required 1.2+ term, with a different value, 1.1/1.2
+	// carrying a newer term (downtime or the B3-05 slot term), or any other
+	// version must all be rejected by Validate.
 	for name, mutate := range map[string]func(*contract.Contract){
-		"1.2 missing downtime":       func(c *contract.Contract) { c.Pricing.Billing.Downtime = "" },
-		"1.2 unknown downtime":       func(c *contract.Contract) { c.Pricing.Billing.Downtime = "billed" },
+		"1.3 missing downtime":       func(c *contract.Contract) { c.Pricing.Billing.Downtime = "" },
+		"1.3 unknown downtime":       func(c *contract.Contract) { c.Pricing.Billing.Downtime = "billed" },
 		"1.1 with downtime":          func(c *contract.Contract) { c.SpecVersion = "lease-contract/1.1" },
 		"unknown version":            func(c *contract.Contract) { c.SpecVersion = "lease-contract/0.9" },
-		"1.2 missing engine version": func(c *contract.Contract) { c.Workload.EngineVersion = "" },
-		"1.2 missing engine image":   func(c *contract.Contract) { c.Workload.EngineImage = "" },
+		"1.3 missing engine version": func(c *contract.Contract) { c.Workload.EngineVersion = "" },
+		"1.3 missing engine image":   func(c *contract.Contract) { c.Workload.EngineImage = "" },
 		"1.1 with engine terms": func(c *contract.Contract) {
 			c.SpecVersion = "lease-contract/1.1"
 			c.Pricing.Billing.Downtime = ""
 		},
-		"1.2 missing retention": func(c *contract.Contract) { c.Pricing.Retention = nil },
+		"1.3 missing retention": func(c *contract.Contract) { c.Pricing.Retention = nil },
 		"1.1 with retention": func(c *contract.Contract) {
 			c.SpecVersion = "lease-contract/1.1"
 			c.Pricing.Billing.Downtime = ""
 		},
+		"1.2 with period hours": func(c *contract.Contract) {
+			c.SpecVersion = "lease-contract/1.2"
+			c.Term.PeriodHours = 4
+		},
+		"1.1 with period hours": func(c *contract.Contract) {
+			c.SpecVersion = "lease-contract/1.1"
+			c.Pricing.Billing.Downtime = ""
+			c.Pricing.Retention = nil
+			c.Workload.EngineVersion = ""
+			c.Workload.EngineImage = ""
+			c.Term.PeriodHours = 4
+		},
 	} {
-		bad := c12
+		bad := c13
 		mutate(&bad)
 		if err := bad.Validate(); !errors.Is(err, contract.ErrInvalidContract) {
 			t.Fatalf("%s Validate = %v, want ErrInvalidContract", name, err)

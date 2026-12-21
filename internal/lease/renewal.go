@@ -27,6 +27,7 @@ import (
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/policy"
+	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
 )
 
@@ -128,6 +129,11 @@ type RenewalEvalInput struct {
 	PendingContractProposal bool
 	CapsState               caps.State
 	ListRatePerDay          money.Amount
+	// SlotHours is the B3-05 short-slot length in whole hours (0 =
+	// day-based). When set, the renewal extends by the SAME slot length:
+	// the new period is LastPeriodEnd + SlotHours and the hold is the
+	// pro-rated list rate (pricing.SlotHold), never policy/snapshot days.
+	SlotHours int
 }
 
 // RenewalDecision is the result of EvaluateRenewal.
@@ -246,6 +252,13 @@ func EvaluateRenewal(in RenewalEvalInput) (RenewalDecision, error) {
 	if in.Snapshot.RenewPeriodDays < renewDays {
 		renewDays = in.Snapshot.RenewPeriodDays
 	}
+	if in.SlotHours > 0 {
+		// B3-05 short slot: the renewal extends by the SAME slot length
+		// (fixed by the signed contract, not by policy/snapshot days). The
+		// day figure is ceil(slot hours/24) — >= 1, so every day-based check
+		// below (subject, ledger, UpdateLeaseRenewed) stays valid.
+		renewDays = contract.CeilPeriodDays(in.SlotHours)
+	}
 	policyMaxCost, err := money.Parse(in.Policy.Renewal.MaxCostPerRenewal, in.Policy.Currency)
 	if err != nil {
 		return RenewalDecision{}, fmt.Errorf("%w: policy max_cost_per_renewal: %v", ErrInvalidInput, err)
@@ -258,7 +271,15 @@ func EvaluateRenewal(in RenewalEvalInput) (RenewalDecision, error) {
 	if err != nil {
 		return RenewalDecision{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
-	hold, err := in.ListRatePerDay.MulInt(int64(renewDays))
+	// Day-based: rate_per_day x days (unchanged). Short slot: the pro-rated
+	// list rate, rate_per_day x hours / 24 rounded to minor units (B3-05,
+	// same rounding as the slot's create/sign hold).
+	var hold money.Amount
+	if in.SlotHours > 0 {
+		hold, err = pricing.SlotHold(in.ListRatePerDay, in.SlotHours)
+	} else {
+		hold, err = in.ListRatePerDay.MulInt(int64(renewDays))
+	}
 	if err != nil {
 		return RenewalDecision{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
 	}
@@ -515,6 +536,17 @@ func loadVerifiedContractForLease(ctx context.Context, tx pgx.Tx, leaseRow db.Le
 	return c, recomputedHash, nil
 }
 
+// renewalPeriodEnd is the end of the renewal period: a day-based lease is
+// extended by the decision's region-local calendar days (unchanged); a B3-05
+// short slot is extended by EXACTLY the slot length in hours (UTC, no
+// calendar-day math — the slot window is whole-hour by contract validation).
+func renewalPeriodEnd(periodEnd time.Time, renewDays, slotHours int, loc *time.Location) time.Time {
+	if slotHours > 0 {
+		return periodEnd.Add(time.Duration(slotHours) * time.Hour)
+	}
+	return periodEnd.In(loc).AddDate(0, 0, renewDays).UTC()
+}
+
 func (s *Service) computeRenewalState(ctx context.Context, tx pgx.Tx, leaseRow db.Lease, walletRow db.GetWalletByIDForUpdateRow, agentActive bool, now time.Time) (renewalComputation, error) {
 	q := db.New(tx)
 	c, contractHash, err := loadVerifiedContractForLease(ctx, tx, leaseRow, walletRow)
@@ -696,7 +728,16 @@ func (s *Service) computeRenewalState(ctx context.Context, tx pgx.Tx, leaseRow d
 	if renewDays < 1 {
 		return renewalComputation{}, fmt.Errorf("%w: renew period days must be >= 1", ErrInvalidInput)
 	}
-	proposedHold, err := listRate.MulInt(int64(renewDays))
+	// B3-05 short slot: the renewal extends by the SAME slot length (the
+	// signed contract term), so the proposed hold is the pro-rated list rate,
+	// and the decision below gets SlotHours to recompute the same figure.
+	slotHours := c.Term.PeriodHours
+	var proposedHold money.Amount
+	if slotHours > 0 {
+		proposedHold, err = pricing.SlotHold(listRate, slotHours)
+	} else {
+		proposedHold, err = listRate.MulInt(int64(renewDays))
+	}
 	if err != nil {
 		return renewalComputation{}, fmt.Errorf("%w: renewal hold: %v", ErrInvalidInput, err)
 	}
@@ -740,6 +781,7 @@ func (s *Service) computeRenewalState(ctx context.Context, tx pgx.Tx, leaseRow d
 			WalletAvailable: capsRes.WalletAvailable,
 		},
 		ListRatePerDay: listRate,
+		SlotHours:      slotHours,
 	})
 	if err != nil {
 		return renewalComputation{}, err
@@ -759,7 +801,7 @@ func (s *Service) computeRenewalState(ctx context.Context, tx pgx.Tx, leaseRow d
 		CapsResult:              capsRes,
 		CurrentPeriodEnd:        periodEnd,
 		NewPeriodStart:          periodEnd,
-		NewPeriodEnd:            periodEnd.In(loc).AddDate(0, 0, decision.RenewPeriodDays).UTC(),
+		NewPeriodEnd:            renewalPeriodEnd(periodEnd, decision.RenewPeriodDays, slotHours, loc),
 		EvaluationStart:         periodEnd.Add(-time.Duration(noticeHours) * time.Hour),
 		LastPeriodRentalCharges: lastCharges,
 		LastPeriodDays:          lastDays,

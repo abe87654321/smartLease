@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 
 	"github.com/ql/compute-lease/api"
@@ -10,6 +11,23 @@ import (
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
 )
+
+// intPtr0 dereferences a pointer-to-int, treating nil as 0.
+func intPtr0(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}
+
+// intPtr returns a pointer to v when v > 0, else nil (the additive
+// B3-05 period_hours field: 0/omitted = day-based lease).
+func intPtr(v int) *int {
+	if v <= 0 {
+		return nil
+	}
+	return &v
+}
 
 func writeQuoteError(w http.ResponseWriter, err error) {
 	var fitErr *pricing.FitError
@@ -123,7 +141,23 @@ func (s *apiServer) QuoteLease(w http.ResponseWriter, r *http.Request) {
 		apierr.WriteError(w, badRequest("invalid JSON request body"))
 		return
 	}
-	if req.PeriodDays < 1 {
+	// Exactly one of period_days (day-based) and period_hours (B3-05 short
+	// slot, with start) is required. A slot below the configured minimum is
+	// a 400 boundary error, never a calendar oracle.
+	if req.PeriodHours != nil && *req.PeriodHours > 0 {
+		if intPtr0(req.PeriodDays) != 0 {
+			apierr.WriteError(w, badRequest("period_days and period_hours are mutually exclusive"))
+			return
+		}
+		if req.Start == nil {
+			apierr.WriteError(w, badRequest("start is required with period_hours"))
+			return
+		}
+		if *req.PeriodHours < s.minSlotHours {
+			apierr.WriteError(w, badRequest(fmt.Sprintf("period_hours must be at least %d (minimum slot length)", s.minSlotHours)))
+			return
+		}
+	} else if intPtr0(req.PeriodDays) < 1 {
 		apierr.WriteError(w, badRequest("period_days must be at least 1"))
 		return
 	}
@@ -136,10 +170,11 @@ func (s *apiServer) QuoteLease(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	qReq := pricing.QuoteLeaseRequest{
-		Region:     req.Region,
-		NodeClass:  req.NodeClass,
-		RecipeID:   req.RecipeId,
-		PeriodDays: req.PeriodDays,
+		Region:      req.Region,
+		NodeClass:   req.NodeClass,
+		RecipeID:    req.RecipeId,
+		PeriodDays:  intPtr0(req.PeriodDays),
+		PeriodHours: intPtr0(req.PeriodHours),
 	}
 	if req.CtxIn != nil {
 		qReq.CtxIn = *req.CtxIn
@@ -159,6 +194,7 @@ func (s *apiServer) QuoteLease(w http.ResponseWriter, r *http.Request) {
 		NodeClass:      q.NodeClass,
 		RecipeId:       q.RecipeID,
 		PeriodDays:     q.PeriodDays,
+		PeriodHours:    intPtr(q.PeriodHours),
 		ListRatePerDay: apiMoney(q.ListRatePerDay),
 		PrepayHold:     apiMoney(q.PrepayHold),
 		Fit:            toAPIQuoteFit(q.Fit),

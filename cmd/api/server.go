@@ -63,6 +63,10 @@ type Config struct {
 	Logger             *slog.Logger
 	RateLimitPerMinute int
 	CodeAttemptsPerMin int
+	// MinSlotHours is the minimum B3-05 short-slot length in whole hours
+	// (DESIGN §9.3: default 4 h, env LEASE_MIN_SLOT_HOURS). <= 0 uses
+	// pricing.DefaultMinSlotHours.
+	MinSlotHours int
 	// DevFakePayments enables the dev-only Fake payment rail for wallet
 	// top-ups. It must stay false outside development.
 	DevFakePayments bool
@@ -126,8 +130,9 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, fmt.Errorf("catalog seed: %w", err)
 	}
 	leaseSvc, err := lease.NewService(pool, catalog, signer, lease.Config{
-		AppBaseURL: norm.AppBaseURL,
-		Now:        norm.Now,
+		AppBaseURL:   norm.AppBaseURL,
+		Now:          norm.Now,
+		MinSlotHours: norm.MinSlotHours,
 	})
 	if err != nil {
 		return nil, err
@@ -227,6 +232,9 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
+	}
+	if cfg.MinSlotHours <= 0 {
+		cfg.MinSlotHours = pricing.DefaultMinSlotHours
 	}
 	if cfg.RateLimitPerMinute <= 0 {
 		cfg.RateLimitPerMinute = 240
@@ -357,6 +365,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
 		now:             cfg.Now,
+		minSlotHours:    cfg.MinSlotHours,
 	}
 	api.HandlerWithOptions(apiSrv, api.StdHTTPServerOptions{
 		BaseRouter:       mux,
@@ -403,6 +412,7 @@ type apiServer struct {
 	appBaseURL      string
 	devFakePayments bool
 	now             func() time.Time
+	minSlotHours    int
 }
 
 func (s *apiServer) clock() time.Time {

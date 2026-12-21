@@ -215,6 +215,35 @@ WHERE w.node_id = $1
   AND w.status <> 'cancelled'
 ORDER BY w.created_at ASC, w.id ASC;
 
+-- name: ListOwnedSlotCandidateNodes :many
+-- B3-05 short-slot create/sign pre-check (ADVISORY, lock-free): the owned
+-- nodes of one region/node class that may sell a slot — sellable-status
+-- (available/assigned/active; an assigned/active node whose current lease
+-- ends before the slot can still sell it, so it is a candidate), not
+-- retiring, and without a live pool deployment (a pool node can never serve
+-- a whole-node lease). The region join carries the authoritative IANA zone
+-- (hard rule 10). Region isolation is structural: the WHERE clause filters
+-- by region_id (hard rule 10).
+SELECT n.id AS node_id, n.status, n.owner_id, r.timezone,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM node_retirements rt
+           WHERE rt.node_id = n.id
+             AND rt.status IN ('notice', 'retiring')
+             AND rt.effective_at > sqlc.arg(now)::timestamptz
+       ) THEN true ELSE false END AS retiring
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.region_id = sqlc.arg(region_id)::text
+  AND n.node_class = sqlc.arg(node_class)::text
+  AND n.owner_id IS NOT NULL
+  AND n.status IN ('available', 'assigned', 'active')
+  AND NOT EXISTS (
+      SELECT 1 FROM pool_deployments pd
+      WHERE pd.node_id = n.id
+        AND pd.status IN ('provisioning', 'active')
+  )
+ORDER BY n.id ASC;
+
 -- name: ListOwnerCalendarWindows :many
 -- Owner-only calendar read (non-cancelled, deterministic order; cross-owner
 -- rows are simply absent — the query is owner-scoped, no oracle).

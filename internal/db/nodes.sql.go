@@ -47,7 +47,7 @@ func (q *Queries) CountAvailableNodes(ctx context.Context) ([]CountAvailableNode
 const findSignedLeaseExcludingForUpdate = `-- name: FindSignedLeaseExcludingForUpdate :one
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id,
        l.state, l.sla_status, l.period_start, l.period_end, l.version,
-       l.confirmation_id, l.created_at, l.period_days
+       l.confirmation_id, l.created_at, l.period_days, l.period_hours
 FROM leases l
 JOIN contracts c ON c.lease_id = l.id
 WHERE l.state = 'signed'
@@ -85,6 +85,7 @@ type FindSignedLeaseExcludingForUpdateRow struct {
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
 	PeriodDays     int32
+	PeriodHours    pgtype.Int4
 }
 
 // Lease pickup for heartbeat scheduling with a deterministic exclusion set
@@ -117,6 +118,7 @@ func (q *Queries) FindSignedLeaseExcludingForUpdate(ctx context.Context, arg Fin
 		&i.ConfirmationID,
 		&i.CreatedAt,
 		&i.PeriodDays,
+		&i.PeriodHours,
 	)
 	return i, err
 }
@@ -124,7 +126,7 @@ func (q *Queries) FindSignedLeaseExcludingForUpdate(ctx context.Context, arg Fin
 const findSignedLeaseForNodeForUpdate = `-- name: FindSignedLeaseForNodeForUpdate :one
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id,
        l.state, l.sla_status, l.period_start, l.period_end, l.version,
-       l.confirmation_id, l.created_at, l.period_days
+       l.confirmation_id, l.created_at, l.period_days, l.period_hours
 FROM leases l
 JOIN contracts c ON c.lease_id = l.id
 WHERE l.state = 'signed'
@@ -160,6 +162,7 @@ type FindSignedLeaseForNodeForUpdateRow struct {
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
 	PeriodDays     int32
+	PeriodHours    pgtype.Int4
 }
 
 func (q *Queries) FindSignedLeaseForNodeForUpdate(ctx context.Context, arg FindSignedLeaseForNodeForUpdateParams) (FindSignedLeaseForNodeForUpdateRow, error) {
@@ -185,6 +188,7 @@ func (q *Queries) FindSignedLeaseForNodeForUpdate(ctx context.Context, arg FindS
 		&i.ConfirmationID,
 		&i.CreatedAt,
 		&i.PeriodDays,
+		&i.PeriodHours,
 	)
 	return i, err
 }
@@ -683,6 +687,35 @@ func (q *Queries) ListActiveTokenSessionsForDeployment(ctx context.Context, arg 
 		return nil, err
 	}
 	return items, nil
+}
+
+const nodeHasOverlappingLease = `-- name: NodeHasOverlappingLease :one
+SELECT EXISTS (
+    SELECT 1 FROM leases
+    WHERE node_id = $1::text
+      AND state IN ('provisioning', 'active', 'expiring', 'terminating', 'suspended')
+      AND period_start < $2::timestamptz
+      AND period_end > $3::timestamptz
+) AS overlapping
+`
+
+type NodeHasOverlappingLeaseParams struct {
+	NodeID      string
+	WindowEnd   pgtype.Timestamptz
+	WindowStart pgtype.Timestamptz
+}
+
+// B3-05 short slots: does the node hold ANY lease occupying part of
+// [window_start, window_end) (strict interval overlap, same occupying state
+// set as the F4 claim guard)? The caller (heartbeat pickup) holds the node
+// row lock, so this read is consistent with concurrent scheduling: every
+// assignment/release for the node passes through that lock, which makes the
+// slot "no partial booking / no double-booking" rule race-free.
+func (q *Queries) NodeHasOverlappingLease(ctx context.Context, arg NodeHasOverlappingLeaseParams) (bool, error) {
+	row := q.db.QueryRow(ctx, nodeHasOverlappingLease, arg.NodeID, arg.WindowEnd, arg.WindowStart)
+	var overlapping bool
+	err := row.Scan(&overlapping)
+	return overlapping, err
 }
 
 const scheduleLeaseToNode = `-- name: ScheduleLeaseToNode :execrows

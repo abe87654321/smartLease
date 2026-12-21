@@ -288,7 +288,7 @@ func (q *Queries) GetLeaseAgentContextForUpdate(ctx context.Context, id string) 
 const getLeaseByID = `-- name: GetLeaseByID :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled,
-       suspended_at, suspend_release_at
+       suspended_at, suspend_release_at, period_hours
 FROM leases
 WHERE id = $1
 `
@@ -314,6 +314,7 @@ func (q *Queries) GetLeaseByID(ctx context.Context, id string) (Lease, error) {
 		&i.UsageThrottled,
 		&i.SuspendedAt,
 		&i.SuspendReleaseAt,
+		&i.PeriodHours,
 	)
 	return i, err
 }
@@ -321,7 +322,7 @@ func (q *Queries) GetLeaseByID(ctx context.Context, id string) (Lease, error) {
 const getLeaseByIDForUpdate = `-- name: GetLeaseByIDForUpdate :one
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days, usage_throttled,
-       suspended_at, suspend_release_at
+       suspended_at, suspend_release_at, period_hours
 FROM leases
 WHERE id = $1
 FOR UPDATE
@@ -348,6 +349,7 @@ func (q *Queries) GetLeaseByIDForUpdate(ctx context.Context, id string) (Lease, 
 		&i.UsageThrottled,
 		&i.SuspendedAt,
 		&i.SuspendReleaseAt,
+		&i.PeriodHours,
 	)
 	return i, err
 }
@@ -502,9 +504,9 @@ func (q *Queries) InsertContract(ctx context.Context, arg InsertContractParams) 
 const insertLease = `-- name: InsertLease :exec
 INSERT INTO leases (
     id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-    period_start, period_end, version, confirmation_id, created_at, period_days
+    period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
 )
 `
 
@@ -523,8 +525,11 @@ type InsertLeaseParams struct {
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
 	PeriodDays     int32
+	PeriodHours    pgtype.Int4
 }
 
+// period_hours is NULL for day-based leases; short-slot rows (B3-05) carry
+// the slot length in whole hours (period_days keeps ceil(period_hours/24)).
 func (q *Queries) InsertLease(ctx context.Context, arg InsertLeaseParams) error {
 	_, err := q.db.Exec(ctx, insertLease,
 		arg.ID,
@@ -541,6 +546,7 @@ func (q *Queries) InsertLease(ctx context.Context, arg InsertLeaseParams) error 
 		arg.ConfirmationID,
 		arg.CreatedAt,
 		arg.PeriodDays,
+		arg.PeriodHours,
 	)
 	return err
 }
@@ -605,7 +611,7 @@ func (q *Queries) InsertRenewalConfirmation(ctx context.Context, arg InsertRenew
 
 const listActiveLeasesForRenewal = `-- name: ListActiveLeasesForRenewal :many
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
-       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days
+       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.period_hours
 FROM leases l
 JOIN contracts c ON c.lease_id = l.id
 WHERE l.state = 'active'
@@ -630,6 +636,7 @@ type ListActiveLeasesForRenewalRow struct {
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
 	PeriodDays     int32
+	PeriodHours    pgtype.Int4
 }
 
 func (q *Queries) ListActiveLeasesForRenewal(ctx context.Context, now pgtype.Timestamptz) ([]ListActiveLeasesForRenewalRow, error) {
@@ -656,6 +663,7 @@ func (q *Queries) ListActiveLeasesForRenewal(ctx context.Context, now pgtype.Tim
 			&i.ConfirmationID,
 			&i.CreatedAt,
 			&i.PeriodDays,
+			&i.PeriodHours,
 		); err != nil {
 			return nil, err
 		}
@@ -701,7 +709,7 @@ func (q *Queries) ListDeployStagesForLease(ctx context.Context, leaseID string) 
 
 const listExpiringLeasesForTimers = `-- name: ListExpiringLeasesForTimers :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days
+       period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
 FROM leases
 WHERE state = 'expiring'
   AND period_end IS NOT NULL
@@ -723,6 +731,7 @@ type ListExpiringLeasesForTimersRow struct {
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
 	PeriodDays     int32
+	PeriodHours    pgtype.Int4
 }
 
 func (q *Queries) ListExpiringLeasesForTimers(ctx context.Context) ([]ListExpiringLeasesForTimersRow, error) {
@@ -749,6 +758,7 @@ func (q *Queries) ListExpiringLeasesForTimers(ctx context.Context) ([]ListExpiri
 			&i.ConfirmationID,
 			&i.CreatedAt,
 			&i.PeriodDays,
+			&i.PeriodHours,
 		); err != nil {
 			return nil, err
 		}
@@ -763,7 +773,7 @@ func (q *Queries) ListExpiringLeasesForTimers(ctx context.Context) ([]ListExpiri
 const listLeasesByAgent = `-- name: ListLeasesByAgent :many
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
        l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.usage_throttled,
-       l.suspended_at, l.suspend_release_at,
+       l.suspended_at, l.suspend_release_at, l.period_hours,
        c.body AS contract_body
 FROM leases l
 LEFT JOIN contracts c ON c.lease_id = l.id
@@ -794,6 +804,7 @@ type ListLeasesByAgentRow struct {
 	UsageThrottled   bool
 	SuspendedAt      pgtype.Timestamptz
 	SuspendReleaseAt pgtype.Timestamptz
+	PeriodHours      pgtype.Int4
 	ContractBody     []byte
 }
 
@@ -824,6 +835,7 @@ func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentPa
 			&i.UsageThrottled,
 			&i.SuspendedAt,
 			&i.SuspendReleaseAt,
+			&i.PeriodHours,
 			&i.ContractBody,
 		); err != nil {
 			return nil, err
@@ -838,7 +850,7 @@ func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentPa
 
 const listSuspendedLeasesForRelease = `-- name: ListSuspendedLeasesForRelease :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
-       period_start, period_end, version, confirmation_id, created_at, period_days
+       period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
 FROM leases
 WHERE state = 'suspended'
   AND suspend_release_at IS NOT NULL
@@ -861,6 +873,7 @@ type ListSuspendedLeasesForReleaseRow struct {
 	ConfirmationID pgtype.Text
 	CreatedAt      pgtype.Timestamptz
 	PeriodDays     int32
+	PeriodHours    pgtype.Int4
 }
 
 // v1.2 C-1 (DESIGN.md §4.3): suspended leases whose suspend_release_at has
@@ -890,6 +903,7 @@ func (q *Queries) ListSuspendedLeasesForRelease(ctx context.Context, now pgtype.
 			&i.ConfirmationID,
 			&i.CreatedAt,
 			&i.PeriodDays,
+			&i.PeriodHours,
 		); err != nil {
 			return nil, err
 		}

@@ -43,7 +43,7 @@ GROUP BY region_id, node_class;
 -- name: FindSignedLeaseForNodeForUpdate :one
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id,
        l.state, l.sla_status, l.period_start, l.period_end, l.version,
-       l.confirmation_id, l.created_at, l.period_days
+       l.confirmation_id, l.created_at, l.period_days, l.period_hours
 FROM leases l
 JOIN contracts c ON c.lease_id = l.id
 WHERE l.state = 'signed'
@@ -65,7 +65,7 @@ FOR UPDATE OF l SKIP LOCKED;
 -- A nil array means "no exclusion" (first call of the scan).
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id,
        l.state, l.sla_status, l.period_start, l.period_end, l.version,
-       l.confirmation_id, l.created_at, l.period_days
+       l.confirmation_id, l.created_at, l.period_days, l.period_hours
 FROM leases l
 JOIN contracts c ON c.lease_id = l.id
 WHERE l.state = 'signed'
@@ -212,3 +212,18 @@ WHERE l.node_id = $1
   AND l.state IN ('provisioning', 'active', 'expiring', 'terminating', 'suspended')
 ORDER BY l.created_at DESC, l.id DESC
 LIMIT 1;
+
+-- name: NodeHasOverlappingLease :one
+-- B3-05 short slots: does the node hold ANY lease occupying part of
+-- [window_start, window_end) (strict interval overlap, same occupying state
+-- set as the F4 claim guard)? The caller (heartbeat pickup) holds the node
+-- row lock, so this read is consistent with concurrent scheduling: every
+-- assignment/release for the node passes through that lock, which makes the
+-- slot "no partial booking / no double-booking" rule race-free.
+SELECT EXISTS (
+    SELECT 1 FROM leases
+    WHERE node_id = sqlc.arg(node_id)::text
+      AND state IN ('provisioning', 'active', 'expiring', 'terminating', 'suspended')
+      AND period_start < sqlc.arg(window_end)::timestamptz
+      AND period_end > sqlc.arg(window_start)::timestamptz
+) AS overlapping;

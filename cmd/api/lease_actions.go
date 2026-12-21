@@ -33,18 +33,20 @@ func timePtrUTC(p *time.Time) *time.Time {
 }
 
 type leaseSummaryJSON struct {
-	LeaseID          string     `json:"lease_id"`
-	State            string     `json:"state"`
-	Region           string     `json:"region"`
-	NodeID           string     `json:"node_id,omitempty"`
-	ContractID       string     `json:"contract_id,omitempty"`
-	ContractHash     string     `json:"contract_hash"`
-	NodeClass        string     `json:"node_class,omitempty"`
-	Model            string     `json:"model,omitempty"`
-	RecipeID         string     `json:"recipe_id,omitempty"`
-	PeriodStart      *time.Time `json:"period_start,omitempty"`
-	PeriodEnd        *time.Time `json:"period_end,omitempty"`
-	PeriodDays       int        `json:"period_days"`
+	LeaseID      string     `json:"lease_id"`
+	State        string     `json:"state"`
+	Region       string     `json:"region"`
+	NodeID       string     `json:"node_id,omitempty"`
+	ContractID   string     `json:"contract_id,omitempty"`
+	ContractHash string     `json:"contract_hash"`
+	NodeClass    string     `json:"node_class,omitempty"`
+	Model        string     `json:"model,omitempty"`
+	RecipeID     string     `json:"recipe_id,omitempty"`
+	PeriodStart  *time.Time `json:"period_start,omitempty"`
+	PeriodEnd    *time.Time `json:"period_end,omitempty"`
+	PeriodDays   int        `json:"period_days"`
+	// B3-05: short-slot length in whole hours (omitted for day-based leases).
+	PeriodHours      *int       `json:"period_hours,omitempty"`
 	Version          int        `json:"version"`
 	SLAStatus        string     `json:"sla_status,omitempty"`
 	UsageThrottled   bool       `json:"usage_throttled,omitempty"`
@@ -84,6 +86,7 @@ func (s *apiServer) ListLeases(w http.ResponseWriter, r *http.Request) {
 			PeriodStart:      timeOptional(row.PeriodStart),
 			PeriodEnd:        timeOptional(row.PeriodEnd),
 			PeriodDays:       row.PeriodDays,
+			PeriodHours:      intPtr(row.PeriodHours),
 			Version:          row.Version,
 			SLAStatus:        row.SLAStatus,
 			UsageThrottled:   row.UsageThrottled,
@@ -126,35 +129,38 @@ func (s *apiServer) GetLease(w http.ResponseWriter, r *http.Request, id string) 
 
 func leaseDetailResponse(d lease.Detail) any {
 	return struct {
-		SpecVersion      string            `json:"spec_version"`
-		LeaseID          string            `json:"lease_id"`
-		State            string            `json:"state"`
-		Region           string            `json:"region,omitempty"`
-		AgentID          string            `json:"agent_id,omitempty"`
-		WalletID         string            `json:"wallet_id,omitempty"`
-		NodeID           string            `json:"node_id,omitempty"`
-		ContractID       string            `json:"contract_id,omitempty"`
-		Contract         contract.Contract `json:"contract"`
-		ContractHash     string            `json:"contract_hash"`
-		NodeClass        string            `json:"node_class,omitempty"`
-		Model            string            `json:"model,omitempty"`
-		RecipeID         string            `json:"recipe_id,omitempty"`
-		PeriodStart      *time.Time        `json:"period_start,omitempty"`
-		PeriodEnd        *time.Time        `json:"period_end,omitempty"`
-		PeriodDays       int               `json:"period_days"`
-		Version          int               `json:"version"`
-		SLAStatus        string            `json:"sla_status,omitempty"`
-		UsageThrottled   bool              `json:"usage_throttled,omitempty"`
-		CreatedAt        time.Time         `json:"created_at"`
-		SuspendedAt      *time.Time        `json:"suspended_at,omitempty"`
-		SuspendReleaseAt *time.Time        `json:"suspend_release_at,omitempty"`
+		SpecVersion  string            `json:"spec_version"`
+		LeaseID      string            `json:"lease_id"`
+		State        string            `json:"state"`
+		Region       string            `json:"region,omitempty"`
+		AgentID      string            `json:"agent_id,omitempty"`
+		WalletID     string            `json:"wallet_id,omitempty"`
+		NodeID       string            `json:"node_id,omitempty"`
+		ContractID   string            `json:"contract_id,omitempty"`
+		Contract     contract.Contract `json:"contract"`
+		ContractHash string            `json:"contract_hash"`
+		NodeClass    string            `json:"node_class,omitempty"`
+		Model        string            `json:"model,omitempty"`
+		RecipeID     string            `json:"recipe_id,omitempty"`
+		PeriodStart  *time.Time        `json:"period_start,omitempty"`
+		PeriodEnd    *time.Time        `json:"period_end,omitempty"`
+		PeriodDays   int               `json:"period_days"`
+		// B3-05: short-slot length in whole hours (omitted for day-based
+		// leases).
+		PeriodHours      *int       `json:"period_hours,omitempty"`
+		Version          int        `json:"version"`
+		SLAStatus        string     `json:"sla_status,omitempty"`
+		UsageThrottled   bool       `json:"usage_throttled,omitempty"`
+		CreatedAt        time.Time  `json:"created_at"`
+		SuspendedAt      *time.Time `json:"suspended_at,omitempty"`
+		SuspendReleaseAt *time.Time `json:"suspend_release_at,omitempty"`
 	}{
 		SpecVersion: string(api.N11), LeaseID: d.LeaseID, State: d.State, Region: d.Region,
 		AgentID: d.AgentID, WalletID: d.WalletID, NodeID: d.NodeID, ContractID: d.ContractID,
 		Contract: d.Contract, ContractHash: d.ContractHash, NodeClass: d.NodeClass,
 		Model: d.Model, RecipeID: d.RecipeID,
 		PeriodStart: timeOptional(d.PeriodStart), PeriodEnd: timeOptional(d.PeriodEnd),
-		PeriodDays: d.PeriodDays, Version: d.Version, SLAStatus: d.SLAStatus,
+		PeriodDays: d.PeriodDays, PeriodHours: intPtr(d.PeriodHours), Version: d.Version, SLAStatus: d.SLAStatus,
 		UsageThrottled: d.UsageThrottled, CreatedAt: d.CreatedAt.UTC(),
 		SuspendedAt: timeOptional(d.SuspendedAt), SuspendReleaseAt: timeOptional(d.SuspendReleaseAt),
 	}

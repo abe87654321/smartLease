@@ -296,9 +296,13 @@ func (f *fakeMCPAPI) handleQuoteLease(w http.ResponseWriter, r *http.Request) {
 	reqMem, availMem := float32(110), float32(128)
 	free := 4
 	gen := f.now
+	periodDays := 1
+	if req.PeriodDays != nil {
+		periodDays = *req.PeriodDays
+	}
 	writeFakeJSON(w, http.StatusOK, api.LeaseQuote{
 		SpecVersion: api.N11, Region: req.Region, Currency: "CNY",
-		NodeClass: req.NodeClass, RecipeId: req.RecipeId, PeriodDays: req.PeriodDays,
+		NodeClass: req.NodeClass, RecipeId: req.RecipeId, PeriodDays: periodDays,
 		ListRatePerDay: api.Money{Amount: "69.00", Currency: "CNY"},
 		PrepayHold:     api.Money{Amount: "69.00", Currency: "CNY"},
 		TouScheduleRef: ptr("tou-cn-gd-2026"), UsagePriceRef: ptr("usage-cn-gd-dsv41f-2026-12"),
