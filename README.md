@@ -37,45 +37,76 @@
 
 ```mermaid
 flowchart LR
-  subgraph Host["Agent host"]
+  subgraph Humans["Humans"]
+    Phone["Phone + passkey"]
+  end
+
+  subgraph AgentHost["Agent host"]
     Agent["Your agent<br/>Claude Code / Codex / opencode / scripts"]
     CLI["butler CLI<br/>Ed25519 key + signed requests"]
+    MCPServer["MCP server — cmd/mcp<br/>stdio / streamable HTTP, no approval tool"]
   end
 
-  Phone["Phone + passkey"]
-
-  subgraph API["cmd/api — built"]
-    Auth["auth + nonce + Ed25519"]
-    Policy["policy versions + proposals"]
-    Confirm["confirmations + human_token"]
-    Catalog["catalog + quotes + caps"]
-    Lease["lease state machine + holds"]
-    Contract["LeaseContract build / sign / verify"]
-    Ledger["append-only hash-chained ledger"]
-    Wallet["wallet + dev Fake rail"]
+  subgraph Control["Control plane — cmd/api"]
+    Auth["auth + nonce + Ed25519<br/>tokens, rate limit, idempotency"]
+    Approval["passkey /link + /confirm<br/>owner + admin console"]
+    Policy["policy versions + proposals<br/>caps enforced in the money tx"]
+    Catalog["catalog + quotes<br/>models, machines, recipes, benchmarks, market data"]
+    Lease["leases + contracts<br/>state machine, holds, JCS, Ed25519"]
+    Router["strategy router<br/>admission first → cheapest / best_value / strongest"]
+    TokenFlow["token flow<br/>sessions, pool keys, plans, quota"]
+    Lessor["lessor supply<br/>onboarding, calendar, reputation, retirement"]
+    Ledger["wallet + append-only<br/>hash-chained ledger"]
+    Reports["reports + comparison<br/>events, SLA, webhooks"]
   end
 
-  PG[("PostgreSQL 16")]
-  Worker["cmd/worker — next<br/>billing / renewal / timers / SLA"]
-  Node["nodeagent — next<br/>gateway / supervisor / frpc"]
-  FRPS["frps in-region — next<br/>SNI routing, TLS passthrough"]
+  subgraph Workers["Background jobs — cmd/worker"]
+    Billing["billing / renewal / timers / SLA"]
+    PlanJobs["plan expiry / guarantee / settlement"]
+    SupplyJobs["calendar drain / retirement / reputation / market import"]
+    Delivery["webhooks / notifications"]
+  end
 
+  subgraph DataPlane["In-region data plane"]
+    FRPS["frps<br/>SNI routing only, TLS passthrough"]
+    NodeAgent["cmd/nodeagent<br/>frpc tunnel + supervisor + gateway"]
+    Engine["Model engine<br/>recipe image + version"]
+  end
+
+  DB[("PostgreSQL 16<br/>migrations 0001–0029")]
+
+  Phone -->|"passkey HTTPS"| Approval
   Agent --> CLI
-  CLI -->|signed REST /v1| Auth
-  Agent -->|signed REST /v1| Auth
-  Phone -->|"passkey /link + /confirm/{id}"| Confirm
-  API --> PG
-  Worker --> PG
-  Node -->|mTLS control channel| API
-  Agent -->|HTTPS SNI| FRPS -->|TLS passthrough| Node
+  Agent -->|"signed REST /v1"| Auth
+  CLI -->|"signed REST /v1"| Auth
+  MCPServer -->|"same signed client"| Auth
+  Approval --> Policy
+  Auth --> Policy
+  Policy --> Lease
+  Catalog --> Lease
+  Lease --> TokenFlow
+  TokenFlow --> Router
+  Lease --> Lessor
+  Lease --> Ledger
+  TokenFlow --> Ledger
+  Ledger --> Reports
+  Lease --> Reports
+  Control -->|"SQL"| DB
+  Workers -->|"SQL"| DB
+  NodeAgent -->|"mTLS control channel + usage"| Control
+  Agent -->|"HTTPS SNI"| FRPS
+  FRPS -->|"TLS passthrough"| NodeAgent
+  NodeAgent --> Engine
 
-  classDef built fill:#FFB000,stroke:#0B0E0D,color:#0B0E0D;
-  classDef next fill:#101714,stroke:#8A9891,color:#F4F0E6,stroke-dasharray:5 5;
-  class Auth,Policy,Confirm,Catalog,Lease,Contract,Ledger,Wallet built;
-  class Worker,Node,FRPS next;
+  classDef app fill:#FFB000,stroke:#0B0E0D,color:#0B0E0D;
+  classDef infra fill:#101714,stroke:#8A9891,color:#F4F0E6;
+  class Auth,Approval,Policy,Catalog,Lease,Router,TokenFlow,Lessor,Ledger,Reports,CLI,MCPServer,Billing,PlanJobs,SupplyJobs,Delivery app;
+  class Phone,Agent,FRPS,NodeAgent,Engine,DB infra;
 ```
 
 > **Tunnel rule:** frps routes by SNI only; TLS terminates on the node gateway, so the tunnel operator never sees prompt plaintext.
+>
+> **Current implementation notes:** all control-plane and worker modules above are built; payment rails (dev Fake + payout stub), the C-6 benchmark runner (stub records, no execution), C-7 market data (embedded seed, import worker off by default), production frps, and the platform CA are launch-gate items.
 
 ---
 
