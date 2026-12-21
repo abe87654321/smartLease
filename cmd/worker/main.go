@@ -1053,14 +1053,15 @@ func runMarketDataImportTick(ctx context.Context, pool *pgxpool.Pool, store *db.
 		if err != nil {
 			return err
 		}
-		res, err := svc.Import(ctx, marketdata.NewSeedSource())
+		src := marketdata.NewSeedSource()
+		res, err := svc.Import(ctx, src)
 		if err != nil {
 			return err
 		}
 		if res.Imported > 0 {
 			logger.Info("marketdata.import tick",
 				"imported", res.Imported,
-				"source", marketdata.NewSeedSource().Name())
+				"source", src.Name())
 		}
 		return nil
 	})

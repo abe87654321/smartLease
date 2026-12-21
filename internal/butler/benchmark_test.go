@@ -233,6 +233,7 @@ func TestCLIBenchmarkRunRejectsMissingFlags(t *testing.T) {
 		{"--recipe", "rc-20", "--node-class", "l40s-48g", "--ctx-in", "1", "--method", "m", "--decode-tok-s", "1", "--ttft-ms", "1"},                      // no node-id
 		{"--recipe", "rc-20", "--node-class", "l40s-48g", "--node-id", "nd_1", "--ctx-in", "0", "--method", "m", "--decode-tok-s", "1", "--ttft-ms", "1"}, // ctx-in <= 0
 		{"--recipe", "rc-20", "--node-class", "l40s-48g", "--node-id", "nd_1", "--ctx-in", "1", "--method", "m", "--ttft-ms", "1"},                        // no decode
+		{"--recipe", "rc-20", "--node-class", "l40s-48g", "--node-id", "nd_1", "--ctx-in", "1", "--method", "m", "--decode-tok-s", "1"},                   // no ttft
 	}
 	for _, flags := range cases[1:] {
 		errOut.Reset()

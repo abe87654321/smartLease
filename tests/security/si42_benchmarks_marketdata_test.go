@@ -153,6 +153,67 @@ func TestSec_SI42_StubFeedNoExecutionNoNetwork(t *testing.T) {
 	}
 }
 
+// --- (g) exact decimals only ----------------------------------------------------
+
+// SI-42(g): the C-6/C-7 packages carry EXACT DECIMALS ONLY — no float32 or
+// float64 anywhere in the package sources (hard rule 1: money/measurement
+// figures are decimal strings end to end — the submission/record columns,
+// the market_price_refs prices and every service input/output). The pin is
+// case-insensitive so the lossy decimal.Float64()/Float32() conversions are
+// forbidden too, and json.Number is banned (a JSON-decoded number would be
+// float64-typed in Go). The embedded-fixture decode targets are string-typed
+// (the fixture prices never become floats before decimal.NewFromString).
+//
+// The WIRE display of the catalog Benchmark's decode_tok_s/ttft_ms as JSON
+// numbers is the A0-frozen catalog shape (the api.Benchmark schema is frozen
+// since A0 — additive-only), whose lossless exact-string replacement is a
+// next-API-version decision (DECISIONS B4-05): this pin covers the B4
+// packages, where the exact decimals never leave.
+func TestSec_SI42_NoFloatInBenchmarksAndMarketData(t *testing.T) {
+	forbidden := []string{"float32", "float64", "json.Number"}
+	for _, dir := range []string{"internal/benchmarks", "internal/marketdata"} {
+		entries, err := os.ReadDir(filepath.Join("..", "..", dir))
+		if err != nil {
+			t.Fatalf("read %s: %v", dir, err)
+		}
+		found := false
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") || strings.HasSuffix(e.Name(), "_test.go") {
+				continue
+			}
+			found = true
+			src, err := os.ReadFile(filepath.Join("..", "..", dir, e.Name()))
+			if err != nil {
+				t.Fatalf("read %s/%s: %v", dir, e.Name(), err)
+			}
+			lower := strings.ToLower(string(src))
+			for _, bad := range forbidden {
+				if strings.Contains(lower, strings.ToLower(bad)) {
+					t.Errorf("%s/%s carries %s — the B4 packages are exact-decimal only (hard rule 1)", dir, e.Name(), bad)
+				}
+			}
+		}
+		if !found {
+			t.Fatalf("no source files in %s (the pin found nothing to check)", dir)
+		}
+	}
+	// The embedded-fixture decode targets are string-typed: the fixture's
+	// prices are decoded as exact decimal STRINGS (decimal.NewFromString in
+	// SeedSource.Fetch), never as numbers. The backtick-delimited json tags
+	// are matched with the tick built up (a raw string cannot carry a
+	// backtick).
+	seed := si42Read(t, "internal/marketdata/seed.go")
+	tick := "`"
+	for _, field := range []string{
+		"PriceIn1K\\s+string\\s+" + tick + `json:"price_in_1k"` + tick,
+		"PriceOut1K\\s+string\\s+" + tick + `json:"price_out_1k"` + tick,
+	} {
+		if !regexp.MustCompile(field).MatchString(seed) {
+			t.Errorf("seed.go: the fixture field must stay string-typed (pattern %s)", field)
+		}
+	}
+}
+
 // --- (c) reference data only -------------------------------------------------
 
 // SI-42(c): billing never touches market data or benchmarks — the ONLY sql

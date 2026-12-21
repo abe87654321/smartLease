@@ -133,13 +133,15 @@ func (s *apiServer) RunBenchmark(w http.ResponseWriter, r *http.Request, params 
 	writeJSON(w, http.StatusOK, resp)
 }
 
-// mapBenchmarkError maps benchmarks sentinels to API errors. The no-oracle
-// cases (unknown node, foreign/cross-region node, foreign wallet) are the
-// SAME 404 with a generic detail (the lessor mapLessorError pattern).
+// mapBenchmarkError maps benchmarks sentinels to API errors. Every detail is
+// a SERVER-FIXED string (never the sentinel text or request data — the 400
+// detail carries no field names, and the no-oracle cases (unknown node,
+// foreign/cross-region node, foreign wallet) are the SAME 404 with a generic
+// detail — the lessor mapLessorError pattern).
 func mapBenchmarkError(err error) apierr.Error {
 	switch {
 	case errors.Is(err, benchmarks.ErrInvalidInput):
-		return badRequest("invalid benchmark submission: " + err.Error())
+		return badRequest("invalid benchmark submission")
 	case errors.Is(err, benchmarks.ErrNodeNotFound),
 		errors.Is(err, benchmarks.ErrWalletNotFound):
 		e := apierr.New(apierr.CodeInternal, "not found")

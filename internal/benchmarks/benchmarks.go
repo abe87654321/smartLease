@@ -298,20 +298,15 @@ type SubmitInput struct {
 func (s *Service) Submit(ctx context.Context, cat Catalog, in SubmitInput) (Result, error) {
 	now := s.now().UTC()
 
+	// The consent reads fail closed as returned: ErrNodeNotFound /
+	// ErrWalletNotFound are the no-oracle 404 sentinels, any other store
+	// error is the generic 500 at the handler — never an oracle.
 	node, err := s.store.GetBenchmarkNode(ctx, in.NodeID)
 	if err != nil {
-		// ErrNodeNotFound and store errors both fail closed with the
-		// no-oracle sentinel or the generic 500 — never an oracle.
-		if errors.Is(err, ErrNodeNotFound) {
-			return Result{}, err
-		}
 		return Result{}, err
 	}
 	walletRegion, err := s.store.GetWalletRegion(ctx, in.WalletID)
 	if err != nil {
-		if errors.Is(err, ErrWalletNotFound) {
-			return Result{}, err
-		}
 		return Result{}, err
 	}
 	// The consent gate, fail closed, all no-oracle (the SAME sentinel):
