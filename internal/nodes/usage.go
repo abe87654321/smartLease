@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -38,6 +39,14 @@ type UsageBatchInput struct {
 	TokensCache int64     `json:"tokens_cache"`
 	WindowStart time.Time `json:"window_start"`
 	WindowEnd   time.Time `json:"window_end"`
+	// DurationMS / TTFTMS are the gateway-measured throughput-guarantee
+	// samples (B2-07, 0023): non-negative milliseconds, 0 = not measured
+	// (stored NULL). They are bounded by the batch window (a request cannot
+	// run longer than its own window) and the ttft cannot exceed the
+	// duration — fail closed, the gateway clock is the oracle, not the
+	// node (DESIGN.md §4.1). Lease/flow batches may omit them (zero).
+	DurationMS int64 `json:"duration_ms"`
+	TTFTMS     int64 `json:"ttft_ms"`
 }
 
 // Validate checks the batch structural invariants before storage.
@@ -77,6 +86,20 @@ func (in UsageBatchInput) Validate() error {
 	if in.WindowStart.IsZero() || in.WindowEnd.IsZero() || in.WindowEnd.Before(in.WindowStart) ||
 		in.WindowEnd.Sub(in.WindowStart) > maxUsageBatchWindow {
 		return fmt.Errorf("%w: invalid usage window", ErrInvalidNode)
+	}
+	// B2-07 measurement bounds: non-negative, and a request cannot run
+	// longer than its own window nor show a first token after its own
+	// completion. A batch that violates is rejected fail closed (the
+	// gateway re-binds metering; the tokens are not silently kept).
+	windowMS := int64(in.WindowEnd.Sub(in.WindowStart) / time.Millisecond)
+	if in.DurationMS < 0 || in.TTFTMS < 0 {
+		return fmt.Errorf("%w: duration_ms/ttft_ms must not be negative", ErrInvalidNode)
+	}
+	if in.DurationMS > windowMS {
+		return fmt.Errorf("%w: duration_ms exceeds the usage window", ErrInvalidNode)
+	}
+	if in.TTFTMS > in.DurationMS {
+		return fmt.Errorf("%w: ttft_ms must not exceed duration_ms", ErrInvalidNode)
 	}
 	return nil
 }
@@ -201,6 +224,10 @@ func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageB
 		TokensCache: pgtype.Int8{Int64: in.TokensCache, Valid: true},
 		WindowStart: ts(in.WindowStart),
 		WindowEnd:   ts(in.WindowEnd),
+		// B2-07: 0 = not measured -> NULL (0023 nullable columns); the
+		// window bounds above keep any stored value plausible.
+		DurationMs: measuredInt8(in.DurationMS),
+		TtftMs:     nullableText(measuredIntText(in.TTFTMS)),
 	})
 	if err != nil {
 		return UsageBatchResult{}, err
@@ -224,4 +251,23 @@ func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageB
 func UsageBatchWindowNow(now time.Time) (time.Time, time.Time) {
 	start := now.UTC()
 	return start, start.Add(time.Second)
+}
+
+// measuredInt8 maps a gateway measurement sample to the nullable column:
+// 0 means "not measured" (B2-07) and is stored as NULL; positive values are
+// stored as-is.
+func measuredInt8(v int64) pgtype.Int8 {
+	if v <= 0 {
+		return pgtype.Int8{}
+	}
+	return pgtype.Int8{Int64: v, Valid: true}
+}
+
+// measuredIntText is the string form of measuredInt8 for the numeric ttft_ms
+// column (0 -> empty -> NULL).
+func measuredIntText(v int64) string {
+	if v <= 0 {
+		return ""
+	}
+	return strconv.FormatInt(v, 10)
 }

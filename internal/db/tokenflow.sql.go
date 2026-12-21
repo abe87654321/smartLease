@@ -35,6 +35,70 @@ func (q *Queries) CountActiveTokenSessionsForContract(ctx context.Context, arg C
 	return count, err
 }
 
+const getGuaranteeWindowSamples = `-- name: GetGuaranteeWindowSamples :many
+SELECT window_start, window_end,
+       tokens_out::bigint AS tokens_out,
+       COALESCE(duration_ms, 0)::bigint AS duration_ms,
+       COALESCE(ttft_ms, 0)::text AS ttft_ms
+FROM usage_batches
+WHERE contract_id = $1
+  AND ingested_at IS NOT NULL
+  AND window_end > $2
+  AND window_start <= $3
+ORDER BY window_start, window_end
+`
+
+type GetGuaranteeWindowSamplesParams struct {
+	ContractID  pgtype.Text
+	WindowEnd   pgtype.Timestamptz
+	WindowStart pgtype.Timestamptz
+}
+
+type GetGuaranteeWindowSamplesRow struct {
+	WindowStart pgtype.Timestamptz
+	WindowEnd   pgtype.Timestamptz
+	TokensOut   int64
+	DurationMs  int64
+	TtftMs      string
+}
+
+// B2-07: the contract's metered rows that can fall inside the evaluation
+// range (window_end > $2 AND window_start <= $3): the one row per batch the
+// worker aggregates per completed aligned window. Only INGESTED rows
+// (ingested_at IS NOT NULL) count — a window's observed metrics are computed
+// over settled usage, so an uncredited rerun of the same window is stable
+// and a stuck pending batch (failed ingest) can neither create nor suppress
+// a credit (DECISIONS B2-07). A row that does not fit FULLY inside one
+// aligned window (it straddles two) is excluded by the caller — a batch is
+// never counted in two windows. duration_ms is COALESCEd to 0 for rows the
+// gateway did not measure (0023 nullable), ttft_ms comes back as exact
+// decimal text (SI-1); both are empty-string/0 when absent.
+func (q *Queries) GetGuaranteeWindowSamples(ctx context.Context, arg GetGuaranteeWindowSamplesParams) ([]GetGuaranteeWindowSamplesRow, error) {
+	rows, err := q.db.Query(ctx, getGuaranteeWindowSamples, arg.ContractID, arg.WindowEnd, arg.WindowStart)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []GetGuaranteeWindowSamplesRow{}
+	for rows.Next() {
+		var i GetGuaranteeWindowSamplesRow
+		if err := rows.Scan(
+			&i.WindowStart,
+			&i.WindowEnd,
+			&i.TokensOut,
+			&i.DurationMs,
+			&i.TtftMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getPlanQuotas = `-- name: GetPlanQuotas :one
 SELECT contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
        tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
@@ -355,6 +419,66 @@ func (q *Queries) InsertPlanContract(ctx context.Context, arg InsertPlanContract
 	return err
 }
 
+const insertPlanGuaranteeCredit = `-- name: InsertPlanGuaranteeCredit :execrows
+INSERT INTO plan_guarantee_credits (
+    contract_id, window_start, window_end,
+    observed_decode_tok_s, observed_ttft_ms, tokens_out, tier_percent,
+    credit_amount, currency, ledger_seq, created_at
+) VALUES (
+    $1, $2, $3,
+    $4::text::numeric,
+    $5::text::numeric,
+    $6, $7::text::numeric,
+    $8::text::numeric, $9, $10, $11
+)
+ON CONFLICT (contract_id, window_start, window_end) DO NOTHING
+`
+
+type InsertPlanGuaranteeCreditParams struct {
+	ContractID         string
+	WindowStart        pgtype.Timestamptz
+	WindowEnd          pgtype.Timestamptz
+	ObservedDecodeTokS pgtype.Text
+	ObservedTtftMs     pgtype.Text
+	TokensOut          int64
+	TierPercent        string
+	CreditAmount       string
+	Currency           string
+	LedgerSeq          int64
+	CreatedAt          pgtype.Timestamptz
+}
+
+// B2-07 one-shot credit claim (IMPLEMENTATION.md §6.14): the PK
+// (contract_id, window_start, window_end) makes each window creditable at
+// most once — ON CONFLICT DO NOTHING is the idempotency and concurrency
+// detector: under the caller's contract-row lock, rows == 1 only for the
+// worker that credits the window first; a rerun or a racing worker gets 0
+// rows and fails closed with no money movement (ErrPlanGuaranteeCredited is
+// the caller's idempotent skip). observed_* and tier_percent are the
+// measured window metrics (NULL when a metric had no samples); credit_amount
+// is an exact decimal string (SI-1: money is never a float) and may be zero
+// (a breach tier that rounds to zero still writes the audit row —
+// DECISIONS B2-07).
+func (q *Queries) InsertPlanGuaranteeCredit(ctx context.Context, arg InsertPlanGuaranteeCreditParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertPlanGuaranteeCredit,
+		arg.ContractID,
+		arg.WindowStart,
+		arg.WindowEnd,
+		arg.ObservedDecodeTokS,
+		arg.ObservedTtftMs,
+		arg.TokensOut,
+		arg.TierPercent,
+		arg.CreditAmount,
+		arg.Currency,
+		arg.LedgerSeq,
+		arg.CreatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const insertPlanQuotas = `-- name: InsertPlanQuotas :exec
 INSERT INTO plan_quotas (
     contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
@@ -488,6 +612,61 @@ func (q *Queries) ListExpiredUnsettledPlans(ctx context.Context, validUntil pgty
 			return nil, err
 		}
 		items = append(items, contract_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listGuaranteeCandidatePlans = `-- name: ListGuaranteeCandidatePlans :many
+SELECT contract_id, purchased_at, valid_until, guarantee_window_minutes,
+       guarantee_min_decode_tok_s::text AS guarantee_min_decode_tok_s,
+       guarantee_max_ttft_ms::text AS guarantee_max_ttft_ms
+FROM plan_quotas
+WHERE valid_until > $1
+  AND refunded_at IS NULL
+  AND guarantee_min_decode_tok_s IS NOT NULL
+  AND guarantee_max_ttft_ms IS NOT NULL
+ORDER BY contract_id
+`
+
+type ListGuaranteeCandidatePlansRow struct {
+	ContractID             string
+	PurchasedAt            pgtype.Timestamptz
+	ValidUntil             pgtype.Timestamptz
+	GuaranteeWindowMinutes int32
+	GuaranteeMinDecodeTokS string
+	GuaranteeMaxTtftMs     string
+}
+
+// B2-07 guarantee scan (IMPLEMENTATION.md §6.14): every active signed plan
+// that carries a throughput guarantee (both floors set). A plain SELECT
+// with NO row locks: the scan never holds a lock into the per-window credit
+// transaction (B2-04 lock-order note) — each credit re-checks the predicate
+// under its own row locks and re-derives its metrics under the lock.
+// Decimal floors come back as exact text (SI-1: no float conversions).
+// Ordered by contract_id for deterministic processing.
+func (q *Queries) ListGuaranteeCandidatePlans(ctx context.Context, validUntil pgtype.Timestamptz) ([]ListGuaranteeCandidatePlansRow, error) {
+	rows, err := q.db.Query(ctx, listGuaranteeCandidatePlans, validUntil)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListGuaranteeCandidatePlansRow{}
+	for rows.Next() {
+		var i ListGuaranteeCandidatePlansRow
+		if err := rows.Scan(
+			&i.ContractID,
+			&i.PurchasedAt,
+			&i.ValidUntil,
+			&i.GuaranteeWindowMinutes,
+			&i.GuaranteeMinDecodeTokS,
+			&i.GuaranteeMaxTtftMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err

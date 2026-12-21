@@ -26,6 +26,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("GC_INTERVAL", "")
 	t.Setenv("LEDGER_VERIFY_INTERVAL", "")
 	t.Setenv("PLAN_EXPIRE_INTERVAL", "")
+	t.Setenv("PLAN_GUARANTEE_INTERVAL", "")
 	cfg, err := configFromEnv()
 	if err != nil {
 		t.Fatalf("configFromEnv defaults: %v", err)
@@ -41,6 +42,7 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.GCInterval != defaultGCInterval ||
 		cfg.LedgerVerifyInterval != defaultLedgerVerifyInterval ||
 		cfg.PlanExpireInterval != defaultPlanExpireInterval ||
+		cfg.PlanGuaranteeInterval != defaultPlanGuaranteeInterval ||
 		cfg.AppBaseURL != "https://app.ql.example" ||
 		cfg.DatabaseURL == "" || cfg.Now == nil {
 		t.Fatalf("config defaults = %+v", cfg)
@@ -59,6 +61,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("GC_INTERVAL", "30m")
 	t.Setenv("LEDGER_VERIFY_INTERVAL", "20m")
 	t.Setenv("PLAN_EXPIRE_INTERVAL", "1m30s")
+	t.Setenv("PLAN_GUARANTEE_INTERVAL", "90s")
 	t.Setenv("APP_BASE_URL", "https://app.example.test")
 	cfg, err = configFromEnv()
 	if err != nil {
@@ -72,12 +75,13 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.GCInterval != 30*time.Minute ||
 		cfg.LedgerVerifyInterval != 20*time.Minute ||
 		cfg.PlanExpireInterval != 90*time.Second ||
+		cfg.PlanGuaranteeInterval != 90*time.Second ||
 		cfg.EndpointDomain != "ep.example.test" ||
 		cfg.AppBaseURL != "https://app.example.test" {
 		t.Fatalf("custom config = %+v", cfg)
 	}
 
-	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL"} {
+	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL"} {
 		for _, bad := range []string{"garbage", "0s", "-5s"} {
 			t.Setenv("BILLING_INTERVAL", "")
 			t.Setenv("USAGE_INTERVAL", "")
@@ -91,6 +95,7 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("GC_INTERVAL", "")
 			t.Setenv("LEDGER_VERIFY_INTERVAL", "")
 			t.Setenv("PLAN_EXPIRE_INTERVAL", "")
+			t.Setenv("PLAN_GUARANTEE_INTERVAL", "")
 			t.Setenv(env, bad)
 			if _, err := configFromEnv(); err == nil {
 				t.Errorf("configFromEnv accepted %s=%q", env, bad)

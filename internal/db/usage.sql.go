@@ -172,9 +172,11 @@ func (q *Queries) InsertEventIfAbsent(ctx context.Context, arg InsertEventIfAbse
 const insertUsageBatch = `-- name: InsertUsageBatch :execrows
 
 INSERT INTO usage_batches (
-    node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
+    node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache,
+    window_start, window_end, duration_ms, ttft_ms
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+    $11, $12::text::numeric
 )
 ON CONFLICT (node_id, batch_id) DO NOTHING
 `
@@ -190,12 +192,20 @@ type InsertUsageBatchParams struct {
 	TokensCache pgtype.Int8
 	WindowStart pgtype.Timestamptz
 	WindowEnd   pgtype.Timestamptz
+	DurationMs  pgtype.Int8
+	TtftMs      pgtype.Text
 }
 
 // Usage metering ingest, charging and usage-cap queries.
 // Exactly-one owner (0022 CHECK): lease batches carry lease_id with NULL
 // contract_id/session_id; pool (contract) batches carry contract_id (+
 // session_id) with NULL lease_id.
+// B2-07: duration_ms (bigint) and ttft_ms (numeric) are the
+// gateway-measured throughput-guarantee samples (0023). They are nullable —
+// lease/flow batches from gateways that do not measure them (or requests
+// without a content event) store NULL — and the caller validates non-
+// negative, plausible bounds (Validate) before this insert, so the 0023
+// CHECKs cannot fire here.
 func (q *Queries) InsertUsageBatch(ctx context.Context, arg InsertUsageBatchParams) (int64, error) {
 	result, err := q.db.Exec(ctx, insertUsageBatch,
 		arg.NodeID,
@@ -208,6 +218,8 @@ func (q *Queries) InsertUsageBatch(ctx context.Context, arg InsertUsageBatchPara
 		arg.TokensCache,
 		arg.WindowStart,
 		arg.WindowEnd,
+		arg.DurationMs,
+		arg.TtftMs,
 	)
 	if err != nil {
 		return 0, err

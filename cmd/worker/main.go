@@ -41,6 +41,7 @@ const (
 	defaultGCInterval              = time.Hour
 	defaultLedgerVerifyInterval    = time.Hour
 	defaultPlanExpireInterval      = 5 * time.Minute
+	defaultPlanGuaranteeInterval   = 5 * time.Minute
 	nonceRetention                 = 10 * time.Minute
 	idempotencyRetention           = 24 * time.Hour
 	gcJobLockKey                   = "worker:auth.gc"
@@ -55,6 +56,7 @@ const (
 	slaSettleJobLockKey            = "worker:sla.settle"
 	migrationOfferJobLockKey       = "worker:migration.offer"
 	planExpireJobLockKey           = "worker:plan.expire"
+	planGuaranteeJobLockKey        = "worker:plan.guarantee"
 )
 
 // Config configures the worker process.
@@ -75,6 +77,9 @@ type Config struct {
 	LedgerVerifyInterval    time.Duration
 	// PlanExpireInterval is the plan.expire (B2-06) settlement job cadence.
 	PlanExpireInterval time.Duration
+	// PlanGuaranteeInterval is the plan.guarantee (B2-07) throughput
+	// credit job cadence.
+	PlanGuaranteeInterval time.Duration
 	// PlatformSigner is the platform signing key; the flow usage ingest
 	// branch verifies stored token contract lessor signatures with it
 	// (B1-08). Nil keeps the lease paths working; contract batches fail
@@ -180,6 +185,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	planGuaranteeInterval, err := parsePositiveDuration("PLAN_GUARANTEE_INTERVAL", os.Getenv("PLAN_GUARANTEE_INTERVAL"), defaultPlanGuaranteeInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
@@ -197,6 +206,7 @@ func configFromEnv() (Config, error) {
 		GCInterval:              gcInterval,
 		LedgerVerifyInterval:    ledgerVerifyInterval,
 		PlanExpireInterval:      planExpireInterval,
+		PlanGuaranteeInterval:   planGuaranteeInterval,
 		Now:                     time.Now,
 		Logger:                  slog.Default(),
 	}, nil
@@ -247,6 +257,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.PlanExpireInterval <= 0 {
 		cfg.PlanExpireInterval = defaultPlanExpireInterval
+	}
+	if cfg.PlanGuaranteeInterval <= 0 {
+		cfg.PlanGuaranteeInterval = defaultPlanGuaranteeInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -304,7 +317,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"migration_offer_interval", cfg.MigrationOfferInterval.String(),
 		"gc_interval", cfg.GCInterval.String(),
 		"ledger_verify_interval", cfg.LedgerVerifyInterval.String(),
-		"plan_expire_interval", cfg.PlanExpireInterval.String())
+		"plan_expire_interval", cfg.PlanExpireInterval.String(),
+		"plan_guarantee_interval", cfg.PlanGuaranteeInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -342,6 +356,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runPlanExpireTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("plan.expire failed", "error", err)
 		}
+		if err := runPlanGuaranteeTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("plan.guarantee failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -368,6 +385,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer ledgerVerifyTicker.Stop()
 	planExpireTicker := time.NewTicker(cfg.PlanExpireInterval)
 	defer planExpireTicker.Stop()
+	planGuaranteeTicker := time.NewTicker(cfg.PlanGuaranteeInterval)
+	defer planGuaranteeTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -419,6 +438,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-planExpireTicker.C:
 			if err := runPlanExpireTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("plan.expire failed", "error", err)
+			}
+		case <-planGuaranteeTicker.C:
+			if err := runPlanGuaranteeTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("plan.guarantee failed", "error", err)
 			}
 		}
 	}
@@ -558,6 +581,31 @@ func runPlanExpireTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Ser
 				"revoked_keys", res.RevokedKeys,
 				"revoked_sessions", res.RevokedSessions,
 				"events", res.Events)
+		}
+		return err
+	})
+}
+
+// runPlanGuaranteeTick credits breached throughput-guarantee windows
+// (B2-07): the plan.guarantee job runs PLAN_GUARANTEE_INTERVAL (default 5
+// minutes) under the worker:plan.guarantee advisory lock. Per-window credits
+// are idempotent and concurrent-safe in the billing service (the PK-deduped
+// claim insert is one-shot); the tick logs one line per credited window. A
+// tampered or drifted plan reports an error without blocking the healthy
+// plans (see billing.RunPlanGuarantee).
+func runPlanGuaranteeTick(ctx context.Context, pool *pgxpool.Pool, svc *billing.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, planGuaranteeJobLockKey, logger, func(ctx context.Context) error {
+		results, err := svc.RunPlanGuarantee(ctx)
+		for _, res := range results {
+			logger.Info("plan.guarantee credited window",
+				"contract_id", res.ContractID,
+				"window_start", res.WindowStart.Format(time.RFC3339),
+				"window_end", res.WindowEnd.Format(time.RFC3339),
+				"tier_percent", res.TierPercent,
+				"credit", res.Credit.String(),
+				"currency", res.Currency,
+				"charge_id", res.ChargeID,
+				"ledger_seq", res.LedgerSeq)
 		}
 		return err
 	})

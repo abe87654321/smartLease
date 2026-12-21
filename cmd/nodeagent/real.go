@@ -58,6 +58,8 @@ func (s controlUsageSink) EmitUsageBatch(ctx context.Context, batch gateway.Usag
 		TokensCache: batch.TokensCache,
 		WindowStart: batch.WindowStart,
 		WindowEnd:   batch.WindowEnd,
+		DurationMS:  batch.DurationMS,
+		TTFTMS:      batch.TTFTMS,
 	})
 	return err
 }

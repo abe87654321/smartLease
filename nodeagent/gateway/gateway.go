@@ -73,6 +73,17 @@ type UsageBatch struct {
 	TokensCache int64     `json:"tokens_cache"`
 	WindowStart time.Time `json:"window_start"`
 	WindowEnd   time.Time `json:"window_end"`
+	// DurationMS is the gateway-measured upstream request duration in
+	// milliseconds: request start -> completion (non-streaming: response
+	// body fully read; streaming: final chunk read). B2-07 throughput
+	// guarantee sample (0023 usage_batches.duration_ms); 0 = not measured.
+	// Gateway-clock measured — never client-controlled (DESIGN.md §4.1).
+	DurationMS int64 `json:"duration_ms,omitempty"`
+	// TTFTMS is the gateway-measured time to first token in milliseconds:
+	// streaming: first SSE data event (content start — not the final usage
+	// chunk, not [DONE]); non-streaming: response completion (equals the
+	// duration). B2-07 (0023 usage_batches.ttft_ms); 0 = not measured.
+	TTFTMS int64 `json:"ttft_ms,omitempty"`
 }
 
 // UsageBatchSink receives metered usage batches. Implementations must be
@@ -903,6 +914,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if end.Before(start) {
 		end = start
 	}
+	// B2-07 throughput-guarantee sample: duration is start -> completion
+	// (the response body was fully read above); the non-streaming ttft IS
+	// the completion (DESIGN.md §4.1 — no first-token moment exists).
+	durationMS := msBetween(start, end)
+	ttftMS := durationMS
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 		tokensIn, tokensOut, tokensCache, hasUsage := parseUsage(body)
@@ -917,7 +933,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
-			if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, start, end); err != nil {
+			if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, durationMS, ttftMS, start, end); err != nil {
 				writeBadGateway(w, "usage metering failed")
 				return
 			}
@@ -947,6 +963,11 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 	var tokensIn, tokensOut, tokensCache int64
 	hasUsage := false
 	clientGone := false
+	// B2-07: firstData is when the first SSE data event (content start)
+	// arrives from upstream — the streaming ttft_ms. It is read-time on the
+	// gateway clock, captured whether or not the client is still attached:
+	// metering must not be lost to a client disconnect.
+	var firstData time.Time
 
 	for {
 		line, readErr := reader.ReadBytes('\n')
@@ -964,6 +985,9 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 					flusher.Flush()
 				}
 			}
+			if firstData.IsZero() && isSSEContentLine(line) {
+				firstData = g.now().UTC()
+			}
 			if in, out, cache, ok := parseSSEUsage(line); ok {
 				tokensIn, tokensOut, tokensCache, hasUsage = in, out, cache, true
 			}
@@ -977,8 +1001,20 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 	if end.Before(start) {
 		end = start
 	}
+	durationMS := msBetween(start, end)
+	// B2-07: the streaming ttft is first-data-event -> start; a stream that
+	// ended without any data event has no measured ttft (0), and the ttft
+	// can never exceed the duration (clamped — a non-monotonic clock must
+	// not produce a sample the control plane rejects).
+	ttftMS := int64(0)
+	if !firstData.IsZero() {
+		ttftMS = msBetween(start, firstData)
+		if ttftMS > durationMS {
+			ttftMS = durationMS
+		}
+	}
 	if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
-		if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, start, end); err != nil {
+		if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, durationMS, ttftMS, start, end); err != nil {
 			g.flagMeteringFailure(auth)
 		}
 		return
@@ -1004,7 +1040,7 @@ func (g *Gateway) flagMeteringFailure(auth authScope) {
 	}
 }
 
-func (g *Gateway) emitUsage(r *http.Request, auth authScope, tokensIn, tokensOut, tokensCache int64, start, end time.Time) error {
+func (g *Gateway) emitUsage(r *http.Request, auth authScope, tokensIn, tokensOut, tokensCache, durationMS, ttftMS int64, start, end time.Time) error {
 	batch := UsageBatch{
 		NodeID:      g.nodeID,
 		BatchID:     g.newBatchID(start),
@@ -1013,6 +1049,8 @@ func (g *Gateway) emitUsage(r *http.Request, auth authScope, tokensIn, tokensOut
 		TokensCache: tokensCache,
 		WindowStart: start,
 		WindowEnd:   end,
+		DurationMS:  durationMS,
+		TTFTMS:      ttftMS,
 	}
 	if auth.kind == "pool" {
 		// Pool batches carry the contract + session (LeaseID stays empty);
@@ -1027,6 +1065,17 @@ func (g *Gateway) emitUsage(r *http.Request, auth authScope, tokensIn, tokensOut
 	emitCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), usageEmitTimeout)
 	defer cancel()
 	return g.sink.EmitUsageBatch(emitCtx, batch)
+}
+
+// msBetween is whole milliseconds between two times, clamped at zero (the
+// callers also clamp end >= start; a non-monotonic clock must never produce
+// a negative sample — B2-07).
+func msBetween(start, end time.Time) int64 {
+	d := end.Sub(start)
+	if d < 0 {
+		return 0
+	}
+	return int64(d / time.Millisecond)
 }
 
 func readLimitedBody(rc io.Reader, limit int64) ([]byte, error) {
@@ -1085,18 +1134,25 @@ func isEventStream(resp *http.Response) bool {
 	return resp != nil && strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream")
 }
 
+// isSSEContentLine reports whether an SSE line is a `data:` event with a
+// non-empty payload that is not the terminal [DONE] marker — for B2-07 the
+// first such line of a stream is the content start (ttft_ms).
+func isSSEContentLine(line []byte) bool {
+	trimmed := bytes.TrimSpace(line)
+	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+		return false
+	}
+	payload := bytes.TrimSpace(trimmed[len("data:"):])
+	return len(payload) > 0 && !bytes.Equal(payload, []byte("[DONE]"))
+}
+
 // parseSSEUsage extracts an OpenAI-compatible final usage chunk from one SSE
 // line (`data: {...}`).
 func parseSSEUsage(line []byte) (tokensIn, tokensOut, tokensCache int64, ok bool) {
-	trimmed := bytes.TrimSpace(line)
-	if !bytes.HasPrefix(trimmed, []byte("data:")) {
+	if !isSSEContentLine(line) {
 		return 0, 0, 0, false
 	}
-	payload := bytes.TrimSpace(trimmed[len("data:"):])
-	if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
-		return 0, 0, 0, false
-	}
-	return parseUsage(payload)
+	return parseUsage(bytes.TrimSpace(bytes.TrimSpace(line)[len("data:"):]))
 }
 
 func parseBearer(header string) (string, bool) {

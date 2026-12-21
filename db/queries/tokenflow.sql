@@ -203,6 +203,72 @@ WHERE valid_until <= $1
   AND refunded_at IS NULL
 ORDER BY valid_until, contract_id;
 
+-- name: ListGuaranteeCandidatePlans :many
+-- B2-07 guarantee scan (IMPLEMENTATION.md §6.14): every active signed plan
+-- that carries a throughput guarantee (both floors set). A plain SELECT
+-- with NO row locks: the scan never holds a lock into the per-window credit
+-- transaction (B2-04 lock-order note) — each credit re-checks the predicate
+-- under its own row locks and re-derives its metrics under the lock.
+-- Decimal floors come back as exact text (SI-1: no float conversions).
+-- Ordered by contract_id for deterministic processing.
+SELECT contract_id, purchased_at, valid_until, guarantee_window_minutes,
+       guarantee_min_decode_tok_s::text AS guarantee_min_decode_tok_s,
+       guarantee_max_ttft_ms::text AS guarantee_max_ttft_ms
+FROM plan_quotas
+WHERE valid_until > $1
+  AND refunded_at IS NULL
+  AND guarantee_min_decode_tok_s IS NOT NULL
+  AND guarantee_max_ttft_ms IS NOT NULL
+ORDER BY contract_id;
+
+-- name: GetGuaranteeWindowSamples :many
+-- B2-07: the contract's metered rows that can fall inside the evaluation
+-- range (window_end > $2 AND window_start <= $3): the one row per batch the
+-- worker aggregates per completed aligned window. Only INGESTED rows
+-- (ingested_at IS NOT NULL) count — a window's observed metrics are computed
+-- over settled usage, so an uncredited rerun of the same window is stable
+-- and a stuck pending batch (failed ingest) can neither create nor suppress
+-- a credit (DECISIONS B2-07). A row that does not fit FULLY inside one
+-- aligned window (it straddles two) is excluded by the caller — a batch is
+-- never counted in two windows. duration_ms is COALESCEd to 0 for rows the
+-- gateway did not measure (0023 nullable), ttft_ms comes back as exact
+-- decimal text (SI-1); both are empty-string/0 when absent.
+SELECT window_start, window_end,
+       tokens_out::bigint AS tokens_out,
+       COALESCE(duration_ms, 0)::bigint AS duration_ms,
+       COALESCE(ttft_ms, 0)::text AS ttft_ms
+FROM usage_batches
+WHERE contract_id = $1
+  AND ingested_at IS NOT NULL
+  AND window_end > $2
+  AND window_start <= $3
+ORDER BY window_start, window_end;
+
+-- name: InsertPlanGuaranteeCredit :execrows
+-- B2-07 one-shot credit claim (IMPLEMENTATION.md §6.14): the PK
+-- (contract_id, window_start, window_end) makes each window creditable at
+-- most once — ON CONFLICT DO NOTHING is the idempotency and concurrency
+-- detector: under the caller's contract-row lock, rows == 1 only for the
+-- worker that credits the window first; a rerun or a racing worker gets 0
+-- rows and fails closed with no money movement (ErrPlanGuaranteeCredited is
+-- the caller's idempotent skip). observed_* and tier_percent are the
+-- measured window metrics (NULL when a metric had no samples); credit_amount
+-- is an exact decimal string (SI-1: money is never a float) and may be zero
+-- (a breach tier that rounds to zero still writes the audit row —
+-- DECISIONS B2-07).
+INSERT INTO plan_guarantee_credits (
+    contract_id, window_start, window_end,
+    observed_decode_tok_s, observed_ttft_ms, tokens_out, tier_percent,
+    credit_amount, currency, ledger_seq, created_at
+) VALUES (
+    sqlc.arg(contract_id), sqlc.arg(window_start), sqlc.arg(window_end),
+    sqlc.narg(observed_decode_tok_s)::text::numeric,
+    sqlc.narg(observed_ttft_ms)::text::numeric,
+    sqlc.arg(tokens_out), sqlc.arg(tier_percent)::text::numeric,
+    sqlc.arg(credit_amount)::text::numeric, sqlc.arg(currency), sqlc.arg(ledger_seq), sqlc.arg(created_at)
+)
+ON CONFLICT (contract_id, window_start, window_end) DO NOTHING;
+
 -- name: SettlePlanQuotas :execrows
 -- B2-06 one-shot settlement claim (IMPLEMENTATION.md §6.14): the guarded
 -- update (refunded_at IS NULL) is the idempotency and concurrency detector
