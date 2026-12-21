@@ -126,6 +126,30 @@ func (s *si36LessorStore) ListDueRetirements(context.Context, time.Time) ([]less
 func (s *si36LessorStore) RetireNode(context.Context, string, time.Time) (lessor.RetiredNodeResult, bool, error) {
 	return lessor.RetiredNodeResult{}, false, nil
 }
+func (s *si36LessorStore) HasAdminRole(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (s *si36LessorStore) GetOwnerWalletByRegion(context.Context, string, string) (string, error) {
+	return "", nil
+}
+func (s *si36LessorStore) DenyOnboarding(context.Context, lessor.DenyParams) error {
+	return errors.New("not implemented")
+}
+func (s *si36LessorStore) SuspendLessor(context.Context, lessor.SuspendLessorParams) error {
+	return errors.New("not implemented")
+}
+func (s *si36LessorStore) ShortenRetirement(context.Context, lessor.ShortenRetirementParams) (lessor.Retirement, error) {
+	return lessor.Retirement{}, errors.New("not implemented")
+}
+func (s *si36LessorStore) ListPendingOnboardings(context.Context) ([]lessor.PendingOnboarding, error) {
+	return nil, nil
+}
+func (s *si36LessorStore) ListAdminLessorProfiles(context.Context) ([]lessor.AdminLessor, error) {
+	return nil, nil
+}
+func (s *si36LessorStore) ListAdminRetirements(context.Context) ([]lessor.AdminRetirement, error) {
+	return nil, nil
+}
 
 // si36EnumValues returns the string enum of one schema property, in order.
 func si36EnumValues(t *testing.T, schema *openapi3.Schema, prop string) []string {

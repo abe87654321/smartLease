@@ -302,15 +302,16 @@ type Passkey struct {
 }
 
 type Payout struct {
-	ID          string
-	OwnerID     string
-	RegionID    string
-	Currency    string
-	Amount      pgtype.Numeric
-	Status      string
-	ProviderRef pgtype.Text
-	CreatedAt   pgtype.Timestamptz
-	PaidAt      pgtype.Timestamptz
+	ID             string
+	OwnerID        string
+	RegionID       string
+	Currency       string
+	Amount         pgtype.Numeric
+	Status         string
+	ProviderRef    pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PaidAt         pgtype.Timestamptz
+	IdempotencyKey pgtype.Text
 }
 
 type PlanGuaranteeCredit struct {

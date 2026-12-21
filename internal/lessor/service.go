@@ -37,6 +37,11 @@ const (
 	ProfilePending   = "pending"
 	ProfileActive    = "active"
 	ProfileSuspended = "suspended"
+	// ProfileRejected is the B3-09 deny target: a denied onboarding
+	// application (the admin action) closes the profile so the owner can
+	// re-apply — a re-Apply resets rejected -> pending (guarded) and
+	// supersedes the denied confirmation (migration 0027 widens the CHECK).
+	ProfileRejected = "rejected"
 )
 
 // OnboardingConfirmationKind is the confirmations.kind value for lessor
@@ -97,8 +102,29 @@ var (
 	// offered for the node's region, so it cannot be a community node (§9.3).
 	ErrNodeNotCommunityEligible = errors.New("lessor: node is not community-eligible in its region")
 	// ErrPayoutInvalid is returned for a malformed payout request (missing
-	// owner/region/wallet, invalid or negative amount).
+	// owner/region/wallet, missing idempotency key, invalid or negative
+	// amount).
 	ErrPayoutInvalid = errors.New("lessor: payout request invalid")
+	// ErrNotAdmin is returned when the acting user does not hold the
+	// 'admin' role (B3-09: every admin console action requires the role —
+	// checked at the service boundary, fail closed, before any store call).
+	ErrNotAdmin = errors.New("lessor: admin role required")
+	// ErrLessorNotSuspendable is returned when a suspend is refused because
+	// the profile is not in the 'active' state (a non-active profile or a
+	// re-suspend; maps to 409 INVALID_STATE_TRANSITION). A missing profile
+	// stays the no-oracle ErrProfileNotFound.
+	ErrLessorNotSuspendable = errors.New("lessor: lessor cannot be suspended in its current state")
+	// ErrRetirementNotShortenable is returned when an emergency retirement
+	// shortening is refused: no shortenable row (unknown node, already
+	// retired, effective time already reached) or an invalid new time
+	// (not strictly earlier, or in the past). Maps to 409.
+	ErrRetirementNotShortenable = errors.New("lessor: node retirement cannot be shortened")
+	// ErrOwnerWalletNotFound is returned when a console (human session)
+	// write cannot scope its event: the owner has no wallet in the profile
+	// region (events are wallet-scoped and wallet_id is NOT NULL). A
+	// lessor always has one in practice (onboarding came from an agent
+	// wallet in the region); a missing one is a precondition failure.
+	ErrOwnerWalletNotFound = errors.New("lessor: owner has no wallet in the region")
 )
 
 // ActorContext is the acting agent's owner (user) + wallet context.
@@ -396,6 +422,57 @@ type Store interface {
 	// arrived (status notice/retiring, effective_at <= now, deterministic
 	// order) — the node.retire worker tick scan (IMPLEMENTATION §6.17).
 	ListDueRetirements(ctx context.Context, now time.Time) ([]Retirement, error)
+	// --- B3-09: owner console reads/writes and audited admin actions.
+	// Console reads are owner-scoped (userID first — hard rule 10); admin
+	// writes carry the ACTING ADMIN in their params (the audit rows'
+	// principal is the actor, never the affected owner — DECISIONS B3-01
+	// ruling 8: admin audit is separate from usage logs).
+	//
+	// HasAdminRole reports whether the user holds the 'admin' role row
+	// (0024 user_roles; the admin console gate).
+	HasAdminRole(ctx context.Context, userID string) (bool, error)
+	// GetOwnerWalletByRegion returns the owner's wallet id in the region
+	// (one wallet per (user, region); the region determines the currency).
+	// Console (human session) writes scope their event to this wallet —
+	// events are wallet-scoped and wallet_id is NOT NULL. A missing wallet
+	// is the no-oracle ErrOwnerWalletNotFound.
+	GetOwnerWalletByRegion(ctx context.Context, ownerID, regionID string) (string, error)
+	// DenyOnboarding denies one pending lessor_onboarding confirmation in
+	// ONE transaction: it locks the confirmation, re-verifies the
+	// server-built subject (kind + agent + user, constant-time hash),
+	// marks it 'denied' (guarded, one winner), moves the pending profile
+	// to 'rejected' (guarded, one winner), and writes the
+	// lessor.onboarding_denied event + the admin audit row. Unknown,
+	// wrong-kind and tampered confirmations are the no-oracle
+	// ErrOnboardingNotFound; a non-pending confirmation is
+	// ErrOnboardingNotPending.
+	DenyOnboarding(ctx context.Context, params DenyParams) error
+	// SuspendLessor suspends one ACTIVE lessor in ONE transaction (guarded
+	// active -> suspended, one winner): the lessor.suspended event (scoped
+	// to the lessor's region wallet when it exists) + the admin audit row.
+	// A missing profile is the no-oracle ErrProfileNotFound; a non-active
+	// profile is ErrLessorNotSuspendable.
+	SuspendLessor(ctx context.Context, params SuspendLessorParams) error
+	// ShortenRetirement emergency-shortens one node retirement (admin
+	// action, IMPLEMENTATION §6.17): under the node_retirements row lock it
+	// requires a notice/retiring row with effective_at > now, and the
+	// guarded UPDATE additionally pins new < old and new >= now (one
+	// winner). It returns the shortened row and commits the
+	// node.retirement_shortened event + the admin audit row in the same
+	// transaction. No shortenable row (unknown node, retired, already in
+	// effect) or an invalid new time is ErrRetirementNotShortenable.
+	ShortenRetirement(ctx context.Context, params ShortenRetirementParams) (Retirement, error)
+	// ListPendingOnboardings lists every pending lessor_onboarding
+	// confirmation (deterministic order) — the admin console read. The
+	// agent display name is agent-supplied (the console renders it
+	// escaped + labelled — hard rule 8).
+	ListPendingOnboardings(ctx context.Context) ([]PendingOnboarding, error)
+	// ListAdminLessorProfiles lists every lessor profile (deterministic
+	// order) — the admin console read.
+	ListAdminLessorProfiles(ctx context.Context) ([]AdminLessor, error)
+	// ListAdminRetirements lists every node_retirements row joined with
+	// its node (deterministic order) — the admin console read.
+	ListAdminRetirements(ctx context.Context) ([]AdminRetirement, error)
 	// RetireNode runs the effective-time fan-out for ONE due node in ONE
 	// idempotent transaction: it claims the row notice -> retiring (one
 	// winner; a row already 'retiring' is a crashed attempt and re-enters),
@@ -497,8 +574,14 @@ func (s *Service) RequestPayout(ctx context.Context, in PayoutRequest) (PayoutRe
 	if strings.TrimSpace(in.OwnerID) == "" || strings.TrimSpace(in.RegionID) == "" {
 		return PayoutRecord{}, fmt.Errorf("%w: owner_id and region_id are required", ErrPayoutInvalid)
 	}
-	if strings.TrimSpace(in.WalletID) == "" {
-		return PayoutRecord{}, fmt.Errorf("%w: wallet_id is required", ErrPayoutInvalid)
+	// An agent-initiated request scopes its event to the agent's wallet;
+	// a human-only session (the B3-09 owner console) carries no agent and
+	// scopes the event platform-side (empty wallet id).
+	if in.AgentID != "" && strings.TrimSpace(in.WalletID) == "" {
+		return PayoutRecord{}, fmt.Errorf("%w: wallet_id is required for agent-initiated requests", ErrPayoutInvalid)
+	}
+	if strings.TrimSpace(in.IdempotencyKey) == "" {
+		return PayoutRecord{}, fmt.Errorf("%w: idempotency_key is required", ErrPayoutInvalid)
 	}
 	if !in.Amount.Valid() || in.Amount.IsNegative() {
 		return PayoutRecord{}, fmt.Errorf("%w: amount must be a valid non-negative amount", ErrPayoutInvalid)
@@ -586,10 +669,14 @@ func (s *Service) Apply(ctx context.Context, agentID, displayName, hardwareSumma
 		return ApplicationResult{}, err
 	}
 	// Fast path: an existing profile means an application is already in
-	// flight (or the user was already onboarded). The Apply tx re-checks
-	// under its locks and fails closed.
-	if _, err := s.store.GetProfile(ctx, actor.UserID); err == nil {
-		return ApplicationResult{}, ErrAlreadyLessor
+	// flight (or the user was already onboarded) — EXCEPT a REJECTED
+	// profile (the B3-09 admin deny closed the application): the owner may
+	// re-apply, and the Apply tx re-opens it (guarded rejected -> pending).
+	// The Apply tx re-checks everything under its locks and fails closed.
+	if p, err := s.store.GetProfile(ctx, actor.UserID); err == nil {
+		if p.Status != ProfileRejected {
+			return ApplicationResult{}, ErrAlreadyLessor
+		}
 	} else if !errors.Is(err, ErrProfileNotFound) {
 		return ApplicationResult{}, err
 	}

@@ -116,6 +116,30 @@ func (s *si35LessorStore) ListDueRetirements(context.Context, time.Time) ([]less
 func (s *si35LessorStore) RetireNode(context.Context, string, time.Time) (lessor.RetiredNodeResult, bool, error) {
 	return lessor.RetiredNodeResult{}, false, nil
 }
+func (s *si35LessorStore) HasAdminRole(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (s *si35LessorStore) GetOwnerWalletByRegion(context.Context, string, string) (string, error) {
+	return "", nil
+}
+func (s *si35LessorStore) DenyOnboarding(context.Context, lessor.DenyParams) error {
+	return errors.New("not implemented")
+}
+func (s *si35LessorStore) SuspendLessor(context.Context, lessor.SuspendLessorParams) error {
+	return errors.New("not implemented")
+}
+func (s *si35LessorStore) ShortenRetirement(context.Context, lessor.ShortenRetirementParams) (lessor.Retirement, error) {
+	return lessor.Retirement{}, errors.New("not implemented")
+}
+func (s *si35LessorStore) ListPendingOnboardings(context.Context) ([]lessor.PendingOnboarding, error) {
+	return nil, nil
+}
+func (s *si35LessorStore) ListAdminLessorProfiles(context.Context) ([]lessor.AdminLessor, error) {
+	return nil, nil
+}
+func (s *si35LessorStore) ListAdminRetirements(context.Context) ([]lessor.AdminRetirement, error) {
+	return nil, nil
+}
 
 type si35LessorCatalog struct{}
 

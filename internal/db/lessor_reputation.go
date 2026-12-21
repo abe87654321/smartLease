@@ -283,9 +283,13 @@ func (s *Store) RecordDispute(ctx context.Context, params lessor.DisputeParams) 
 		return false, err
 	}
 	digest := sha256.Sum256(payload)
+	// Admin audit (B3-09 / B3-06 low fix): the principal is the ACTING ADMIN
+	// (who acted), never the disputed owner — the owner stays in the payload
+	// digest. Distinct action name, separate from usage logs (DECISIONS
+	// B3-01 ruling 8).
 	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
 		AgentID:      pgtype.Text{},
-		UserID:       nullableText(params.OwnerID),
+		UserID:       nullableText(params.AdminID),
 		Action:       "lessor.reputation_disputed",
 		ParamsDigest: digest[:],
 		Result:       nullableText("ok"),

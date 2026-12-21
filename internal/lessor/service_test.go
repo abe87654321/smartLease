@@ -101,6 +101,25 @@ type fakeLessorStore struct {
 	retireNodeResult RetiredNodeResult
 	retireNodeOK     bool
 	retireNodeErr    error
+
+	// Console + admin (B3-09) fakes.
+	hasAdminRole     bool
+	hasAdminRoleErr  error
+	ownerWalletID    string
+	ownerWalletErr   error
+	denyCalled       bool
+	denyParams       DenyParams
+	denyErr          error
+	suspendCalled    bool
+	suspendParams    SuspendLessorParams
+	suspendErr       error
+	shortenCalled    bool
+	shortenParams    ShortenRetirementParams
+	shortenRow       Retirement
+	shortenErr       error
+	pendingOnboards  []PendingOnboarding
+	adminLessors     []AdminLessor
+	adminRetirements []AdminRetirement
 }
 
 func (f *fakeLessorStore) GetLessorActorContext(context.Context, string) (ActorContext, error) {
@@ -255,6 +274,40 @@ func (f *fakeLessorStore) RetireNode(_ context.Context, nodeID string, now time.
 	res := f.retireNodeResult
 	res.NodeID = nodeID
 	return res, f.retireNodeOK, f.retireNodeErr
+}
+
+func (f *fakeLessorStore) HasAdminRole(context.Context, string) (bool, error) {
+	return f.hasAdminRole, f.hasAdminRoleErr
+}
+func (f *fakeLessorStore) GetOwnerWalletByRegion(context.Context, string, string) (string, error) {
+	return f.ownerWalletID, f.ownerWalletErr
+}
+func (f *fakeLessorStore) DenyOnboarding(_ context.Context, p DenyParams) error {
+	f.denyCalled = true
+	f.denyParams = p
+	return f.denyErr
+}
+func (f *fakeLessorStore) SuspendLessor(_ context.Context, p SuspendLessorParams) error {
+	f.suspendCalled = true
+	f.suspendParams = p
+	return f.suspendErr
+}
+func (f *fakeLessorStore) ShortenRetirement(_ context.Context, p ShortenRetirementParams) (Retirement, error) {
+	f.shortenCalled = true
+	f.shortenParams = p
+	row := f.shortenRow
+	row.NodeID = p.NodeID
+	row.EffectiveAt = p.NewEffectiveAt
+	return row, f.shortenErr
+}
+func (f *fakeLessorStore) ListPendingOnboardings(context.Context) ([]PendingOnboarding, error) {
+	return f.pendingOnboards, nil
+}
+func (f *fakeLessorStore) ListAdminLessorProfiles(context.Context) ([]AdminLessor, error) {
+	return f.adminLessors, nil
+}
+func (f *fakeLessorStore) ListAdminRetirements(context.Context) ([]AdminRetirement, error) {
+	return f.adminRetirements, nil
 }
 
 // fakeLessorCatalog is an in-memory lessor.Catalog for unit tests.

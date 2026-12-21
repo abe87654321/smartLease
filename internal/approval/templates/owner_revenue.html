@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Owner revenue — Compute Lease</title>
+<link rel="stylesheet" href="/owner/static/link.css">
+</head>
+<body>
+<nav aria-label="owner console">
+  <a href="/owner">Profile</a>
+  <a href="/owner/nodes">Nodes</a>
+  <a href="/owner/calendar">Calendar</a>
+  <a href="/owner/revenue">Revenue</a>
+</nav>
+<main>
+<h1>Revenue</h1>
+
+<section aria-labelledby="accounts-heading">
+<h2 id="accounts-heading">Accounts</h2>
+<table>
+<caption>Per-region owner revenue accounts (exact decimals; a negative balance is tracked owner liability — never a wallet)</caption>
+<thead><tr><th>Region</th><th>Currency</th><th>Balance</th><th>Updated</th></tr></thead>
+<tbody>
+{{range .Revenue.Accounts}}
+<tr><td>{{.RegionID}}</td><td>{{.Currency}}</td><td>{{.Balance}}</td><td>{{.UpdatedAt.UTC.Format "2006-01-02T15:04:05Z"}}</td></tr>
+{{else}}
+<tr><td colspan="4">No accounts yet.</td></tr>
+{{end}}
+</tbody>
+</table>
+</section>
+
+<section aria-labelledby="months-heading">
+<h2 id="months-heading">By month</h2>
+<table>
+<caption>Accrued and reversed owner revenue by region/month (region timezone)</caption>
+<thead><tr><th>Region</th><th>Currency</th><th>Month</th><th>Accrued</th><th>Reversed</th></tr></thead>
+<tbody>
+{{range .Revenue.Months}}
+<tr><td>{{.RegionID}}</td><td>{{.Currency}}</td><td>{{.Month}}</td><td>{{.Accrued}}</td><td>{{.Reversed}}</td></tr>
+{{else}}
+<tr><td colspan="5">No revenue recorded yet.</td></tr>
+{{end}}
+</tbody>
+</table>
+</section>
+
+<section aria-labelledby="payout-heading">
+<h2 id="payout-heading">Request a payout</h2>
+<p class="muted">Records a payout request (stub — no money moves until a real rail is connected).</p>
+{{if .Revenue.Accounts}}
+<form method="post" action="/owner/revenue/payout">
+<input type="hidden" name="_csrf" value="{{.CSRF}}">
+<input type="hidden" name="payout_idem" value="{{.PayoutID}}">
+<dl>
+<dt>Currency</dt>
+<dd>
+<select name="currency" required>
+{{range .Revenue.Accounts}}<option value="{{.Currency}}">{{.Currency}} ({{.RegionID}})</option>{{end}}
+</select>
+</dd>
+<dt>Amount (exact decimal, non-negative)</dt>
+<dd><input type="text" name="amount" required></dd>
+</dl>
+<button type="submit">Request payout</button>
+</form>
+{{else}}
+<p>You need an account (a region with revenue) before requesting a payout.</p>
+{{end}}
+</section>
+</main>
+</body>
+</html>

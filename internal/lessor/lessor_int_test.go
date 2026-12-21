@@ -155,6 +155,7 @@ type lessorFixture struct {
 	agentID    string
 	otherUser  string
 	otherAgent string
+	adminID    string
 }
 
 func seedLessorFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, suffix string, now time.Time) lessorFixture {
@@ -174,6 +175,7 @@ func seedLessorFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 		agentID:    "ag_" + suffix,
 		otherUser:  "u_other_" + suffix,
 		otherAgent: "ag_other_" + suffix,
+		adminID:    "u_admin_" + suffix,
 	}
 	seedActor := func(userID, walletID, agentID string) {
 		t.Helper()
@@ -196,6 +198,14 @@ func seedLessorFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 	}
 	seedActor(f.userID, f.walletID, f.agentID)
 	seedActor(f.otherUser, "w_other_"+suffix, f.otherAgent)
+	// The acting admin (B3-09: admin actions bind the admin in the audit
+	// row; the fixture dispute pins the principal).
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, f.adminID, now); err != nil {
+		t.Fatalf("seed admin user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO user_roles (user_id, role, granted_at) VALUES ($1, 'admin', $2)`, f.adminID, now); err != nil {
+		t.Fatalf("seed admin role: %v", err)
+	}
 
 	seedNode := func(id, regionID, nodeClass, status string, ownerID *string) {
 		t.Helper()
@@ -1303,21 +1313,27 @@ func TestInt_ReputationEventsRecomputeAndIdempotentRerun(t *testing.T) {
 	}
 
 	// The admin dispute: one deduped violation + the audit row; the rerun is
-	// an idempotent no-op (no second penalty).
+	// an idempotent no-op (no second penalty). The audit principal is the
+	// ACTING ADMIN (B3-09 / B3-06 low fix) — the disputed owner is never the
+	// user_id.
 	if ok, err := svc.RecordDispute(ctx, lessor.DisputeParams{
-		OwnerID: f.userID, NodeID: nodeID, RefID: "d_rep_" + suffix, Note: "admin dispute note",
+		AdminID: f.adminID, OwnerID: f.userID, NodeID: nodeID, RefID: "d_rep_" + suffix, Note: "admin dispute note",
 	}); err != nil || !ok {
 		t.Fatalf("RecordDispute = %v, %v", ok, err)
 	}
 	if ok, err := svc.RecordDispute(ctx, lessor.DisputeParams{
-		OwnerID: f.userID, NodeID: nodeID, RefID: "d_rep_" + suffix, Note: "admin dispute note",
+		AdminID: f.adminID, OwnerID: f.userID, NodeID: nodeID, RefID: "d_rep_" + suffix, Note: "admin dispute note",
 	}); err != nil || ok {
 		t.Fatalf("dispute rerun = %v, %v, want ok=false (deduped)", ok, err)
 	}
-	var disputeAudit int
+	var disputeAudit, disputeOwnerAudit int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE user_id = $1 AND action = 'lessor.reputation_disputed'`,
-		f.userID).Scan(&disputeAudit); err != nil || disputeAudit != 1 {
-		t.Fatalf("dispute audit rows = %d err=%v, want 1", disputeAudit, err)
+		f.adminID).Scan(&disputeAudit); err != nil || disputeAudit != 1 {
+		t.Fatalf("dispute audit rows for the acting admin = %d err=%v, want 1", disputeAudit, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE user_id = $1 AND action = 'lessor.reputation_disputed'`,
+		f.userID).Scan(&disputeOwnerAudit); err != nil || disputeOwnerAudit != 0 {
+		t.Fatalf("dispute audit rows for the disputed owner = %d err=%v, want 0 (the principal is the admin)", disputeOwnerAudit, err)
 	}
 
 	// The recorded event set (the fixed mapping + deltas, DECISIONS B3-06):

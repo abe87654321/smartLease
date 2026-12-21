@@ -31,12 +31,15 @@ type HandlerConfig struct {
 }
 
 // Handler serves the server-rendered /link approval pages and WebAuthn
-// ceremony endpoints.
+// ceremony endpoints. When console is set (SetConsoleData) it also serves the
+// B3-09 lessor owner console (/owner…) and the audited admin console
+// (/admin…).
 type Handler struct {
 	svc         *Service
 	codec       *SessionCodec
 	secure      bool
 	codeLimiter *ratelimit.Limiter
+	console     ConsoleData
 }
 
 // NewHandler validates config and builds the handler.
@@ -76,6 +79,26 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /confirm/{id}/approve/finish", h.wrap(h.handleConfirmApproveFinish))
 	mux.HandleFunc("GET /confirm/static/confirm.js", h.wrap(h.handleStatic("static/confirm.js", "application/javascript; charset=utf-8")))
 	mux.HandleFunc("GET /confirm/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
+
+	// B3-09 lessor owner console + audited admin console (registered only
+	// when the composition root wired a ConsoleData backend — the console is
+	// an opt-in human surface; agent credentials can never reach it).
+	if h.console != nil {
+		mux.HandleFunc("GET /owner", h.wrap(h.handleOwnerProfile))
+		mux.HandleFunc("GET /owner/nodes", h.wrap(h.handleOwnerNodes))
+		mux.HandleFunc("POST /owner/retire", h.wrap(h.handleOwnerRetire))
+		mux.HandleFunc("GET /owner/calendar", h.wrap(h.handleOwnerCalendar))
+		mux.HandleFunc("POST /owner/calendar/declare", h.wrap(h.handleOwnerCalendarDeclare))
+		mux.HandleFunc("POST /owner/calendar/cancel", h.wrap(h.handleOwnerCalendarCancel))
+		mux.HandleFunc("GET /owner/revenue", h.wrap(h.handleOwnerRevenue))
+		mux.HandleFunc("POST /owner/revenue/payout", h.wrap(h.handleOwnerPayout))
+		mux.HandleFunc("GET /admin", h.wrap(h.handleAdminHome))
+		mux.HandleFunc("POST /admin/{action}/begin", h.wrap(h.handleAdminActionBegin))
+		mux.HandleFunc("POST /admin/{action}/finish", h.wrap(h.handleAdminActionFinish))
+		mux.HandleFunc("GET /owner/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
+		mux.HandleFunc("GET /admin/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
+		mux.HandleFunc("GET /admin/static/console.js", h.wrap(h.handleStatic("static/console.js", "application/javascript; charset=utf-8")))
+	}
 }
 
 func (h *Handler) wrap(next http.HandlerFunc) http.HandlerFunc {

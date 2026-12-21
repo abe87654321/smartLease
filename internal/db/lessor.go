@@ -71,28 +71,42 @@ func (s *Store) ApplyOnboarding(ctx context.Context, params lessor.ApplyParams) 
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.q.WithTx(tx)
 
-	// Fail closed when a profile row already exists. The FOR UPDATE read
-	// locks the row when present; the PK makes the concurrent-Apply race
-	// fall onto the 23505 mapping below either way.
-	if _, err := q.GetLessorProfileByUserForUpdate(ctx, params.UserID); err != nil {
+	// Fail closed when a profile row already exists — EXCEPT a REJECTED
+	// profile (the B3-09 admin deny closed the application): the owner may
+	// re-apply, and this transaction re-opens it (guarded rejected ->
+	// pending, one winner) and supersedes the denied confirmation with a new
+	// one. The FOR UPDATE read locks the row when present; the PK makes the
+	// concurrent-Apply race fall onto the 23505 / 0-row mapping either way.
+	existing, err := q.GetLessorProfileByUserForUpdate(ctx, params.UserID)
+	if err != nil {
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-	} else {
-		return lessor.ErrAlreadyLessor
-	}
-	if err := q.InsertLessorProfilePending(ctx, InsertLessorProfilePendingParams{
-		UserID:          params.UserID,
-		DisplayName:     params.DisplayName,
-		RegionID:        params.RegionID,
-		CreatedAt:       ts(params.CreatedAt),
-		HardwareSummary: nullableText(params.HardwareSummary),
-	}); err != nil {
-		var pgErr *pgconn.PgError
-		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
-			return lessor.ErrAlreadyLessor
+		if err := q.InsertLessorProfilePending(ctx, InsertLessorProfilePendingParams{
+			UserID:          params.UserID,
+			DisplayName:     params.DisplayName,
+			RegionID:        params.RegionID,
+			CreatedAt:       ts(params.CreatedAt),
+			HardwareSummary: nullableText(params.HardwareSummary),
+		}); err != nil {
+			var pgErr *pgconn.PgError
+			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+				return lessor.ErrAlreadyLessor
+			}
+			return err
 		}
+	} else if existing.Status != lessor.ProfileRejected {
+		// pending / active / suspended: an application is already in flight
+		// (or the user is already onboarded) — refuse.
+		return lessor.ErrAlreadyLessor
+	} else if rows, err := q.ReopenLessorProfilePending(ctx, ReopenLessorProfilePendingParams{
+		UserID: params.UserID, UpdatedAt: ts(params.CreatedAt),
+	}); err != nil {
 		return err
+	} else if rows != 1 {
+		// A racing re-apply (or a profile that moved) won the reopen; this
+		// one loses. Same no-oracle refusal as the in-flight case.
+		return lessor.ErrAlreadyLessor
 	}
 	if err := q.InsertLessorOnboardingConfirmation(ctx, InsertLessorOnboardingConfirmationParams{
 		ID:          params.ConfirmationID,
@@ -1842,4 +1856,395 @@ func newMigrationOfferID(now time.Time) (string, error) {
 	}
 	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
 	return "mo_" + enc, nil
+}
+
+// ---------------------------------------------------------------------------
+// Owner console + audited admin actions (B3-09, §6.16/§6.17).
+//
+// Every ADMIN write carries the ACTING ADMIN in its params: the audit row's
+// principal is the actor, never the affected owner (DECISIONS B3-01 ruling 8
+// — admin audit is separate from usage logs). Each action has a DISTINCT
+// audit action name and runs in its own transaction. Console (human session)
+// writes scope their event to the owner's region wallet (events are
+// wallet-scoped) and set the owner as the audit principal.
+
+// HasAdminRole implements lessor.Store.
+func (s *Store) HasAdminRole(ctx context.Context, userID string) (bool, error) {
+	return s.q.HasAdminRole(ctx, userID)
+}
+
+// GetOwnerWalletByRegion implements lessor.Store. A missing wallet is the
+// no-oracle ErrOwnerWalletNotFound (a console/admin write cannot scope its
+// event without the owner's region wallet).
+func (s *Store) GetOwnerWalletByRegion(ctx context.Context, ownerID, regionID string) (string, error) {
+	id, err := s.q.GetOwnerWalletByRegion(ctx, GetOwnerWalletByRegionParams{
+		UserID: ownerID, RegionID: regionID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", lessor.ErrOwnerWalletNotFound
+		}
+		return "", err
+	}
+	return id, nil
+}
+
+// ListPendingOnboardings implements lessor.Store (admin console read).
+func (s *Store) ListPendingOnboardings(ctx context.Context) ([]lessor.PendingOnboarding, error) {
+	rows, err := s.q.ListPendingOnboardings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lessor.PendingOnboarding, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, lessor.PendingOnboarding{
+			ConfirmationID:   r.ConfirmationID,
+			AgentID:          r.AgentID,
+			AgentDisplayName: r.AgentDisplayName,
+			AgentKeyFP:       r.AgentKeyFp,
+			UserID:           r.UserID,
+			RegionID:         r.RegionID,
+			CreatedAt:        timeFrom(r.CreatedAt),
+			Deadline:         timeFrom(r.Deadline),
+		})
+	}
+	return out, nil
+}
+
+// ListAdminLessorProfiles implements lessor.Store (admin console read).
+func (s *Store) ListAdminLessorProfiles(ctx context.Context) ([]lessor.AdminLessor, error) {
+	rows, err := s.q.ListAdminLessorProfiles(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lessor.AdminLessor, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, lessor.AdminLessor{
+			UserID:          r.UserID,
+			DisplayName:     r.DisplayName,
+			RegionID:        r.RegionID,
+			Status:          r.Status,
+			ReputationScore: numericToFloat64(r.ReputationScore),
+			UptimePct:       numericToFloat64(r.UptimePct),
+			CreatedAt:       timeFrom(r.CreatedAt),
+			UpdatedAt:       timeFrom(r.UpdatedAt),
+		})
+	}
+	return out, nil
+}
+
+// ListAdminRetirements implements lessor.Store (admin console read).
+func (s *Store) ListAdminRetirements(ctx context.Context) ([]lessor.AdminRetirement, error) {
+	rows, err := s.q.ListAdminRetirements(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lessor.AdminRetirement, 0, len(rows))
+	for _, r := range rows {
+		item := lessor.AdminRetirement{
+			NodeID:      r.NodeID,
+			RegionID:    r.RegionID,
+			NodeClass:   r.NodeClass,
+			NodeStatus:  r.NodeStatus,
+			Status:      r.Status,
+			AnnouncedAt: timeFrom(r.AnnouncedAt),
+			EffectiveAt: timeFrom(r.EffectiveAt),
+		}
+		if r.OwnerID.Valid {
+			item.OwnerID = r.OwnerID.String
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+// DenyOnboarding implements lessor.Store: the admin deny action in ONE
+// transaction. It locks the lessor_onboarding confirmation, re-verifies the
+// server-built subject (a wrong kind or a tampered subject is the no-oracle
+// ErrOnboardingNotFound), requires a pending confirmation, marks it 'denied'
+// (guarded, one winner), moves the pending profile to 'rejected' (guarded,
+// one winner — closes the application so the owner may re-apply), and writes
+// the lessor.onboarding_denied event (scoped to the applicant's agent
+// wallet, parity with the approve path) + the admin audit row (principal =
+// the ACTING ADMIN). Agent credentials can never reach this (hard rule 3).
+func (s *Store) DenyOnboarding(ctx context.Context, params lessor.DenyParams) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	conf, err := q.GetConfirmationForApprovalForUpdate(ctx, params.ConfirmationID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.ErrOnboardingNotFound
+		}
+		return err
+	}
+	// No oracle: a wrong kind or a tampered subject looks exactly like an
+	// unknown application (identical error, no state leak).
+	if conf.Kind != lessor.OnboardingConfirmationKind {
+		return lessor.ErrOnboardingNotFound
+	}
+	subjectHash, err := canonjson.Hash(conf.Subject)
+	if err != nil || len(conf.SubjectHash) != 32 ||
+		subtle.ConstantTimeCompare(subjectHash[:], conf.SubjectHash) != 1 {
+		return lessor.ErrOnboardingNotFound
+	}
+	var subject struct {
+		Action        string `json:"action"`
+		ApplicationID string `json:"application_id"`
+		AgentID       string `json:"agent_id"`
+		UserID        string `json:"user_id"`
+		Region        string `json:"region"`
+	}
+	if err := json.Unmarshal(conf.Subject, &subject); err != nil ||
+		subject.Action != "lessor_onboarding" ||
+		subject.ApplicationID != conf.ID ||
+		subject.AgentID != conf.AgentID ||
+		subject.UserID == "" ||
+		subject.Region == "" {
+		return lessor.ErrOnboardingNotFound
+	}
+	// Only a PENDING confirmation can be denied: an approved/consumed one is
+	// already onboarded, an expired/denied one is closed.
+	if conf.Status != "pending" {
+		return lessor.ErrOnboardingNotPending
+	}
+
+	// The applicant's agent wallet scopes the event (parity with the
+	// approve path's lessor.onboarded).
+	agent, err := q.GetLessorActorContext(ctx, conf.AgentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.ErrOnboardingNotFound
+		}
+		return err
+	}
+
+	if rows, err := q.DenyOnboardingConfirmation(ctx, conf.ID); err != nil {
+		return err
+	} else if rows != 1 {
+		return lessor.ErrOnboardingNotPending
+	}
+	if rows, err := q.RejectLessorProfile(ctx, RejectLessorProfileParams{
+		UserID: subject.UserID, UpdatedAt: ts(params.Now),
+	}); err != nil {
+		return err
+	} else if rows != 1 {
+		return lessor.ErrOnboardingNotPending
+	}
+
+	payload, err := json.Marshal(struct {
+		ConfirmationID string `json:"confirmation_id"`
+		AgentID        string `json:"agent_id"`
+		UserID         string `json:"user_id"`
+		RegionID       string `json:"region_id"`
+	}{
+		ConfirmationID: conf.ID, AgentID: conf.AgentID,
+		UserID: subject.UserID, RegionID: subject.Region,
+	})
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(payload)
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  agent.WalletID,
+		AgentID:   nullableText(conf.AgentID),
+		Type:      "lessor.onboarding_denied",
+		Payload:   payload,
+		CreatedAt: ts(params.Now),
+	}); err != nil {
+		return err
+	}
+	// Admin audit: the principal is the ACTING ADMIN, never the applicant.
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(conf.AgentID),
+		UserID:       nullableText(params.AdminID),
+		Action:       "lessor.onboarding_denied",
+		ParamsDigest: digest[:],
+		Result:       nullableText("denied"),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// SuspendLessor implements lessor.Store: the admin suspend action in ONE
+// transaction. It locks the profile, requires status 'active' (a non-active
+// profile or a re-suspend is ErrLessorNotSuspendable; a missing profile is
+// the no-oracle ErrProfileNotFound), runs the guarded active -> suspended
+// UPDATE (one winner), writes the lessor.suspended event (scoped to the
+// lessor's region wallet) + the admin audit row (principal = the ACTING
+// ADMIN). There is no resume route in B3-09.
+func (s *Store) SuspendLessor(ctx context.Context, params lessor.SuspendLessorParams) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	profile, err := q.GetLessorProfileByUserForUpdate(ctx, params.LessorUserID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.ErrProfileNotFound
+		}
+		return err
+	}
+	if profile.Status != lessor.ProfileActive {
+		return lessor.ErrLessorNotSuspendable
+	}
+	if rows, err := q.SuspendLessorProfile(ctx, SuspendLessorProfileParams{
+		UserID: params.LessorUserID, UpdatedAt: ts(params.Now),
+	}); err != nil {
+		return err
+	} else if rows != 1 {
+		return lessor.ErrLessorNotSuspendable
+	}
+	walletID, err := q.GetOwnerWalletByRegion(ctx, GetOwnerWalletByRegionParams{
+		UserID: params.LessorUserID, RegionID: profile.RegionID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.ErrOwnerWalletNotFound
+		}
+		return err
+	}
+	payload, err := json.Marshal(struct {
+		UserID   string `json:"user_id"`
+		RegionID string `json:"region_id"`
+	}{UserID: params.LessorUserID, RegionID: profile.RegionID})
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(payload)
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  walletID,
+		AgentID:   pgtype.Text{},
+		Type:      "lessor.suspended",
+		Payload:   payload,
+		CreatedAt: ts(params.Now),
+	}); err != nil {
+		return err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      pgtype.Text{},
+		UserID:       nullableText(params.AdminID),
+		Action:       "lessor.suspended",
+		ParamsDigest: digest[:],
+		Result:       nullableText("suspended"),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// ShortenRetirement implements lessor.Store: the admin emergency-shorten
+// action (§6.17) in ONE transaction. It locks the node_retirements row first
+// (matching the RetireNode lock order: node_retirements -> nodes), requires a
+// notice/retiring row with effective_at > now, runs the guarded UPDATE (new
+// strictly earlier than old and in the future — one winner), writes the
+// node.retirement_shortened event (scoped to the node owner's region wallet)
+// + the admin audit row (principal = the ACTING ADMIN). No shortenable row or
+// an invalid new time is ErrRetirementNotShortenable.
+func (s *Store) ShortenRetirement(ctx context.Context, params lessor.ShortenRetirementParams) (lessor.Retirement, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return lessor.Retirement{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	ret, err := q.GetNodeRetirementByNodeForUpdate(ctx, params.NodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.Retirement{}, lessor.ErrRetirementNotFound
+		}
+		return lessor.Retirement{}, err
+	}
+	if (ret.Status != lessor.RetirementStatusNotice && ret.Status != lessor.RetirementStatusRetiring) ||
+		!timeFrom(ret.EffectiveAt).After(params.Now) {
+		return lessor.Retirement{}, lessor.ErrRetirementNotShortenable
+	}
+	node, err := q.GetNodeByID(ctx, params.NodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.Retirement{}, lessor.ErrRetirementNotFound
+		}
+		return lessor.Retirement{}, err
+	}
+	if !node.OwnerID.Valid {
+		return lessor.Retirement{}, lessor.ErrRetirementNotShortenable
+	}
+	oldEffective := timeFrom(ret.EffectiveAt)
+	if rows, err := q.ShortenNodeRetirement(ctx, ShortenNodeRetirementParams{
+		NodeID: params.NodeID, EffectiveAt: ts(params.NewEffectiveAt), UpdatedAt: ts(params.Now),
+	}); err != nil {
+		return lessor.Retirement{}, err
+	} else if rows != 1 {
+		return lessor.Retirement{}, lessor.ErrRetirementNotShortenable
+	}
+	walletID, err := q.GetOwnerWalletByRegion(ctx, GetOwnerWalletByRegionParams{
+		UserID: node.OwnerID.String, RegionID: node.RegionID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.Retirement{}, lessor.ErrOwnerWalletNotFound
+		}
+		return lessor.Retirement{}, err
+	}
+	payload, err := json.Marshal(struct {
+		NodeID       string    `json:"node_id"`
+		OwnerID      string    `json:"owner_id"`
+		RegionID     string    `json:"region_id"`
+		NodeClass    string    `json:"node_class"`
+		OldEffective time.Time `json:"old_effective_at"`
+		NewEffective time.Time `json:"new_effective_at"`
+	}{
+		NodeID: params.NodeID, OwnerID: node.OwnerID.String,
+		RegionID: node.RegionID, NodeClass: node.NodeClass,
+		OldEffective: oldEffective, NewEffective: params.NewEffectiveAt,
+	})
+	if err != nil {
+		return lessor.Retirement{}, err
+	}
+	digest := sha256.Sum256(payload)
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  walletID,
+		AgentID:   pgtype.Text{},
+		Type:      "node.retirement_shortened",
+		Payload:   payload,
+		CreatedAt: ts(params.Now),
+	}); err != nil {
+		return lessor.Retirement{}, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      pgtype.Text{},
+		UserID:       nullableText(params.AdminID),
+		Action:       "node.retirement_shortened",
+		ParamsDigest: digest[:],
+		Result:       nullableText(params.NodeID),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return lessor.Retirement{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return lessor.Retirement{}, err
+	}
+	return lessor.Retirement{
+		NodeID: params.NodeID, OwnerID: node.OwnerID.String,
+		RegionID:    node.RegionID,
+		NodeClass:   node.NodeClass,
+		Trust:       node.Trust,
+		NodeStatus:  node.Status,
+		AnnouncedAt: timeFrom(ret.AnnouncedAt),
+		EffectiveAt: params.NewEffectiveAt,
+		Status:      ret.Status,
+		CreatedAt:   timeFrom(ret.CreatedAt),
+		UpdatedAt:   params.Now,
+	}, nil
 }

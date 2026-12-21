@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin console — Compute Lease</title>
+<link rel="stylesheet" href="/admin/static/link.css">
+<script src="/admin/static/console.js" defer></script>
+</head>
+<body data-csrf="{{.CSRF}}">
+<main>
+<h1>Admin console</h1>
+<div class="warning" role="alert">
+Every action below requires a passkey step-up and is audited with YOU as the acting admin.
+Agent credentials can never perform these actions.
+</div>
+<p id="status" role="status"></p>
+
+<section aria-labelledby="onboardings-heading">
+<h2 id="onboardings-heading">Pending lessor onboardings</h2>
+<table>
+<caption>Applications awaiting human review (server data)</caption>
+<thead><tr><th>Confirmation</th><th>Agent</th><th>Key fingerprint</th><th>Owner</th><th>Region</th><th>Created</th><th>Deadline</th><th></th></tr></thead>
+<tbody>
+{{range .Onboardings}}
+<tr>
+<td><code>{{.ConfirmationID}}</code></td>
+<td><span class="agent-name">{{.AgentDisplayName}}</span> <span class="label">name chosen by the agent (untrusted text)</span></td>
+<td><code>{{.AgentKeyFP}}</code></td>
+<td><code>{{.UserID}}</code></td>
+<td>{{.RegionID}}</td>
+<td>{{.CreatedAt.UTC.Format "2006-01-02T15:04:05Z"}}</td>
+<td>{{.Deadline.UTC.Format "2006-01-02T15:04:05Z"}}</td>
+<td>
+<form id="deny-{{.ConfirmationID}}" method="post" action="/admin/deny/begin">
+<input type="hidden" name="confirmation_id" value="{{.ConfirmationID}}">
+</form>
+<button type="button" data-console-action="deny" data-form="deny-{{.ConfirmationID}}">Deny (passkey)</button>
+</td>
+</tr>
+{{else}}
+<tr><td colspan="8">No pending onboardings.</td></tr>
+{{end}}
+</tbody>
+</table>
+</section>
+
+<section aria-labelledby="lessors-heading">
+<h2 id="lessors-heading">Lessors</h2>
+<table>
+<caption>All lessor profiles (server data)</caption>
+<thead><tr><th>Owner</th><th>Display name</th><th>Region</th><th>Status</th><th>Reputation</th><th>Uptime</th><th></th></tr></thead>
+<tbody>
+{{range .Lessors}}
+<tr>
+<td><code>{{.UserID}}</code></td>
+<td><span class="agent-name">{{.DisplayName}}</span> <span class="label">name chosen by the agent (untrusted text)</span></td>
+<td>{{.RegionID}}</td>
+<td>{{.Status}}</td>
+<td>{{if .ReputationScore}}{{.ReputationScore}}{{else}}–{{end}}</td>
+<td>{{if .UptimePct}}{{.UptimePct}}%{{else}}–{{end}}</td>
+<td>
+{{if eq .Status "active"}}
+<form id="suspend-{{.UserID}}" method="post" action="/admin/suspend/begin">
+<input type="hidden" name="lessor_user_id" value="{{.UserID}}">
+</form>
+<button type="button" data-console-action="suspend" data-form="suspend-{{.UserID}}">Suspend (passkey)</button>
+{{end}}
+</td>
+</tr>
+{{else}}
+<tr><td colspan="7">No lessors.</td></tr>
+{{end}}
+</tbody>
+</table>
+</section>
+
+<section aria-labelledby="retirements-heading">
+<h2 id="retirements-heading">Node retirements</h2>
+<table>
+<caption>All retirement rows (server data)</caption>
+<thead><tr><th>Node</th><th>Owner</th><th>Region</th><th>Class</th><th>Status</th><th>Announced</th><th>Effective</th><th></th></tr></thead>
+<tbody>
+{{range .Retirements}}
+<tr>
+<td><code>{{.NodeID}}</code></td>
+<td><code>{{.OwnerID}}</code></td>
+<td>{{.RegionID}}</td>
+<td>{{.NodeClass}}</td>
+<td>{{.Status}}</td>
+<td>{{.AnnouncedAt.UTC.Format "2006-01-02T15:04:05Z"}}</td>
+<td>{{.EffectiveAt.UTC.Format "2006-01-02T15:04:05Z"}}</td>
+<td>
+<form id="shorten-{{.NodeID}}" method="post" action="/admin/shorten/begin">
+<input type="hidden" name="node_id" value="{{.NodeID}}">
+<label>shorten to now + <input type="number" name="days" min="0" max="365" value="0" style="width:4em"> days</label>
+</form>
+<button type="button" data-console-action="shorten" data-form="shorten-{{.NodeID}}">Shorten (passkey)</button>
+</td>
+</tr>
+{{else}}
+<tr><td colspan="8">No retirements.</td></tr>
+{{end}}
+</tbody>
+</table>
+</section>
+
+<section aria-labelledby="dispute-heading">
+<h2 id="dispute-heading">Record a dispute</h2>
+<form id="dispute-form" data-dispute method="post" action="/admin/dispute/begin">
+<input type="hidden" name="owner_id">
+<input type="hidden" name="node_id">
+<input type="hidden" name="ref_id">
+<input type="hidden" name="note">
+</form>
+<dl>
+<dt>Lessor (owner id)</dt><dd><input type="text" data-dispute-field="owner_id" placeholder="user id"></dd>
+<dt>Node id (optional)</dt><dd><input type="text" data-dispute-field="node_id"></dd>
+<dt>Reference (one penalty per ref)</dt><dd><input type="text" data-dispute-field="ref_id" required></dd>
+<dt>Note (admin-built; never agent text)</dt><dd><input type="text" data-dispute-field="note"></dd>
+</dl>
+<button type="button" data-console-action="dispute" data-form="dispute-form">Record dispute (passkey)</button>
+</section>
+</main>
+</body>
+</html>

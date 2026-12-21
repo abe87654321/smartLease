@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Owner console — Compute Lease</title>
+<link rel="stylesheet" href="/owner/static/link.css">
+</head>
+<body>
+<nav aria-label="owner console">
+  <a href="/owner">Profile</a>
+  <a href="/owner/nodes">Nodes</a>
+  <a href="/owner/calendar">Calendar</a>
+  <a href="/owner/revenue">Revenue</a>
+</nav>
+<main>
+<h1>Owner profile</h1>
+<dl>
+<dt>Lessor</dt><dd><code>{{.Profile.LessorID}}</code></dd>
+<dt>Display name</dt>
+<dd><span class="agent-name">{{.Profile.DisplayName}}</span> <span class="label">name chosen by the agent (untrusted text)</span></dd>
+<dt>Hardware summary</dt>
+<dd><span class="agent-name">{{.Profile.HardwareSummary}}</span> <span class="label">summary provided by the agent (untrusted text)</span></dd>
+<dt>Region</dt><dd>{{.Profile.Region}}</dd>
+<dt>Status</dt><dd>{{.Profile.Status}}</dd>
+{{if .Profile.ReputationScore}}<dt>Reputation score</dt><dd>{{.Profile.ReputationScore}}</dd>{{end}}
+{{if .Profile.ReputationTier}}<dt>Reputation tier</dt><dd>{{.Profile.ReputationTier}}</dd>{{end}}
+{{if .Profile.UptimePct}}<dt>Uptime</dt><dd>{{.Profile.UptimePct}}%</dd>{{end}}
+</dl>
+</main>
+</body>
+</html>

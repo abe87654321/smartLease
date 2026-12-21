@@ -731,6 +731,83 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	assertGooseVersion(t, ctx, db, 26)
 	assertLeasePeriodHoursColumn(t, ctx, db, true)
 
+	// 0027: lessor owner console + audited admin actions (B3-09). payouts
+	// gains the nullable idempotency_key + the UNIQUE (owner_id,
+	// idempotency_key) index (the re-posted owner-console payout form
+	// dedupes to the recorded row; NULL keys stay distinct), and
+	// lessor_profiles.status gains 'rejected' (the admin deny closes the
+	// application so the owner may re-apply).
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to 27: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 27)
+	assertLessorConsoleSchema(t, ctx, db, true, true)
+	// NULL keys stay distinct: two keyless payouts for the same owner (the
+	// pre-0027 shape) never collide.
+	mustExec(t, ctx, db, `INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
+		VALUES ('po_27_n1', 'u_1', 'cn-gd', 'CNY', 1, 'pending', now())`)
+	mustExec(t, ctx, db, `INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
+		VALUES ('po_27_n2', 'u_1', 'cn-gd', 'CNY', 1, 'pending', now())`)
+	// A keyed payout is recorded once; the same (owner, key) re-post is the
+	// unique-index violation (the stub's fast path answers it by re-read;
+	// the index is the concurrent backstop — never a second row).
+	mustExec(t, ctx, db, `INSERT INTO payouts (id, owner_id, region_id, currency, amount, idempotency_key, status, created_at)
+		VALUES ('po_27_k1', 'u_1', 'cn-gd', 'CNY', 1, 'co_27', 'pending', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO payouts (id, owner_id, region_id, currency, amount, idempotency_key, status, created_at)
+		VALUES ('po_27_k2', 'u_1', 'cn-gd', 'CNY', 1, 'co_27', 'pending', now())`); err == nil {
+		t.Fatal("duplicate (owner_id, idempotency_key) payout accepted, want the unique-index violation")
+	}
+	// The index is owner-scoped: another owner's same key is distinct.
+	mustExec(t, ctx, db, `INSERT INTO payouts (id, owner_id, region_id, currency, amount, idempotency_key, status, created_at)
+		VALUES ('po_27_k3', 'u_2', 'cn-gd', 'CNY', 1, 'co_27', 'pending', now())`)
+	// 'rejected' is a legal profile status; 'bogus' is still rejected.
+	mustExec(t, ctx, db, `INSERT INTO users (id, created_at) VALUES ('u_27r', now())`)
+	mustExec(t, ctx, db, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, created_at, updated_at)
+		VALUES ('u_27r', 'Rejected Lessor', 'cn-gd', 'rejected', now(), now())`)
+	mustExec(t, ctx, db, `INSERT INTO users (id, created_at) VALUES ('u_27b', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, created_at, updated_at)
+		VALUES ('u_27b', 'Bogus Lessor', 'cn-gd', 'bogus', now(), now())`); err == nil {
+		t.Fatal("profile with status 'bogus' accepted, want CHECK violation")
+	}
+
+	// 0027 down with a surviving 'rejected' profile: the guarded DO block
+	// must SKIP the status-CHECK restore (the pre-0027 CHECK cannot
+	// represent the row) and leave the four-value CHECK in place; the
+	// payout dedupe column/index are dropped either way.
+	if err := goose.DownToContext(ctx, db, dir, 26); err != nil {
+		t.Fatalf("goose down to 26 (rejected row present): %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 26)
+	assertLessorConsoleSchema(t, ctx, db, false, true)
+	// The 'rejected' row still validates (the widened CHECK survived the
+	// skip-restore down).
+	var rejectedCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM lessor_profiles WHERE status = 'rejected'`).Scan(&rejectedCount); err != nil || rejectedCount != 1 {
+		t.Fatalf("rejected profiles = %d err=%v, want 1 (the skip-restore down keeps the row valid)", rejectedCount, err)
+	}
+	// Remove the row, re-apply, then down again: the guard must now RESTORE
+	// the 0024 three-value CHECK (rejecting 'rejected').
+	mustExec(t, ctx, db, `DELETE FROM lessor_profiles WHERE user_id = 'u_27r'`)
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to 27 again: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 27)
+	assertLessorConsoleSchema(t, ctx, db, true, true)
+	if err := goose.DownToContext(ctx, db, dir, 26); err != nil {
+		t.Fatalf("goose down to 26 (restore branch): %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 26)
+	assertLessorConsoleSchema(t, ctx, db, false, false)
+	if _, err := db.ExecContext(ctx, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, created_at, updated_at)
+		VALUES ('u_27r', 'Rejected Lessor', 'cn-gd', 'rejected', now(), now())`); err == nil {
+		t.Fatal("'rejected' profile accepted after the three-value CHECK restore, want CHECK violation")
+	}
+	// Back to head so the full rollback below exercises the whole chain.
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to head (27): %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 27)
+
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
 		t.Fatalf("goose down to 0: %v", err)
@@ -886,5 +963,45 @@ func assertLeasePeriodHoursColumn(t *testing.T, ctx context.Context, db *sql.DB,
 	}
 	if !strings.Contains(def, "IS NULL OR") || !strings.Contains(def, ">= 1") {
 		t.Fatalf("leases_period_hours_check def = %q, want a nullable CHECK (>= 1)", def)
+	}
+}
+
+// assertLessorConsoleSchema pins the 0027 shape (B3-09 owner console): the
+// payouts.idempotency_key column + UNIQUE payouts_owner_idem_idx index
+// (wantDedupe) and the 'rejected' value in lessor_profiles_status_check
+// (wantRejected). After the 0027 up both hold; after the (guarded) 0027
+// down the column and index are gone, and the status CHECK reverts to the
+// 0024 three values — or stays four-valued when the guard skipped its
+// restore because a 'rejected' row still exists.
+func assertLessorConsoleSchema(t *testing.T, ctx context.Context, db *sql.DB, wantDedupe, wantRejected bool) {
+	t.Helper()
+	var col sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT column_name FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'payouts' AND column_name = 'idempotency_key'`).Scan(&col); err != nil {
+		t.Fatalf("query payouts.idempotency_key: %v", err)
+	}
+	if col.Valid != wantDedupe {
+		t.Fatalf("payouts.idempotency_key exists = %v, want %v", col.Valid, wantDedupe)
+	}
+	var idx int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_indexes
+		WHERE schemaname = 'public' AND indexname = 'payouts_owner_idem_idx'`).Scan(&idx); err != nil {
+		t.Fatalf("count payouts_owner_idem_idx: %v", err)
+	}
+	if (idx == 1) != wantDedupe {
+		t.Fatalf("payouts_owner_idem_idx present = %d, want %v", idx, wantDedupe)
+	}
+	var def string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conrelid = 'public.lessor_profiles'::regclass AND conname = 'lessor_profiles_status_check'`).Scan(&def); err != nil {
+		t.Fatalf("lessor_profiles_status_check missing: %v", err)
+	}
+	for _, status := range []string{"'pending'", "'active'", "'suspended'"} {
+		if !strings.Contains(def, status) {
+			t.Fatalf("lessor_profiles_status_check missing %s: %s", status, def)
+		}
+	}
+	if hasRejected := strings.Contains(def, "'rejected'"); hasRejected != wantRejected {
+		t.Fatalf("lessor_profiles_status_check 'rejected' = %v, want %v: %s", hasRejected, wantRejected, def)
 	}
 }

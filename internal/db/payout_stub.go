@@ -16,8 +16,13 @@ import (
 	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
@@ -35,6 +40,13 @@ func NewPayoutStub(store *Store) *PayoutStub {
 
 // RequestPayout implements lessor.PayoutRail: payouts row 'pending' +
 // payout.requested event + audit row in one transaction. It moves no money.
+//
+// Dedupe (B3-09, §6.16): one payouts row per (owner, idempotency_key). A
+// request whose key is already recorded returns the existing record and
+// writes nothing (a re-posted owner-console form is an idempotent replay).
+// The 0027 unique index is the concurrent backstop: a racing insert that wins
+// the key surfaces as a 23505, which is answered by re-reading the recorded
+// row (never a 500, never a second row).
 func (s *PayoutStub) RequestPayout(ctx context.Context, in lessor.PayoutRequest) (lessor.PayoutRecord, error) {
 	if s.store == nil {
 		return lessor.PayoutRecord{}, fmt.Errorf("db: payout stub: store is required")
@@ -42,6 +54,14 @@ func (s *PayoutStub) RequestPayout(ctx context.Context, in lessor.PayoutRequest)
 	if err := in.Amount.CheckCurrency(money.Currency(in.Currency)); err != nil {
 		return lessor.PayoutRecord{}, err
 	}
+	// Fast-path dedupe: a key already recorded returns the existing record
+	// outside any transaction (a replay never re-writes the event/audit).
+	if existing, err := s.lookupByDedupeKey(ctx, in.OwnerID, in.IdempotencyKey); err != nil {
+		return lessor.PayoutRecord{}, err
+	} else if existing != nil {
+		return *existing, nil
+	}
+
 	tx, err := s.store.pool.Begin(ctx)
 	if err != nil {
 		return lessor.PayoutRecord{}, fmt.Errorf("db: payout begin: %w", err)
@@ -54,14 +74,26 @@ func (s *PayoutStub) RequestPayout(ctx context.Context, in lessor.PayoutRequest)
 		return lessor.PayoutRecord{}, err
 	}
 	row, err := q.InsertPayout(ctx, InsertPayoutParams{
-		ID:        id,
-		OwnerID:   in.OwnerID,
-		RegionID:  in.RegionID,
-		Currency:  in.Currency,
-		Amount:    in.Amount.ValueString(),
-		CreatedAt: ts(in.Now),
+		ID:             id,
+		OwnerID:        in.OwnerID,
+		RegionID:       in.RegionID,
+		Currency:       in.Currency,
+		Amount:         in.Amount.ValueString(),
+		IdempotencyKey: nullableText(in.IdempotencyKey),
+		CreatedAt:      ts(in.Now),
 	})
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" &&
+			pgErr.ConstraintName == "payouts_owner_idem_idx" {
+			// A racing request with the same key won the insert: re-read the
+			// recorded row and return it (the idempotent replay).
+			if existing, lerr := s.lookupByDedupeKey(ctx, in.OwnerID, in.IdempotencyKey); lerr != nil {
+				return lessor.PayoutRecord{}, lerr
+			} else if existing != nil {
+				return *existing, nil
+			}
+		}
 		return lessor.PayoutRecord{}, fmt.Errorf("db: payout insert: %w", err)
 	}
 
@@ -118,6 +150,34 @@ func (s *PayoutStub) RequestPayout(ctx context.Context, in lessor.PayoutRequest)
 		Status:    row.Status,
 		CreatedAt: timeFrom(row.CreatedAt),
 	}, nil
+}
+
+// lookupByDedupeKey returns the recorded payout for one (owner, key), or nil
+// when no such row exists (a fresh request). It is the fast-path dedupe read
+// and the 23505 recovery read for RequestPayout.
+func (s *PayoutStub) lookupByDedupeKey(ctx context.Context, ownerID, key string) (*lessor.PayoutRecord, error) {
+	if strings.TrimSpace(key) == "" {
+		return nil, nil
+	}
+	row, err := s.store.q.GetPayoutByIDempotencyKey(ctx, GetPayoutByIDempotencyKeyParams{
+		OwnerID: ownerID, IdempotencyKey: nullableText(key),
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("db: payout dedupe lookup: %w", err)
+	}
+	amount, err := money.Parse(row.Amount, row.Currency)
+	if err != nil {
+		return nil, fmt.Errorf("db: payout dedupe amount: %w", err)
+	}
+	rec := lessor.PayoutRecord{
+		ID: row.ID, OwnerID: row.OwnerID, RegionID: row.RegionID,
+		Currency: row.Currency, Amount: amount, Status: row.Status,
+		CreatedAt: timeFrom(row.CreatedAt),
+	}
+	return &rec, nil
 }
 
 // newPayoutID generates a 'po_…' payout id (the same time + random scheme

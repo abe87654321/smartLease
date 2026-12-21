@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Owner nodes — Compute Lease</title>
+<link rel="stylesheet" href="/owner/static/link.css">
+</head>
+<body>
+<nav aria-label="owner console">
+  <a href="/owner">Profile</a>
+  <a href="/owner/nodes">Nodes</a>
+  <a href="/owner/calendar">Calendar</a>
+  <a href="/owner/revenue">Revenue</a>
+</nav>
+<main>
+<h1>Owned nodes</h1>
+<p class="muted">Retiring a node starts the notice period; the effective time is computed by the platform.</p>
+<table>
+<caption>Nodes you own (server data)</caption>
+<thead><tr><th>Node</th><th>Region</th><th>Class</th><th>Location</th><th>Trust</th><th>Status</th><th></th></tr></thead>
+<tbody>
+{{range .Nodes}}
+<tr>
+<td><code>{{.ID}}</code></td>
+<td>{{.RegionID}}</td>
+<td>{{.NodeClass}}</td>
+<td>{{.LocationClass}}</td>
+<td>{{.Trust}}</td>
+<td>{{.Status}}{{if .Retiring}} (retiring){{end}}</td>
+<td>
+{{if .CanRetire}}<form method="post" action="/owner/retire" class="inline">
+<input type="hidden" name="_csrf" value="{{$.CSRF}}">
+<input type="hidden" name="node_id" value="{{.ID}}">
+<button type="submit">Request retirement</button>
+</form>{{end}}
+</td>
+</tr>
+{{else}}
+<tr><td colspan="7">No nodes are assigned to this lessor.</td></tr>
+{{end}}
+</tbody>
+</table>
+</main>
+</body>
+</html>

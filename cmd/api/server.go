@@ -320,6 +320,13 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	if err != nil {
 		return nil, err
 	}
+	// B3-09: wire the lessor owner console + audited admin console onto the
+	// approval handler (opt-in: only when the composition root has a lessor
+	// service — handler tests that don't wire one serve no /owner//admin
+	// routes).
+	if cfg.lessor != nil {
+		linkHandler.SetConsoleData(consoleData{svc: cfg.lessor})
+	}
 	limiter, err := ratelimit.New(cfg.RateLimitPerMinute, time.Minute)
 	if err != nil {
 		return nil, err

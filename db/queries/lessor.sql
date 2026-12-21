@@ -658,7 +658,126 @@ RETURNING s.id, s.contract_id, s.pool_key_id, s.region_id, c.wallet_id, c.agent_
 -- B3 transitions it, and no statement in this repository debits
 -- lessor_accounts or a wallet from the payouts path. Amount is an exact
 -- decimal string (never a float — SI-1); the 0024 CHECK (amount >= 0) is
--- the backstop.
-INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
-VALUES ($1, $2, $3, $4, sqlc.arg(amount)::text::numeric, 'pending', $5)
+-- the backstop. idempotency_key (0027) dedupes a re-posted owner-console
+-- request to the recorded row (the unique index is the backstop, not an
+-- application check).
+INSERT INTO payouts (id, owner_id, region_id, currency, amount, idempotency_key, status, created_at)
+VALUES ($1, $2, $3, $4, sqlc.arg(amount)::text::numeric, sqlc.arg(idempotency_key), 'pending', $5)
 RETURNING id, owner_id, region_id, currency, amount::text AS amount, status, created_at;
+
+-- name: GetPayoutByIDempotencyKey :one
+-- B3-09 dedupe read: the recorded payout for one (owner, idempotency_key).
+-- The owner-console payout form is rendered once with a server-issued key; a
+-- re-posted form replays the key and returns this row instead of inserting a
+-- second one (the 0027 unique index is the concurrent backstop).
+SELECT id, owner_id, region_id, currency, amount::text AS amount, status, created_at
+FROM payouts
+WHERE owner_id = $1
+  AND idempotency_key = $2;
+
+-- ---------------------------------------------------------------------------
+-- Owner console + audited admin actions (B3-09, §6.16/§6.17). Every admin
+-- write carries the ACTING ADMIN in its params: the audit row's principal is
+-- the actor, never the affected owner (DECISIONS B3-01 ruling 8 — admin
+-- audit is separate from usage logs). Reads are role-gated at the service
+-- boundary (fail closed) before the query runs.
+
+-- name: HasAdminRole :one
+-- The admin console gate (0024 user_roles): does the user hold the 'admin'
+-- role? Mirrors HasLessorRole.
+SELECT EXISTS (
+    SELECT 1 FROM user_roles WHERE user_id = $1 AND role = 'admin'
+)::boolean AS has_role;
+
+-- name: GetOwnerWalletByRegion :one
+-- The owner's wallet in the region (one wallet per (user, region); the region
+-- determines the currency). Console (human session) writes scope their event
+-- to this wallet — events are wallet-scoped and wallet_id is NOT NULL.
+SELECT id FROM wallets WHERE user_id = $1 AND region_id = $2;
+
+-- name: ReopenLessorProfilePending :execrows
+-- Re-apply after an admin deny: guarded rejected -> pending (one winner; a
+-- racing re-apply or a profile that moved gets 0 rows). The new onboarding
+-- confirmation is inserted by the caller in the same transaction.
+UPDATE lessor_profiles
+SET status = 'pending',
+    updated_at = $2
+WHERE user_id = $1
+  AND status = 'rejected';
+
+-- name: RejectLessorProfile :execrows
+-- The admin deny action: guarded pending -> rejected (one winner). Closes the
+-- denied onboarding application so the owner may re-apply.
+UPDATE lessor_profiles
+SET status = 'rejected',
+    updated_at = $2
+WHERE user_id = $1
+  AND status = 'pending';
+
+-- name: DenyOnboardingConfirmation :execrows
+-- The admin deny action: guarded pending -> denied on the lessor_onboarding
+-- confirmation (one winner; a non-pending or wrong-kind confirmation gets 0
+-- rows). Only a human passkey step-up reaches this (hard rule 3).
+UPDATE confirmations
+SET status = 'denied'
+WHERE id = $1
+  AND kind = 'lessor_onboarding'
+  AND status = 'pending';
+
+-- name: SuspendLessorProfile :execrows
+-- The admin suspend action: guarded active -> suspended (one winner; a
+-- non-active profile or a re-suspend gets 0 rows). A missing profile is the
+-- no-oracle ErrProfileNotFound at the caller.
+UPDATE lessor_profiles
+SET status = 'suspended',
+    updated_at = $2
+WHERE user_id = $1
+  AND status = 'active';
+
+-- name: ShortenNodeRetirement :execrows
+-- The admin emergency-shorten action (§6.17): under the node_retirements row
+-- lock (taken by the caller's FOR UPDATE read), a guarded UPDATE pins the new
+-- effective time STRICTLY EARLIER than the current one and in the future
+-- (old > new, old > now, new >= now) — one winner, an already-shortened or
+-- already-in-effect row gets 0 rows.
+UPDATE node_retirements
+SET effective_at = $2,
+    updated_at = $3
+WHERE node_id = $1
+  AND status IN ('notice', 'retiring')
+  AND effective_at > $3
+  AND effective_at > $2
+  AND $2 >= $3;
+
+-- name: ListPendingOnboardings :many
+-- Admin console read: every pending lessor_onboarding confirmation joined
+-- with its agent (the display name is agent-supplied — the console renders
+-- it escaped + labelled, hard rule 8) and the agent's wallet owner/region.
+SELECT c.id AS confirmation_id, c.agent_id,
+       a.display_name AS agent_display_name,
+       a.key_fp AS agent_key_fp,
+       w.user_id, w.region_id,
+       c.created_at, c.deadline
+FROM confirmations c
+JOIN agents a ON a.id = c.agent_id
+JOIN wallets w ON w.id = a.wallet_id
+WHERE c.kind = 'lessor_onboarding'
+  AND c.status = 'pending'
+ORDER BY c.created_at ASC, c.id ASC;
+
+-- name: ListAdminLessorProfiles :many
+-- Admin console read: every lessor profile (deterministic order).
+SELECT user_id, display_name, region_id, status,
+       reputation_score, uptime_pct, created_at, updated_at
+FROM lessor_profiles
+ORDER BY user_id ASC;
+
+-- name: ListAdminRetirements :many
+-- Admin console read: every node_retirements row joined with its node
+-- (deterministic order; all fields server-owned).
+SELECT r.node_id, n.owner_id, n.region_id, n.node_class,
+       n.status AS node_status,
+       r.status, r.announced_at, r.effective_at
+FROM node_retirements r
+JOIN nodes n ON n.id = r.node_id
+ORDER BY r.effective_at ASC, r.node_id ASC;

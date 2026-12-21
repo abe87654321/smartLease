@@ -471,7 +471,9 @@ func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, time
 			})
 		}
 
-		leaseOwners, err := q.ListWalletLeaseNodeOwners(ctx, walletID)
+		leaseOwners, err := q.ListWalletLeaseNodeOwners(ctx, db.ListWalletLeaseNodeOwnersParams{
+			WalletID: walletID, CreatedAt: reportTS(w.From), CreatedAt_2: reportTS(w.To),
+		})
 		if err != nil {
 			return reportData{}, fmt.Errorf("reports: list lease node owners: %w", err)
 		}

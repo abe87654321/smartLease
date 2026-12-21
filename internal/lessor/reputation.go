@@ -432,6 +432,10 @@ func ReputationChanged(storedScore, storedUptime *float64, newScore, newUptime *
 // (B3-06; the B3-09 owner console / admin route calls RecordDispute — agent
 // credentials can never reach this path, hard rule 3).
 type DisputeParams struct {
+	// AdminID is the ACTING ADMIN (a user with the admin role) — the audit
+	// row's principal (B3-09: the audit records who acted, never the
+	// affected owner; the owner stays in the payload digest). Required.
+	AdminID string
 	// OwnerID is the disputed lessor (a user with a profile).
 	OwnerID string
 	// NodeID scopes the dispute to one node ("" = the owner as a whole).
@@ -450,9 +454,13 @@ type DisputeParams struct {
 // (−10) reputation event + the server-built audit row, committed in one
 // store transaction. ok=false when the ref was already recorded.
 func (s *Service) RecordDispute(ctx context.Context, params DisputeParams) (bool, error) {
+	params.AdminID = strings.TrimSpace(params.AdminID)
 	params.OwnerID = strings.TrimSpace(params.OwnerID)
 	params.NodeID = strings.TrimSpace(params.NodeID)
 	params.RefID = strings.TrimSpace(params.RefID)
+	if params.AdminID == "" {
+		return false, fmt.Errorf("%w: admin_id is required (the audit row's principal is the acting admin)", ErrInvalidDispute)
+	}
 	if params.OwnerID == "" || params.RefID == "" {
 		return false, fmt.Errorf("%w: owner_id and ref_id are required", ErrInvalidDispute)
 	}

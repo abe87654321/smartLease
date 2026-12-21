@@ -225,6 +225,59 @@ func (f *fakeLessorService) RequestRetirement(_ context.Context, agentID, nodeID
 	return f.retireResult, nil
 }
 
+// B3-09 owner console + audited admin actions. The /v1 API handlers never
+// call these (they are the human passkey console surface); the fake returns
+// the no-oracle not-found sentinels so a test that somehow reaches them
+// fails loudly.
+func (f *fakeLessorService) ConsoleProfile(context.Context, string) (lessor.PublicProfile, error) {
+	return lessor.PublicProfile{}, lessor.ErrProfileNotFound
+}
+func (f *fakeLessorService) ConsoleNodes(context.Context, string) ([]lessor.OwnerNode, error) {
+	return nil, lessor.ErrProfileNotFound
+}
+func (f *fakeLessorService) ConsoleCalendar(context.Context, string) ([]lessor.CalendarWindow, error) {
+	return nil, lessor.ErrProfileNotFound
+}
+func (f *fakeLessorService) ConsoleRevenue(context.Context, string) (lessor.OwnerRevenue, error) {
+	return lessor.OwnerRevenue{}, lessor.ErrProfileNotFound
+}
+func (f *fakeLessorService) ConsoleDeclareWindow(context.Context, string, lessor.DeclareParams) (lessor.CalendarWindow, error) {
+	return lessor.CalendarWindow{}, lessor.ErrNodeNotFound
+}
+func (f *fakeLessorService) ConsoleCancelWindow(context.Context, string, string) (lessor.CalendarWindow, error) {
+	return lessor.CalendarWindow{}, lessor.ErrCalendarWindowNotFound
+}
+func (f *fakeLessorService) ConsoleRetireNode(context.Context, string, string) (lessor.Retirement, error) {
+	return lessor.Retirement{}, lessor.ErrRetirementNotFound
+}
+func (f *fakeLessorService) ConsoleRequestPayout(context.Context, string, lessor.PayoutRequest) (lessor.PayoutRecord, error) {
+	return lessor.PayoutRecord{}, lessor.ErrProfileNotFound
+}
+func (f *fakeLessorService) AdminHasRole(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (f *fakeLessorService) AdminDenyOnboarding(context.Context, string, string) error {
+	return lessor.ErrNotAdmin
+}
+func (f *fakeLessorService) AdminSuspendLessor(context.Context, string, string) error {
+	return lessor.ErrNotAdmin
+}
+func (f *fakeLessorService) AdminShortenRetirement(context.Context, string, string, int) (lessor.Retirement, error) {
+	return lessor.Retirement{}, lessor.ErrNotAdmin
+}
+func (f *fakeLessorService) AdminRecordDispute(context.Context, string, lessor.DisputeParams) (bool, error) {
+	return false, lessor.ErrNotAdmin
+}
+func (f *fakeLessorService) AdminListOnboardings(context.Context, string) ([]lessor.PendingOnboarding, error) {
+	return nil, lessor.ErrNotAdmin
+}
+func (f *fakeLessorService) AdminListLessors(context.Context, string) ([]lessor.AdminLessor, error) {
+	return nil, lessor.ErrNotAdmin
+}
+func (f *fakeLessorService) AdminListRetirements(context.Context, string) ([]lessor.AdminRetirement, error) {
+	return nil, lessor.ErrNotAdmin
+}
+
 type lessorTestEnv struct {
 	handler http.Handler
 	fake    *fakeLessorService

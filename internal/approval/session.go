@@ -36,6 +36,11 @@ const (
 	CeremonyApprove        = "approve"
 	CeremonyConfirmLogin   = "confirm_login"
 	CeremonyConfirmApprove = "confirm_approve"
+	// CeremonyConsoleAction is the B3-09 admin console step-up: a passkey
+	// assertion bound to ONE audited admin action (deny/suspend/dispute/
+	// shorten). The action's params are carried in the ceremony so the
+	// finish step runs exactly the server-validated begin choice.
+	CeremonyConsoleAction = "console_action"
 )
 
 // Session is the signed stateless state of the approval web flow.
@@ -55,6 +60,32 @@ type Ceremony struct {
 	WebAuthn  *webauthn.SessionData `json:"w,omitempty"`
 	Approve   *PendingApproval      `json:"a,omitempty"`
 	ConfirmID string                `json:"i,omitempty"`
+	// Console is the B3-09 admin console action bound to the console_action
+	// ceremony (nil for the other kinds).
+	Console *PendingConsoleAction `json:"n,omitempty"`
+}
+
+// PendingConsoleAction is the server-validated admin console action bound to
+// the console_action step-up ceremony (B3-09). Exactly one of the action's
+// fields is set, matching Action. The finish step re-validates the ceremony
+// (kind/user/action) before running it, so a client cannot swap the target.
+type PendingConsoleAction struct {
+	// Action is one of ConsoleActionDeny / ConsoleActionSuspend /
+	// ConsoleActionDispute / ConsoleActionShorten.
+	Action string `json:"a"`
+	// Confirmation (Action=deny): the lessor_onboarding confirmation id.
+	Confirmation string `json:"c,omitempty"`
+	// LessorUserID (Action=suspend): the lessor to suspend.
+	LessorUserID string `json:"l,omitempty"`
+	// NodeID (Action=shorten): the node whose retirement is shortened.
+	NodeID string `json:"n,omitempty"`
+	// Days (Action=shorten): whole days from now for the new effective time.
+	Days int `json:"d,omitempty"`
+	// Dispute (Action=dispute): the dispute's dedupe ref + owner + note.
+	DisputeRefID   string `json:"r,omitempty"`
+	DisputeOwnerID string `json:"o,omitempty"`
+	DisputeNodeID  string `json:"m,omitempty"`
+	DisputeNote    string `json:"note,omitempty"`
 }
 
 // PendingApproval is the server-validated approval form bound to the approval

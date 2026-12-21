@@ -86,6 +86,25 @@ func (q *Queries) ClaimNodeForOwner(ctx context.Context, arg ClaimNodeForOwnerPa
 	return result.RowsAffected(), nil
 }
 
+const denyOnboardingConfirmation = `-- name: DenyOnboardingConfirmation :execrows
+UPDATE confirmations
+SET status = 'denied'
+WHERE id = $1
+  AND kind = 'lessor_onboarding'
+  AND status = 'pending'
+`
+
+// The admin deny action: guarded pending -> denied on the lessor_onboarding
+// confirmation (one winner; a non-pending or wrong-kind confirmation gets 0
+// rows). Only a human passkey step-up reaches this (hard rule 3).
+func (q *Queries) DenyOnboardingConfirmation(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, denyOnboardingConfirmation, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const getCalendarWindowForUpdate = `-- name: GetCalendarWindowForUpdate :one
 SELECT w.id, w.node_id, w.owner_id, w.kind,
        COALESCE(w.weekday::text, '')::text AS weekday,
@@ -477,6 +496,66 @@ func (q *Queries) GetNodeRetirementByNodeForUpdate(ctx context.Context, nodeID s
 	return i, err
 }
 
+const getOwnerWalletByRegion = `-- name: GetOwnerWalletByRegion :one
+SELECT id FROM wallets WHERE user_id = $1 AND region_id = $2
+`
+
+type GetOwnerWalletByRegionParams struct {
+	UserID   string
+	RegionID string
+}
+
+// The owner's wallet in the region (one wallet per (user, region); the region
+// determines the currency). Console (human session) writes scope their event
+// to this wallet — events are wallet-scoped and wallet_id is NOT NULL.
+func (q *Queries) GetOwnerWalletByRegion(ctx context.Context, arg GetOwnerWalletByRegionParams) (string, error) {
+	row := q.db.QueryRow(ctx, getOwnerWalletByRegion, arg.UserID, arg.RegionID)
+	var id string
+	err := row.Scan(&id)
+	return id, err
+}
+
+const getPayoutByIDempotencyKey = `-- name: GetPayoutByIDempotencyKey :one
+SELECT id, owner_id, region_id, currency, amount::text AS amount, status, created_at
+FROM payouts
+WHERE owner_id = $1
+  AND idempotency_key = $2
+`
+
+type GetPayoutByIDempotencyKeyParams struct {
+	OwnerID        string
+	IdempotencyKey pgtype.Text
+}
+
+type GetPayoutByIDempotencyKeyRow struct {
+	ID        string
+	OwnerID   string
+	RegionID  string
+	Currency  string
+	Amount    string
+	Status    string
+	CreatedAt pgtype.Timestamptz
+}
+
+// B3-09 dedupe read: the recorded payout for one (owner, idempotency_key).
+// The owner-console payout form is rendered once with a server-issued key; a
+// re-posted form replays the key and returns this row instead of inserting a
+// second one (the 0027 unique index is the concurrent backstop).
+func (q *Queries) GetPayoutByIDempotencyKey(ctx context.Context, arg GetPayoutByIDempotencyKeyParams) (GetPayoutByIDempotencyKeyRow, error) {
+	row := q.db.QueryRow(ctx, getPayoutByIDempotencyKey, arg.OwnerID, arg.IdempotencyKey)
+	var i GetPayoutByIDempotencyKeyRow
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerID,
+		&i.RegionID,
+		&i.Currency,
+		&i.Amount,
+		&i.Status,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const grantLessorRole = `-- name: GrantLessorRole :exec
 INSERT INTO user_roles (user_id, role, granted_at, granted_by)
 VALUES ($1, 'lessor', $2, $3)
@@ -495,6 +574,28 @@ type GrantLessorRoleParams struct {
 func (q *Queries) GrantLessorRole(ctx context.Context, arg GrantLessorRoleParams) error {
 	_, err := q.db.Exec(ctx, grantLessorRole, arg.UserID, arg.GrantedAt, arg.GrantedBy)
 	return err
+}
+
+const hasAdminRole = `-- name: HasAdminRole :one
+
+SELECT EXISTS (
+    SELECT 1 FROM user_roles WHERE user_id = $1 AND role = 'admin'
+)::boolean AS has_role
+`
+
+// ---------------------------------------------------------------------------
+// Owner console + audited admin actions (B3-09, §6.16/§6.17). Every admin
+// write carries the ACTING ADMIN in its params: the audit row's principal is
+// the actor, never the affected owner (DECISIONS B3-01 ruling 8 — admin
+// audit is separate from usage logs). Reads are role-gated at the service
+// boundary (fail closed) before the query runs.
+// The admin console gate (0024 user_roles): does the user hold the 'admin'
+// role? Mirrors HasLessorRole.
+func (q *Queries) HasAdminRole(ctx context.Context, userID string) (bool, error) {
+	row := q.db.QueryRow(ctx, hasAdminRole, userID)
+	var has_role bool
+	err := row.Scan(&has_role)
+	return has_role, err
 }
 
 const hasLessorRole = `-- name: HasLessorRole :one
@@ -735,18 +836,19 @@ func (q *Queries) InsertNodeRetirement(ctx context.Context, arg InsertNodeRetire
 }
 
 const insertPayout = `-- name: InsertPayout :one
-INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
-VALUES ($1, $2, $3, $4, $6::text::numeric, 'pending', $5)
+INSERT INTO payouts (id, owner_id, region_id, currency, amount, idempotency_key, status, created_at)
+VALUES ($1, $2, $3, $4, $6::text::numeric, $7, 'pending', $5)
 RETURNING id, owner_id, region_id, currency, amount::text AS amount, status, created_at
 `
 
 type InsertPayoutParams struct {
-	ID        string
-	OwnerID   string
-	RegionID  string
-	Currency  string
-	CreatedAt pgtype.Timestamptz
-	Amount    string
+	ID             string
+	OwnerID        string
+	RegionID       string
+	Currency       string
+	CreatedAt      pgtype.Timestamptz
+	Amount         string
+	IdempotencyKey pgtype.Text
 }
 
 type InsertPayoutRow struct {
@@ -765,7 +867,9 @@ type InsertPayoutRow struct {
 // B3 transitions it, and no statement in this repository debits
 // lessor_accounts or a wallet from the payouts path. Amount is an exact
 // decimal string (never a float — SI-1); the 0024 CHECK (amount >= 0) is
-// the backstop.
+// the backstop. idempotency_key (0027) dedupes a re-posted owner-console
+// request to the recorded row (the unique index is the backstop, not an
+// application check).
 func (q *Queries) InsertPayout(ctx context.Context, arg InsertPayoutParams) (InsertPayoutRow, error) {
 	row := q.db.QueryRow(ctx, insertPayout,
 		arg.ID,
@@ -774,6 +878,7 @@ func (q *Queries) InsertPayout(ctx context.Context, arg InsertPayoutParams) (Ins
 		arg.Currency,
 		arg.CreatedAt,
 		arg.Amount,
+		arg.IdempotencyKey,
 	)
 	var i InsertPayoutRow
 	err := row.Scan(
@@ -885,6 +990,105 @@ func (q *Queries) ListActiveLeasesOnNode(ctx context.Context, nodeID pgtype.Text
 			&i.RegionID,
 			&i.State,
 			&i.Version,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAdminLessorProfiles = `-- name: ListAdminLessorProfiles :many
+SELECT user_id, display_name, region_id, status,
+       reputation_score, uptime_pct, created_at, updated_at
+FROM lessor_profiles
+ORDER BY user_id ASC
+`
+
+type ListAdminLessorProfilesRow struct {
+	UserID          string
+	DisplayName     string
+	RegionID        string
+	Status          string
+	ReputationScore pgtype.Numeric
+	UptimePct       pgtype.Numeric
+	CreatedAt       pgtype.Timestamptz
+	UpdatedAt       pgtype.Timestamptz
+}
+
+// Admin console read: every lessor profile (deterministic order).
+func (q *Queries) ListAdminLessorProfiles(ctx context.Context) ([]ListAdminLessorProfilesRow, error) {
+	rows, err := q.db.Query(ctx, listAdminLessorProfiles)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAdminLessorProfilesRow{}
+	for rows.Next() {
+		var i ListAdminLessorProfilesRow
+		if err := rows.Scan(
+			&i.UserID,
+			&i.DisplayName,
+			&i.RegionID,
+			&i.Status,
+			&i.ReputationScore,
+			&i.UptimePct,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listAdminRetirements = `-- name: ListAdminRetirements :many
+SELECT r.node_id, n.owner_id, n.region_id, n.node_class,
+       n.status AS node_status,
+       r.status, r.announced_at, r.effective_at
+FROM node_retirements r
+JOIN nodes n ON n.id = r.node_id
+ORDER BY r.effective_at ASC, r.node_id ASC
+`
+
+type ListAdminRetirementsRow struct {
+	NodeID      string
+	OwnerID     pgtype.Text
+	RegionID    string
+	NodeClass   string
+	NodeStatus  string
+	Status      string
+	AnnouncedAt pgtype.Timestamptz
+	EffectiveAt pgtype.Timestamptz
+}
+
+// Admin console read: every node_retirements row joined with its node
+// (deterministic order; all fields server-owned).
+func (q *Queries) ListAdminRetirements(ctx context.Context) ([]ListAdminRetirementsRow, error) {
+	rows, err := q.db.Query(ctx, listAdminRetirements)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAdminRetirementsRow{}
+	for rows.Next() {
+		var i ListAdminRetirementsRow
+		if err := rows.Scan(
+			&i.NodeID,
+			&i.OwnerID,
+			&i.RegionID,
+			&i.NodeClass,
+			&i.NodeStatus,
+			&i.Status,
+			&i.AnnouncedAt,
+			&i.EffectiveAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1613,6 +1817,63 @@ func (q *Queries) ListOwnerRevenueByMonth(ctx context.Context, ownerID pgtype.Te
 	return items, nil
 }
 
+const listPendingOnboardings = `-- name: ListPendingOnboardings :many
+SELECT c.id AS confirmation_id, c.agent_id,
+       a.display_name AS agent_display_name,
+       a.key_fp AS agent_key_fp,
+       w.user_id, w.region_id,
+       c.created_at, c.deadline
+FROM confirmations c
+JOIN agents a ON a.id = c.agent_id
+JOIN wallets w ON w.id = a.wallet_id
+WHERE c.kind = 'lessor_onboarding'
+  AND c.status = 'pending'
+ORDER BY c.created_at ASC, c.id ASC
+`
+
+type ListPendingOnboardingsRow struct {
+	ConfirmationID   string
+	AgentID          string
+	AgentDisplayName string
+	AgentKeyFp       string
+	UserID           string
+	RegionID         string
+	CreatedAt        pgtype.Timestamptz
+	Deadline         pgtype.Timestamptz
+}
+
+// Admin console read: every pending lessor_onboarding confirmation joined
+// with its agent (the display name is agent-supplied — the console renders
+// it escaped + labelled, hard rule 8) and the agent's wallet owner/region.
+func (q *Queries) ListPendingOnboardings(ctx context.Context) ([]ListPendingOnboardingsRow, error) {
+	rows, err := q.db.Query(ctx, listPendingOnboardings)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPendingOnboardingsRow{}
+	for rows.Next() {
+		var i ListPendingOnboardingsRow
+		if err := rows.Scan(
+			&i.ConfirmationID,
+			&i.AgentID,
+			&i.AgentDisplayName,
+			&i.AgentKeyFp,
+			&i.UserID,
+			&i.RegionID,
+			&i.CreatedAt,
+			&i.Deadline,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSelfUseEnding = `-- name: ListSelfUseEnding :many
 SELECT id, node_id, kind, status, starts_at, ends_at
 FROM node_availability
@@ -1878,6 +2139,53 @@ func (q *Queries) NodeIsRetiring(ctx context.Context, arg NodeIsRetiringParams) 
 	return retiring, err
 }
 
+const rejectLessorProfile = `-- name: RejectLessorProfile :execrows
+UPDATE lessor_profiles
+SET status = 'rejected',
+    updated_at = $2
+WHERE user_id = $1
+  AND status = 'pending'
+`
+
+type RejectLessorProfileParams struct {
+	UserID    string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// The admin deny action: guarded pending -> rejected (one winner). Closes the
+// denied onboarding application so the owner may re-apply.
+func (q *Queries) RejectLessorProfile(ctx context.Context, arg RejectLessorProfileParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rejectLessorProfile, arg.UserID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reopenLessorProfilePending = `-- name: ReopenLessorProfilePending :execrows
+UPDATE lessor_profiles
+SET status = 'pending',
+    updated_at = $2
+WHERE user_id = $1
+  AND status = 'rejected'
+`
+
+type ReopenLessorProfilePendingParams struct {
+	UserID    string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// Re-apply after an admin deny: guarded rejected -> pending (one winner; a
+// racing re-apply or a profile that moved gets 0 rows). The new onboarding
+// confirmation is inserted by the caller in the same transaction.
+func (q *Queries) ReopenLessorProfilePending(ctx context.Context, arg ReopenLessorProfilePendingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reopenLessorProfilePending, arg.UserID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const reportDrainCompleteWindow = `-- name: ReportDrainCompleteWindow :execrows
 UPDATE node_availability
 SET status = 'drained',
@@ -2018,6 +2326,36 @@ func (q *Queries) RevokeTokenSessionsForNode(ctx context.Context, arg RevokeToke
 	return items, nil
 }
 
+const shortenNodeRetirement = `-- name: ShortenNodeRetirement :execrows
+UPDATE node_retirements
+SET effective_at = $2,
+    updated_at = $3
+WHERE node_id = $1
+  AND status IN ('notice', 'retiring')
+  AND effective_at > $3
+  AND effective_at > $2
+  AND $2 >= $3
+`
+
+type ShortenNodeRetirementParams struct {
+	NodeID      string
+	EffectiveAt pgtype.Timestamptz
+	UpdatedAt   pgtype.Timestamptz
+}
+
+// The admin emergency-shorten action (§6.17): under the node_retirements row
+// lock (taken by the caller's FOR UPDATE read), a guarded UPDATE pins the new
+// effective time STRICTLY EARLIER than the current one and in the future
+// (old > new, old > now, new >= now) — one winner, an already-shortened or
+// already-in-effect row gets 0 rows.
+func (q *Queries) ShortenNodeRetirement(ctx context.Context, arg ShortenNodeRetirementParams) (int64, error) {
+	result, err := q.db.Exec(ctx, shortenNodeRetirement, arg.NodeID, arg.EffectiveAt, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const sumOwnerReputationDelta = `-- name: SumOwnerReputationDelta :one
 SELECT COALESCE(SUM(delta), 0)::text AS total
 FROM lessor_reputation_events
@@ -2037,6 +2375,30 @@ func (q *Queries) SumOwnerReputationDelta(ctx context.Context, arg SumOwnerReput
 	var total string
 	err := row.Scan(&total)
 	return total, err
+}
+
+const suspendLessorProfile = `-- name: SuspendLessorProfile :execrows
+UPDATE lessor_profiles
+SET status = 'suspended',
+    updated_at = $2
+WHERE user_id = $1
+  AND status = 'active'
+`
+
+type SuspendLessorProfileParams struct {
+	UserID    string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// The admin suspend action: guarded active -> suspended (one winner; a
+// non-active profile or a re-suspend gets 0 rows). A missing profile is the
+// no-oracle ErrProfileNotFound at the caller.
+func (q *Queries) SuspendLessorProfile(ctx context.Context, arg SuspendLessorProfileParams) (int64, error) {
+	result, err := q.db.Exec(ctx, suspendLessorProfile, arg.UserID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateLessorProfileFields = `-- name: UpdateLessorProfileFields :execrows

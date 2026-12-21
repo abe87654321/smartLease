@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Owner calendar — Compute Lease</title>
+<link rel="stylesheet" href="/owner/static/link.css">
+</head>
+<body>
+<nav aria-label="owner console">
+  <a href="/owner">Profile</a>
+  <a href="/owner/nodes">Nodes</a>
+  <a href="/owner/calendar">Calendar</a>
+  <a href="/owner/revenue">Revenue</a>
+</nav>
+<main>
+<h1>Availability calendar</h1>
+
+<section aria-labelledby="declare-heading">
+<h2 id="declare-heading">Declare a window</h2>
+<form method="post" action="/owner/calendar/declare">
+<input type="hidden" name="_csrf" value="{{.CSRF}}">
+<dl>
+<dt>Node</dt>
+<dd>
+<select name="node_id" required>
+{{range .Nodes}}<option value="{{.ID}}">{{.ID}}</option>
+{{else}}<option value="">no nodes</option>{{end}}
+</select>
+</dd>
+<dt>Kind</dt>
+<dd>
+<select name="kind" required>
+<option value="weekly">weekly (recurring)</option>
+<option value="self_use">self_use (ad-hoc, exact UTC times)</option>
+<option value="sold">sold (ad-hoc, exact UTC times)</option>
+</select>
+</dd>
+<dt>Weekday (weekly; 0 = Sunday … 6 = Saturday)</dt>
+<dd><input type="number" name="weekday" min="0" max="6"></dd>
+<dt>Start local (weekly; HH:MM in the node's timezone)</dt>
+<dd><input type="text" name="start_local" placeholder="09:00"></dd>
+<dt>End local (weekly; HH:MM in the node's timezone)</dt>
+<dd><input type="text" name="end_local" placeholder="17:00"></dd>
+<dt>Starts at (ad-hoc; RFC 3339 UTC)</dt>
+<dd><input type="text" name="starts_at" placeholder="2026-12-25T09:00:00Z"></dd>
+<dt>Ends at (ad-hoc; RFC 3339 UTC)</dt>
+<dd><input type="text" name="ends_at" placeholder="2026-12-26T09:00:00Z"></dd>
+</dl>
+<button type="submit">Declare</button>
+</form>
+<p class="muted">Fill the fields that match the chosen kind; the server validates lead time, overlap and ownership.</p>
+</section>
+
+<section aria-labelledby="windows-heading">
+<h2 id="windows-heading">Your windows</h2>
+<table>
+<caption>Declared windows (server data)</caption>
+<thead><tr><th>Window</th><th>Node</th><th>Kind</th><th>When</th><th>Status</th><th></th></tr></thead>
+<tbody>
+{{range .Windows}}
+<tr>
+<td><code>{{.ID}}</code></td>
+<td><code>{{.NodeID}}</code></td>
+<td>{{.Kind}}</td>
+<td>
+{{if .Weekday}}weekly: {{.Weekday}} {{.StartLocal}}–{{.EndLocal}}{{else}}{{.StartsAt}} → {{.EndsAt}}{{end}}
+</td>
+<td>{{.Status}}</td>
+<td><form method="post" action="/owner/calendar/cancel" class="inline">
+<input type="hidden" name="_csrf" value="{{$.CSRF}}">
+<input type="hidden" name="window_id" value="{{.ID}}">
+<button type="submit">Cancel</button>
+</form></td>
+</tr>
+{{else}}
+<tr><td colspan="6">No windows are declared.</td></tr>
+{{end}}
+</tbody>
+</table>
+</section>
+</main>
+</body>
+</html>

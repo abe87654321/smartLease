@@ -292,15 +292,25 @@ GROUP BY n.owner_id
 ORDER BY n.owner_id;
 
 -- name: ListWalletLeaseNodeOwners :many
--- The per-lease owner line: the node owner of each wallet lease (a lease
--- whose node is platform or unassigned has no row — no owner line).
-SELECT l.id AS lease_id,
-       n.owner_id
-FROM leases l
+-- The per-lease owner line IN THE WINDOW: the node owner of each wallet lease
+-- that has in-window owner-attributed revenue rows (the owner's accrual /
+-- reversal ledger entries, whose ref_id is the lease's charge). A lease with
+-- NO in-window owner attribution has no line — aligning with the windowed
+-- ListWalletContractBatchOwners (B3-08 low fix: the report is window-scoped).
+-- A lease whose node is platform or unassigned has no line.
+SELECT DISTINCT l.id AS lease_id,
+        n.owner_id
+FROM ledger_entries le
+JOIN charges c ON c.id = le.ref_id
+JOIN leases l ON l.id = c.lease_id
 JOIN nodes n ON n.id = l.node_id
 WHERE l.wallet_id = $1
+  AND le.owner_id IS NOT NULL
+  AND le.kind IN ('owner.revenue_accrual', 'owner.revenue_reversal')
+  AND le.created_at >= $2
+  AND le.created_at < $3
   AND n.owner_id IS NOT NULL
-ORDER BY l.id;
+ORDER BY l.id, n.owner_id;
 
 -- name: ListWalletContractBatchOwners :many
 -- The per-contract owner lines: the DISTINCT node owners of the contract's

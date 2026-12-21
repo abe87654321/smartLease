@@ -748,6 +748,30 @@ func (f *fakeReputationStore) ListDueRetirements(context.Context, time.Time) ([]
 func (f *fakeReputationStore) RetireNode(context.Context, string, time.Time) (RetiredNodeResult, bool, error) {
 	return RetiredNodeResult{}, false, nil
 }
+func (f *fakeReputationStore) HasAdminRole(context.Context, string) (bool, error) {
+	return false, nil
+}
+func (f *fakeReputationStore) GetOwnerWalletByRegion(context.Context, string, string) (string, error) {
+	return "", nil
+}
+func (f *fakeReputationStore) DenyOnboarding(context.Context, DenyParams) error {
+	return nil
+}
+func (f *fakeReputationStore) SuspendLessor(context.Context, SuspendLessorParams) error {
+	return nil
+}
+func (f *fakeReputationStore) ShortenRetirement(context.Context, ShortenRetirementParams) (Retirement, error) {
+	return Retirement{}, nil
+}
+func (f *fakeReputationStore) ListPendingOnboardings(context.Context) ([]PendingOnboarding, error) {
+	return nil, nil
+}
+func (f *fakeReputationStore) ListAdminLessorProfiles(context.Context) ([]AdminLessor, error) {
+	return nil, nil
+}
+func (f *fakeReputationStore) ListAdminRetirements(context.Context) ([]AdminRetirement, error) {
+	return nil, nil
+}
 
 // TestRunLessorReputationTicksEveryOwner pins the worker tick: every
 // profile is recomputed, an owner whose recompute fails is joined into the
@@ -806,11 +830,13 @@ func TestRecordDisputeValidatesAndForwards(t *testing.T) {
 		return svc
 	}
 
-	t.Run("missing owner or ref rejected", func(t *testing.T) {
+	t.Run("missing admin, owner or ref rejected", func(t *testing.T) {
 		svc := svcFor(t, base())
 		for _, p := range []DisputeParams{
-			{NodeID: "nd_1", RefID: "d_1"},
-			{OwnerID: "u_1", NodeID: "nd_1"},
+			{AdminID: "a_1", NodeID: "nd_1", RefID: "d_1"},   // no owner
+			{AdminID: "a_1", OwnerID: "u_1", NodeID: "nd_1"}, // no ref
+			{OwnerID: "u_1", NodeID: "nd_1", RefID: "d_1"},   // no acting admin
+			{AdminID: " ", OwnerID: "u_1", RefID: "d_1"},     // blank admin
 		} {
 			if _, err := svc.RecordDispute(context.Background(), p); !errors.Is(err, ErrInvalidDispute) {
 				t.Fatalf("RecordDispute(%+v) err = %v, want ErrInvalidDispute", p, err)
@@ -824,7 +850,7 @@ func TestRecordDisputeValidatesAndForwards(t *testing.T) {
 		for i := range note {
 			note[i] = 'x'
 		}
-		if _, err := svc.RecordDispute(context.Background(), DisputeParams{OwnerID: "u_1", RefID: "d_1", Note: string(note)}); !errors.Is(err, ErrInvalidDispute) {
+		if _, err := svc.RecordDispute(context.Background(), DisputeParams{AdminID: "a_1", OwnerID: "u_1", RefID: "d_1", Note: string(note)}); !errors.Is(err, ErrInvalidDispute) {
 			t.Fatalf("err = %v, want ErrInvalidDispute", err)
 		}
 	})
@@ -832,12 +858,12 @@ func TestRecordDisputeValidatesAndForwards(t *testing.T) {
 	t.Run("valid dispute stamps the clock and reaches the store", func(t *testing.T) {
 		store := base()
 		svc := svcFor(t, store)
-		ok, err := svc.RecordDispute(context.Background(), DisputeParams{OwnerID: "u_1", NodeID: "nd_1", RefID: "d_1", Note: "admin note"})
+		ok, err := svc.RecordDispute(context.Background(), DisputeParams{AdminID: "a_1", OwnerID: "u_1", NodeID: "nd_1", RefID: "d_1", Note: "admin note"})
 		if err != nil || !ok {
 			t.Fatalf("ok = %v, err = %v", ok, err)
 		}
-		if len(store.disputes) != 1 || store.disputes[0].Now != repNow {
-			t.Fatalf("store saw %+v, want one dispute stamped at the tick clock", store.disputes)
+		if len(store.disputes) != 1 || store.disputes[0].Now != repNow || store.disputes[0].AdminID != "a_1" {
+			t.Fatalf("store saw %+v, want one dispute stamped at the tick clock with the acting admin bound", store.disputes)
 		}
 	})
 
@@ -845,7 +871,7 @@ func TestRecordDisputeValidatesAndForwards(t *testing.T) {
 		store := base()
 		store.disputeErr = errors.New("db down")
 		svc := svcFor(t, store)
-		if _, err := svc.RecordDispute(context.Background(), DisputeParams{OwnerID: "u_1", RefID: "d_1"}); err == nil || err.Error() != "db down" {
+		if _, err := svc.RecordDispute(context.Background(), DisputeParams{AdminID: "a_1", OwnerID: "u_1", RefID: "d_1"}); err == nil || err.Error() != "db down" {
 			t.Fatalf("err = %v, want the store error", err)
 		}
 	})

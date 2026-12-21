@@ -33,6 +33,25 @@ type lessorService interface {
 	DeclareCalendarWindow(ctx context.Context, agentID string, in lessor.DeclareParams) (lessor.CalendarWindow, error)
 	CancelCalendarWindow(ctx context.Context, agentID, windowID string) (lessor.CalendarWindow, error)
 	ListCalendarWindows(ctx context.Context, agentID string) ([]lessor.CalendarWindow, error)
+
+	// B3-09 owner console + audited admin actions (the human passkey surface;
+	// agent credentials can never reach these — hard rule 3).
+	ConsoleProfile(ctx context.Context, userID string) (lessor.PublicProfile, error)
+	ConsoleNodes(ctx context.Context, userID string) ([]lessor.OwnerNode, error)
+	ConsoleCalendar(ctx context.Context, userID string) ([]lessor.CalendarWindow, error)
+	ConsoleRevenue(ctx context.Context, userID string) (lessor.OwnerRevenue, error)
+	ConsoleDeclareWindow(ctx context.Context, userID string, in lessor.DeclareParams) (lessor.CalendarWindow, error)
+	ConsoleCancelWindow(ctx context.Context, userID, windowID string) (lessor.CalendarWindow, error)
+	ConsoleRetireNode(ctx context.Context, userID, nodeID string) (lessor.Retirement, error)
+	ConsoleRequestPayout(ctx context.Context, userID string, in lessor.PayoutRequest) (lessor.PayoutRecord, error)
+	AdminHasRole(ctx context.Context, adminID string) (bool, error)
+	AdminDenyOnboarding(ctx context.Context, adminID, confirmationID string) error
+	AdminSuspendLessor(ctx context.Context, adminID, lessorUserID string) error
+	AdminShortenRetirement(ctx context.Context, adminID, nodeID string, days int) (lessor.Retirement, error)
+	AdminRecordDispute(ctx context.Context, adminID string, params lessor.DisputeParams) (bool, error)
+	AdminListOnboardings(ctx context.Context, adminID string) ([]lessor.PendingOnboarding, error)
+	AdminListLessors(ctx context.Context, adminID string) ([]lessor.AdminLessor, error)
+	AdminListRetirements(ctx context.Context, adminID string) ([]lessor.AdminRetirement, error)
 }
 
 // lessorCatalog adapts *pricing.Catalog to lessor.Catalog. It lives in the

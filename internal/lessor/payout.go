@@ -43,8 +43,15 @@ type PayoutRequest struct {
 	// WalletID is the acting agent's wallet (event scope).
 	WalletID string
 	// AgentID is the acting agent (audit scope; may be empty for a
-	// human-only session).
+	// human-only session — the B3-09 owner console passes "", which
+	// scopes the event platform-side).
 	AgentID string
+	// IdempotencyKey scopes the request's dedupe: one payouts row per
+	// (owner, key). A resubmitted request with the same key returns the
+	// recorded record and never writes a second row (B3-09: the owner
+	// console issues one key per rendered payout form, so a re-posted
+	// form is an idempotent replay).
+	IdempotencyKey string
 	// Now stamps the request (the transaction's logical now).
 	Now time.Time
 }
