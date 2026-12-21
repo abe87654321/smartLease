@@ -1257,3 +1257,50 @@ func TestProfileDerivationDeterministic(t *testing.T) {
 		t.Fatalf("price classes not sorted: %+v", profile.Price)
 	}
 }
+
+// TestProfilePublicReadVisibility pins the public visibility rule (B3-10 fix
+// round 1): the public catalog read exposes ACTIVE profiles only — pending,
+// suspended and rejected are the SAME no-oracle ErrProfileNotFound as a
+// never-onboarded user — while the owner's own read returns the real status
+// (including rejected), so an applicant can see why the application was
+// denied.
+func TestProfilePublicReadVisibility(t *testing.T) {
+	ctx := context.Background()
+	for _, status := range []string{ProfilePending, ProfileSuspended, ProfileRejected, ProfileActive} {
+		t.Run(status, func(t *testing.T) {
+			store := &fakeLessorStore{
+				actor:   ActorContext{AgentID: "ag_1", UserID: "u_1", RegionID: "cn-gd", AgentStatus: "active"},
+				profile: Profile{UserID: "u_1", RegionID: "cn-gd", Status: status, DisplayName: "d"},
+			}
+			svc := newTestService(t, store, &fakeLessorCatalog{})
+			pub, err := svc.GetPublicProfile(ctx, "u_1")
+			if status != ProfileActive {
+				if !errors.Is(err, ErrProfileNotFound) {
+					t.Fatalf("GetPublicProfile(%s) err = %v, want ErrProfileNotFound (no oracle)", status, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("GetPublicProfile(active) err = %v", err)
+			}
+			if pub.Status != ProfileActive || pub.LessorID != "u_1" {
+				t.Fatalf("active public profile = %+v", pub)
+			}
+		})
+	}
+
+	// The owner's own read is NOT visibility-gated: a rejected owner sees
+	// the rejected status (the denial is visible to the applicant).
+	store := &fakeLessorStore{
+		actor:   ActorContext{AgentID: "ag_1", UserID: "u_1", RegionID: "cn-gd", AgentStatus: "active"},
+		profile: Profile{UserID: "u_1", RegionID: "cn-gd", Status: ProfileRejected, DisplayName: "d"},
+	}
+	svc := newTestService(t, store, &fakeLessorCatalog{})
+	own, err := svc.GetMyProfile(ctx, "ag_1")
+	if err != nil {
+		t.Fatalf("GetMyProfile(rejected) err = %v, want the own profile", err)
+	}
+	if own.Status != ProfileRejected {
+		t.Fatalf("GetMyProfile status = %q, want rejected", own.Status)
+	}
+}

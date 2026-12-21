@@ -3211,7 +3211,7 @@ components:
           description: Profile region; only this region's nodes count in the derived fields (hard rule 10).
         status:
           type: string
-          enum: [pending, active, suspended]
+          enum: [pending, active, suspended, rejected]
         display_name:
           $ref: '#/components/schemas/Note'
           description: "Agent-supplied; carries untrusted: true."

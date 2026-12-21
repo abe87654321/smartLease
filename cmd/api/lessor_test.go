@@ -742,6 +742,32 @@ func TestLessorGetMyProfileHandler(t *testing.T) {
 	}
 }
 
+// TestLessorRejectedStatusIsAValidEnum pins the B3-10 fix round 1 wire
+// contract: `rejected` (the admin deny, migration 0027) is a VALID
+// LessorProfileResponse.status — the owner's /me read returns it (the
+// public read 404s it, pinned in internal/lessor) — and it serialises as
+// the plain string "rejected".
+func TestLessorRejectedStatusIsAValidEnum(t *testing.T) {
+	p := lessor.PublicProfile{
+		LessorID: "u_1", UserID: "u_1", DisplayName: "Denied farm", Region: "cn-gd",
+		Status:    lessor.ProfileRejected,
+		Recipes:   []lessor.RecipeRef{},
+		CreatedAt: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC),
+		UpdatedAt: time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC),
+	}
+	got := lessorProfileToAPI(p)
+	if got.Status != api.LessorProfileResponseStatusRejected {
+		t.Fatalf("status = %q, want rejected", got.Status)
+	}
+	body, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(body), `"status":"rejected"`) {
+		t.Fatalf("json = %s, want status rejected", body)
+	}
+}
+
 // TestLessorUpdateProfileHandler pins PUT /v1/lessors/me: full-PUT 200
 // shape, Idempotency-Key, the state/validation error matrix.
 func TestLessorUpdateProfileHandler(t *testing.T) {

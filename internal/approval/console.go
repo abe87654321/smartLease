@@ -465,7 +465,15 @@ func (h *Handler) handleOwnerCalendar(w http.ResponseWriter, r *http.Request) {
 		h.serverError(w)
 		return
 	}
-	nodes, _ := h.console.ConsoleNodes(r.Context(), s.UserID)
+	nodes, err := h.console.ConsoleNodes(r.Context(), s.UserID)
+	if err != nil {
+		if errors.Is(err, ErrConsoleNotFound) {
+			h.render(w, http.StatusNotFound, "link_message.html", messageView{Title: "Not a lessor", Message: "This account is not an active lessor."})
+			return
+		}
+		h.serverError(w)
+		return
+	}
 	windows, err := h.console.ConsoleCalendar(r.Context(), s.UserID)
 	if err != nil {
 		if errors.Is(err, ErrConsoleNotFound) {

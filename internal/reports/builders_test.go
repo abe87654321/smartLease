@@ -1067,3 +1067,58 @@ func TestPlanContractReportShape(t *testing.T) {
 	// Net ignores the purchase.
 	assertMoney(t, s2.Data, "month_to_date/net", "597.00", "CNY")
 }
+
+// TestLessorGroupingMergesLeaseAndContractRows pins the B3-10 fix round 1
+// by-lessor merge: an owner with BOTH lease-attributed and
+// contract-attributed rows in the same window (two 'usage' charge rows and
+// two token rows — both sources feed the per-owner slices) is reported ONCE
+// with the SUMS — the pre-fix per-owner maps OVERWROTE, so the second row
+// silently dropped the first owner's money/usage.
+func TestLessorGroupingMergesLeaseAndContractRows(t *testing.T) {
+	meta := fixtureMeta(t)
+	meta.GroupByLessor = true
+	d := reportData{
+		lessorChargesByOwner: []lessorChargeAgg{
+			{OwnerID: "o_1", Kind: "rental_hour", Amount: dec("24.00"), Count: 2, MinSeq: 1, MaxSeq: 2},
+			{OwnerID: "o_1", Kind: "usage", Amount: dec("10.00"), Count: 2, MinSeq: 5, MaxSeq: 6}, // lease-attributed
+			{OwnerID: "o_1", Kind: "usage", Amount: dec("7.50"), Count: 1, MinSeq: 9, MaxSeq: 9},  // contract-attributed
+		},
+		lessorTokensByOwner: []lessorTokenAgg{
+			{OwnerID: "o_1", TokensIn: 100, TokensOut: 50, TokensCache: 20, Batches: 3, PendingBatches: 1},
+			{OwnerID: "o_1", TokensIn: 30, TokensOut: 10, TokensCache: 0, Batches: 1},
+		},
+	}
+	cat := pricing.DefaultCatalog()
+
+	usage, err := BuildUsage(meta, d, cat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInt(t, usage.Data, "by_lessor/o_1/tokens_in", 130)
+	assertInt(t, usage.Data, "by_lessor/o_1/tokens_out", 60)
+	assertInt(t, usage.Data, "by_lessor/o_1/tokens_cache", 20)
+	assertInt(t, usage.Data, "by_lessor/o_1/batches", 4)
+	assertInt(t, usage.Data, "by_lessor/o_1/pending_batches", 1)
+	if want := metricLessorRef("usage", "o_1", meta.Window.From, meta.Window.To); usage.SourceRefs["by_lessor/o_1/tokens_in"] != want {
+		t.Errorf("usage tokens_in source_ref = %q, want %q", usage.SourceRefs["by_lessor/o_1/tokens_in"], want)
+	}
+
+	cost, err := BuildCost(meta, d, cat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertMoney(t, cost.Data, "by_lessor/o_1/rental", "24.00", "CNY")
+	assertMoney(t, cost.Data, "by_lessor/o_1/usage", "17.50", "CNY") // 10.00 + 7.50, not one side
+	assertMoney(t, cost.Data, "by_lessor/o_1/credits", "0.00", "CNY")
+	assertMoney(t, cost.Data, "by_lessor/o_1/net", "41.50", "CNY")
+	// The merged usage row spans BOTH rows' ledger seqs (min..max).
+	if got := cost.SourceRefs["by_lessor/o_1/usage"]; got != "ledger:cn-gd:5..9" {
+		t.Errorf("usage source_ref = %q, want ledger:cn-gd:5..9", got)
+	}
+	if got := cost.SourceRefs["by_lessor/o_1/rental"]; got != "ledger:cn-gd:1..2" {
+		t.Errorf("rental source_ref = %q, want ledger:cn-gd:1..2", got)
+	}
+	if got := cost.SourceRefs["by_lessor/o_1/net"]; got != "ledger:cn-gd:1..9" {
+		t.Errorf("net source_ref = %q, want ledger:cn-gd:1..9", got)
+	}
+}

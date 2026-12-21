@@ -588,6 +588,89 @@ func TestInt_LessorOnboardingNegativeBranches(t *testing.T) {
 	}
 }
 
+// TestInt_LessorProfileVisibilityDeniedAndReapply pins the B3-10 fix round
+// 1 public visibility rule on a real DB: pending and rejected profiles are
+// the SAME no-oracle 404 on the public read (the catalog exposes ACTIVE
+// lessors only), the owner's /me read returns the real status (rejected
+// included), and a re-Apply after an admin deny reopens the rejected profile
+// to pending (the guarded 0027 transition) before a normal approval makes it
+// publicly visible again.
+func TestInt_LessorProfileVisibilityDeniedAndReapply(t *testing.T) {
+	ctx := context.Background()
+	pool := openLessorTestPool(t)
+	suffix := fmt.Sprintf("vis_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 3, 0, 0, 0, time.UTC)
+	f := seedLessorFixture(t, ctx, pool, suffix, now)
+	svc, err := lessor.NewService(db.NewStore(pool), lessor.Config{
+		Now:        func() time.Time { return now },
+		AppBaseURL: "https://app.ql.example",
+		Catalog:    lessorTestCatalog{cat: pricing.DefaultCatalog()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.Apply(ctx, f.agentID, "Visibility farm", "")
+	if err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	// Pending: invisible publicly, visible (as pending) to the owner.
+	if _, err := svc.GetPublicProfile(ctx, f.userID); !errors.Is(err, lessor.ErrProfileNotFound) {
+		t.Fatalf("pending public read err = %v, want ErrProfileNotFound (no oracle)", err)
+	}
+	own, err := svc.GetMyProfile(ctx, f.agentID)
+	if err != nil {
+		t.Fatalf("GetMyProfile(pending): %v", err)
+	}
+	if own.Status != lessor.ProfilePending {
+		t.Fatalf("pending own status = %q, want pending", own.Status)
+	}
+
+	// Admin deny -> rejected.
+	if err := svc.AdminDenyOnboarding(ctx, f.adminID, res.ConfirmationID); err != nil {
+		t.Fatalf("AdminDenyOnboarding: %v", err)
+	}
+	if _, err := svc.GetPublicProfile(ctx, f.userID); !errors.Is(err, lessor.ErrProfileNotFound) {
+		t.Fatalf("rejected public read err = %v, want ErrProfileNotFound (no oracle)", err)
+	}
+	own, err = svc.GetMyProfile(ctx, f.agentID)
+	if err != nil {
+		t.Fatalf("GetMyProfile(rejected): %v", err)
+	}
+	if own.Status != lessor.ProfileRejected {
+		t.Fatalf("rejected own status = %q, want rejected", own.Status)
+	}
+
+	// Re-Apply after a deny reopens the profile to pending (guarded).
+	res2, err := svc.Apply(ctx, f.agentID, "Visibility farm (again)", "")
+	if err != nil {
+		t.Fatalf("re-Apply: %v", err)
+	}
+	if _, err := svc.GetPublicProfile(ctx, f.userID); !errors.Is(err, lessor.ErrProfileNotFound) {
+		t.Fatalf("re-applied (pending) public read err = %v, want ErrProfileNotFound", err)
+	}
+
+	// Approve the reopened application: active and publicly visible again.
+	if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved' WHERE id = $1`, res2.ApplicationID); err != nil {
+		t.Fatal(err)
+	}
+	h := sha256.Sum256([]byte("qht_vis_" + suffix))
+	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4)`, h[:], res2.ApplicationID, f.userID, now.Add(15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	pub, err := svc.ApproveOnboarding(ctx, res2.ApplicationID, f.agentID, "qht_vis_"+suffix)
+	if err != nil {
+		t.Fatalf("ApproveOnboarding: %v", err)
+	}
+	if pub.Status != lessor.ProfileActive {
+		t.Fatalf("approved status = %q, want active", pub.Status)
+	}
+	if _, err := svc.GetPublicProfile(ctx, f.userID); err != nil {
+		t.Fatalf("active public read: %v", err)
+	}
+}
+
 // TestInt_LessorProfileUpdateAndPublicRead pins the profile update
 // transaction (server-owned status, untrusted fields, event/audit) and the
 // no-oracle public read.

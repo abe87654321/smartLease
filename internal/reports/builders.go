@@ -904,11 +904,24 @@ func BuildUsage(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, err
 	// usage rows per lessor. Present only when grouping is requested AND at
 	// least one owner row exists (no-owner output stays byte-identical).
 	if meta.GroupByLessor && len(d.lessorTokensByOwner) > 0 {
+		// An owner's tokens arrive as up to TWO rows — lease-attributed and
+		// contract-attributed (both sources feed lessorTokensByOwner); the
+		// merge ACCUMULATES (never overwrites — a second row must not
+		// silently drop the first owner's usage).
 		tokenByOwner := make(map[string]lessorTokenAgg, len(d.lessorTokensByOwner))
 		ownerIDs := make([]string, 0, len(d.lessorTokensByOwner))
 		for _, row := range d.lessorTokensByOwner {
-			tokenByOwner[row.OwnerID] = row
-			ownerIDs = append(ownerIDs, row.OwnerID)
+			if prev, ok := tokenByOwner[row.OwnerID]; ok {
+				prev.TokensIn += row.TokensIn
+				prev.TokensOut += row.TokensOut
+				prev.TokensCache += row.TokensCache
+				prev.Batches += row.Batches
+				prev.PendingBatches += row.PendingBatches
+				tokenByOwner[row.OwnerID] = prev
+			} else {
+				tokenByOwner[row.OwnerID] = row
+				ownerIDs = append(ownerIDs, row.OwnerID)
+			}
 		}
 		sort.Strings(ownerIDs)
 		byLessor := map[string]any{}
@@ -1328,14 +1341,37 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 	// attributed kinds are node money only (plan purchase/refund/guarantee
 	// are never attributed — DECISIONS B3-08).
 	if meta.GroupByLessor && len(d.lessorChargesByOwner) > 0 {
+		// An owner's charges arrive as up to TWO rows per kind —
+		// lease-attributed and contract-attributed (both sources feed
+		// lessorChargesByOwner); the merge ACCUMULATES (amounts add, counts
+		// sum, the ledger seq range spans both rows — never overwrites,
+		// which would silently drop the first owner's charges).
 		perOwner := map[string]map[string]lessorChargeAgg{}
 		ownerIDs := make([]string, 0, len(d.lessorChargesByOwner))
 		for _, row := range d.lessorChargesByOwner {
-			if perOwner[row.OwnerID] == nil {
-				perOwner[row.OwnerID] = map[string]lessorChargeAgg{}
+			kinds := perOwner[row.OwnerID]
+			if kinds == nil {
+				kinds = map[string]lessorChargeAgg{}
+				perOwner[row.OwnerID] = kinds
 				ownerIDs = append(ownerIDs, row.OwnerID)
 			}
-			perOwner[row.OwnerID][row.Kind] = row
+			if prev, ok := kinds[row.Kind]; ok {
+				prev.Amount = prev.Amount.Add(row.Amount)
+				prev.Count += row.Count
+				// A zero min means "no ledger basis" and loses to the
+				// other row's range; a present range spans both rows.
+				if row.MinSeq > 0 {
+					if prev.MinSeq == 0 || row.MinSeq < prev.MinSeq {
+						prev.MinSeq = row.MinSeq
+					}
+					if row.MaxSeq > prev.MaxSeq {
+						prev.MaxSeq = row.MaxSeq
+					}
+				}
+				kinds[row.Kind] = prev
+			} else {
+				kinds[row.Kind] = row
+			}
 		}
 		sort.Strings(ownerIDs)
 		byLessor := map[string]any{}

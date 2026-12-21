@@ -7,8 +7,10 @@ import (
 
 // GetMyProfile returns the acting agent's own (wallet owner's) profile —
 // the same derived public view the catalog read returns, so the owner sees
-// exactly what renters see. A non-lessor gets the no-oracle ErrProfileNotFound
-// (404).
+// exactly what renters see. The owner's OWN read is NOT visibility-gated:
+// it returns the owner's real status (pending/suspended/rejected included)
+// so an applicant can see why their application was denied. A non-lessor
+// gets the no-oracle ErrProfileNotFound (404).
 func (s *Service) GetMyProfile(ctx context.Context, agentID string) (PublicProfile, error) {
 	actor, err := s.actor(ctx, agentID)
 	if err != nil {
@@ -18,13 +20,23 @@ func (s *Service) GetMyProfile(ctx context.Context, agentID string) (PublicProfi
 }
 
 // GetPublicProfile is the catalog-style public read (GET /v1/lessors/{id}).
-// An unknown user (never onboarded) gets the no-oracle ErrProfileNotFound
-// (404) — existence of a profile is not revealed for non-lessor ids.
+// The public surface is a supply catalog: only ACTIVE profiles are exposed.
+// A never-onboarded user, and a lessor whose profile is pending, suspended
+// or rejected, all get the SAME no-oracle ErrProfileNotFound (404) —
+// application state is visible to the owner (GetMyProfile) and to admins
+// (the console), never to renters.
 func (s *Service) GetPublicProfile(ctx context.Context, lessorID string) (PublicProfile, error) {
 	if lessorID == "" {
 		return PublicProfile{}, ErrProfileNotFound
 	}
-	return s.buildPublicProfile(ctx, lessorID)
+	profile, err := s.store.GetProfile(ctx, lessorID)
+	if err != nil {
+		return PublicProfile{}, err
+	}
+	if profile.Status != ProfileActive {
+		return PublicProfile{}, ErrProfileNotFound
+	}
+	return s.toPublicProfile(ctx, profile)
 }
 
 // UpdateProfile sets the acting lessor's public fields (display name,

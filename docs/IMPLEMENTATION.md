@@ -971,14 +971,17 @@ creation, the B4 router):
   token session creation: the session window (TTL from now) must pass for the
   chosen deployment's node
 
-Drain handshake (worker 'calendar.drain', default 5 min, advisory lock
-worker:calendar.drain):
+Drain handshake (worker 'calendar.drain', default 1 min —
+CALENDAR_DRAIN_INTERVAL, DECISIONS B3-04(1) supersedes the draft's 5 min for
+this job — advisory lock worker:calendar.drain):
   for each 'declared' self_use window with starts_at - drain_lead (default
   15 min, configurable) <= now:
     guarded UPDATE -> 'draining' (one winner; reruns are no-ops)
     push the node's desired state: drain = true + drain deadline (the
     existing push channel — no new SNI/TLS surface, hard rule 11 unchanged)
-    event node.drain_started
+    event node.self_use_draining (DECISIONS B3-04(3): the draft's
+    node.drain_started is realised as node.self_use_draining — only
+    self_use windows walk the lifecycle)
   nodeagent: the gateway stops accepting new sessions/requests — 503
   NODE_DRAINING before upstream; rejected requests are NOT metered (no usage
   batch); in-flight requests finish (bounded by the remaining drain window)

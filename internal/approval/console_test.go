@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -24,6 +25,7 @@ type fakeConsoleData struct {
 	hasAdmin     map[string]bool
 	profileErr   error
 	nodes        []ConsoleNode
+	nodesErr     error
 	declareErr   error
 	declareIn    ConsoleDeclareInput
 	declareCalls int
@@ -54,7 +56,7 @@ func (f *fakeConsoleData) ConsoleProfile(context.Context, string) (ConsoleProfil
 	return ConsoleProfile{LessorID: "u_1", DisplayName: "owner <b>name</b>", HardwareSummary: "gpu x2", Region: "cn-gd", Status: "active"}, nil
 }
 func (f *fakeConsoleData) ConsoleNodes(_ context.Context, _ string) ([]ConsoleNode, error) {
-	return f.nodes, nil
+	return f.nodes, f.nodesErr
 }
 func (f *fakeConsoleData) ConsoleCalendar(context.Context, string) ([]ConsoleWindow, error) {
 	return []ConsoleWindow{{ID: "na_1", NodeID: "nd_1", Kind: "self_use", StartsAt: time.Now(), EndsAt: time.Now(), Status: "declared"}}, nil
@@ -201,6 +203,40 @@ func TestOwnerConsolePagesPinsScopingAndStatuses(t *testing.T) {
 		if rec := owner.request(http.MethodGet, path, nil, "", false); rec.Code != http.StatusOK {
 			t.Errorf("GET %s status=%d body=%s, want 200", path, rec.Code, rec.Body.String())
 		}
+	}
+}
+
+// TestOwnerCalendarNodeErrorsAreNotSwallowed pins: a ConsoleNodes failure on
+// the /owner/calendar page surfaces exactly like the ConsoleCalendar failure
+// below it — ErrConsoleNotFound is the no-oracle 404, any other error is the
+// 500 server error — never a 200 page with a silently empty node list.
+func TestOwnerCalendarNodeErrorsAreNotSwallowed(t *testing.T) {
+	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"not found is no-oracle 404", ErrConsoleNotFound, http.StatusNotFound},
+		{"server error is 500", errors.New("console nodes unavailable"), http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cd := newFakeConsoleData()
+			cd.nodesErr = tc.err
+			_, _, owner := newConsoleTestHandler(t, &now, "u_1", cd)
+			rec := owner.request(http.MethodGet, "/owner/calendar", nil, "", false)
+			if rec.Code != tc.want {
+				t.Fatalf("GET /owner/calendar status=%d body=%s, want %d", rec.Code, rec.Body.String(), tc.want)
+			}
+		})
+	}
+
+	// The healthy path still renders with the node list.
+	cd := newFakeConsoleData()
+	cd.nodes = []ConsoleNode{{ID: "nd_1", Status: "available"}}
+	_, _, owner := newConsoleTestHandler(t, &now, "u_1", cd)
+	if rec := owner.request(http.MethodGet, "/owner/calendar", nil, "", false); rec.Code != http.StatusOK {
+		t.Fatalf("GET /owner/calendar status=%d body=%s, want 200", rec.Code, rec.Body.String())
 	}
 }
 
