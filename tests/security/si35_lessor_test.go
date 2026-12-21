@@ -98,6 +98,15 @@ func (s *si35LessorStore) MarkSelfUseCancelled(context.Context, string, time.Tim
 func (s *si35LessorStore) ReportDrainComplete(context.Context, string, time.Time) (bool, error) {
 	return false, nil
 }
+func (s *si35LessorStore) ListLessorProfileOwners(context.Context) ([]string, error) {
+	return nil, nil
+}
+func (s *si35LessorStore) RecomputeLessorReputation(context.Context, string, time.Time) (lessor.ReputationState, error) {
+	return lessor.ReputationState{}, nil
+}
+func (s *si35LessorStore) RecordDispute(context.Context, lessor.DisputeParams) (bool, error) {
+	return false, nil
+}
 
 type si35LessorCatalog struct{}
 

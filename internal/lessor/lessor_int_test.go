@@ -1171,3 +1171,267 @@ func TestInt_CalendarLifecycle(t *testing.T) {
 		t.Fatalf("late drain-complete = %+v err=%v, want the idempotent no-op ack", dcr, err)
 	}
 }
+
+// TestInt_ReputationEventsRecomputeAndIdempotentRerun pins the B3-06
+// reputation pipeline end to end (CI gate): the drain transitions record
+// the FIXED deduped events (lead_time/accuracy/no_show — DECISIONS B3-06
+// mapping), the admin dispute records ONE deduped violation + audit row,
+// and the lessor.reputation tick recomputes every profile FROM SCRATCH over
+// the trailing 30-day window — raw = Σ delta (exact decimal, clamped to
+// 0..100), uptime_pct = 100 × available ÷ declared (declared sellable
+// seconds minus offline seconds minus no_show windows; NULL without
+// history) — with a guarded no-change rerun (no updated_at churn), a
+// rolling-window expiry (events older than 30 days never count), and
+// ownerless (platform) nodes' probe samples never attributed to any owner.
+func TestInt_ReputationEventsRecomputeAndIdempotentRerun(t *testing.T) {
+	ctx := context.Background()
+	pool := openLessorTestPool(t)
+	suffix := fmt.Sprintf("rep_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	f := seedLessorFixture(t, ctx, pool, suffix, now)
+	store := db.NewStore(pool)
+	clockNow := now
+	svc, err := lessor.NewService(store, lessor.Config{
+		Now:        func() time.Time { return clockNow },
+		AppBaseURL: "https://app.ql.example",
+		Catalog:    lessorTestCatalog{cat: pricing.DefaultCatalog()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onboard(t, ctx, pool, svc, f, now, "Reputation farm", "hw")
+
+	// The fixture's other actor owns a profile too: it carries the rolling-
+	// window expiry case (one in-window +1, one 40-day-old +1) and the
+	// no-history uptime NULL.
+	otherRes, err := svc.Apply(ctx, f.otherAgent, "Other reputation farm", "hw")
+	if err != nil {
+		t.Fatalf("other Apply: %v", err)
+	}
+	otherToken := "qht_rep_other_" + f.otherAgent
+	otherHash := sha256.Sum256([]byte(otherToken))
+	if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`,
+		otherRes.ApplicationID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4)`, otherHash[:], otherRes.ApplicationID, f.otherUser, now.Add(15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ApproveOnboarding(ctx, otherRes.ApplicationID, f.otherAgent, otherToken); err != nil {
+		t.Fatalf("other ApproveOnboarding: %v", err)
+	}
+
+	// One owned node for the primary actor (the fixture's seedNode closure is
+	// not exposed, so seed it directly with the same shape).
+	nodeID := "nd_rep_" + suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'+$1, 'available', $2)`,
+		nodeID, f.userID); err != nil {
+		t.Fatalf("seed owned node: %v", err)
+	}
+
+	// Direct window/event inserts give the recompute controlled history
+	// (the RECORDING paths of the live transitions are exercised on W1..W3).
+	declareWin := func(id, kind, status string, start, end time.Time) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, status, min_lead_hours, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, 0, $8, $8)`,
+			id, nodeID, f.userID, kind, start, end, status, now); err != nil {
+			t.Fatalf("declare window %s: %v", id, err)
+		}
+	}
+	insertEvent := func(owner string, nodeID *string, kind, ref string, delta int, at time.Time) {
+		t.Helper()
+		var node any // NULL = owner-wide (the node_id FK is nodes.id)
+		if nodeID != nil {
+			node = *nodeID
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO lessor_reputation_events (owner_id, node_id, kind, delta, ref_id, created_at)
+			VALUES ($1, $2, $3, $4, $5, $6)`, owner, node, kind, delta, ref, at); err != nil {
+			t.Fatalf("insert event %s/%s: %v", kind, ref, err)
+		}
+	}
+	strRef := func(s string) *string { return &s }
+
+	w1 := "w_rep1_" + suffix // happy lifecycle: declared -> draining -> drained -> active -> cancelled
+	w2 := "w_rep2_" + suffix // no_show at start (skipped the drain), on-time end
+	w3 := "w_rep3_" + suffix // cancelled without ever being active (no_show)
+	w5 := "w_rep5_" + suffix // past no_show window (declared interval blocks uptime)
+	declareWin(w1, "self_use", "declared", now.Add(time.Hour), now.Add(3*time.Hour))
+	declareWin(w2, "self_use", "declared", now.Add(3*time.Hour), now.Add(5*time.Hour))
+	declareWin(w3, "self_use", "declared", now.Add(5*time.Hour), now.Add(6*time.Hour))
+	declareWin(w5, "self_use", "cancelled", now.Add(-2*time.Hour), now.Add(-time.Hour))
+	// The declared sellable history: a sold window covering [now-2h, now).
+	declareWin("w_sold_"+suffix, "sold", "declared", now.Add(-2*time.Hour), now)
+	// The past no_show window's event (what its transition would have
+	// recorded; created in-window so it counts for the recompute).
+	insertEvent(f.userID, strRef(nodeID), "no_show", w5, -5, now)
+
+	// W1: the full happy drain lifecycle through the LIVE transitions.
+	if ok, err := store.MarkWindowDraining(ctx, w1, now); err != nil || !ok {
+		t.Fatalf("W1 MarkWindowDraining = %v, %v", ok, err)
+	}
+	if ok, err := store.ReportDrainComplete(ctx, nodeID, now); err != nil || !ok {
+		t.Fatalf("W1 ReportDrainComplete = %v, %v", ok, err)
+	}
+	if ok, err := store.MarkSelfUseActive(ctx, w1, now); err != nil || !ok {
+		t.Fatalf("W1 MarkSelfUseActive = %v, %v", ok, err)
+	}
+	if ok, err := store.MarkSelfUseCancelled(ctx, w1, now); err != nil || !ok {
+		t.Fatalf("W1 MarkSelfUseCancelled = %v, %v", ok, err)
+	}
+	// W2: skipped the drain (declared -> active = no_show), on-time end.
+	if ok, err := store.MarkSelfUseActive(ctx, w2, now); err != nil || !ok {
+		t.Fatalf("W2 MarkSelfUseActive = %v, %v", ok, err)
+	}
+	if ok, err := store.MarkSelfUseCancelled(ctx, w2, now); err != nil || !ok {
+		t.Fatalf("W2 MarkSelfUseCancelled = %v, %v", ok, err)
+	}
+	// W3: cancelled while never active/drained (no_show).
+	if ok, err := store.MarkSelfUseCancelled(ctx, w3, now); err != nil || !ok {
+		t.Fatalf("W3 MarkSelfUseCancelled = %v, %v", ok, err)
+	}
+
+	// Reruns of the guarded transitions are no-ops (one winner) and must not
+	// re-record the events.
+	if ok, err := store.MarkSelfUseActive(ctx, w1, now); err != nil || ok {
+		t.Fatalf("W1 re-activate = %v, %v, want the no-op", ok, err)
+	}
+	if ok, err := store.ReportDrainComplete(ctx, nodeID, now); err != nil || ok {
+		t.Fatalf("W1 duplicate drain-complete = %v, %v, want the no-op ack", ok, err)
+	}
+
+	// The admin dispute: one deduped violation + the audit row; the rerun is
+	// an idempotent no-op (no second penalty).
+	if ok, err := svc.RecordDispute(ctx, lessor.DisputeParams{
+		OwnerID: f.userID, NodeID: nodeID, RefID: "d_rep_" + suffix, Note: "admin dispute note",
+	}); err != nil || !ok {
+		t.Fatalf("RecordDispute = %v, %v", ok, err)
+	}
+	if ok, err := svc.RecordDispute(ctx, lessor.DisputeParams{
+		OwnerID: f.userID, NodeID: nodeID, RefID: "d_rep_" + suffix, Note: "admin dispute note",
+	}); err != nil || ok {
+		t.Fatalf("dispute rerun = %v, %v, want ok=false (deduped)", ok, err)
+	}
+	var disputeAudit int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE user_id = $1 AND action = 'lessor.reputation_disputed'`,
+		f.userID).Scan(&disputeAudit); err != nil || disputeAudit != 1 {
+		t.Fatalf("dispute audit rows = %d err=%v, want 1", disputeAudit, err)
+	}
+
+	// The recorded event set (the fixed mapping + deltas, DECISIONS B3-06):
+	// W1 accuracy + lead_time(started) + lead_time(ended), W2 no_show +
+	// lead_time(ended), W3 no_show, W5 no_show (direct), dispute violation.
+	var eventRows []string
+	rows, err := pool.Query(ctx, `SELECT kind || '=' || delta::text || '@' || ref_id
+		FROM lessor_reputation_events
+		WHERE owner_id = $1 AND created_at >= $2
+		ORDER BY ref_id, kind`, f.userID, now.Add(-30*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var e string
+		if err := rows.Scan(&e); err != nil {
+			t.Fatal(err)
+		}
+		eventRows = append(eventRows, e)
+	}
+	rows.Close()
+	wantEvents := []string{ // ordered like the query: ref_id, kind
+		"violation=-10@d_rep_" + suffix,
+		"accuracy=1@" + w1,
+		"lead_time=1@" + w1 + "-ended",
+		"lead_time=1@" + w1 + "-started",
+		"no_show=-5@" + w2,
+		"lead_time=1@" + w2 + "-ended",
+		"no_show=-5@" + w3,
+		"no_show=-5@" + w5,
+	}
+	if fmt.Sprint(eventRows) != fmt.Sprint(wantEvents) {
+		t.Fatalf("events = %v, want %v", eventRows, wantEvents)
+	}
+
+	// Offline history: an active lease on the owned node with platform probe
+	// samples down [now-45m, now) and up at now. The PLATFORM node's (owner
+	// NULL) lease with the same down span must NOT be attributed to anyone.
+	if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end)
+		VALUES ($1, $2, $3, 'cn-gd', $4, 'active', $5, $6)`,
+		"ls_rep_"+suffix, f.walletID, f.agentID, nodeID, now, now.Add(30*24*time.Hour)); err != nil {
+		t.Fatalf("seed lease: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO sla_samples (lease_id, at, source, up)
+		SELECT $1, ts, 'platform', ts >= $3
+		FROM generate_series($2, $3, '1 minute'::interval) ts`,
+		"ls_rep_"+suffix, now.Add(-45*time.Minute), now); err != nil {
+		t.Fatalf("seed probe samples: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end)
+		VALUES ($1, $2, $3, 'cn-gd', $4, 'active', $5, $6)`,
+		"ls_plat_"+suffix, f.walletID, f.agentID, "nd_claim_"+suffix, now, now.Add(30*24*time.Hour)); err != nil {
+		t.Fatalf("seed platform lease: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO sla_samples (lease_id, at, source, up)
+		SELECT $1, ts, 'platform', FALSE
+		FROM generate_series($2, $3, '1 minute'::interval) ts`,
+		"ls_plat_"+suffix, now.Add(-45*time.Minute), now); err != nil {
+		t.Fatalf("seed platform samples: %v", err)
+	}
+
+	// The rolling-window expiry case for the other actor: one in-window +1,
+	// one 40-day-old +1 (must NOT count), no nodes -> uptime NULL.
+	insertEvent(f.otherUser, nil, "accuracy", "old_"+suffix, 1, now.Add(-40*24*time.Hour))
+	insertEvent(f.otherUser, nil, "accuracy", "new_"+suffix, 1, now)
+
+	// TICK 1: every profile recomputed from scratch; both test owners written.
+	res, err := svc.RunLessorReputation(ctx)
+	if err != nil {
+		t.Fatalf("RunLessorReputation: %v", err)
+	}
+	if res.Owners < 2 || res.Updated < 2 {
+		t.Fatalf("tick 1 = %+v, want at least both test owners scanned + written", res)
+	}
+
+	// Primary profile: raw = 3 (W1) − 4 (W2) − 5 (W3) − 5 (W5) − 10 (dispute)
+	// = −21 -> clamped to 0. Uptime: declared 2h (sold) − 1h (W5 no_show) −
+	// 45m (offline) = 15m available -> 12.5000 (the platform node's down
+	// span is not attributed to the owner).
+	var score, uptime string
+	var updatedAt time.Time
+	if err := pool.QueryRow(ctx, `SELECT reputation_score::text, uptime_pct::text, updated_at
+		FROM lessor_profiles WHERE user_id = $1`, f.userID).Scan(&score, &uptime, &updatedAt); err != nil {
+		t.Fatalf("query profile: %v", err)
+	}
+	if score != "0" || uptime != "12.5000" {
+		t.Fatalf("profile = score %s uptime %s, want 0 / 12.5000", score, uptime)
+	}
+
+	// Other actor's profile: exactly the IN-WINDOW +1 counts (the 40-day-old
+	// event never does); no declared sellable seconds -> uptime NULL.
+	var otherScore, otherUptimeText string
+	if err := pool.QueryRow(ctx, `SELECT reputation_score::text, coalesce(uptime_pct::text, 'NULL')
+		FROM lessor_profiles WHERE user_id = $1`, f.otherUser).Scan(&otherScore, &otherUptimeText); err != nil {
+		t.Fatalf("query other profile: %v", err)
+	}
+	if otherScore != "1" || otherUptimeText != "NULL" {
+		t.Fatalf("other profile = score %s uptime %s, want 1 / NULL", otherScore, otherUptimeText)
+	}
+
+	// TICK 2 (same clock): idempotent rerun — nothing changes, no write.
+	res2, err := svc.RunLessorReputation(ctx)
+	if err != nil {
+		t.Fatalf("rerun: %v", err)
+	}
+	if res2.Updated != 0 {
+		t.Fatalf("tick 2 = %+v, want no profile writes (idempotent)", res2)
+	}
+	var updatedAt2 time.Time
+	if err := pool.QueryRow(ctx, `SELECT updated_at FROM lessor_profiles WHERE user_id = $1`, f.userID).
+		Scan(&updatedAt2); err != nil {
+		t.Fatal(err)
+	}
+	if !updatedAt.Equal(updatedAt2) {
+		t.Fatalf("rerun touched updated_at: %s -> %s", updatedAt, updatedAt2)
+	}
+}

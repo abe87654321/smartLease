@@ -108,6 +108,15 @@ func (s *si36LessorStore) MarkSelfUseCancelled(context.Context, string, time.Tim
 func (s *si36LessorStore) ReportDrainComplete(context.Context, string, time.Time) (bool, error) {
 	return false, nil
 }
+func (s *si36LessorStore) ListLessorProfileOwners(context.Context) ([]string, error) {
+	return nil, nil
+}
+func (s *si36LessorStore) RecomputeLessorReputation(context.Context, string, time.Time) (lessor.ReputationState, error) {
+	return lessor.ReputationState{}, nil
+}
+func (s *si36LessorStore) RecordDispute(context.Context, lessor.DisputeParams) (bool, error) {
+	return false, nil
+}
 
 // si36EnumValues returns the string enum of one schema property, in order.
 func si36EnumValues(t *testing.T, schema *openapi3.Schema, prop string) []string {

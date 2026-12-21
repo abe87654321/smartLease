@@ -230,6 +230,23 @@ func (q *Queries) GetLessorProfileByUserForUpdate(ctx context.Context, userID st
 	return i, err
 }
 
+const getLessorProfileReputation = `-- name: GetLessorProfileReputation :one
+SELECT reputation_score, uptime_pct FROM lessor_profiles WHERE user_id = $1
+`
+
+type GetLessorProfileReputationRow struct {
+	ReputationScore pgtype.Numeric
+	UptimePct       pgtype.Numeric
+}
+
+// The stored score/uptime pair (the guarded no-change recheck).
+func (q *Queries) GetLessorProfileReputation(ctx context.Context, userID string) (GetLessorProfileReputationRow, error) {
+	row := q.db.QueryRow(ctx, getLessorProfileReputation, userID)
+	var i GetLessorProfileReputationRow
+	err := row.Scan(&i.ReputationScore, &i.UptimePct)
+	return i, err
+}
+
 const getNodeActiveDrainWindow = `-- name: GetNodeActiveDrainWindow :one
 SELECT id, node_id, kind, status, starts_at, ends_at
 FROM node_availability
@@ -462,6 +479,39 @@ func (q *Queries) HasLessorRole(ctx context.Context, userID string) (bool, error
 	return has_role, err
 }
 
+const hasReputationEvent = `-- name: HasReputationEvent :one
+SELECT EXISTS (
+    SELECT 1 FROM lessor_reputation_events
+    WHERE owner_id = $1
+      AND node_id IS NOT DISTINCT FROM $2
+      AND kind = $3
+      AND ref_id = $4
+)::boolean AS "exists"
+`
+
+type HasReputationEventParams struct {
+	OwnerID string
+	NodeID  pgtype.Text
+	Kind    string
+	RefID   pgtype.Text
+}
+
+// Reputation record dedupe (B3-06): at most one row per
+// (owner, node, kind, ref_id) — a replayed transition or rerun never
+// double-counts (the B3-04 HasUndeclaredSelfUseViolation pattern, generic
+// over kinds).
+func (q *Queries) HasReputationEvent(ctx context.Context, arg HasReputationEventParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasReputationEvent,
+		arg.OwnerID,
+		arg.NodeID,
+		arg.Kind,
+		arg.RefID,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const hasUndeclaredSelfUseViolation = `-- name: HasUndeclaredSelfUseViolation :one
 SELECT EXISTS (
     SELECT 1 FROM lessor_reputation_events
@@ -631,6 +681,37 @@ func (q *Queries) InsertLessorProfilePending(ctx context.Context, arg InsertLess
 	return err
 }
 
+const insertReputationEvent = `-- name: InsertReputationEvent :exec
+INSERT INTO lessor_reputation_events (
+    owner_id, node_id, kind, delta, ref_id, created_at
+) VALUES (
+    $1, $2, $3, $6::text::numeric, $4, $5
+)
+`
+
+type InsertReputationEventParams struct {
+	OwnerID   string
+	NodeID    pgtype.Text
+	Kind      string
+	RefID     pgtype.Text
+	CreatedAt pgtype.Timestamptz
+	Delta     string
+}
+
+// One deduped reputation event; the fixed kind weight (delta) is written at
+// record time (B3-06 recomputes the rolling score from these rows).
+func (q *Queries) InsertReputationEvent(ctx context.Context, arg InsertReputationEventParams) error {
+	_, err := q.db.Exec(ctx, insertReputationEvent,
+		arg.OwnerID,
+		arg.NodeID,
+		arg.Kind,
+		arg.RefID,
+		arg.CreatedAt,
+		arg.Delta,
+	)
+	return err
+}
+
 const insertUndeclaredSelfUseViolation = `-- name: InsertUndeclaredSelfUseViolation :exec
 INSERT INTO lessor_reputation_events (
     owner_id, node_id, kind, delta, ref_id, created_at
@@ -705,6 +786,31 @@ func (q *Queries) ListDueDrainWindows(ctx context.Context, arg ListDueDrainWindo
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLessorProfileOwners = `-- name: ListLessorProfileOwners :many
+SELECT user_id FROM lessor_profiles ORDER BY user_id ASC
+`
+
+// lessor.reputation worker tick scan: every profile row, deterministic order.
+func (q *Queries) ListLessorProfileOwners(ctx context.Context) ([]string, error) {
+	rows, err := q.db.Query(ctx, listLessorProfileOwners)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var user_id string
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1056,6 +1162,208 @@ func (q *Queries) ListOwnerNodes(ctx context.Context, arg ListOwnerNodesParams) 
 	return items, nil
 }
 
+const listOwnerReputationNoShowWindows = `-- name: ListOwnerReputationNoShowWindows :many
+SELECT w.id, w.node_id, w.starts_at, w.ends_at
+FROM node_availability w
+JOIN lessor_reputation_events e
+  ON e.owner_id = w.owner_id
+ AND e.kind = 'no_show'
+ AND e.ref_id = w.id
+WHERE w.owner_id = $1
+  AND w.kind = 'self_use'
+  AND e.created_at >= $2
+ORDER BY w.node_id ASC, w.id ASC
+`
+
+type ListOwnerReputationNoShowWindowsParams struct {
+	OwnerID   string
+	CreatedAt pgtype.Timestamptz
+}
+
+type ListOwnerReputationNoShowWindowsRow struct {
+	ID       string
+	NodeID   string
+	StartsAt pgtype.Timestamptz
+	EndsAt   pgtype.Timestamptz
+}
+
+// The self_use windows whose no_show event was recorded INSIDE the recompute
+// window: their declared [starts_at, ends_at) blocks uptime availability
+// (the "no_show drain" of the DECISIONS B3-01 fix round 1 formula).
+func (q *Queries) ListOwnerReputationNoShowWindows(ctx context.Context, arg ListOwnerReputationNoShowWindowsParams) ([]ListOwnerReputationNoShowWindowsRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerReputationNoShowWindows, arg.OwnerID, arg.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerReputationNoShowWindowsRow{}
+	for rows.Next() {
+		var i ListOwnerReputationNoShowWindowsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.NodeID,
+			&i.StartsAt,
+			&i.EndsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnerReputationNodes = `-- name: ListOwnerReputationNodes :many
+SELECT n.id AS node_id, r.timezone AS timezone
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.owner_id = $1
+ORDER BY n.id ASC
+`
+
+type ListOwnerReputationNodesRow struct {
+	NodeID   string
+	Timezone string
+}
+
+// The owner's nodes + region IANA timezone (the weekly wall-clock expansion
+// zone, hard rule 10).
+func (q *Queries) ListOwnerReputationNodes(ctx context.Context, ownerID pgtype.Text) ([]ListOwnerReputationNodesRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerReputationNodes, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerReputationNodesRow{}
+	for rows.Next() {
+		var i ListOwnerReputationNodesRow
+		if err := rows.Scan(&i.NodeID, &i.Timezone); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnerReputationOfflineSamples = `-- name: ListOwnerReputationOfflineSamples :many
+SELECT l.node_id AS node_id, s.at AS at, s.up AS up,
+       LEAD(s.at) OVER (PARTITION BY s.lease_id ORDER BY s.at) AS next_at
+FROM sla_samples s
+JOIN leases l ON l.id = s.lease_id
+WHERE l.node_id IN (SELECT id FROM nodes WHERE owner_id = $1::text)
+  AND s.source = 'platform'
+  AND s.at >= $2
+  AND s.at < $3
+ORDER BY l.node_id ASC, s.lease_id ASC, s.at ASC
+`
+
+type ListOwnerReputationOfflineSamplesParams struct {
+	Column1 string
+	At      pgtype.Timestamptz
+	At_2    pgtype.Timestamptz
+}
+
+type ListOwnerReputationOfflineSamplesRow struct {
+	NodeID pgtype.Text
+	At     pgtype.Timestamptz
+	Up     bool
+	NextAt interface{}
+}
+
+// The platform probe samples behind the offline seconds: per-lease rows with
+// the next sample time on the SAME lease (LEAD, any state — the moment the
+// node was observed again), restricted to the owner's nodes over the
+// recompute window. The lessor layer turns down samples into coverage
+// ([at, min(next, at + 5 m tail)]).
+func (q *Queries) ListOwnerReputationOfflineSamples(ctx context.Context, arg ListOwnerReputationOfflineSamplesParams) ([]ListOwnerReputationOfflineSamplesRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerReputationOfflineSamples, arg.Column1, arg.At, arg.At_2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerReputationOfflineSamplesRow{}
+	for rows.Next() {
+		var i ListOwnerReputationOfflineSamplesRow
+		if err := rows.Scan(
+			&i.NodeID,
+			&i.At,
+			&i.Up,
+			&i.NextAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnerReputationWindows = `-- name: ListOwnerReputationWindows :many
+SELECT w.id, w.node_id, w.owner_id, w.kind,
+       COALESCE(w.weekday::text, '')::text AS weekday,
+       COALESCE(to_char(w.start_local, 'HH24:MI:SS'), '')::text AS start_local,
+       COALESCE(to_char(w.end_local, 'HH24:MI:SS'), '')::text AS end_local,
+       w.starts_at, w.ends_at, w.status
+FROM node_availability w
+WHERE w.owner_id = $1
+  AND w.status <> 'cancelled'
+ORDER BY w.node_id ASC, w.id ASC
+`
+
+type ListOwnerReputationWindowsRow struct {
+	ID         string
+	NodeID     string
+	OwnerID    string
+	Kind       string
+	Weekday    string
+	StartLocal string
+	EndLocal   string
+	StartsAt   pgtype.Timestamptz
+	EndsAt     pgtype.Timestamptz
+	Status     string
+}
+
+// The owner's non-cancelled calendar windows (every kind; the uptime math
+// filters to the declared sellable ones in the lessor layer — cancelled
+// windows withdraw their coverage, DECISIONS B3-04 fix round 2).
+func (q *Queries) ListOwnerReputationWindows(ctx context.Context, ownerID string) ([]ListOwnerReputationWindowsRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerReputationWindows, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerReputationWindowsRow{}
+	for rows.Next() {
+		var i ListOwnerReputationWindowsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.NodeID,
+			&i.OwnerID,
+			&i.Kind,
+			&i.Weekday,
+			&i.StartLocal,
+			&i.EndLocal,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.Status,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOwnerRevenueByMonth = `-- name: ListOwnerRevenueByMonth :many
 SELECT e.region_id,
        r.currency,
@@ -1354,6 +1662,27 @@ func (q *Queries) ReportDrainCompleteWindow(ctx context.Context, arg ReportDrain
 	return result.RowsAffected(), nil
 }
 
+const sumOwnerReputationDelta = `-- name: SumOwnerReputationDelta :one
+SELECT COALESCE(SUM(delta), 0)::text AS total
+FROM lessor_reputation_events
+WHERE owner_id = $1
+  AND created_at >= $2
+`
+
+type SumOwnerReputationDeltaParams struct {
+	OwnerID   string
+	CreatedAt pgtype.Timestamptz
+}
+
+// The rolling 30-day raw sum, exact decimal as text (never a float — hard
+// rule 1); the worker clamps it (MIN(100, MAX(0, raw))).
+func (q *Queries) SumOwnerReputationDelta(ctx context.Context, arg SumOwnerReputationDeltaParams) (string, error) {
+	row := q.db.QueryRow(ctx, sumOwnerReputationDelta, arg.OwnerID, arg.CreatedAt)
+	var total string
+	err := row.Scan(&total)
+	return total, err
+}
+
 const updateLessorProfileFields = `-- name: UpdateLessorProfileFields :execrows
 UPDATE lessor_profiles
 SET display_name = $2,
@@ -1378,6 +1707,38 @@ func (q *Queries) UpdateLessorProfileFields(ctx context.Context, arg UpdateLesso
 		arg.DisplayName,
 		arg.UpdatedAt,
 		arg.HardwareSummary,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateLessorReputation = `-- name: UpdateLessorReputation :execrows
+UPDATE lessor_profiles
+SET reputation_score = $2::text::numeric,
+    uptime_pct = CASE WHEN $3 = '' THEN NULL ELSE $3::numeric END,
+    updated_at = $4
+WHERE user_id = $1
+`
+
+type UpdateLessorReputationParams struct {
+	UserID    string
+	Column2   string
+	Column3   interface{}
+	UpdatedAt pgtype.Timestamptz
+}
+
+// The recompute write: both columns + updated_at. reputation_score is the
+// EXACT clamped decimal (the lessor layer's ClampReputationScore string —
+// never a float); an empty uptime_pct string encodes NULL (no declared
+// sellable seconds).
+func (q *Queries) UpdateLessorReputation(ctx context.Context, arg UpdateLessorReputationParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateLessorReputation,
+		arg.UserID,
+		arg.Column2,
+		arg.Column3,
+		arg.UpdatedAt,
 	)
 	if err != nil {
 		return 0, err

@@ -60,6 +60,13 @@ const (
 	planExpireJobLockKey           = "worker:plan.expire"
 	planGuaranteeJobLockKey        = "worker:plan.guarantee"
 	calendarDrainJobLockKey        = "worker:calendar.drain"
+	// lessorReputationJobLockKey guards the lessor.reputation job (B3-06):
+	// every lessor profile is recomputed from scratch over the trailing
+	// 30-day window under one advisory lock (IMPLEMENTATION §6.15).
+	lessorReputationJobLockKey = "worker:lessor.reputation"
+	// defaultLessorReputationInterval is the lessor.reputation tick cadence
+	// (IMPLEMENTATION §6.15: 15 min).
+	defaultLessorReputationInterval = 15 * time.Minute
 	// defaultCalendarDrainInterval is the calendar.drain (B3-04) tick
 	// cadence. It is deliberately tighter than the 5 m spec default
 	// (IMPLEMENTATION §6.15): the drain handshake must converge well inside
@@ -99,6 +106,10 @@ type Config struct {
 	// window starts draining at starts_at - CalendarDrainLead (IMPLEMENTATION
 	// §6.15, default 15 min, env CALENDAR_DRAIN_LEAD).
 	CalendarDrainLead time.Duration
+	// LessorReputationInterval is the lessor.reputation (B3-06) recompute
+	// job cadence (IMPLEMENTATION §6.15, default 15 min, env
+	// LESSOR_REPUTATION_INTERVAL).
+	LessorReputationInterval time.Duration
 	// PlatformSigner is the platform signing key; the flow usage ingest
 	// branch verifies stored token contract lessor signatures with it
 	// (B1-08). Nil keeps the lease paths working; contract batches fail
@@ -216,28 +227,33 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	lessorReputationInterval, err := parsePositiveDuration("LESSOR_REPUTATION_INTERVAL", os.Getenv("LESSOR_REPUTATION_INTERVAL"), defaultLessorReputationInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
-		DatabaseURL:             dsn,
-		AppBaseURL:              appBase,
-		EndpointDomain:          strings.TrimSpace(os.Getenv("ENDPOINT_DOMAIN")),
-		PlatformSigner:          platformSigner,
-		Interval:                interval,
-		UsageInterval:           usageInterval,
-		RenewalInterval:         renewalInterval,
-		LeaseTimerInterval:      leaseTimerInterval,
-		EventsRetentionInterval: eventsRetentionInterval,
-		WebhookInterval:         webhookInterval,
-		SLAProbeInterval:        slaProbeInterval,
-		SLASettleInterval:       slaSettleInterval,
-		MigrationOfferInterval:  migrationOfferInterval,
-		GCInterval:              gcInterval,
-		LedgerVerifyInterval:    ledgerVerifyInterval,
-		PlanExpireInterval:      planExpireInterval,
-		PlanGuaranteeInterval:   planGuaranteeInterval,
-		CalendarDrainInterval:   calendarDrainInterval,
-		CalendarDrainLead:       calendarDrainLead,
-		Now:                     time.Now,
-		Logger:                  slog.Default(),
+		DatabaseURL:              dsn,
+		AppBaseURL:               appBase,
+		EndpointDomain:           strings.TrimSpace(os.Getenv("ENDPOINT_DOMAIN")),
+		PlatformSigner:           platformSigner,
+		Interval:                 interval,
+		UsageInterval:            usageInterval,
+		RenewalInterval:          renewalInterval,
+		LeaseTimerInterval:       leaseTimerInterval,
+		EventsRetentionInterval:  eventsRetentionInterval,
+		WebhookInterval:          webhookInterval,
+		SLAProbeInterval:         slaProbeInterval,
+		SLASettleInterval:        slaSettleInterval,
+		MigrationOfferInterval:   migrationOfferInterval,
+		GCInterval:               gcInterval,
+		LedgerVerifyInterval:     ledgerVerifyInterval,
+		PlanExpireInterval:       planExpireInterval,
+		PlanGuaranteeInterval:    planGuaranteeInterval,
+		CalendarDrainInterval:    calendarDrainInterval,
+		CalendarDrainLead:        calendarDrainLead,
+		LessorReputationInterval: lessorReputationInterval,
+		Now:                      time.Now,
+		Logger:                   slog.Default(),
 	}, nil
 }
 
@@ -295,6 +311,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.CalendarDrainLead <= 0 {
 		cfg.CalendarDrainLead = defaultCalendarDrainLead
+	}
+	if cfg.LessorReputationInterval <= 0 {
+		cfg.LessorReputationInterval = defaultLessorReputationInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -364,7 +383,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"plan_expire_interval", cfg.PlanExpireInterval.String(),
 		"plan_guarantee_interval", cfg.PlanGuaranteeInterval.String(),
 		"calendar_drain_interval", cfg.CalendarDrainInterval.String(),
-		"calendar_drain_lead", cfg.CalendarDrainLead.String())
+		"calendar_drain_lead", cfg.CalendarDrainLead.String(),
+		"lessor_reputation_interval", cfg.LessorReputationInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -408,6 +428,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runCalendarDrainTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("calendar.drain failed", "error", err)
 		}
+		if err := runLessorReputationTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("lessor.reputation failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -438,6 +461,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer planGuaranteeTicker.Stop()
 	calendarDrainTicker := time.NewTicker(cfg.CalendarDrainInterval)
 	defer calendarDrainTicker.Stop()
+	lessorReputationTicker := time.NewTicker(cfg.LessorReputationInterval)
+	defer lessorReputationTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -497,6 +522,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-calendarDrainTicker.C:
 			if err := runCalendarDrainTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("calendar.drain failed", "error", err)
+			}
+		case <-lessorReputationTicker.C:
+			if err := runLessorReputationTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("lessor.reputation failed", "error", err)
 			}
 		}
 	}
@@ -811,6 +840,29 @@ func runCalendarDrainTick(ctx context.Context, pool *pgxpool.Pool, svc *lessor.S
 				"draining", res.Draining,
 				"started", res.Started,
 				"ended", res.Ended)
+		}
+		return nil
+	})
+}
+
+// runLessorReputationTick runs the 'lessor.reputation' worker (B3-06,
+// IMPLEMENTATION §6.15) under the worker:lessor.reputation advisory lock:
+// every lessor profile is recomputed FROM SCRATCH over the trailing 30-day
+// window on the tick clock (raw = Σ event deltas, clamped to 0..100;
+// uptime_pct per the DECISIONS B3-06 formula, NULL when no declared
+// sellable seconds). Deterministic and idempotent: a no-change rerun writes
+// nothing; a per-owner failure is joined without poisoning the healthy
+// owners. The tick logs one line only when a profile changed.
+func runLessorReputationTick(ctx context.Context, pool *pgxpool.Pool, svc *lessor.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, lessorReputationJobLockKey, logger, func(ctx context.Context) error {
+		res, err := svc.RunLessorReputation(ctx)
+		if err != nil {
+			return err
+		}
+		if res.Updated > 0 {
+			logger.Info("lessor.reputation tick",
+				"owners", res.Owners,
+				"updated", res.Updated)
 		}
 		return nil
 	})

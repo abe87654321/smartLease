@@ -1043,6 +1043,12 @@ func (s *Store) ReportDrainComplete(ctx context.Context, nodeID string, now time
 	if err := writeCalendarDrainEvent(ctx, q, "node.drain_completed", w.OwnerID, payload, now); err != nil {
 		return false, err
 	}
+	// The fixed 'accuracy' reputation event (B3-06): the declared drain
+	// completed — one deduped row per window (the guarded UPDATE above
+	// guarantees the winner records it exactly once).
+	if err := recordReputationEvent(ctx, q, w.OwnerID, w.NodeID, lessor.ReputationKindAccuracy, w.ID, now); err != nil {
+		return false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err
 	}
@@ -1068,6 +1074,22 @@ func (s *Store) markWindowTransition(
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.q.WithTx(tx)
 
+	// Pre-read (FOR UPDATE) the window's PRE-TRANSITION status: it decides
+	// the fixed reputation event (B3-06) — a self_use window that reaches
+	// 'active' without a completed drain is a no_show, one that starts from
+	// 'drained' earned its lead_time (and the mirror at the end). The row
+	// lock also serializes this read with the guarded UPDATE below.
+	prev, err := q.GetCalendarWindowForUpdate(ctx, windowID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			// No such window: the guarded UPDATE would be a no-op anyway.
+			if err := tx.Commit(ctx); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		return false, err
+	}
 	rows, err := transition(ctx, q, windowID, ts(now))
 	if err != nil {
 		return false, err
@@ -1098,6 +1120,14 @@ func (s *Store) markWindowTransition(
 	}
 	if err := writeCalendarDrainEvent(ctx, q, eventType, w.OwnerID, payload, now); err != nil {
 		return false, err
+	}
+	// The fixed reputation event for this transition (B3-06), deduped and
+	// committed in the SAME transaction as the transition — a lost insert
+	// would leave an objective supply event without its input row.
+	if kind, refSuffix, record := windowReputationEvent(eventType, prev.Status); record {
+		if err := recordReputationEvent(ctx, q, w.OwnerID, w.NodeID, kind, w.ID+refSuffix, now); err != nil {
+			return false, err
+		}
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return false, err

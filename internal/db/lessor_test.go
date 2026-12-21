@@ -79,3 +79,44 @@ func TestCalendarWindowsFromNodeRowsDriverWallClockForm(t *testing.T) {
 		t.Fatalf("admission outside the occurrence = %v, want no_capacity", got)
 	}
 }
+
+// TestWindowReputationEvent pins the B3-06 transition -> fixed-reputation-
+// event mapping (DECISIONS B3-06): the PRE-transition status decides —
+// a self_use window that reaches 'active' without a completed drain is a
+// no_show (−5), one that starts from 'drained' earned its lead_time (+1);
+// the mirror at the end ('active' end = lead_time, never-active cancel =
+// no_show, drained-never-started = nothing). Every other transition
+// (draining start, drain completion — accuracy is recorded separately)
+// records nothing.
+func TestWindowReputationEvent(t *testing.T) {
+	cases := []struct {
+		event    string
+		prev     string
+		wantKind string
+		wantSuf  string
+		wantRec  bool
+	}{
+		// node.self_use_started (-> active)
+		{event: "node.self_use_started", prev: "drained", wantKind: lessor.ReputationKindLeadTime, wantSuf: "-started", wantRec: true},
+		{event: "node.self_use_started", prev: "declared", wantKind: lessor.ReputationKindNoShow, wantSuf: "", wantRec: true},
+		{event: "node.self_use_started", prev: "draining", wantKind: lessor.ReputationKindNoShow, wantSuf: "", wantRec: true},
+		{event: "node.self_use_started", prev: "active", wantRec: false}, // already active: guarded UPDATE is a no-op
+		{event: "node.self_use_started", prev: "cancelled", wantRec: false},
+		// node.self_use_ended (-> cancelled)
+		{event: "node.self_use_ended", prev: "active", wantKind: lessor.ReputationKindLeadTime, wantSuf: "-ended", wantRec: true},
+		{event: "node.self_use_ended", prev: "declared", wantKind: lessor.ReputationKindNoShow, wantSuf: "", wantRec: true},
+		{event: "node.self_use_ended", prev: "draining", wantKind: lessor.ReputationKindNoShow, wantSuf: "", wantRec: true},
+		{event: "node.self_use_ended", prev: "drained", wantRec: false}, // drained but never started: nothing
+		{event: "node.self_use_ended", prev: "cancelled", wantRec: false},
+		// the other transitions record nothing
+		{event: "node.self_use_draining", prev: "declared", wantRec: false},
+		{event: "node.drain_completed", prev: "draining", wantRec: false},
+	}
+	for _, c := range cases {
+		kind, suf, rec := windowReputationEvent(c.event, c.prev)
+		if rec != c.wantRec || kind != c.wantKind || suf != c.wantSuf {
+			t.Fatalf("windowReputationEvent(%s, %s) = (%s, %q, %v), want (%s, %q, %v)",
+				c.event, c.prev, kind, suf, rec, c.wantKind, c.wantSuf, c.wantRec)
+		}
+	}
+}

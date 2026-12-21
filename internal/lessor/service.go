@@ -366,6 +366,21 @@ type Store interface {
 	// drain_complete) with its event/audit in one transaction. ok=false when
 	// the window already moved past 'drained' (idempotent ack).
 	ReportDrainComplete(ctx context.Context, nodeID string, now time.Time) (bool, error)
+	// ListLessorProfileOwners lists every lessor profile (deterministic
+	// order) — the lessor.reputation worker's tick scan (B3-06).
+	ListLessorProfileOwners(ctx context.Context) ([]string, error)
+	// RecomputeLessorReputation recomputes ONE owner's reputation FROM
+	// SCRATCH over the trailing 30-day window on the tick clock (B3-06):
+	// raw = Σ delta of the in-window events, reputation_score =
+	// clamp(raw, 0..100), uptime_pct per the DECISIONS B3-06 formula (NULL
+	// when no declared sellable seconds). The write is guarded: a no-change
+	// rerun commits without touching the row (Updated=false).
+	RecomputeLessorReputation(ctx context.Context, ownerID string, now time.Time) (ReputationState, error)
+	// RecordDispute records one admin dispute: a deduped 'violation' (−10)
+	// reputation event + the audit row in one transaction (the B3-09 owner
+	// console route calls it; agent credentials never reach it — hard rule
+	// 3). ok=false when the ref was already recorded (idempotent rerun).
+	RecordDispute(ctx context.Context, params DisputeParams) (bool, error)
 }
 
 // Config configures a Service.

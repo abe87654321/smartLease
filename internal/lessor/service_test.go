@@ -77,6 +77,16 @@ type fakeLessorStore struct {
 	markErr         error
 	reportDrainOK   bool
 	reportDrainErr  error
+
+	// Reputation (B3-06) fakes.
+	reputationOwners []string
+	reputationErr    error
+	recomputed       []string
+	recomputeResult  ReputationState
+	recomputeErr     error
+	disputes         []DisputeParams
+	disputeOK        bool
+	disputeErr       error
 }
 
 func (f *fakeLessorStore) GetLessorActorContext(context.Context, string) (ActorContext, error) {
@@ -194,6 +204,17 @@ func (f *fakeLessorStore) MarkSelfUseCancelled(_ context.Context, _ string, _ ti
 }
 func (f *fakeLessorStore) ReportDrainComplete(_ context.Context, _ string, _ time.Time) (bool, error) {
 	return f.reportDrainOK, f.reportDrainErr
+}
+func (f *fakeLessorStore) ListLessorProfileOwners(context.Context) ([]string, error) {
+	return f.reputationOwners, f.reputationErr
+}
+func (f *fakeLessorStore) RecomputeLessorReputation(_ context.Context, ownerID string, _ time.Time) (ReputationState, error) {
+	f.recomputed = append(f.recomputed, ownerID)
+	return f.recomputeResult, f.recomputeErr
+}
+func (f *fakeLessorStore) RecordDispute(_ context.Context, p DisputeParams) (bool, error) {
+	f.disputes = append(f.disputes, p)
+	return f.disputeOK, f.disputeErr
 }
 
 // fakeLessorCatalog is an in-memory lessor.Catalog for unit tests.

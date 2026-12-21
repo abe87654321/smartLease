@@ -435,3 +435,106 @@ INSERT INTO lessor_reputation_events (
 ) VALUES (
     $1, $2, 'violation', sqlc.arg(delta)::text::numeric, $3, $4
 );
+
+-- name: HasReputationEvent :one
+-- Reputation record dedupe (B3-06): at most one row per
+-- (owner, node, kind, ref_id) — a replayed transition or rerun never
+-- double-counts (the B3-04 HasUndeclaredSelfUseViolation pattern, generic
+-- over kinds).
+SELECT EXISTS (
+    SELECT 1 FROM lessor_reputation_events
+    WHERE owner_id = $1
+      AND node_id IS NOT DISTINCT FROM $2
+      AND kind = $3
+      AND ref_id = $4
+)::boolean AS "exists";
+
+-- name: InsertReputationEvent :exec
+-- One deduped reputation event; the fixed kind weight (delta) is written at
+-- record time (B3-06 recomputes the rolling score from these rows).
+INSERT INTO lessor_reputation_events (
+    owner_id, node_id, kind, delta, ref_id, created_at
+) VALUES (
+    $1, $2, $3, sqlc.arg(delta)::text::numeric, $4, $5
+);
+
+-- name: ListLessorProfileOwners :many
+-- lessor.reputation worker tick scan: every profile row, deterministic order.
+SELECT user_id FROM lessor_profiles ORDER BY user_id ASC;
+
+-- name: GetLessorProfileReputation :one
+-- The stored score/uptime pair (the guarded no-change recheck).
+SELECT reputation_score, uptime_pct FROM lessor_profiles WHERE user_id = $1;
+
+-- name: UpdateLessorReputation :execrows
+-- The recompute write: both columns + updated_at. reputation_score is the
+-- EXACT clamped decimal (the lessor layer's ClampReputationScore string —
+-- never a float); an empty uptime_pct string encodes NULL (no declared
+-- sellable seconds).
+UPDATE lessor_profiles
+SET reputation_score = $2::text::numeric,
+    uptime_pct = CASE WHEN $3 = '' THEN NULL ELSE $3::numeric END,
+    updated_at = $4
+WHERE user_id = $1;
+
+-- name: SumOwnerReputationDelta :one
+-- The rolling 30-day raw sum, exact decimal as text (never a float — hard
+-- rule 1); the worker clamps it (MIN(100, MAX(0, raw))).
+SELECT COALESCE(SUM(delta), 0)::text AS total
+FROM lessor_reputation_events
+WHERE owner_id = $1
+  AND created_at >= $2;
+
+-- name: ListOwnerReputationNodes :many
+-- The owner's nodes + region IANA timezone (the weekly wall-clock expansion
+-- zone, hard rule 10).
+SELECT n.id AS node_id, r.timezone AS timezone
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.owner_id = $1
+ORDER BY n.id ASC;
+
+-- name: ListOwnerReputationWindows :many
+-- The owner's non-cancelled calendar windows (every kind; the uptime math
+-- filters to the declared sellable ones in the lessor layer — cancelled
+-- windows withdraw their coverage, DECISIONS B3-04 fix round 2).
+SELECT w.id, w.node_id, w.owner_id, w.kind,
+       COALESCE(w.weekday::text, '')::text AS weekday,
+       COALESCE(to_char(w.start_local, 'HH24:MI:SS'), '')::text AS start_local,
+       COALESCE(to_char(w.end_local, 'HH24:MI:SS'), '')::text AS end_local,
+       w.starts_at, w.ends_at, w.status
+FROM node_availability w
+WHERE w.owner_id = $1
+  AND w.status <> 'cancelled'
+ORDER BY w.node_id ASC, w.id ASC;
+
+-- name: ListOwnerReputationNoShowWindows :many
+-- The self_use windows whose no_show event was recorded INSIDE the recompute
+-- window: their declared [starts_at, ends_at) blocks uptime availability
+-- (the "no_show drain" of the DECISIONS B3-01 fix round 1 formula).
+SELECT w.id, w.node_id, w.starts_at, w.ends_at
+FROM node_availability w
+JOIN lessor_reputation_events e
+  ON e.owner_id = w.owner_id
+ AND e.kind = 'no_show'
+ AND e.ref_id = w.id
+WHERE w.owner_id = $1
+  AND w.kind = 'self_use'
+  AND e.created_at >= $2
+ORDER BY w.node_id ASC, w.id ASC;
+
+-- name: ListOwnerReputationOfflineSamples :many
+-- The platform probe samples behind the offline seconds: per-lease rows with
+-- the next sample time on the SAME lease (LEAD, any state — the moment the
+-- node was observed again), restricted to the owner's nodes over the
+-- recompute window. The lessor layer turns down samples into coverage
+-- ([at, min(next, at + 5 m tail)]).
+SELECT l.node_id AS node_id, s.at AS at, s.up AS up,
+       LEAD(s.at) OVER (PARTITION BY s.lease_id ORDER BY s.at) AS next_at
+FROM sla_samples s
+JOIN leases l ON l.id = s.lease_id
+WHERE l.node_id IN (SELECT id FROM nodes WHERE owner_id = $1::text)
+  AND s.source = 'platform'
+  AND s.at >= $2
+  AND s.at < $3
+ORDER BY l.node_id ASC, s.lease_id ASC, s.at ASC;
