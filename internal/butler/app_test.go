@@ -240,9 +240,9 @@ func (f *fakeAPI) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	if name == "" {
 		name = "butler test"
 	}
-	status := api.AgentSummaryStatus(api.Active)
+	status := api.AgentSummaryStatusActive
 	if revoked {
-		status = api.Revoked
+		status = api.AgentSummaryStatusRevoked
 	}
 	scopes := []string{"read", "lease"}
 	agentScopes := []string{"read"}
@@ -255,7 +255,7 @@ func (f *fakeAPI) handleListAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	agents = append(agents, api.AgentSummary{
 		Id: "ag_2", WalletId: "w_1", DisplayName: "second", KeyFp: "ed25519:22222222",
-		Status: api.Active, Scopes: &agentScopes, CreatedAt: time.Date(2026, 12, 17, 10, 5, 0, 0, time.UTC),
+		Status: api.AgentSummaryStatusActive, Scopes: &agentScopes, CreatedAt: time.Date(2026, 12, 17, 10, 5, 0, 0, time.UTC),
 	})
 	writeTestJSON(w, http.StatusOK, api.AgentsResponse{SpecVersion: api.N11, Agents: agents})
 }

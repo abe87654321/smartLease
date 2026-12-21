@@ -175,7 +175,7 @@ func (f *fakeMCPAPI) handleMachines(w http.ResponseWriter, r *http.Request) {
 	regGD, regUS := "cn-gd", "us-east"
 	free := 4
 	mem128, mem48 := 128, 48
-	loc, trust := api.SameCity, api.Platform
+	loc, trust := api.SameCity, api.MachineNodeTrustPlatform
 	machines := []api.Machine{
 		{NodeClass: "dgx-spark-128g", Region: &regGD, MemoryGb: &mem128, FreeCount: &free, LocationClass: &loc, NodeTrust: &trust},
 		{NodeClass: "l40s-48g", Region: &regGD, MemoryGb: &mem48, FreeCount: &free, LocationClass: &loc, NodeTrust: &trust},

@@ -95,7 +95,35 @@ var bearerExemptV1Routes = map[string]struct{}{
 	"GET /v1/token-market/catalog": {},
 }
 
+// publicLessorPath reports whether the path is the public lessor profile
+// read: GET /v1/lessors/{id} where {id} is exactly one path segment that is
+// NOT one of the pinned reserved lessor routes (applications, calendar,
+// nodes, me — DESIGN §10.1). Multi-segment paths (/v1/lessors/me/revenue,
+// /v1/lessors/nodes/{node_id}/claim) never match. Fails closed: anything
+// ambiguous stays protected.
+func publicLessorPath(method, path string) bool {
+	if method != http.MethodGet {
+		return false
+	}
+	const prefix = "/v1/lessors/"
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(path, prefix)
+	if rest == "" || strings.Contains(rest, "/") {
+		return false
+	}
+	switch rest {
+	case "applications", "calendar", "nodes", "me":
+		return false
+	}
+	return true
+}
+
 func bearerExempt(method, path string) bool {
+	if publicLessorPath(method, path) {
+		return true
+	}
 	_, ok := bearerExemptV1Routes[method+" "+path]
 	return ok
 }

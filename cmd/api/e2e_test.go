@@ -895,7 +895,7 @@ func TestInt_A010CLIEndToEnd(t *testing.T) {
 	if err := json.Unmarshal([]byte(agentsOut), &agents); err != nil {
 		t.Fatalf("decode agents: %v", err)
 	}
-	if len(agents.Agents) != 1 || agents.Agents[0].Id != cliAgentID || agents.Agents[0].Status != api.Active {
+	if len(agents.Agents) != 1 || agents.Agents[0].Id != cliAgentID || agents.Agents[0].Status != api.AgentSummaryStatusActive {
 		t.Fatalf("agents = %+v", agents)
 	}
 

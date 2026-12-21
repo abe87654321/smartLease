@@ -151,6 +151,10 @@ func TestSec_SI04_EveryProtectedRouteRequiresSignature(t *testing.T) {
 		"GET /v1/catalog/recipes":      true,
 		"GET /v1/catalog/benchmarks":   true,
 		"GET /v1/token-market/catalog": true,
+		// The public lessor profile read: GET /v1/lessors/{id} for a single
+		// non-reserved {id} segment (applications/calendar/nodes/me stay
+		// protected — the middleware matcher must agree with this table).
+		"GET /v1/lessors/{id}": true,
 	}
 	expectedAgentSigOnly := map[string]bool{
 		"POST /v1/oauth/token":   true,

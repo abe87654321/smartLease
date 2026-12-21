@@ -79,7 +79,7 @@ func TestCatalogMachinesEndpoint(t *testing.T) {
 		if m.Region == nil || *m.Region == "" {
 			t.Errorf("machine %+v missing region", m)
 		}
-		if m.NodeTrust == nil || *m.NodeTrust != api.Platform {
+		if m.NodeTrust == nil || *m.NodeTrust != api.MachineNodeTrustPlatform {
 			t.Errorf("machine %+v trust = %v, want platform", m, m.NodeTrust)
 		}
 		if m.MemoryGb == nil || *m.MemoryGb <= 0 {

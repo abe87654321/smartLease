@@ -103,6 +103,7 @@ type ConfirmationView struct {
 	Action           string
 	Currency         string
 	Amount           string
+	Region           string
 	NodeClass        string
 	Model            string
 	PeriodDays       string
@@ -198,6 +199,7 @@ func ConfirmationViewFor(conf Confirmation, now time.Time) ConfirmationView {
 		Action             string `json:"action"`
 		Currency           string `json:"currency"`
 		Amount             string `json:"amount"`
+		Region             string `json:"region"`
 		NodeClass          string `json:"node_class"`
 		Model              string `json:"model"`
 		PeriodDays         string `json:"period_days"`
@@ -217,6 +219,7 @@ func ConfirmationViewFor(conf Confirmation, now time.Time) ConfirmationView {
 		v.Action = subject.Action
 		v.Currency = subject.Currency
 		v.Amount = subject.Amount
+		v.Region = subject.Region
 		v.NodeClass = subject.NodeClass
 		v.Model = subject.Model
 		v.PeriodDays = subject.PeriodDays

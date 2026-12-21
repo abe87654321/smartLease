@@ -635,10 +635,11 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	assertUsageBatchMeasurementColumns(t, ctx, db, false)
 	assertChargesKindCheck(t, ctx, db, true)
 
-	// Re-apply 0023+0024, remove the plan_purchase row, then down again: the
-	// guard must now restore the 0005 four-kind CHECK.
+	// Re-apply 0023+0024+0025, remove the plan_purchase row, then down again:
+	// the guards must now restore the 0005 four-kind charges CHECK and the
+	// five-kind confirmations CHECK (no lessor_onboarding rows exist).
 	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to 24: %v", err)
+		t.Fatalf("goose up to head: %v", err)
 	}
 	assertUsageBatchMeasurementColumns(t, ctx, db, true)
 	assertLessorSupplyColumns(t, ctx, db, true)
@@ -649,6 +650,57 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	assertGooseVersion(t, ctx, db, 22)
 	assertChargesKindCheck(t, ctx, db, false)
 	assertLessorSupplyColumns(t, ctx, db, false)
+	assertConfirmationsKindCheck(t, ctx, db, false)
+
+	// 0025: the confirmations kind CHECK is widened with lessor_onboarding;
+	// the down restores the five-kind CHECK only when no such rows exist.
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to 25: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 25)
+	assertConfirmationsKindCheck(t, ctx, db, true)
+	// A kind outside the widened set is still rejected.
+	if _, err := db.ExecContext(ctx, `INSERT INTO confirmations (id, agent_id, kind, subject, subject_hash, status, deadline, created_at) VALUES ('cf_bogus25', 'ag_1', 'bogus', '{}', '\x00', 'pending', now(), now())`); err == nil {
+		t.Fatal("confirmation with unknown kind was accepted, want CHECK violation")
+	}
+	// Seed a lessor_onboarding confirmation: the 0025 down guard must now
+	// skip its restore because the pre-0025 CHECK cannot represent the row.
+	mustExec(t, ctx, db, `INSERT INTO confirmations (id, agent_id, kind, subject, subject_hash, status, deadline, created_at)
+		VALUES ('cf_lessor', 'ag_1', 'lessor_onboarding',
+			'{"action":"lessor_onboarding","application_id":"lo_1","agent_id":"ag_1","user_id":"u_1","region":"cn-gd","verification_path":"/confirm/cf_lessor"}',
+			'\x00', 'pending', now() + interval '10 minutes', now())`)
+	if err := goose.DownToContext(ctx, db, dir, 24); err != nil {
+		t.Fatalf("goose down to 24 (skip-restore branch): %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 24)
+	assertConfirmationsKindCheck(t, ctx, db, true)
+	// Continue to 22: the widened CHECK must still be present.
+	if err := goose.DownToContext(ctx, db, dir, 22); err != nil {
+		t.Fatalf("goose down to 22 (skip-restore branch): %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 22)
+	assertConfirmationsKindCheck(t, ctx, db, true)
+	// Remove the row, re-apply, then down again: the guard must now restore
+	// the 0005 five-kind CHECK and reject lessor_onboarding.
+	mustExec(t, ctx, db, `DELETE FROM confirmations WHERE id = 'cf_lessor'`)
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to 25 again: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 25)
+	assertConfirmationsKindCheck(t, ctx, db, true)
+	if err := goose.DownToContext(ctx, db, dir, 24); err != nil {
+		t.Fatalf("goose down to 24 (restore branch): %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 24)
+	assertConfirmationsKindCheck(t, ctx, db, false)
+	if _, err := db.ExecContext(ctx, `INSERT INTO confirmations (id, agent_id, kind, subject, subject_hash, status, deadline, created_at) VALUES ('cf_lessor2', 'ag_1', 'lessor_onboarding', '{}', '\x00', 'pending', now(), now())`); err == nil {
+		t.Fatal("lessor_onboarding confirmation accepted after five-kind restore, want CHECK violation")
+	}
+	// Back to head so the full rollback below exercises the whole chain.
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to head: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 25)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
@@ -719,6 +771,26 @@ func assertChargesKindCheck(t *testing.T, ctx context.Context, db *sql.DB, wantP
 	}
 	if hasPlanPurchase := strings.Contains(def, "'plan_purchase'"); hasPlanPurchase != wantPlanPurchase {
 		t.Fatalf("charges_kind_check plan_purchase = %v, want %v: %s", hasPlanPurchase, wantPlanPurchase, def)
+	}
+}
+
+// assertConfirmationsKindCheck pins the definition of
+// confirmations_kind_check: the five 0005 kinds are always present;
+// lessor_onboarding is present only after 0025 up (or while the 0025 down
+// guard skipped its restore because a row still exists).
+func assertConfirmationsKindCheck(t *testing.T, ctx context.Context, db *sql.DB, wantLessorOnboarding bool) {
+	t.Helper()
+	var def string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid = 'public.confirmations'::regclass AND conname = 'confirmations_kind_check'`).Scan(&def); err != nil {
+		t.Fatalf("confirmations_kind_check constraint missing: %v", err)
+	}
+	for _, kind := range []string{"create_lease", "renew", "topup", "policy_change", "cap_raise"} {
+		if !strings.Contains(def, "'"+kind+"'") {
+			t.Fatalf("confirmations_kind_check missing kind %s: %s", kind, def)
+		}
+	}
+	if hasLessor := strings.Contains(def, "'lessor_onboarding'"); hasLessor != wantLessorOnboarding {
+		t.Fatalf("confirmations_kind_check lessor_onboarding = %v, want %v: %s", hasLessor, wantLessorOnboarding, def)
 	}
 }
 

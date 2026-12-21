@@ -76,16 +76,16 @@ func newFakeCatalogAPI(t *testing.T) *fakeCatalogAPI {
 	})
 	machinesByRegion := map[string][]api.Machine{
 		"": {
-			{NodeClass: "dgx-spark-128g", Region: strPtr("cn-gd"), LocationClass: ptr(api.SameCity), NodeTrust: ptr(api.Platform), MemoryGb: intPtr(128), Description: strPtr("DGX | seed")},
-			{NodeClass: "l40s-48g", Region: strPtr("cn-gd"), LocationClass: ptr(api.SameCity), NodeTrust: ptr(api.Platform), MemoryGb: intPtr(48), Description: strPtr("L40S")},
-			{NodeClass: "l40s-48g", Region: strPtr("us-west"), LocationClass: ptr(api.SameRegion), NodeTrust: ptr(api.Platform), MemoryGb: intPtr(48), Description: strPtr("L40S")},
+			{NodeClass: "dgx-spark-128g", Region: strPtr("cn-gd"), LocationClass: ptr(api.SameCity), NodeTrust: ptr(api.MachineNodeTrustPlatform), MemoryGb: intPtr(128), Description: strPtr("DGX | seed")},
+			{NodeClass: "l40s-48g", Region: strPtr("cn-gd"), LocationClass: ptr(api.SameCity), NodeTrust: ptr(api.MachineNodeTrustPlatform), MemoryGb: intPtr(48), Description: strPtr("L40S")},
+			{NodeClass: "l40s-48g", Region: strPtr("us-west"), LocationClass: ptr(api.SameRegion), NodeTrust: ptr(api.MachineNodeTrustPlatform), MemoryGb: intPtr(48), Description: strPtr("L40S")},
 		},
 		"cn-gd": {
-			{NodeClass: "dgx-spark-128g", Region: strPtr("cn-gd"), LocationClass: ptr(api.SameCity), NodeTrust: ptr(api.Platform), MemoryGb: intPtr(128), Description: strPtr("DGX | seed")},
-			{NodeClass: "l40s-48g", Region: strPtr("cn-gd"), LocationClass: ptr(api.SameCity), NodeTrust: ptr(api.Platform), MemoryGb: intPtr(48), Description: strPtr("L40S")},
+			{NodeClass: "dgx-spark-128g", Region: strPtr("cn-gd"), LocationClass: ptr(api.SameCity), NodeTrust: ptr(api.MachineNodeTrustPlatform), MemoryGb: intPtr(128), Description: strPtr("DGX | seed")},
+			{NodeClass: "l40s-48g", Region: strPtr("cn-gd"), LocationClass: ptr(api.SameCity), NodeTrust: ptr(api.MachineNodeTrustPlatform), MemoryGb: intPtr(48), Description: strPtr("L40S")},
 		},
 		"us-west": {
-			{NodeClass: "l40s-48g", Region: strPtr("us-west"), LocationClass: ptr(api.SameRegion), NodeTrust: ptr(api.Platform), MemoryGb: intPtr(48), Description: strPtr("L40S")},
+			{NodeClass: "l40s-48g", Region: strPtr("us-west"), LocationClass: ptr(api.SameRegion), NodeTrust: ptr(api.MachineNodeTrustPlatform), MemoryGb: intPtr(48), Description: strPtr("L40S")},
 		},
 		"sg": {},
 	}

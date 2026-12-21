@@ -40,6 +40,7 @@ Only approve if you initiated this action from your own agent. Check the details
 <dt>Status</dt><dd>{{.Status}}</dd>
 {{if .Action}}<dt>Action</dt><dd>{{.Action}}</dd>{{end}}
 {{if .Amount}}<dt>Amount</dt><dd>{{.Amount}} {{.Currency}}</dd>{{end}}
+{{if .Region}}<dt>Region</dt><dd>{{.Region}}</dd>{{end}}
 {{if .NodeClass}}<dt>Node class</dt><dd>{{.NodeClass}}</dd>{{end}}
 {{if .Model}}<dt>Model</dt><dd>{{.Model}}</dd>{{end}}
 {{if .PeriodDays}}<dt>Period (days)</dt><dd>{{.PeriodDays}}</dd>{{end}}

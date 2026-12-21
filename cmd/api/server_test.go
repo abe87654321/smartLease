@@ -615,7 +615,7 @@ func TestListAgentsAndRevokeEndpoint(t *testing.T) {
 		t.Fatalf("decode agents: %v", err)
 	}
 	if list.SpecVersion != api.N11 || len(list.Agents) != 2 || list.Agents[0].Id != "ag_1" || list.Agents[1].Id != "ag_2" ||
-		list.Agents[0].DisplayName != "agent one" || list.Agents[0].Status != api.Active ||
+		list.Agents[0].DisplayName != "agent one" || list.Agents[0].Status != api.AgentSummaryStatusActive ||
 		list.Agents[0].Scopes == nil || len(*list.Agents[0].Scopes) != 2 || (*list.Agents[0].Scopes)[0] != "read" {
 		t.Fatalf("agents response = %+v", list)
 	}

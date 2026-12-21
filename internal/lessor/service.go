@@ -1,0 +1,528 @@
+// Package lessor implements lessor identity, human-approved onboarding,
+// profiles and node ownership (v1.2 Tier 3, B3-03 — DESIGN §9.3/§10.1,
+// IMPLEMENTATION §6.15).
+//
+// Decision L: the lessor is the acting agent's wallet owner (an existing
+// users row), not a new principal; the lessor id IS the user id.
+//
+// Hard rules in force here:
+//   - 3: agent credentials can never approve onboarding — only a human_token
+//     bound to the exact onboarding confirmation can (SI-35).
+//   - 7: display_name/hardware_summary are third-party text — public output
+//     carries them in Note objects with untrusted: true.
+//   - 8: the approval page renders only server-built confirmation fields
+//     (the onboarding subject is server-built and hash-pinned).
+//   - 10: region isolation — profiles and claims are region-pinned to the
+//     acting wallet's region; only same-region nodes count.
+package lessor
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base32"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/ql/compute-lease/internal/canonjson"
+	"github.com/ql/compute-lease/internal/money"
+)
+
+// Profile statuses stored in lessor_profiles.status.
+const (
+	ProfilePending   = "pending"
+	ProfileActive    = "active"
+	ProfileSuspended = "suspended"
+)
+
+// OnboardingConfirmationKind is the confirmations.kind value for lessor
+// onboarding (migration 0025).
+const OnboardingConfirmationKind = "lessor_onboarding"
+
+// DefaultOnboardingTTL is how long a pending onboarding application waits for
+// human approval before expiring.
+const DefaultOnboardingTTL = 24 * time.Hour
+
+// Display/hardware text bounds (public profile fields, hard rule 7).
+const (
+	MaxDisplayNameLength  = 120
+	MaxHardwareSummaryLen = 512
+)
+
+var (
+	// ErrAgentNotFound is returned when the acting agent/wallet context is
+	// missing.
+	ErrAgentNotFound = errors.New("lessor: agent not found")
+	// ErrAgentNotActive is returned when the acting agent is not active.
+	ErrAgentNotActive = errors.New("lessor: agent is not active")
+	// ErrInvalidProfile is returned for malformed profile fields.
+	ErrInvalidProfile = errors.New("lessor: invalid profile fields")
+	// ErrAlreadyLessor is returned when the user already has a lessor
+	// profile (an application was already created).
+	ErrAlreadyLessor = errors.New("lessor: user is already a lessor")
+	// ErrOnboardingNotFound is the no-oracle sentinel for onboarding reads:
+	// unknown application/confirmation, wrong acting agent, wrong kind, or a
+	// corrupted row. Every case maps to the same 404.
+	ErrOnboardingNotFound = errors.New("lessor: onboarding application not found")
+	// ErrOnboardingNotPending is returned when the confirmation or profile is
+	// no longer in a state that can be approved.
+	ErrOnboardingNotPending = errors.New("lessor: onboarding application is not pending")
+	// ErrOnboardingExpired is returned after the confirmation deadline passed.
+	ErrOnboardingExpired = errors.New("lessor: onboarding application expired")
+	// ErrHumanApprovalRequired is returned when a human_token is missing.
+	ErrHumanApprovalRequired = errors.New("lessor: human approval required")
+	// ErrHumanTokenInvalid is returned when a human_token is unknown or bound
+	// to a different confirmation/user.
+	ErrHumanTokenInvalid = errors.New("lessor: human token invalid")
+	// ErrHumanTokenUsed is returned when a human_token was already consumed.
+	ErrHumanTokenUsed = errors.New("lessor: human token already used")
+	// ErrHumanTokenExpired is returned when a human_token has expired.
+	ErrHumanTokenExpired = errors.New("lessor: human token expired")
+	// ErrProfileNotFound is the no-oracle sentinel for profile reads: the
+	// user is not a lessor (no profile row). Maps to 404.
+	ErrProfileNotFound = errors.New("lessor: profile not found")
+	// ErrProfileNotUpdatable is returned when the profile state does not
+	// allow field updates.
+	ErrProfileNotUpdatable = errors.New("lessor: profile is not updatable")
+	// ErrNodeNotFound is the no-oracle sentinel for node claims: unknown node,
+	// cross-owner node, disabled/retiring node or region mismatch. Maps to 404.
+	ErrNodeNotFound = errors.New("lessor: node not found")
+	// ErrNodeNotCommunityEligible is returned when the node's class is not
+	// offered for the node's region, so it cannot be a community node (§9.3).
+	ErrNodeNotCommunityEligible = errors.New("lessor: node is not community-eligible in its region")
+)
+
+// ActorContext is the acting agent's owner (user) + wallet context.
+type ActorContext struct {
+	AgentID     string
+	WalletID    string
+	UserID      string
+	RegionID    string
+	Currency    string
+	AgentStatus string
+}
+
+// Profile is a lessor_profiles row.
+type Profile struct {
+	UserID          string
+	DisplayName     string
+	RegionID        string
+	Status          string
+	HardwareSummary string // empty = not set
+	ReputationScore *float64
+	UptimePct       *float64
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+// OnboardingSubject is the server-built confirmation subject shown on the
+// approval page and hashed into confirmations.subject_hash (hard rule 8:
+// only server-built fields — agent-supplied profile text is NOT part of it).
+type OnboardingSubject struct {
+	Action           string `json:"action"`
+	ApplicationID    string `json:"application_id"`
+	AgentID          string `json:"agent_id"`
+	UserID           string `json:"user_id"`
+	Region           string `json:"region"`
+	VerificationPath string `json:"verification_path"`
+}
+
+// ApplyParams is passed to Store.ApplyOnboarding atomically.
+type ApplyParams struct {
+	ApplicationID   string
+	ConfirmationID  string
+	AgentID         string
+	WalletID        string
+	UserID          string
+	RegionID        string
+	DisplayName     string
+	HardwareSummary string
+	Subject         []byte
+	SubjectHash     [32]byte
+	CreatedAt       time.Time
+	Deadline        time.Time
+}
+
+// ApproveParams is passed to Store.ApproveOnboarding atomically.
+type ApproveParams struct {
+	ConfirmationID string
+	AgentID        string
+	TokenHash      []byte
+	Now            time.Time
+}
+
+// UpdateProfileParams is passed to Store.UpdateProfile atomically. The acting
+// wallet + agent scope the lessor.profile.updated event (events are
+// wallet-scoped).
+type UpdateProfileParams struct {
+	UserID          string
+	WalletID        string
+	AgentID         string
+	DisplayName     string
+	HardwareSummary string
+	UpdatedAt       time.Time
+}
+
+// AssignNodeParams is passed to Store.AssignNode atomically. The acting
+// wallet + agent scope the lessor.node_assigned event and audit row.
+type AssignNodeParams struct {
+	NodeID         string
+	OwnerID        string
+	WalletID       string
+	AgentID        string
+	ExpectedRegion string
+	Now            time.Time
+}
+
+// OwnerNode is one node owned by the acting lessor (no secrets: cert
+// fingerprints and heartbeats never leave the registry).
+type OwnerNode struct {
+	ID            string
+	OwnerID       string
+	RegionID      string
+	NodeClass     string
+	LocationClass string
+	Trust         string
+	Status        string
+	Retiring      bool
+}
+
+// OwnerAccount is one per-(region, currency) owner revenue account. Balance
+// is an exact decimal string and may be negative (tracked owner liability,
+// §6.16 — the account is a balance-sheet line, never a wallet).
+type OwnerAccount struct {
+	OwnerID   string
+	RegionID  string
+	Currency  string
+	Balance   string
+	UpdatedAt time.Time
+}
+
+// OwnerRevenueMonth is one region/month revenue bucket (exact decimal
+// strings, accrued and reversed separately).
+type OwnerRevenueMonth struct {
+	RegionID string
+	Currency string
+	Month    string // YYYY-MM in the region timezone
+	Accrued  string
+	Reversed string
+}
+
+// RecipeRef is the public-profile view of a catalog recipe (same fields as
+// the api.Recipe wire schema). Declared locally: the lessor package must not
+// import pricing (pricing -> nodes -> db, and db implements lessor.Store).
+type RecipeRef struct {
+	RecipeID      string
+	Model         string
+	Quant         string
+	Engine        string
+	EngineImage   string
+	EngineVersion string
+	CtxIn         int
+	CtxOut        int
+	// MemRequiredGB is a display size, not money (SI-1 covers amounts).
+	MemRequiredGB float64
+}
+
+// PriceEntry is the platform list price for one of the owner's node classes
+// in the profile region (decision C: platform-set, read-time from the
+// pricing catalog).
+type PriceEntry struct {
+	NodeClass  string
+	RatePerDay money.Amount
+	ValidFrom  time.Time
+}
+
+// Catalog supplies the read-time derived public-profile fields (§6.15). The
+// composition root adapts *pricing.Catalog to it: internal/lessor must not
+// import internal/pricing (pricing imports nodes, nodes imports db, and db
+// implements lessor.Store — importing pricing here would cycle).
+type Catalog interface {
+	// RunnableRecipes returns the region's catalog recipes benchmarked on at
+	// least one of the given node classes, sorted by recipe id.
+	RunnableRecipes(regionID string, nodeClasses []string) ([]RecipeRef, error)
+	// ListRate returns the platform list rate for the node class in the
+	// region. Any error is a catalog gap: the caller skips the class and the
+	// read never fails.
+	ListRate(regionID, nodeClass string) (money.Amount, time.Time, error)
+	// TOUScheduleRef returns the active schedule id for the region at `at`;
+	// ok=false when the region has no schedule valid at that time.
+	TOUScheduleRef(regionID string, at time.Time) (string, bool)
+	// OffersClass reports whether the region has a machine offering for the
+	// node class (the §9.3 community-node eligibility rule).
+	OffersClass(regionID, nodeClass string) bool
+}
+
+// PublicProfile is the derived public view returned by GetPublicProfile.
+// DisplayName/HardwareSummary are agent-supplied — callers MUST return them
+// with untrusted: true (hard rule 7). ReputationTier is derived read-time
+// (A >= 90, B >= 70, C >= 50, D >= 30, E < 30; nil when the score is nil).
+type PublicProfile struct {
+	LessorID        string
+	UserID          string
+	DisplayName     string
+	HardwareSummary string
+	Region          string
+	Status          string
+	ReputationScore *float64
+	UptimePct       *float64
+	ReputationTier  *string
+	Recipes         []RecipeRef // empty when the owner has no active non-retiring nodes in the region
+	Price           []PriceEntry
+	TOUScheduleRef  string // empty when the region has no active schedule
+	CreatedAt       time.Time
+	UpdatedAt       time.Time
+}
+
+// ApplicationResult is returned when an onboarding application is created.
+type ApplicationResult struct {
+	ApplicationID   string
+	ConfirmationID  string
+	VerificationURI string
+	ExpiresAt       time.Time
+}
+
+// Store is the persistence contract for lessor reads and transactions.
+type Store interface {
+	GetLessorActorContext(ctx context.Context, agentID string) (ActorContext, error)
+	ApplyOnboarding(ctx context.Context, params ApplyParams) error
+	ApproveOnboarding(ctx context.Context, params ApproveParams) (Profile, error)
+	GetProfile(ctx context.Context, userID string) (Profile, error)
+	HasLessorRole(ctx context.Context, userID string) (bool, error)
+	UpdateProfile(ctx context.Context, params UpdateProfileParams) (Profile, error)
+	GetNode(ctx context.Context, nodeID string, now time.Time) (OwnerNode, error)
+	// AssignNode claims the node for the owner in ONE transaction: it locks
+	// the node row, re-checks every claim predicate (unowned, not disabled,
+	// region match, not retiring), runs the guarded claim UPDATE (one
+	// winner), writes the lessor.node_assigned event + audit, and returns
+	// the claimed node view.
+	AssignNode(ctx context.Context, params AssignNodeParams) (OwnerNode, error)
+	ListOwnerNodes(ctx context.Context, ownerID string, now time.Time) ([]OwnerNode, error)
+	ListOwnerAccounts(ctx context.Context, ownerID string) ([]OwnerAccount, error)
+	ListOwnerRevenueByMonth(ctx context.Context, ownerID string) ([]OwnerRevenueMonth, error)
+	ListOwnerActiveNodeClasses(ctx context.Context, ownerID, regionID string, now time.Time) ([]string, error)
+}
+
+// Config configures a Service.
+type Config struct {
+	Now func() time.Time
+	// AppBaseURL is the public app base used to build /confirm verification
+	// URIs.
+	AppBaseURL string
+	// Catalog supplies the read-time derived public-profile fields
+	// (recipes/price/TOU ref). Required.
+	Catalog Catalog
+	// OnboardingTTL bounds a pending application. Defaults to
+	// DefaultOnboardingTTL.
+	OnboardingTTL time.Duration
+}
+
+// Service implements lessor onboarding, profiles and node ownership.
+type Service struct {
+	store   Store
+	catalog Catalog
+	now     func() time.Time
+	appBase string
+	ttl     time.Duration
+}
+
+// NewService builds a lessor service.
+func NewService(store Store, cfg Config) (*Service, error) {
+	if store == nil {
+		return nil, errors.New("lessor: store is required")
+	}
+	if cfg.Catalog == nil {
+		return nil, errors.New("lessor: pricing catalog is required")
+	}
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
+	ttl := cfg.OnboardingTTL
+	if ttl <= 0 {
+		ttl = DefaultOnboardingTTL
+	}
+	return &Service{
+		store:   store,
+		catalog: cfg.Catalog,
+		now:     cfg.Now,
+		appBase: strings.TrimRight(cfg.AppBaseURL, "/"),
+		ttl:     ttl,
+	}, nil
+}
+
+// BuildOnboardingSubject builds the server-built confirmation subject and
+// its JCS SHA-256 hash. Only server-computed fields are included — the
+// agent-supplied display name and hardware summary are deliberately absent
+// (hard rule 8: the approval page renders only server-built data).
+func BuildOnboardingSubject(applicationID, agentID, userID, regionID string) ([]byte, [32]byte, error) {
+	subject := OnboardingSubject{
+		Action:           "lessor_onboarding",
+		ApplicationID:    applicationID,
+		AgentID:          agentID,
+		UserID:           userID,
+		Region:           regionID,
+		VerificationPath: "/confirm/" + applicationID,
+	}
+	raw, err := json.Marshal(subject)
+	if err != nil {
+		return nil, [32]byte{}, fmt.Errorf("%w: subject marshal: %v", ErrInvalidProfile, err)
+	}
+	canonical, err := canonjson.Canonicalize(raw)
+	if err != nil {
+		return nil, [32]byte{}, fmt.Errorf("%w: subject canonicalize: %v", ErrInvalidProfile, err)
+	}
+	return canonical, sha256.Sum256(canonical), nil
+}
+
+// ValidateProfileFields trims and bounds the agent-supplied public profile
+// fields. displayName is required; hardwareSummary may be empty (clears the
+// field). Both are stored untrusted and never rendered on approval pages.
+func ValidateProfileFields(displayName, hardwareSummary string) (string, string, error) {
+	name := strings.TrimSpace(displayName)
+	if name == "" {
+		return "", "", fmt.Errorf("%w: display_name is required", ErrInvalidProfile)
+	}
+	if len(name) > MaxDisplayNameLength {
+		return "", "", fmt.Errorf("%w: display_name exceeds %d characters", ErrInvalidProfile, MaxDisplayNameLength)
+	}
+	summary := strings.TrimSpace(hardwareSummary)
+	if len(summary) > MaxHardwareSummaryLen {
+		return "", "", fmt.Errorf("%w: hardware_summary exceeds %d characters", ErrInvalidProfile, MaxHardwareSummaryLen)
+	}
+	return name, summary, nil
+}
+
+// actor resolves and validates the acting agent's owner context.
+func (s *Service) actor(ctx context.Context, agentID string) (ActorContext, error) {
+	if strings.TrimSpace(agentID) == "" {
+		return ActorContext{}, ErrAgentNotFound
+	}
+	actor, err := s.store.GetLessorActorContext(ctx, agentID)
+	if err != nil {
+		return ActorContext{}, err
+	}
+	if actor.AgentID != agentID {
+		return ActorContext{}, ErrAgentNotFound
+	}
+	if actor.AgentStatus != "active" {
+		return ActorContext{}, ErrAgentNotActive
+	}
+	return actor, nil
+}
+
+// Apply starts human-approved lessor onboarding for the acting agent's
+// wallet owner: a pending lessor profile + a lessor_onboarding confirmation
+// in one transaction. The lessor role is NOT granted here — only a
+// human_token bound to the confirmation can activate it (hard rule 3).
+func (s *Service) Apply(ctx context.Context, agentID, displayName, hardwareSummary string) (ApplicationResult, error) {
+	actor, err := s.actor(ctx, agentID)
+	if err != nil {
+		return ApplicationResult{}, err
+	}
+	name, summary, err := ValidateProfileFields(displayName, hardwareSummary)
+	if err != nil {
+		return ApplicationResult{}, err
+	}
+	// Fast path: an existing profile means an application is already in
+	// flight (or the user was already onboarded). The Apply tx re-checks
+	// under its locks and fails closed.
+	if _, err := s.store.GetProfile(ctx, actor.UserID); err == nil {
+		return ApplicationResult{}, ErrAlreadyLessor
+	} else if !errors.Is(err, ErrProfileNotFound) {
+		return ApplicationResult{}, err
+	}
+	applicationID, err := s.newID("lo")
+	if err != nil {
+		return ApplicationResult{}, err
+	}
+	subject, subjectHash, err := BuildOnboardingSubject(applicationID, actor.AgentID, actor.UserID, actor.RegionID)
+	if err != nil {
+		return ApplicationResult{}, err
+	}
+	now := s.now().UTC()
+	deadline := now.Add(s.ttl)
+	if err := s.store.ApplyOnboarding(ctx, ApplyParams{
+		ApplicationID:   applicationID,
+		ConfirmationID:  applicationID,
+		AgentID:         actor.AgentID,
+		WalletID:        actor.WalletID,
+		UserID:          actor.UserID,
+		RegionID:        actor.RegionID,
+		DisplayName:     name,
+		HardwareSummary: summary,
+		Subject:         subject,
+		SubjectHash:     subjectHash,
+		CreatedAt:       now,
+		Deadline:        deadline,
+	}); err != nil {
+		return ApplicationResult{}, err
+	}
+	uri := ""
+	if s.appBase != "" {
+		uri = s.appBase + "/confirm/" + applicationID
+	}
+	return ApplicationResult{
+		ApplicationID:   applicationID,
+		ConfirmationID:  applicationID,
+		VerificationURI: uri,
+		ExpiresAt:       deadline,
+	}, nil
+}
+
+// ApproveOnboarding activates a pending onboarding application. Agent
+// credentials alone can NEVER approve (hard rule 3): a single-use
+// human_token bound to this exact confirmation (minted on the /confirm page
+// by the wallet owner's passkey ceremony) is mandatory. The role grant and
+// the pending -> active profile transition happen in one transaction.
+func (s *Service) ApproveOnboarding(ctx context.Context, applicationID, agentID, humanToken string) (Profile, error) {
+	if strings.TrimSpace(applicationID) == "" || strings.TrimSpace(agentID) == "" {
+		return Profile{}, ErrOnboardingNotFound
+	}
+	if strings.TrimSpace(humanToken) == "" {
+		return Profile{}, ErrHumanApprovalRequired
+	}
+	tokenHash := sha256.Sum256([]byte(humanToken))
+	return s.store.ApproveOnboarding(ctx, ApproveParams{
+		ConfirmationID: applicationID,
+		AgentID:        agentID,
+		TokenHash:      tokenHash[:],
+		Now:            s.now().UTC(),
+	})
+}
+
+// newID builds a timestamp-prefixed base32 id, e.g. lo_....
+func (s *Service) newID(prefix string) (string, error) {
+	var raw [16]byte
+	var ms [8]byte
+	binary.BigEndian.PutUint64(ms[:], uint64(s.now().UnixMilli()))
+	copy(raw[:6], ms[2:])
+	if _, err := rand.Read(raw[6:]); err != nil {
+		return "", fmt.Errorf("lessor: generate id: %w", err)
+	}
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
+	return prefix + "_" + enc, nil
+}
+
+// ReputationTier derives the read-time tier from a 0..100 score
+// (A >= 90, B >= 70, C >= 50, D >= 30, E < 30). nil when the score is nil.
+func ReputationTier(score *float64) *string {
+	if score == nil {
+		return nil
+	}
+	tier := "E"
+	switch {
+	case *score >= 90:
+		tier = "A"
+	case *score >= 70:
+		tier = "B"
+	case *score >= 50:
+		tier = "C"
+	case *score >= 30:
+		tier = "D"
+	}
+	return &tier
+}

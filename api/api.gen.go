@@ -26,19 +26,19 @@ import (
 
 // Defines values for AgentSummaryStatus.
 const (
-	Active  AgentSummaryStatus = "active"
-	Frozen  AgentSummaryStatus = "frozen"
-	Revoked AgentSummaryStatus = "revoked"
+	AgentSummaryStatusActive  AgentSummaryStatus = "active"
+	AgentSummaryStatusFrozen  AgentSummaryStatus = "frozen"
+	AgentSummaryStatusRevoked AgentSummaryStatus = "revoked"
 )
 
 // Valid indicates whether the value is a known member of the AgentSummaryStatus enum.
 func (e AgentSummaryStatus) Valid() bool {
 	switch e {
-	case Active:
+	case AgentSummaryStatusActive:
 		return true
-	case Frozen:
+	case AgentSummaryStatusFrozen:
 		return true
-	case Revoked:
+	case AgentSummaryStatusRevoked:
 		return true
 	default:
 		return false
@@ -146,11 +146,12 @@ func (e ApiErrorCode) Valid() bool {
 
 // Defines values for ConfirmationResponseKind.
 const (
-	ConfirmationResponseKindCapRaise     ConfirmationResponseKind = "cap_raise"
-	ConfirmationResponseKindCreateLease  ConfirmationResponseKind = "create_lease"
-	ConfirmationResponseKindPolicyChange ConfirmationResponseKind = "policy_change"
-	ConfirmationResponseKindRenew        ConfirmationResponseKind = "renew"
-	ConfirmationResponseKindTopup        ConfirmationResponseKind = "topup"
+	ConfirmationResponseKindCapRaise         ConfirmationResponseKind = "cap_raise"
+	ConfirmationResponseKindCreateLease      ConfirmationResponseKind = "create_lease"
+	ConfirmationResponseKindLessorOnboarding ConfirmationResponseKind = "lessor_onboarding"
+	ConfirmationResponseKindPolicyChange     ConfirmationResponseKind = "policy_change"
+	ConfirmationResponseKindRenew            ConfirmationResponseKind = "renew"
+	ConfirmationResponseKindTopup            ConfirmationResponseKind = "topup"
 )
 
 // Valid indicates whether the value is a known member of the ConfirmationResponseKind enum.
@@ -159,6 +160,8 @@ func (e ConfirmationResponseKind) Valid() bool {
 	case ConfirmationResponseKindCapRaise:
 		return true
 	case ConfirmationResponseKindCreateLease:
+		return true
+	case ConfirmationResponseKindLessorOnboarding:
 		return true
 	case ConfirmationResponseKindPolicyChange:
 		return true
@@ -198,6 +201,114 @@ func (e ConfirmationResponseStatus) Valid() bool {
 	}
 }
 
+// Defines values for LessorApplicationResponseStatus.
+const (
+	LessorApplicationResponseStatusPending LessorApplicationResponseStatus = "pending"
+)
+
+// Valid indicates whether the value is a known member of the LessorApplicationResponseStatus enum.
+func (e LessorApplicationResponseStatus) Valid() bool {
+	switch e {
+	case LessorApplicationResponseStatusPending:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LessorNodeStatus.
+const (
+	LessorNodeStatusActive    LessorNodeStatus = "active"
+	LessorNodeStatusAssigned  LessorNodeStatus = "assigned"
+	LessorNodeStatusAvailable LessorNodeStatus = "available"
+	LessorNodeStatusDisabled  LessorNodeStatus = "disabled"
+	LessorNodeStatusOffline   LessorNodeStatus = "offline"
+)
+
+// Valid indicates whether the value is a known member of the LessorNodeStatus enum.
+func (e LessorNodeStatus) Valid() bool {
+	switch e {
+	case LessorNodeStatusActive:
+		return true
+	case LessorNodeStatusAssigned:
+		return true
+	case LessorNodeStatusAvailable:
+		return true
+	case LessorNodeStatusDisabled:
+		return true
+	case LessorNodeStatusOffline:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LessorNodeTrust.
+const (
+	LessorNodeTrustCommunity LessorNodeTrust = "community"
+	LessorNodeTrustPlatform  LessorNodeTrust = "platform"
+)
+
+// Valid indicates whether the value is a known member of the LessorNodeTrust enum.
+func (e LessorNodeTrust) Valid() bool {
+	switch e {
+	case LessorNodeTrustCommunity:
+		return true
+	case LessorNodeTrustPlatform:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LessorProfileResponseReputationTier.
+const (
+	A LessorProfileResponseReputationTier = "A"
+	B LessorProfileResponseReputationTier = "B"
+	C LessorProfileResponseReputationTier = "C"
+	D LessorProfileResponseReputationTier = "D"
+	E LessorProfileResponseReputationTier = "E"
+)
+
+// Valid indicates whether the value is a known member of the LessorProfileResponseReputationTier enum.
+func (e LessorProfileResponseReputationTier) Valid() bool {
+	switch e {
+	case A:
+		return true
+	case B:
+		return true
+	case C:
+		return true
+	case D:
+		return true
+	case E:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for LessorProfileResponseStatus.
+const (
+	LessorProfileResponseStatusActive    LessorProfileResponseStatus = "active"
+	LessorProfileResponseStatusPending   LessorProfileResponseStatus = "pending"
+	LessorProfileResponseStatusSuspended LessorProfileResponseStatus = "suspended"
+)
+
+// Valid indicates whether the value is a known member of the LessorProfileResponseStatus enum.
+func (e LessorProfileResponseStatus) Valid() bool {
+	switch e {
+	case LessorProfileResponseStatusActive:
+		return true
+	case LessorProfileResponseStatusPending:
+		return true
+	case LessorProfileResponseStatusSuspended:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for MachineLocationClass.
 const (
 	Onprem     MachineLocationClass = "onprem"
@@ -224,16 +335,16 @@ func (e MachineLocationClass) Valid() bool {
 
 // Defines values for MachineNodeTrust.
 const (
-	Community MachineNodeTrust = "community"
-	Platform  MachineNodeTrust = "platform"
+	MachineNodeTrustCommunity MachineNodeTrust = "community"
+	MachineNodeTrustPlatform  MachineNodeTrust = "platform"
 )
 
 // Valid indicates whether the value is a known member of the MachineNodeTrust enum.
 func (e MachineNodeTrust) Valid() bool {
 	switch e {
-	case Community:
+	case MachineNodeTrustCommunity:
 		return true
-	case Platform:
+	case MachineNodeTrustPlatform:
 		return true
 	default:
 		return false
@@ -1377,6 +1488,165 @@ type LeaseSuspendResponse struct {
 	Version          int         `json:"version"`
 }
 
+// LessorAccount defines model for LessorAccount.
+type LessorAccount struct {
+	// Balance Exact decimal string; may be negative (tracked owner liability, never a wallet).
+	Balance   string    `json:"balance"`
+	Currency  string    `json:"currency"`
+	Region    string    `json:"region"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// LessorApplicationRequest defines model for LessorApplicationRequest.
+type LessorApplicationRequest struct {
+	// DisplayName Agent-supplied public display name; stored and returned with untrusted: true, never rendered on the approval page.
+	DisplayName string `json:"display_name"`
+
+	// HardwareSummary Agent-supplied public hardware summary; stored and returned with untrusted: true.
+	HardwareSummary *string `json:"hardware_summary,omitempty"`
+}
+
+// LessorApplicationResponse defines model for LessorApplicationResponse.
+type LessorApplicationResponse struct {
+	ApplicationId string `json:"application_id"`
+
+	// ConfirmationId Equals application_id (the onboarding confirmation id).
+	ConfirmationId string    `json:"confirmation_id"`
+	ExpiresAt      time.Time `json:"expires_at"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion                     `json:"spec_version"`
+	Status      LessorApplicationResponseStatus `json:"status"`
+
+	// VerificationUri /confirm URI for the wallet owner's passkey ceremony.
+	VerificationUri string `json:"verification_uri"`
+}
+
+// LessorApplicationResponseStatus defines model for LessorApplicationResponse.Status.
+type LessorApplicationResponseStatus string
+
+// LessorNode defines model for LessorNode.
+type LessorNode struct {
+	LocationClass string `json:"location_class"`
+	NodeClass     string `json:"node_class"`
+	NodeId        string `json:"node_id"`
+	RegionId      string `json:"region_id"`
+
+	// Retiring True when a retirement notice/retiring row with effective_at > now exists (B3-07 predicate).
+	Retiring bool             `json:"retiring"`
+	Status   LessorNodeStatus `json:"status"`
+	Trust    LessorNodeTrust  `json:"trust"`
+}
+
+// LessorNodeStatus defines model for LessorNode.Status.
+type LessorNodeStatus string
+
+// LessorNodeTrust defines model for LessorNode.Trust.
+type LessorNodeTrust string
+
+// LessorNodesResponse defines model for LessorNodesResponse.
+type LessorNodesResponse struct {
+	Nodes []LessorNode `json:"nodes"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+}
+
+// LessorOnboardingApproveRequest defines model for LessorOnboardingApproveRequest.
+type LessorOnboardingApproveRequest struct {
+	// HumanToken Single-use human approval token bound to this onboarding confirmation (minted on the /confirm page).
+	HumanToken string `json:"human_token"`
+}
+
+// LessorPriceItem defines model for LessorPriceItem.
+type LessorPriceItem struct {
+	NodeClass  string    `json:"node_class"`
+	RatePerDay Money     `json:"rate_per_day"`
+	ValidFrom  time.Time `json:"valid_from"`
+}
+
+// LessorProfileResponse defines model for LessorProfileResponse.
+type LessorProfileResponse struct {
+	CreatedAt time.Time `json:"created_at"`
+
+	// DisplayName Agent-supplied; carries untrusted: true.
+	DisplayName Note `json:"display_name"`
+
+	// HardwareSummary Agent-supplied; carries untrusted: true; empty text when not set.
+	HardwareSummary Note `json:"hardware_summary"`
+
+	// LessorId Decision L: the lessor IS the wallet owner user; equals user_id.
+	LessorId string `json:"lessor_id"`
+
+	// Price Derived read-time: the platform list price (decision C) per owner node class in the profile region; omitted when no node class has a list rate.
+	Price *[]LessorPriceItem `json:"price,omitempty"`
+
+	// Recipes Derived read-time: union of the catalog recipes of the owner's active, non-retiring nodes in the profile region; empty when the owner has no such nodes.
+	Recipes []Recipe `json:"recipes"`
+
+	// Region Profile region; only this region's nodes count in the derived fields (hard rule 10).
+	Region string `json:"region"`
+
+	// ReputationScore B3-06 worker output (30-day window); omitted before the first computation.
+	ReputationScore *float32 `json:"reputation_score,omitempty"`
+
+	// ReputationTier Derived read-time from reputation_score (A >= 90, B >= 70, C >= 50, D >= 30, E < 30); omitted when the score is unset.
+	ReputationTier *LessorProfileResponseReputationTier `json:"reputation_tier,omitempty"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion                 `json:"spec_version"`
+	Status      LessorProfileResponseStatus `json:"status"`
+
+	// TouScheduleRef Active TOU schedule id for the profile region; omitted when none.
+	TouScheduleRef *string   `json:"tou_schedule_ref,omitempty"`
+	UpdatedAt      time.Time `json:"updated_at"`
+
+	// UptimePct B3-06 worker output; omitted when no declared sellable windows in the window.
+	UptimePct *float32 `json:"uptime_pct,omitempty"`
+	UserId    string   `json:"user_id"`
+}
+
+// LessorProfileResponseReputationTier Derived read-time from reputation_score (A >= 90, B >= 70, C >= 50, D >= 30, E < 30); omitted when the score is unset.
+type LessorProfileResponseReputationTier string
+
+// LessorProfileResponseStatus defines model for LessorProfileResponse.Status.
+type LessorProfileResponseStatus string
+
+// LessorProfileUpdateRequest defines model for LessorProfileUpdateRequest.
+type LessorProfileUpdateRequest struct {
+	// DisplayName Agent-supplied public display name (full-PUT: required); stored and returned with untrusted: true.
+	DisplayName string `json:"display_name"`
+
+	// HardwareSummary Agent-supplied public hardware summary; empty clears the field.
+	HardwareSummary *string `json:"hardware_summary,omitempty"`
+}
+
+// LessorRevenueMonth defines model for LessorRevenueMonth.
+type LessorRevenueMonth struct {
+	// Accrued Exact decimal sum of owner.revenue_accrual owner_amount for the month.
+	Accrued  string `json:"accrued"`
+	Currency string `json:"currency"`
+
+	// Month Region-local billing month (region timezone boundary).
+	Month  string `json:"month"`
+	Region string `json:"region"`
+
+	// Reversed Exact decimal sum of owner.revenue_reversal owner_amount for the month.
+	Reversed string `json:"reversed"`
+}
+
+// LessorRevenueResponse defines model for LessorRevenueResponse.
+type LessorRevenueResponse struct {
+	Accounts []LessorAccount `json:"accounts"`
+
+	// LessorId The acting user id (decision L).
+	LessorId string               `json:"lessor_id"`
+	Months   []LessorRevenueMonth `json:"months"`
+
+	// SpecVersion Response schema version carried by every API response.
+	SpecVersion SpecVersion `json:"spec_version"`
+}
+
 // Machine defines model for Machine.
 type Machine struct {
 	Accelerators  *[]MachineAccelerator `json:"accelerators,omitempty"`
@@ -2340,6 +2610,30 @@ type SuspendLeaseParams struct {
 	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
 }
 
+// ApplyLessorOnboardingParams defines parameters for ApplyLessorOnboarding.
+type ApplyLessorOnboardingParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// ApproveLessorOnboardingParams defines parameters for ApproveLessorOnboarding.
+type ApproveLessorOnboardingParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// UpdateMyLessorProfileParams defines parameters for UpdateMyLessorProfile.
+type UpdateMyLessorProfileParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
+// ClaimLessorNodeParams defines parameters for ClaimLessorNode.
+type ClaimLessorNodeParams struct {
+	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
+	IdempotencyKey IdempotencyKey `json:"Idempotency-Key"`
+}
+
 // ProposePolicyParams defines parameters for ProposePolicy.
 type ProposePolicyParams struct {
 	// IdempotencyKey Per-agent idempotency key; same key + different body returns 409 IDEMPOTENCY_KEY_REUSED.
@@ -2513,6 +2807,15 @@ type RenewLeaseJSONRequestBody = RenewLeaseRequest
 
 // SignLeaseJSONRequestBody defines body for SignLease for application/json ContentType.
 type SignLeaseJSONRequestBody = SignLeaseRequest
+
+// ApplyLessorOnboardingJSONRequestBody defines body for ApplyLessorOnboarding for application/json ContentType.
+type ApplyLessorOnboardingJSONRequestBody = LessorApplicationRequest
+
+// ApproveLessorOnboardingJSONRequestBody defines body for ApproveLessorOnboarding for application/json ContentType.
+type ApproveLessorOnboardingJSONRequestBody = LessorOnboardingApproveRequest
+
+// UpdateMyLessorProfileJSONRequestBody defines body for UpdateMyLessorProfile for application/json ContentType.
+type UpdateMyLessorProfileJSONRequestBody = LessorProfileUpdateRequest
 
 // OauthDeviceJSONRequestBody defines body for OauthDevice for application/json ContentType.
 type OauthDeviceJSONRequestBody = DeviceAuthorizationRequest
@@ -2978,6 +3281,158 @@ type ClientInterface interface {
 	//
 	// Corresponds with POST /v1/leases/{id}/suspend (the `SuspendLease` operationId).
 	SuspendLease(ctx context.Context, id string, params *SuspendLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ApplyLessorOnboardingWithBody Apply for lessor onboarding (human approval required)
+	//
+	// Starts human-approved lessor onboarding for the acting agent's wallet
+	// owner (decision L: the lessor IS the wallet owner user; the lessor id
+	// is the user id). Creates a pending lessor profile and a
+	// lessor_onboarding confirmation in one transaction, and returns the
+	// /confirm verification URI. The lessor role is NOT granted here: only
+	// a human_token bound to the confirmation can approve (hard rule 3 —
+	// agent credentials can never approve onboarding). display_name and
+	// hardware_summary are agent-supplied: they are stored and returned in
+	// public output with untrusted: true, and they are NOT part of the
+	// server-built confirmation subject (hard rule 8).
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/lessors/applications (the `ApplyLessorOnboarding` operationId).
+	ApplyLessorOnboardingWithBody(ctx context.Context, params *ApplyLessorOnboardingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ApplyLessorOnboarding Apply for lessor onboarding (human approval required)
+	//
+	// Starts human-approved lessor onboarding for the acting agent's wallet
+	// owner (decision L: the lessor IS the wallet owner user; the lessor id
+	// is the user id). Creates a pending lessor profile and a
+	// lessor_onboarding confirmation in one transaction, and returns the
+	// /confirm verification URI. The lessor role is NOT granted here: only
+	// a human_token bound to the confirmation can approve (hard rule 3 —
+	// agent credentials can never approve onboarding). display_name and
+	// hardware_summary are agent-supplied: they are stored and returned in
+	// public output with untrusted: true, and they are NOT part of the
+	// server-built confirmation subject (hard rule 8).
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/lessors/applications (the `ApplyLessorOnboarding` operationId).
+	ApplyLessorOnboarding(ctx context.Context, params *ApplyLessorOnboardingParams, body ApplyLessorOnboardingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ApproveLessorOnboardingWithBody Approve lessor onboarding with a human_token
+	//
+	// Activates a pending lessor onboarding application. Agent credentials
+	// alone are rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+	// human_token bound to this exact confirmation (minted on the /confirm
+	// page by the wallet owner's passkey ceremony) can approve. The lessor
+	// role grant and the pending -> active profile transition happen in one
+	// transaction. {id} is the application id (== the confirmation id).
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with POST /v1/lessors/applications/{id}/approve (the `ApproveLessorOnboarding` operationId).
+	ApproveLessorOnboardingWithBody(ctx context.Context, id string, params *ApproveLessorOnboardingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ApproveLessorOnboarding Approve lessor onboarding with a human_token
+	//
+	// Activates a pending lessor onboarding application. Agent credentials
+	// alone are rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+	// human_token bound to this exact confirmation (minted on the /confirm
+	// page by the wallet owner's passkey ceremony) can approve. The lessor
+	// role grant and the pending -> active profile transition happen in one
+	// transaction. {id} is the application id (== the confirmation id).
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with POST /v1/lessors/applications/{id}/approve (the `ApproveLessorOnboarding` operationId).
+	ApproveLessorOnboarding(ctx context.Context, id string, params *ApproveLessorOnboardingParams, body ApproveLessorOnboardingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetMyLessorProfile Get the acting lessor's own profile
+	//
+	// The acting agent's wallet owner's profile — the same derived public
+	// view renters see. A non-lessor gets the same 404 as an unknown id
+	// (no oracle).
+	//
+	// Corresponds with GET /v1/lessors/me (the `GetMyLessorProfile` operationId).
+	GetMyLessorProfile(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// UpdateMyLessorProfileWithBody Update the acting lessor's public profile fields
+	//
+	// Full-PUT semantics on the agent-supplied public fields: display_name
+	// (required) and hardware_summary (optional; empty clears it). The
+	// status column is server-owned (onboarding/suspension) and is never
+	// settable here. Returns the updated derived public view. Both fields
+	// are stored and returned in public output with untrusted: true.
+	//
+	// Takes any type of body and a specified content type.
+	//
+	// Corresponds with PUT /v1/lessors/me (the `UpdateMyLessorProfile` operationId).
+	UpdateMyLessorProfileWithBody(ctx context.Context, params *UpdateMyLessorProfileParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// UpdateMyLessorProfile Update the acting lessor's public profile fields
+	//
+	// Full-PUT semantics on the agent-supplied public fields: display_name
+	// (required) and hardware_summary (optional; empty clears it). The
+	// status column is server-owned (onboarding/suspension) and is never
+	// settable here. Returns the updated derived public view. Both fields
+	// are stored and returned in public output with untrusted: true.
+	//
+	// Takes a body of the `application/json` content type.
+	//
+	// Corresponds with PUT /v1/lessors/me (the `UpdateMyLessorProfile` operationId).
+	UpdateMyLessorProfile(ctx context.Context, params *UpdateMyLessorProfileParams, body UpdateMyLessorProfileJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetMyLessorRevenue Get the acting lessor's own revenue account
+	//
+	// Owner-scoped revenue read (section 6.16): the acting user's own
+	// per-region/currency owner account balances (exact decimal strings;
+	// may be negative — a tracked owner liability, never a wallet) plus the
+	// ledger-sourced accrual/reversal sums by region and region-local
+	// billing month. Only the acting user's own rows are read (hard rule
+	// 10). A non-lessor gets the same 404 as an unknown id (no oracle).
+	//
+	// Corresponds with GET /v1/lessors/me/revenue (the `GetMyLessorRevenue` operationId).
+	GetMyLessorRevenue(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ListMyLessorNodes List the acting lessor's own nodes
+	//
+	// The owner's own nodes only (no secrets: cert fingerprints and
+	// heartbeats never leave the registry). Cross-owner nodes are simply
+	// absent — the read is owner-scoped, so a probe cannot distinguish
+	// "not mine" from "does not exist". A non-lessor gets the same 404 as
+	// an unknown id (no oracle).
+	//
+	// Corresponds with GET /v1/lessors/nodes (the `ListMyLessorNodes` operationId).
+	ListMyLessorNodes(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// ClaimLessorNode Claim a platform node as an owned community node
+	//
+	// DESIGN section 9.3: the acting lessor claims an unowned platform node
+	// for the user; the node becomes a community node (node_trust
+	// community, retention_enforcement owner_agreement, never
+	// confidential). Preconditions, all in one transaction under the node
+	// row lock: the acting user is an active lessor (non-active lessor ->
+	// the same 404 as an unknown node, no oracle); the node is unowned (a
+	// cross-owner claim cannot steal), not disabled, not retiring, and in
+	// the profile region (hard rule 10); the node's class is offered for
+	// the node's region (otherwise 409 NO_CAPACITY). The claim is a
+	// guarded UPDATE — one winner, no oracle.
+	//
+	// Corresponds with POST /v1/lessors/nodes/{node_id}/claim (the `ClaimLessorNode` operationId).
+	ClaimLessorNode(ctx context.Context, nodeId string, params *ClaimLessorNodeParams, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// GetLessorProfile Get a lessor's public profile (catalog read)
+	//
+	// Public catalog-style read: the lessor's public profile with the
+	// read-time derived supply capability (recipes = union of the catalog
+	// recipes of the owner's active, non-retiring nodes in the profile
+	// region; price = the platform list price per node class, decision C;
+	// TOU schedule ref). display_name and hardware_summary are
+	// agent-supplied and carry untrusted: true. A non-lessor id returns the
+	// same 404 as an unknown id (no oracle). No agent signature is
+	// required.
+	//
+	// Corresponds with GET /v1/lessors/{id} (the `GetLessorProfile` operationId).
+	GetLessorProfile(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// OauthDeviceWithBody Start RFC 8628 device authorization
 	//
@@ -4145,6 +4600,268 @@ func (c *Client) SignLease(ctx context.Context, id string, params *SignLeasePara
 // Corresponds with POST /v1/leases/{id}/suspend (the `SuspendLease` operationId).
 func (c *Client) SuspendLease(ctx context.Context, id string, params *SuspendLeaseParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewSuspendLeaseRequest(c.Server, id, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ApplyLessorOnboardingWithBody Apply for lessor onboarding (human approval required)
+//
+// Starts human-approved lessor onboarding for the acting agent's wallet
+// owner (decision L: the lessor IS the wallet owner user; the lessor id
+// is the user id). Creates a pending lessor profile and a
+// lessor_onboarding confirmation in one transaction, and returns the
+// /confirm verification URI. The lessor role is NOT granted here: only
+// a human_token bound to the confirmation can approve (hard rule 3 —
+// agent credentials can never approve onboarding). display_name and
+// hardware_summary are agent-supplied: they are stored and returned in
+// public output with untrusted: true, and they are NOT part of the
+// server-built confirmation subject (hard rule 8).
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/lessors/applications (the `ApplyLessorOnboarding` operationId).
+func (c *Client) ApplyLessorOnboardingWithBody(ctx context.Context, params *ApplyLessorOnboardingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewApplyLessorOnboardingRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ApplyLessorOnboarding Apply for lessor onboarding (human approval required)
+//
+// Starts human-approved lessor onboarding for the acting agent's wallet
+// owner (decision L: the lessor IS the wallet owner user; the lessor id
+// is the user id). Creates a pending lessor profile and a
+// lessor_onboarding confirmation in one transaction, and returns the
+// /confirm verification URI. The lessor role is NOT granted here: only
+// a human_token bound to the confirmation can approve (hard rule 3 —
+// agent credentials can never approve onboarding). display_name and
+// hardware_summary are agent-supplied: they are stored and returned in
+// public output with untrusted: true, and they are NOT part of the
+// server-built confirmation subject (hard rule 8).
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/lessors/applications (the `ApplyLessorOnboarding` operationId).
+func (c *Client) ApplyLessorOnboarding(ctx context.Context, params *ApplyLessorOnboardingParams, body ApplyLessorOnboardingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewApplyLessorOnboardingRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ApproveLessorOnboardingWithBody Approve lessor onboarding with a human_token
+//
+// Activates a pending lessor onboarding application. Agent credentials
+// alone are rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+// human_token bound to this exact confirmation (minted on the /confirm
+// page by the wallet owner's passkey ceremony) can approve. The lessor
+// role grant and the pending -> active profile transition happen in one
+// transaction. {id} is the application id (== the confirmation id).
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with POST /v1/lessors/applications/{id}/approve (the `ApproveLessorOnboarding` operationId).
+func (c *Client) ApproveLessorOnboardingWithBody(ctx context.Context, id string, params *ApproveLessorOnboardingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewApproveLessorOnboardingRequestWithBody(c.Server, id, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ApproveLessorOnboarding Approve lessor onboarding with a human_token
+//
+// Activates a pending lessor onboarding application. Agent credentials
+// alone are rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+// human_token bound to this exact confirmation (minted on the /confirm
+// page by the wallet owner's passkey ceremony) can approve. The lessor
+// role grant and the pending -> active profile transition happen in one
+// transaction. {id} is the application id (== the confirmation id).
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with POST /v1/lessors/applications/{id}/approve (the `ApproveLessorOnboarding` operationId).
+func (c *Client) ApproveLessorOnboarding(ctx context.Context, id string, params *ApproveLessorOnboardingParams, body ApproveLessorOnboardingJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewApproveLessorOnboardingRequest(c.Server, id, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetMyLessorProfile Get the acting lessor's own profile
+//
+// The acting agent's wallet owner's profile — the same derived public
+// view renters see. A non-lessor gets the same 404 as an unknown id
+// (no oracle).
+//
+// Corresponds with GET /v1/lessors/me (the `GetMyLessorProfile` operationId).
+func (c *Client) GetMyLessorProfile(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetMyLessorProfileRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// UpdateMyLessorProfileWithBody Update the acting lessor's public profile fields
+//
+// Full-PUT semantics on the agent-supplied public fields: display_name
+// (required) and hardware_summary (optional; empty clears it). The
+// status column is server-owned (onboarding/suspension) and is never
+// settable here. Returns the updated derived public view. Both fields
+// are stored and returned in public output with untrusted: true.
+//
+// Takes any type of body and a specified content type.
+//
+// Corresponds with PUT /v1/lessors/me (the `UpdateMyLessorProfile` operationId).
+func (c *Client) UpdateMyLessorProfileWithBody(ctx context.Context, params *UpdateMyLessorProfileParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewUpdateMyLessorProfileRequestWithBody(c.Server, params, contentType, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// UpdateMyLessorProfile Update the acting lessor's public profile fields
+//
+// Full-PUT semantics on the agent-supplied public fields: display_name
+// (required) and hardware_summary (optional; empty clears it). The
+// status column is server-owned (onboarding/suspension) and is never
+// settable here. Returns the updated derived public view. Both fields
+// are stored and returned in public output with untrusted: true.
+//
+// Takes a body of the `application/json` content type.
+//
+// Corresponds with PUT /v1/lessors/me (the `UpdateMyLessorProfile` operationId).
+func (c *Client) UpdateMyLessorProfile(ctx context.Context, params *UpdateMyLessorProfileParams, body UpdateMyLessorProfileJSONRequestBody, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewUpdateMyLessorProfileRequest(c.Server, params, body)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetMyLessorRevenue Get the acting lessor's own revenue account
+//
+// Owner-scoped revenue read (section 6.16): the acting user's own
+// per-region/currency owner account balances (exact decimal strings;
+// may be negative — a tracked owner liability, never a wallet) plus the
+// ledger-sourced accrual/reversal sums by region and region-local
+// billing month. Only the acting user's own rows are read (hard rule
+// 10). A non-lessor gets the same 404 as an unknown id (no oracle).
+//
+// Corresponds with GET /v1/lessors/me/revenue (the `GetMyLessorRevenue` operationId).
+func (c *Client) GetMyLessorRevenue(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetMyLessorRevenueRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ListMyLessorNodes List the acting lessor's own nodes
+//
+// The owner's own nodes only (no secrets: cert fingerprints and
+// heartbeats never leave the registry). Cross-owner nodes are simply
+// absent — the read is owner-scoped, so a probe cannot distinguish
+// "not mine" from "does not exist". A non-lessor gets the same 404 as
+// an unknown id (no oracle).
+//
+// Corresponds with GET /v1/lessors/nodes (the `ListMyLessorNodes` operationId).
+func (c *Client) ListMyLessorNodes(ctx context.Context, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewListMyLessorNodesRequest(c.Server)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// ClaimLessorNode Claim a platform node as an owned community node
+//
+// DESIGN section 9.3: the acting lessor claims an unowned platform node
+// for the user; the node becomes a community node (node_trust
+// community, retention_enforcement owner_agreement, never
+// confidential). Preconditions, all in one transaction under the node
+// row lock: the acting user is an active lessor (non-active lessor ->
+// the same 404 as an unknown node, no oracle); the node is unowned (a
+// cross-owner claim cannot steal), not disabled, not retiring, and in
+// the profile region (hard rule 10); the node's class is offered for
+// the node's region (otherwise 409 NO_CAPACITY). The claim is a
+// guarded UPDATE — one winner, no oracle.
+//
+// Corresponds with POST /v1/lessors/nodes/{node_id}/claim (the `ClaimLessorNode` operationId).
+func (c *Client) ClaimLessorNode(ctx context.Context, nodeId string, params *ClaimLessorNodeParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewClaimLessorNodeRequest(c.Server, nodeId, params)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// GetLessorProfile Get a lessor's public profile (catalog read)
+//
+// Public catalog-style read: the lessor's public profile with the
+// read-time derived supply capability (recipes = union of the catalog
+// recipes of the owner's active, non-retiring nodes in the profile
+// region; price = the platform list price per node class, decision C;
+// TOU schedule ref). display_name and hardware_summary are
+// agent-supplied and carry untrusted: true. A non-lessor id returns the
+// same 404 as an unknown id (no oracle). No agent signature is
+// required.
+//
+// Corresponds with GET /v1/lessors/{id} (the `GetLessorProfile` operationId).
+func (c *Client) GetLessorProfile(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewGetLessorProfileRequest(c.Server, id)
 	if err != nil {
 		return nil, err
 	}
@@ -6408,6 +7125,334 @@ func NewSuspendLeaseRequest(server string, id string, params *SuspendLeaseParams
 	return req, nil
 }
 
+// NewApplyLessorOnboardingRequest calls the generic ApplyLessorOnboarding builder with application/json body
+func NewApplyLessorOnboardingRequest(server string, params *ApplyLessorOnboardingParams, body ApplyLessorOnboardingJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewApplyLessorOnboardingRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewApplyLessorOnboardingRequestWithBody constructs an http.Request for the ApplyLessorOnboarding method, with any body, and a specified content type
+func NewApplyLessorOnboardingRequestWithBody(server string, params *ApplyLessorOnboardingParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/lessors/applications"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewApproveLessorOnboardingRequest calls the generic ApproveLessorOnboarding builder with application/json body
+func NewApproveLessorOnboardingRequest(server string, id string, params *ApproveLessorOnboardingParams, body ApproveLessorOnboardingJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewApproveLessorOnboardingRequestWithBody(server, id, params, "application/json", bodyReader)
+}
+
+// NewApproveLessorOnboardingRequestWithBody constructs an http.Request for the ApproveLessorOnboarding method, with any body, and a specified content type
+func NewApproveLessorOnboardingRequestWithBody(server string, id string, params *ApproveLessorOnboardingParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/lessors/applications/" + pathParam0 + "/approve"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewGetMyLessorProfileRequest constructs an http.Request for the GetMyLessorProfile method
+func NewGetMyLessorProfileRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/lessors/me"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewUpdateMyLessorProfileRequest calls the generic UpdateMyLessorProfile builder with application/json body
+func NewUpdateMyLessorProfileRequest(server string, params *UpdateMyLessorProfileParams, body UpdateMyLessorProfileJSONRequestBody) (*http.Request, error) {
+	var bodyReader io.Reader
+	buf, err := runtime.JSONMarshal(body)
+	if err != nil {
+		return nil, err
+	}
+	bodyReader = bytes.NewReader(buf)
+	return NewUpdateMyLessorProfileRequestWithBody(server, params, "application/json", bodyReader)
+}
+
+// NewUpdateMyLessorProfileRequestWithBody constructs an http.Request for the UpdateMyLessorProfile method, with any body, and a specified content type
+func NewUpdateMyLessorProfileRequestWithBody(server string, params *UpdateMyLessorProfileParams, contentType string, body io.Reader) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/lessors/me"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPut, queryURL.String(), body)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Add("Content-Type", contentType)
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewGetMyLessorRevenueRequest constructs an http.Request for the GetMyLessorRevenue method
+func NewGetMyLessorRevenueRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/lessors/me/revenue"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewListMyLessorNodesRequest constructs an http.Request for the ListMyLessorNodes method
+func NewListMyLessorNodesRequest(server string) (*http.Request, error) {
+	var err error
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/lessors/nodes"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
+// NewClaimLessorNodeRequest constructs an http.Request for the ClaimLessorNode method
+func NewClaimLessorNodeRequest(server string, nodeId string, params *ClaimLessorNodeParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "node_id", nodeId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/lessors/nodes/" + pathParam0 + "/claim"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodPost, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+
+		var headerParam0 string
+
+		headerParam0, err = runtime.StyleParamWithOptions("simple", false, "Idempotency-Key", params.IdempotencyKey, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationHeader, Type: "string", Format: ""})
+		if err != nil {
+			return nil, err
+		}
+
+		req.Header.Set("Idempotency-Key", headerParam0)
+
+	}
+
+	return req, nil
+}
+
+// NewGetLessorProfileRequest constructs an http.Request for the GetLessorProfile method
+func NewGetLessorProfileRequest(server string, id string) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "id", id, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/lessors/" + pathParam0
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewOauthDeviceRequest calls the generic OauthDevice builder with application/json body
 func NewOauthDeviceRequest(server string, body OauthDeviceJSONRequestBody) (*http.Request, error) {
 	var bodyReader io.Reader
@@ -8283,6 +9328,168 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with POST /v1/leases/{id}/suspend (the `SuspendLease` operationId).
 	SuspendLeaseWithResponse(ctx context.Context, id string, params *SuspendLeaseParams, reqEditors ...RequestEditorFn) (*SuspendLeaseResponse, error)
+
+	// ApplyLessorOnboardingWithBodyWithResponse Apply for lessor onboarding (human approval required)
+	//
+	// Starts human-approved lessor onboarding for the acting agent's wallet
+	// owner (decision L: the lessor IS the wallet owner user; the lessor id
+	// is the user id). Creates a pending lessor profile and a
+	// lessor_onboarding confirmation in one transaction, and returns the
+	// /confirm verification URI. The lessor role is NOT granted here: only
+	// a human_token bound to the confirmation can approve (hard rule 3 —
+	// agent credentials can never approve onboarding). display_name and
+	// hardware_summary are agent-supplied: they are stored and returned in
+	// public output with untrusted: true, and they are NOT part of the
+	// server-built confirmation subject (hard rule 8).
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/lessors/applications (the `ApplyLessorOnboarding` operationId).
+	ApplyLessorOnboardingWithBodyWithResponse(ctx context.Context, params *ApplyLessorOnboardingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ApplyLessorOnboardingResponse, error)
+
+	// ApplyLessorOnboardingWithResponse Apply for lessor onboarding (human approval required)
+	//
+	// Starts human-approved lessor onboarding for the acting agent's wallet
+	// owner (decision L: the lessor IS the wallet owner user; the lessor id
+	// is the user id). Creates a pending lessor profile and a
+	// lessor_onboarding confirmation in one transaction, and returns the
+	// /confirm verification URI. The lessor role is NOT granted here: only
+	// a human_token bound to the confirmation can approve (hard rule 3 —
+	// agent credentials can never approve onboarding). display_name and
+	// hardware_summary are agent-supplied: they are stored and returned in
+	// public output with untrusted: true, and they are NOT part of the
+	// server-built confirmation subject (hard rule 8).
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/lessors/applications (the `ApplyLessorOnboarding` operationId).
+	ApplyLessorOnboardingWithResponse(ctx context.Context, params *ApplyLessorOnboardingParams, body ApplyLessorOnboardingJSONRequestBody, reqEditors ...RequestEditorFn) (*ApplyLessorOnboardingResponse, error)
+
+	// ApproveLessorOnboardingWithBodyWithResponse Approve lessor onboarding with a human_token
+	//
+	// Activates a pending lessor onboarding application. Agent credentials
+	// alone are rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+	// human_token bound to this exact confirmation (minted on the /confirm
+	// page by the wallet owner's passkey ceremony) can approve. The lessor
+	// role grant and the pending -> active profile transition happen in one
+	// transaction. {id} is the application id (== the confirmation id).
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/lessors/applications/{id}/approve (the `ApproveLessorOnboarding` operationId).
+	ApproveLessorOnboardingWithBodyWithResponse(ctx context.Context, id string, params *ApproveLessorOnboardingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ApproveLessorOnboardingResponse, error)
+
+	// ApproveLessorOnboardingWithResponse Approve lessor onboarding with a human_token
+	//
+	// Activates a pending lessor onboarding application. Agent credentials
+	// alone are rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+	// human_token bound to this exact confirmation (minted on the /confirm
+	// page by the wallet owner's passkey ceremony) can approve. The lessor
+	// role grant and the pending -> active profile transition happen in one
+	// transaction. {id} is the application id (== the confirmation id).
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/lessors/applications/{id}/approve (the `ApproveLessorOnboarding` operationId).
+	ApproveLessorOnboardingWithResponse(ctx context.Context, id string, params *ApproveLessorOnboardingParams, body ApproveLessorOnboardingJSONRequestBody, reqEditors ...RequestEditorFn) (*ApproveLessorOnboardingResponse, error)
+
+	// GetMyLessorProfileWithResponse Get the acting lessor's own profile
+	//
+	// The acting agent's wallet owner's profile — the same derived public
+	// view renters see. A non-lessor gets the same 404 as an unknown id
+	// (no oracle).
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/lessors/me (the `GetMyLessorProfile` operationId).
+	GetMyLessorProfileWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetMyLessorProfileResponse, error)
+
+	// UpdateMyLessorProfileWithBodyWithResponse Update the acting lessor's public profile fields
+	//
+	// Full-PUT semantics on the agent-supplied public fields: display_name
+	// (required) and hardware_summary (optional; empty clears it). The
+	// status column is server-owned (onboarding/suspension) and is never
+	// settable here. Returns the updated derived public view. Both fields
+	// are stored and returned in public output with untrusted: true.
+	//
+	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /v1/lessors/me (the `UpdateMyLessorProfile` operationId).
+	UpdateMyLessorProfileWithBodyWithResponse(ctx context.Context, params *UpdateMyLessorProfileParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdateMyLessorProfileResponse, error)
+
+	// UpdateMyLessorProfileWithResponse Update the acting lessor's public profile fields
+	//
+	// Full-PUT semantics on the agent-supplied public fields: display_name
+	// (required) and hardware_summary (optional; empty clears it). The
+	// status column is server-owned (onboarding/suspension) and is never
+	// settable here. Returns the updated derived public view. Both fields
+	// are stored and returned in public output with untrusted: true.
+	//
+	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with PUT /v1/lessors/me (the `UpdateMyLessorProfile` operationId).
+	UpdateMyLessorProfileWithResponse(ctx context.Context, params *UpdateMyLessorProfileParams, body UpdateMyLessorProfileJSONRequestBody, reqEditors ...RequestEditorFn) (*UpdateMyLessorProfileResponse, error)
+
+	// GetMyLessorRevenueWithResponse Get the acting lessor's own revenue account
+	//
+	// Owner-scoped revenue read (section 6.16): the acting user's own
+	// per-region/currency owner account balances (exact decimal strings;
+	// may be negative — a tracked owner liability, never a wallet) plus the
+	// ledger-sourced accrual/reversal sums by region and region-local
+	// billing month. Only the acting user's own rows are read (hard rule
+	// 10). A non-lessor gets the same 404 as an unknown id (no oracle).
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/lessors/me/revenue (the `GetMyLessorRevenue` operationId).
+	GetMyLessorRevenueWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetMyLessorRevenueResponse, error)
+
+	// ListMyLessorNodesWithResponse List the acting lessor's own nodes
+	//
+	// The owner's own nodes only (no secrets: cert fingerprints and
+	// heartbeats never leave the registry). Cross-owner nodes are simply
+	// absent — the read is owner-scoped, so a probe cannot distinguish
+	// "not mine" from "does not exist". A non-lessor gets the same 404 as
+	// an unknown id (no oracle).
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/lessors/nodes (the `ListMyLessorNodes` operationId).
+	ListMyLessorNodesWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListMyLessorNodesResponse, error)
+
+	// ClaimLessorNodeWithResponse Claim a platform node as an owned community node
+	//
+	// DESIGN section 9.3: the acting lessor claims an unowned platform node
+	// for the user; the node becomes a community node (node_trust
+	// community, retention_enforcement owner_agreement, never
+	// confidential). Preconditions, all in one transaction under the node
+	// row lock: the acting user is an active lessor (non-active lessor ->
+	// the same 404 as an unknown node, no oracle); the node is unowned (a
+	// cross-owner claim cannot steal), not disabled, not retiring, and in
+	// the profile region (hard rule 10); the node's class is offered for
+	// the node's region (otherwise 409 NO_CAPACITY). The claim is a
+	// guarded UPDATE — one winner, no oracle.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with POST /v1/lessors/nodes/{node_id}/claim (the `ClaimLessorNode` operationId).
+	ClaimLessorNodeWithResponse(ctx context.Context, nodeId string, params *ClaimLessorNodeParams, reqEditors ...RequestEditorFn) (*ClaimLessorNodeResponse, error)
+
+	// GetLessorProfileWithResponse Get a lessor's public profile (catalog read)
+	//
+	// Public catalog-style read: the lessor's public profile with the
+	// read-time derived supply capability (recipes = union of the catalog
+	// recipes of the owner's active, non-retiring nodes in the profile
+	// region; price = the platform list price per node class, decision C;
+	// TOU schedule ref). display_name and hardware_summary are
+	// agent-supplied and carry untrusted: true. A non-lessor id returns the
+	// same 404 as an unknown id (no oracle). No agent signature is
+	// required.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/lessors/{id} (the `GetLessorProfile` operationId).
+	GetLessorProfileWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetLessorProfileResponse, error)
 
 	// OauthDeviceWithBodyWithResponse Start RFC 8628 device authorization
 	//
@@ -11371,6 +12578,735 @@ func (r SuspendLeaseResponse) StatusCode() int {
 
 // ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
 func (r SuspendLeaseResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ApplyLessorOnboardingResponse429Headers the declared response headers of an HTTP 429 response for ApplyLessorOnboarding
+type ApplyLessorOnboardingResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ApplyLessorOnboardingResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *LessorApplicationResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ApplyLessorOnboardingResponse429Headers
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r ApplyLessorOnboardingResponse) GetJSON201() *LessorApplicationResponse {
+	return r.JSON201
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ApplyLessorOnboardingResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ApplyLessorOnboardingResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ApplyLessorOnboardingResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ApplyLessorOnboardingResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ApplyLessorOnboardingResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ApplyLessorOnboardingResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ApplyLessorOnboardingResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ApplyLessorOnboardingResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ApplyLessorOnboardingResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ApplyLessorOnboardingResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ApplyLessorOnboardingResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ApproveLessorOnboardingResponse429Headers the declared response headers of an HTTP 429 response for ApproveLessorOnboarding
+type ApproveLessorOnboardingResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ApproveLessorOnboardingResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LessorProfileResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON410 the response for an HTTP 410 `application/json` response
+	JSON410 *Gone
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ApproveLessorOnboardingResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON200() *LessorProfileResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON410 returns the response for an HTTP 410 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON410() *Gone {
+	return r.JSON410
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ApproveLessorOnboardingResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ApproveLessorOnboardingResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ApproveLessorOnboardingResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ApproveLessorOnboardingResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ApproveLessorOnboardingResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetMyLessorProfileResponse429Headers the declared response headers of an HTTP 429 response for GetMyLessorProfile
+type GetMyLessorProfileResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetMyLessorProfileResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LessorProfileResponse
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetMyLessorProfileResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetMyLessorProfileResponse) GetJSON200() *LessorProfileResponse {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetMyLessorProfileResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetMyLessorProfileResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetMyLessorProfileResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetMyLessorProfileResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetMyLessorProfileResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetMyLessorProfileResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetMyLessorProfileResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetMyLessorProfileResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetMyLessorProfileResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// UpdateMyLessorProfileResponse429Headers the declared response headers of an HTTP 429 response for UpdateMyLessorProfile
+type UpdateMyLessorProfileResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type UpdateMyLessorProfileResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LessorProfileResponse
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *UpdateMyLessorProfileResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r UpdateMyLessorProfileResponse) GetJSON200() *LessorProfileResponse {
+	return r.JSON200
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r UpdateMyLessorProfileResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r UpdateMyLessorProfileResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r UpdateMyLessorProfileResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r UpdateMyLessorProfileResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r UpdateMyLessorProfileResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r UpdateMyLessorProfileResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r UpdateMyLessorProfileResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r UpdateMyLessorProfileResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r UpdateMyLessorProfileResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r UpdateMyLessorProfileResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r UpdateMyLessorProfileResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetMyLessorRevenueResponse429Headers the declared response headers of an HTTP 429 response for GetMyLessorRevenue
+type GetMyLessorRevenueResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetMyLessorRevenueResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LessorRevenueResponse
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetMyLessorRevenueResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetMyLessorRevenueResponse) GetJSON200() *LessorRevenueResponse {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r GetMyLessorRevenueResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r GetMyLessorRevenueResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetMyLessorRevenueResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetMyLessorRevenueResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetMyLessorRevenueResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetMyLessorRevenueResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetMyLessorRevenueResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetMyLessorRevenueResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetMyLessorRevenueResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ListMyLessorNodesResponse429Headers the declared response headers of an HTTP 429 response for ListMyLessorNodes
+type ListMyLessorNodesResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ListMyLessorNodesResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LessorNodesResponse
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ListMyLessorNodesResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r ListMyLessorNodesResponse) GetJSON200() *LessorNodesResponse {
+	return r.JSON200
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ListMyLessorNodesResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ListMyLessorNodesResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ListMyLessorNodesResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ListMyLessorNodesResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ListMyLessorNodesResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ListMyLessorNodesResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ListMyLessorNodesResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ListMyLessorNodesResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ListMyLessorNodesResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// ClaimLessorNodeResponse429Headers the declared response headers of an HTTP 429 response for ClaimLessorNode
+type ClaimLessorNodeResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type ClaimLessorNodeResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON201 the response for an HTTP 201 `application/json` response
+	JSON201 *LessorNode
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON403 the response for an HTTP 403 `application/json` response
+	JSON403 *Forbidden
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON409 the response for an HTTP 409 `application/json` response
+	JSON409 *Conflict
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *ClaimLessorNodeResponse429Headers
+}
+
+// GetJSON201 returns the response for an HTTP 201 `application/json` response
+func (r ClaimLessorNodeResponse) GetJSON201() *LessorNode {
+	return r.JSON201
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r ClaimLessorNodeResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r ClaimLessorNodeResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON403 returns the response for an HTTP 403 `application/json` response
+func (r ClaimLessorNodeResponse) GetJSON403() *Forbidden {
+	return r.JSON403
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r ClaimLessorNodeResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON409 returns the response for an HTTP 409 `application/json` response
+func (r ClaimLessorNodeResponse) GetJSON409() *Conflict {
+	return r.JSON409
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r ClaimLessorNodeResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r ClaimLessorNodeResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r ClaimLessorNodeResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r ClaimLessorNodeResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r ClaimLessorNodeResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r ClaimLessorNodeResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
+// GetLessorProfileResponse429Headers the declared response headers of an HTTP 429 response for GetLessorProfile
+type GetLessorProfileResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type GetLessorProfileResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON200 the response for an HTTP 200 `application/json` response
+	JSON200 *LessorProfileResponse
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *GetLessorProfileResponse429Headers
+}
+
+// GetJSON200 returns the response for an HTTP 200 `application/json` response
+func (r GetLessorProfileResponse) GetJSON200() *LessorProfileResponse {
+	return r.JSON200
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r GetLessorProfileResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r GetLessorProfileResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r GetLessorProfileResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r GetLessorProfileResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r GetLessorProfileResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r GetLessorProfileResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r GetLessorProfileResponse) ContentType() string {
 	if r.HTTPResponse != nil {
 		return r.HTTPResponse.Header.Get("Content-Type")
 	}
@@ -14504,6 +16440,234 @@ func (c *ClientWithResponses) SuspendLeaseWithResponse(ctx context.Context, id s
 		return nil, err
 	}
 	return ParseSuspendLeaseResponse(rsp)
+}
+
+// ApplyLessorOnboardingWithBodyWithResponse Apply for lessor onboarding (human approval required)
+//
+// Starts human-approved lessor onboarding for the acting agent's wallet
+// owner (decision L: the lessor IS the wallet owner user; the lessor id
+// is the user id). Creates a pending lessor profile and a
+// lessor_onboarding confirmation in one transaction, and returns the
+// /confirm verification URI. The lessor role is NOT granted here: only
+// a human_token bound to the confirmation can approve (hard rule 3 —
+// agent credentials can never approve onboarding). display_name and
+// hardware_summary are agent-supplied: they are stored and returned in
+// public output with untrusted: true, and they are NOT part of the
+// server-built confirmation subject (hard rule 8).
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/lessors/applications (the `ApplyLessorOnboarding` operationId).
+func (c *ClientWithResponses) ApplyLessorOnboardingWithBodyWithResponse(ctx context.Context, params *ApplyLessorOnboardingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ApplyLessorOnboardingResponse, error) {
+	rsp, err := c.ApplyLessorOnboardingWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseApplyLessorOnboardingResponse(rsp)
+}
+
+// ApplyLessorOnboardingWithResponse Apply for lessor onboarding (human approval required)
+//
+// Starts human-approved lessor onboarding for the acting agent's wallet
+// owner (decision L: the lessor IS the wallet owner user; the lessor id
+// is the user id). Creates a pending lessor profile and a
+// lessor_onboarding confirmation in one transaction, and returns the
+// /confirm verification URI. The lessor role is NOT granted here: only
+// a human_token bound to the confirmation can approve (hard rule 3 —
+// agent credentials can never approve onboarding). display_name and
+// hardware_summary are agent-supplied: they are stored and returned in
+// public output with untrusted: true, and they are NOT part of the
+// server-built confirmation subject (hard rule 8).
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/lessors/applications (the `ApplyLessorOnboarding` operationId).
+func (c *ClientWithResponses) ApplyLessorOnboardingWithResponse(ctx context.Context, params *ApplyLessorOnboardingParams, body ApplyLessorOnboardingJSONRequestBody, reqEditors ...RequestEditorFn) (*ApplyLessorOnboardingResponse, error) {
+	rsp, err := c.ApplyLessorOnboarding(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseApplyLessorOnboardingResponse(rsp)
+}
+
+// ApproveLessorOnboardingWithBodyWithResponse Approve lessor onboarding with a human_token
+//
+// Activates a pending lessor onboarding application. Agent credentials
+// alone are rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+// human_token bound to this exact confirmation (minted on the /confirm
+// page by the wallet owner's passkey ceremony) can approve. The lessor
+// role grant and the pending -> active profile transition happen in one
+// transaction. {id} is the application id (== the confirmation id).
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/lessors/applications/{id}/approve (the `ApproveLessorOnboarding` operationId).
+func (c *ClientWithResponses) ApproveLessorOnboardingWithBodyWithResponse(ctx context.Context, id string, params *ApproveLessorOnboardingParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*ApproveLessorOnboardingResponse, error) {
+	rsp, err := c.ApproveLessorOnboardingWithBody(ctx, id, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseApproveLessorOnboardingResponse(rsp)
+}
+
+// ApproveLessorOnboardingWithResponse Approve lessor onboarding with a human_token
+//
+// Activates a pending lessor onboarding application. Agent credentials
+// alone are rejected with 403 HUMAN_APPROVAL_REQUIRED; only a single-use
+// human_token bound to this exact confirmation (minted on the /confirm
+// page by the wallet owner's passkey ceremony) can approve. The lessor
+// role grant and the pending -> active profile transition happen in one
+// transaction. {id} is the application id (== the confirmation id).
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/lessors/applications/{id}/approve (the `ApproveLessorOnboarding` operationId).
+func (c *ClientWithResponses) ApproveLessorOnboardingWithResponse(ctx context.Context, id string, params *ApproveLessorOnboardingParams, body ApproveLessorOnboardingJSONRequestBody, reqEditors ...RequestEditorFn) (*ApproveLessorOnboardingResponse, error) {
+	rsp, err := c.ApproveLessorOnboarding(ctx, id, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseApproveLessorOnboardingResponse(rsp)
+}
+
+// GetMyLessorProfileWithResponse Get the acting lessor's own profile
+//
+// The acting agent's wallet owner's profile — the same derived public
+// view renters see. A non-lessor gets the same 404 as an unknown id
+// (no oracle).
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/lessors/me (the `GetMyLessorProfile` operationId).
+func (c *ClientWithResponses) GetMyLessorProfileWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetMyLessorProfileResponse, error) {
+	rsp, err := c.GetMyLessorProfile(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetMyLessorProfileResponse(rsp)
+}
+
+// UpdateMyLessorProfileWithBodyWithResponse Update the acting lessor's public profile fields
+//
+// Full-PUT semantics on the agent-supplied public fields: display_name
+// (required) and hardware_summary (optional; empty clears it). The
+// status column is server-owned (onboarding/suspension) and is never
+// settable here. Returns the updated derived public view. Both fields
+// are stored and returned in public output with untrusted: true.
+//
+// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /v1/lessors/me (the `UpdateMyLessorProfile` operationId).
+func (c *ClientWithResponses) UpdateMyLessorProfileWithBodyWithResponse(ctx context.Context, params *UpdateMyLessorProfileParams, contentType string, body io.Reader, reqEditors ...RequestEditorFn) (*UpdateMyLessorProfileResponse, error) {
+	rsp, err := c.UpdateMyLessorProfileWithBody(ctx, params, contentType, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUpdateMyLessorProfileResponse(rsp)
+}
+
+// UpdateMyLessorProfileWithResponse Update the acting lessor's public profile fields
+//
+// Full-PUT semantics on the agent-supplied public fields: display_name
+// (required) and hardware_summary (optional; empty clears it). The
+// status column is server-owned (onboarding/suspension) and is never
+// settable here. Returns the updated derived public view. Both fields
+// are stored and returned in public output with untrusted: true.
+//
+// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
+//
+// Corresponds with PUT /v1/lessors/me (the `UpdateMyLessorProfile` operationId).
+func (c *ClientWithResponses) UpdateMyLessorProfileWithResponse(ctx context.Context, params *UpdateMyLessorProfileParams, body UpdateMyLessorProfileJSONRequestBody, reqEditors ...RequestEditorFn) (*UpdateMyLessorProfileResponse, error) {
+	rsp, err := c.UpdateMyLessorProfile(ctx, params, body, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseUpdateMyLessorProfileResponse(rsp)
+}
+
+// GetMyLessorRevenueWithResponse Get the acting lessor's own revenue account
+//
+// Owner-scoped revenue read (section 6.16): the acting user's own
+// per-region/currency owner account balances (exact decimal strings;
+// may be negative — a tracked owner liability, never a wallet) plus the
+// ledger-sourced accrual/reversal sums by region and region-local
+// billing month. Only the acting user's own rows are read (hard rule
+// 10). A non-lessor gets the same 404 as an unknown id (no oracle).
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/lessors/me/revenue (the `GetMyLessorRevenue` operationId).
+func (c *ClientWithResponses) GetMyLessorRevenueWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*GetMyLessorRevenueResponse, error) {
+	rsp, err := c.GetMyLessorRevenue(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetMyLessorRevenueResponse(rsp)
+}
+
+// ListMyLessorNodesWithResponse List the acting lessor's own nodes
+//
+// The owner's own nodes only (no secrets: cert fingerprints and
+// heartbeats never leave the registry). Cross-owner nodes are simply
+// absent — the read is owner-scoped, so a probe cannot distinguish
+// "not mine" from "does not exist". A non-lessor gets the same 404 as
+// an unknown id (no oracle).
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/lessors/nodes (the `ListMyLessorNodes` operationId).
+func (c *ClientWithResponses) ListMyLessorNodesWithResponse(ctx context.Context, reqEditors ...RequestEditorFn) (*ListMyLessorNodesResponse, error) {
+	rsp, err := c.ListMyLessorNodes(ctx, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseListMyLessorNodesResponse(rsp)
+}
+
+// ClaimLessorNodeWithResponse Claim a platform node as an owned community node
+//
+// DESIGN section 9.3: the acting lessor claims an unowned platform node
+// for the user; the node becomes a community node (node_trust
+// community, retention_enforcement owner_agreement, never
+// confidential). Preconditions, all in one transaction under the node
+// row lock: the acting user is an active lessor (non-active lessor ->
+// the same 404 as an unknown node, no oracle); the node is unowned (a
+// cross-owner claim cannot steal), not disabled, not retiring, and in
+// the profile region (hard rule 10); the node's class is offered for
+// the node's region (otherwise 409 NO_CAPACITY). The claim is a
+// guarded UPDATE — one winner, no oracle.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with POST /v1/lessors/nodes/{node_id}/claim (the `ClaimLessorNode` operationId).
+func (c *ClientWithResponses) ClaimLessorNodeWithResponse(ctx context.Context, nodeId string, params *ClaimLessorNodeParams, reqEditors ...RequestEditorFn) (*ClaimLessorNodeResponse, error) {
+	rsp, err := c.ClaimLessorNode(ctx, nodeId, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseClaimLessorNodeResponse(rsp)
+}
+
+// GetLessorProfileWithResponse Get a lessor's public profile (catalog read)
+//
+// Public catalog-style read: the lessor's public profile with the
+// read-time derived supply capability (recipes = union of the catalog
+// recipes of the owner's active, non-retiring nodes in the profile
+// region; price = the platform list price per node class, decision C;
+// TOU schedule ref). display_name and hardware_summary are
+// agent-supplied and carry untrusted: true. A non-lessor id returns the
+// same 404 as an unknown id (no oracle). No agent signature is
+// required.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/lessors/{id} (the `GetLessorProfile` operationId).
+func (c *ClientWithResponses) GetLessorProfileWithResponse(ctx context.Context, id string, reqEditors ...RequestEditorFn) (*GetLessorProfileResponse, error) {
+	rsp, err := c.GetLessorProfile(ctx, id, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseGetLessorProfileResponse(rsp)
 }
 
 // OauthDeviceWithBodyWithResponse Start RFC 8628 device authorization
@@ -17865,6 +20029,759 @@ func ParseSuspendLeaseResponse(rsp *http.Response) (*SuspendLeaseResponse, error
 	return response, nil
 }
 
+// ParseApplyLessorOnboardingResponse parses an HTTP response from a ApplyLessorOnboardingWithResponse call
+func ParseApplyLessorOnboardingResponse(rsp *http.Response) (*ApplyLessorOnboardingResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ApplyLessorOnboardingResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest LessorApplicationResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ApplyLessorOnboardingResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseApproveLessorOnboardingResponse parses an HTTP response from a ApproveLessorOnboardingWithResponse call
+func ParseApproveLessorOnboardingResponse(rsp *http.Response) (*ApproveLessorOnboardingResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ApproveLessorOnboardingResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LessorProfileResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 410:
+		var dest Gone
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON410 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ApproveLessorOnboardingResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetMyLessorProfileResponse parses an HTTP response from a GetMyLessorProfileWithResponse call
+func ParseGetMyLessorProfileResponse(rsp *http.Response) (*GetMyLessorProfileResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetMyLessorProfileResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LessorProfileResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetMyLessorProfileResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseUpdateMyLessorProfileResponse parses an HTTP response from a UpdateMyLessorProfileWithResponse call
+func ParseUpdateMyLessorProfileResponse(rsp *http.Response) (*UpdateMyLessorProfileResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &UpdateMyLessorProfileResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LessorProfileResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers UpdateMyLessorProfileResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetMyLessorRevenueResponse parses an HTTP response from a GetMyLessorRevenueWithResponse call
+func ParseGetMyLessorRevenueResponse(rsp *http.Response) (*GetMyLessorRevenueResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetMyLessorRevenueResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LessorRevenueResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetMyLessorRevenueResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseListMyLessorNodesResponse parses an HTTP response from a ListMyLessorNodesWithResponse call
+func ParseListMyLessorNodesResponse(rsp *http.Response) (*ListMyLessorNodesResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ListMyLessorNodesResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LessorNodesResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ListMyLessorNodesResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseClaimLessorNodeResponse parses an HTTP response from a ClaimLessorNodeWithResponse call
+func ParseClaimLessorNodeResponse(rsp *http.Response) (*ClaimLessorNodeResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &ClaimLessorNodeResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 201:
+		var dest LessorNode
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON201 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 403:
+		var dest Forbidden
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 409:
+		var dest Conflict
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON409 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers ClaimLessorNodeResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
+// ParseGetLessorProfileResponse parses an HTTP response from a GetLessorProfileWithResponse call
+func ParseGetLessorProfileResponse(rsp *http.Response) (*GetLessorProfileResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &GetLessorProfileResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
+		var dest LessorProfileResponse
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON200 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers GetLessorProfileResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
 // ParseOauthDeviceResponse parses an HTTP response from a OauthDeviceWithResponse call
 func ParseOauthDeviceResponse(rsp *http.Response) (*OauthDeviceResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -20616,6 +23533,30 @@ type ServerInterface interface {
 	// SuspendLease Suspend an active lease at the retention rate
 	// (POST /v1/leases/{id}/suspend)
 	SuspendLease(w http.ResponseWriter, r *http.Request, id string, params SuspendLeaseParams)
+	// ApplyLessorOnboarding Apply for lessor onboarding (human approval required)
+	// (POST /v1/lessors/applications)
+	ApplyLessorOnboarding(w http.ResponseWriter, r *http.Request, params ApplyLessorOnboardingParams)
+	// ApproveLessorOnboarding Approve lessor onboarding with a human_token
+	// (POST /v1/lessors/applications/{id}/approve)
+	ApproveLessorOnboarding(w http.ResponseWriter, r *http.Request, id string, params ApproveLessorOnboardingParams)
+	// GetMyLessorProfile Get the acting lessor's own profile
+	// (GET /v1/lessors/me)
+	GetMyLessorProfile(w http.ResponseWriter, r *http.Request)
+	// UpdateMyLessorProfile Update the acting lessor's public profile fields
+	// (PUT /v1/lessors/me)
+	UpdateMyLessorProfile(w http.ResponseWriter, r *http.Request, params UpdateMyLessorProfileParams)
+	// GetMyLessorRevenue Get the acting lessor's own revenue account
+	// (GET /v1/lessors/me/revenue)
+	GetMyLessorRevenue(w http.ResponseWriter, r *http.Request)
+	// ListMyLessorNodes List the acting lessor's own nodes
+	// (GET /v1/lessors/nodes)
+	ListMyLessorNodes(w http.ResponseWriter, r *http.Request)
+	// ClaimLessorNode Claim a platform node as an owned community node
+	// (POST /v1/lessors/nodes/{node_id}/claim)
+	ClaimLessorNode(w http.ResponseWriter, r *http.Request, nodeId string, params ClaimLessorNodeParams)
+	// GetLessorProfile Get a lessor's public profile (catalog read)
+	// (GET /v1/lessors/{id})
+	GetLessorProfile(w http.ResponseWriter, r *http.Request, id string)
 	// OauthDevice Start RFC 8628 device authorization
 	// (POST /v1/oauth/device)
 	OauthDevice(w http.ResponseWriter, r *http.Request)
@@ -21893,6 +24834,272 @@ func (siw *ServerInterfaceWrapper) SuspendLease(w http.ResponseWriter, r *http.R
 	handler.ServeHTTP(w, r)
 }
 
+// ApplyLessorOnboarding operation middleware
+func (siw *ServerInterfaceWrapper) ApplyLessorOnboarding(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ApplyLessorOnboardingParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ApplyLessorOnboarding(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ApproveLessorOnboarding operation middleware
+func (siw *ServerInterfaceWrapper) ApproveLessorOnboarding(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ApproveLessorOnboardingParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ApproveLessorOnboarding(w, r, id, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetMyLessorProfile operation middleware
+func (siw *ServerInterfaceWrapper) GetMyLessorProfile(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetMyLessorProfile(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// UpdateMyLessorProfile operation middleware
+func (siw *ServerInterfaceWrapper) UpdateMyLessorProfile(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params UpdateMyLessorProfileParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.UpdateMyLessorProfile(w, r, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetMyLessorRevenue operation middleware
+func (siw *ServerInterfaceWrapper) GetMyLessorRevenue(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetMyLessorRevenue(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ListMyLessorNodes operation middleware
+func (siw *ServerInterfaceWrapper) ListMyLessorNodes(w http.ResponseWriter, r *http.Request) {
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ListMyLessorNodes(w, r)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// ClaimLessorNode operation middleware
+func (siw *ServerInterfaceWrapper) ClaimLessorNode(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "node_id" -------------
+	var nodeId string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "node_id", r.PathValue("node_id"), &nodeId, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "node_id", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params ClaimLessorNodeParams
+
+	headers := r.Header
+
+	// ------------- Required header parameter "Idempotency-Key" -------------
+	if valueList, found := headers[http.CanonicalHeaderKey("Idempotency-Key")]; found {
+		var IdempotencyKey IdempotencyKey
+		n := len(valueList)
+		if n != 1 {
+			siw.ErrorHandlerFunc(w, r, &TooManyValuesForParamError{ParamName: "Idempotency-Key", Count: n})
+			return
+		}
+
+		err = runtime.BindStyledParameterWithOptions("simple", "Idempotency-Key", valueList[0], &IdempotencyKey, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: true, Type: "string", Format: ""})
+		if err != nil {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "Idempotency-Key", Err: err})
+			return
+		}
+
+		params.IdempotencyKey = IdempotencyKey
+
+	} else {
+		err := fmt.Errorf("Header parameter Idempotency-Key is required, but not found")
+		siw.ErrorHandlerFunc(w, r, &RequiredHeaderError{ParamName: "Idempotency-Key", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.ClaimLessorNode(w, r, nodeId, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
+// GetLessorProfile operation middleware
+func (siw *ServerInterfaceWrapper) GetLessorProfile(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "id" -------------
+	var id string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "id", r.PathValue("id"), &id, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "id", Err: err})
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.GetLessorProfile(w, r, id)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // OauthDevice operation middleware
 func (siw *ServerInterfaceWrapper) OauthDevice(w http.ResponseWriter, r *http.Request) {
 
@@ -23103,6 +26310,14 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/reports/performance", wrapper.GetReportPerformance)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/reports/sla", wrapper.GetReportSLA)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/reports/anomalies", wrapper.GetReportAnomalies)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/lessors/applications", wrapper.ApplyLessorOnboarding)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/lessors/applications/{id}/approve", wrapper.ApproveLessorOnboarding)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/lessors/{id}", wrapper.GetLessorProfile)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/lessors/me", wrapper.GetMyLessorProfile)
+	m.HandleFunc(http.MethodPut+" "+options.BaseURL+"/v1/lessors/me", wrapper.UpdateMyLessorProfile)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/lessors/nodes", wrapper.ListMyLessorNodes)
+	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/lessors/nodes/{node_id}/claim", wrapper.ClaimLessorNode)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/lessors/me/revenue", wrapper.GetMyLessorRevenue)
 
 	return m
 }
@@ -23112,334 +26327,389 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 // const string: with thousands of chunks the chained `+` fold is several
 // times slower for the Go compiler than parsing a slice literal.
 var swaggerSpec = []string{
-	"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",
-	"aecD6ZguXStNI25IDYDDD63PHz7//wEAAP//",
+	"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",
+	"pkvXSrOIG9JAUPBD5/Mvn///AAAA//8=",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

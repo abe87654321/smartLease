@@ -31,6 +31,7 @@ import (
 	eventbus "github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/lease"
+	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/payments"
 	"github.com/ql/compute-lease/internal/policy"
@@ -90,6 +91,7 @@ type Config struct {
 	ask             reportAskService
 	sla             slaService
 	audit           auditService
+	lessor          lessorService
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -139,6 +141,15 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	}
 	norm.nodeRegistry = nodeSvc
 	store := db.NewStore(pool)
+	lessorSvc, err := lessor.NewService(store, lessor.Config{
+		Now:        norm.Now,
+		AppBaseURL: norm.AppBaseURL,
+		Catalog:    lessorCatalog{cat: catalog},
+	})
+	if err != nil {
+		return nil, err
+	}
+	norm.lessor = lessorSvc
 	endpointSvc, err := endpointkeys.NewService(pool, endpointkeys.Config{Now: norm.Now})
 	if err != nil {
 		return nil, err
@@ -341,6 +352,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		ask:             cfg.ask,
 		sla:             cfg.sla,
 		audit:           cfg.audit,
+		lessors:         cfg.lessor,
 		authMW:          authMW,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
@@ -386,6 +398,7 @@ type apiServer struct {
 	ask             reportAskService
 	sla             slaService
 	audit           auditService
+	lessors         lessorService
 	authMW          *auth.Middleware
 	appBaseURL      string
 	devFakePayments bool
