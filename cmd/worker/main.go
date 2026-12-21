@@ -23,6 +23,8 @@ import (
 	eventbus "github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/lessor"
+	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/sla"
@@ -57,6 +59,16 @@ const (
 	migrationOfferJobLockKey       = "worker:migration.offer"
 	planExpireJobLockKey           = "worker:plan.expire"
 	planGuaranteeJobLockKey        = "worker:plan.guarantee"
+	calendarDrainJobLockKey        = "worker:calendar.drain"
+	// defaultCalendarDrainInterval is the calendar.drain (B3-04) tick
+	// cadence. It is deliberately tighter than the 5 m spec default
+	// (IMPLEMENTATION §6.15): the drain handshake must converge well inside
+	// the 15 m drain lead, and every tick is a cheap guarded-UPDATE scan
+	// under one advisory lock. DECISIONS B3-04 records the deviation.
+	// defaultCalendarDrainLead is how early before a self-use window the
+	// node must be drained (CALENDAR_DRAIN_LEAD env override).
+	defaultCalendarDrainInterval = time.Minute
+	defaultCalendarDrainLead     = 15 * time.Minute
 )
 
 // Config configures the worker process.
@@ -80,6 +92,13 @@ type Config struct {
 	// PlanGuaranteeInterval is the plan.guarantee (B2-07) throughput
 	// credit job cadence.
 	PlanGuaranteeInterval time.Duration
+	// CalendarDrainInterval is the calendar.drain (B3-04) self-use drain
+	// job cadence.
+	CalendarDrainInterval time.Duration
+	// CalendarDrainLead is the self-use drain lead: a declared self_use
+	// window starts draining at starts_at - CalendarDrainLead (IMPLEMENTATION
+	// §6.15, default 15 min, env CALENDAR_DRAIN_LEAD).
+	CalendarDrainLead time.Duration
 	// PlatformSigner is the platform signing key; the flow usage ingest
 	// branch verifies stored token contract lessor signatures with it
 	// (B1-08). Nil keeps the lease paths working; contract batches fail
@@ -189,6 +208,14 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	calendarDrainInterval, err := parsePositiveDuration("CALENDAR_DRAIN_INTERVAL", os.Getenv("CALENDAR_DRAIN_INTERVAL"), defaultCalendarDrainInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	calendarDrainLead, err := parsePositiveDuration("CALENDAR_DRAIN_LEAD", os.Getenv("CALENDAR_DRAIN_LEAD"), defaultCalendarDrainLead)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:             dsn,
 		AppBaseURL:              appBase,
@@ -207,6 +234,8 @@ func configFromEnv() (Config, error) {
 		LedgerVerifyInterval:    ledgerVerifyInterval,
 		PlanExpireInterval:      planExpireInterval,
 		PlanGuaranteeInterval:   planGuaranteeInterval,
+		CalendarDrainInterval:   calendarDrainInterval,
+		CalendarDrainLead:       calendarDrainLead,
 		Now:                     time.Now,
 		Logger:                  slog.Default(),
 	}, nil
@@ -261,6 +290,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if cfg.PlanGuaranteeInterval <= 0 {
 		cfg.PlanGuaranteeInterval = defaultPlanGuaranteeInterval
 	}
+	if cfg.CalendarDrainInterval <= 0 {
+		cfg.CalendarDrainInterval = defaultCalendarDrainInterval
+	}
+	if cfg.CalendarDrainLead <= 0 {
+		cfg.CalendarDrainLead = defaultCalendarDrainLead
+	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("parse database config: %w", err)
@@ -292,6 +327,15 @@ func runLoop(ctx context.Context, cfg Config) error {
 		return err
 	}
 	store := db.NewStore(pool)
+	lessorSvc, err := lessor.NewService(store, lessor.Config{
+		AppBaseURL: cfg.AppBaseURL,
+		Catalog:    workerLessorCatalog{cat: catalog},
+		Now:        cfg.Now,
+		DrainLead:  cfg.CalendarDrainLead,
+	})
+	if err != nil {
+		return err
+	}
 	eventsSvc, err := eventbus.NewService(store, nil, eventbus.Config{Now: cfg.Now})
 	if err != nil {
 		return err
@@ -318,7 +362,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"gc_interval", cfg.GCInterval.String(),
 		"ledger_verify_interval", cfg.LedgerVerifyInterval.String(),
 		"plan_expire_interval", cfg.PlanExpireInterval.String(),
-		"plan_guarantee_interval", cfg.PlanGuaranteeInterval.String())
+		"plan_guarantee_interval", cfg.PlanGuaranteeInterval.String(),
+		"calendar_drain_interval", cfg.CalendarDrainInterval.String(),
+		"calendar_drain_lead", cfg.CalendarDrainLead.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -359,6 +405,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runPlanGuaranteeTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("plan.guarantee failed", "error", err)
 		}
+		if err := runCalendarDrainTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("calendar.drain failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -387,6 +436,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer planExpireTicker.Stop()
 	planGuaranteeTicker := time.NewTicker(cfg.PlanGuaranteeInterval)
 	defer planGuaranteeTicker.Stop()
+	calendarDrainTicker := time.NewTicker(cfg.CalendarDrainInterval)
+	defer calendarDrainTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -442,6 +493,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-planGuaranteeTicker.C:
 			if err := runPlanGuaranteeTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("plan.guarantee failed", "error", err)
+			}
+		case <-calendarDrainTicker.C:
+			if err := runCalendarDrainTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("calendar.drain failed", "error", err)
 			}
 		}
 	}
@@ -735,4 +790,102 @@ func runLeaseTimerTick(ctx context.Context, pool *pgxpool.Pool, svc *lease.Servi
 		}
 		return err
 	})
+}
+
+// runCalendarDrainTick runs the 'calendar.drain' worker (B3-04, IMPLEMENTATION
+// §6.15) under the worker:calendar.drain advisory lock: declared self_use
+// windows due for drain flip to 'draining' (the node's desired state starts
+// carrying the gateway drain flag), windows at starts_at flip to 'active'
+// (node.self_use_started) and windows past ends_at flip to 'cancelled'
+// (node.self_use_ended — the node is back to sale). Every transition is a
+// guarded UPDATE (one winner; reruns and duplicate control reports are
+// idempotent no-ops). The tick logs one line only when a window moved.
+func runCalendarDrainTick(ctx context.Context, pool *pgxpool.Pool, svc *lessor.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, calendarDrainJobLockKey, logger, func(ctx context.Context) error {
+		res, err := svc.RunCalendarDrain(ctx)
+		if err != nil {
+			return err
+		}
+		if res.Draining > 0 || res.Started > 0 || res.Ended > 0 {
+			logger.Info("calendar.drain tick",
+				"draining", res.Draining,
+				"started", res.Started,
+				"ended", res.Ended)
+		}
+		return nil
+	})
+}
+
+// workerLessorCatalog adapts *pricing.Catalog to lessor.Catalog for the
+// calendar.drain service construction. The drain tick itself never reads the
+// catalog, but lessor.NewService requires a non-nil Catalog — the same
+// adapter the API composition root uses (internal/lessor must not import
+// internal/pricing: pricing -> nodes -> db -> lessor.Store would cycle).
+type workerLessorCatalog struct {
+	cat *pricing.Catalog
+}
+
+func (c workerLessorCatalog) RunnableRecipes(regionID string, nodeClasses []string) ([]lessor.RecipeRef, error) {
+	recipes, err := c.cat.Recipes(regionID)
+	if err != nil {
+		return nil, err
+	}
+	benchByPair := make(map[string]struct{})
+	for _, b := range c.cat.Benchmarks() {
+		benchByPair[b.NodeClass+"\x00"+b.RecipeID] = struct{}{}
+	}
+	out := make([]lessor.RecipeRef, 0, len(recipes))
+	for _, r := range recipes {
+		runnable := false
+		for _, nc := range nodeClasses {
+			if _, ok := benchByPair[nc+"\x00"+r.RecipeID]; ok {
+				runnable = true
+				break
+			}
+		}
+		if !runnable {
+			continue
+		}
+		out = append(out, lessor.RecipeRef{
+			RecipeID:      r.RecipeID,
+			Model:         r.Model,
+			Quant:         r.Quant,
+			Engine:        r.Engine,
+			EngineImage:   r.EngineImage,
+			EngineVersion: r.EngineVersion,
+			CtxIn:         r.CtxIn,
+			CtxOut:        r.CtxOut,
+			MemRequiredGB: r.MemRequiredGB.InexactFloat64(),
+		})
+	}
+	return out, nil
+}
+
+func (c workerLessorCatalog) ListRate(regionID, nodeClass string) (money.Amount, time.Time, error) {
+	lr, err := c.cat.ListRate(regionID, nodeClass)
+	if err != nil {
+		return money.Amount{}, time.Time{}, err
+	}
+	return lr.RatePerDay, lr.ValidFrom, nil
+}
+
+func (c workerLessorCatalog) TOUScheduleRef(regionID string, at time.Time) (string, bool) {
+	s, err := c.cat.TOUSchedule(regionID, at)
+	if err != nil {
+		return "", false
+	}
+	return s.ID, true
+}
+
+func (c workerLessorCatalog) OffersClass(regionID, nodeClass string) bool {
+	machines, err := c.cat.Machines(regionID)
+	if err != nil {
+		return false
+	}
+	for _, m := range machines {
+		if m.NodeClass == nodeClass {
+			return true
+		}
+	}
+	return false
 }

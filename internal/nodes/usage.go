@@ -2,6 +2,8 @@ package nodes
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -13,6 +15,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/region"
 )
 
@@ -132,7 +135,8 @@ func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageB
 	if err := in.Validate(); err != nil {
 		return UsageBatchResult{}, err
 	}
-	if in.WindowEnd.After(s.now().UTC().Add(5 * time.Minute)) {
+	now := s.now().UTC()
+	if in.WindowEnd.After(now.Add(5 * time.Minute)) {
 		return UsageBatchResult{}, fmt.Errorf("%w: usage window is too far in the future", ErrInvalidNode)
 	}
 	tx, err := s.db.Begin(ctx)
@@ -232,6 +236,27 @@ func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageB
 	if err != nil {
 		return UsageBatchResult{}, err
 	}
+	// B3-04 (§6.15): undeclared self-use. Runtime use on an OWNED node
+	// outside ANY declared window (self_use, declared weekly occurrence or
+	// declared sold interval) is a reputation 'violation': one deduped row
+	// per (owner, node, usage batch) + event + audit, committed in the SAME
+	// transaction as the batch insert (no separate "reconcile later" step).
+	// The node is NOT drained on this path — a violation is handled by
+	// reputation/admin, never by the calendar. A replayed batch
+	// (rows == 0) never double-counts, and the reads below are lock-free
+	// (the batch path takes no new locks; the window rows are only ever
+	// written by their own transactions).
+	//
+	// The predicate is sound for every legitimate use of an owned node:
+	// tenant lease/sessions only exist inside declared sellable windows
+	// (admission step 5) and declared self-use sits inside its own
+	// self_use window — so uncovered use on an owned node IS undeclared
+	// owner use.
+	if nodeRow.OwnerID.Valid && rows == 1 {
+		if err := s.recordUndeclaredSelfUse(ctx, q, nodeRow, in, now); err != nil {
+			return UsageBatchResult{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return UsageBatchResult{}, err
 	}
@@ -244,6 +269,101 @@ func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageB
 		Accepted:    rows == 1,
 		Duplicate:   rows == 0,
 	}, nil
+}
+
+// EventUndeclaredSelfUse is the platform-scoped event emitted with an
+// undeclared-self-use violation record (B3-04, §6.15).
+const EventUndeclaredSelfUse = "node.undeclared_self_use"
+
+// recordUndeclaredSelfUse records one undeclared-self-use 'violation'
+// (B3-04, §6.15) inside the caller's usage-batch transaction: the node's
+// region timezone and non-cancelled windows are read lock-free (the batch
+// path takes no new locks), the shared UsageCovered predicate decides, and
+// an uncovered batch inserts the deduped lessor_reputation_events row
+// (ref_id = batch_id, fixed 'violation' weight at record time — B3-06
+// recomputes the rolling score from these rows) plus the event and audit
+// row. A batch already recorded (HasUndeclaredSelfUseViolation) is skipped,
+// so the worst case of two identical concurrent batches is one row.
+func (s *Service) recordUndeclaredSelfUse(ctx context.Context, q *db.Queries, nodeRow db.Node, in UsageBatchInput, now time.Time) error {
+	row, err := q.GetNodeAdmissionContext(ctx, db.GetNodeAdmissionContextParams{
+		NodeID: nodeRow.ID, Now: ts(now),
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil // the node vanished mid-transaction: nothing to record
+		}
+		return err
+	}
+	windows, err := q.ListNodeCalendarWindows(ctx, nodeRow.ID)
+	if err != nil {
+		return err
+	}
+	// Weekly expansion needs the region IANA zone. An unknown zone cannot
+	// be expanded: fail OPEN for the reputation record (an uncheckable
+	// calendar must never mint a false violation) — the admission gate,
+	// which fails closed, stays the authoritative sellability check.
+	loc, err := time.LoadLocation(row.Timezone)
+	if err != nil {
+		return nil
+	}
+	if lessor.UsageCovered(db.CalendarWindowsFromNodeRows(windows), loc, in.WindowStart, in.WindowEnd) {
+		return nil
+	}
+	ownerID := nodeRow.OwnerID.String
+	exists, err := q.HasUndeclaredSelfUseViolation(ctx, db.HasUndeclaredSelfUseViolationParams{
+		OwnerID: ownerID,
+		NodeID:  pgtype.Text{String: nodeRow.ID, Valid: true},
+		RefID:   pgtype.Text{String: in.BatchID, Valid: true},
+	})
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	if err := q.InsertUndeclaredSelfUseViolation(ctx, db.InsertUndeclaredSelfUseViolationParams{
+		OwnerID:   ownerID,
+		NodeID:    pgtype.Text{String: nodeRow.ID, Valid: true},
+		RefID:     pgtype.Text{String: in.BatchID, Valid: true},
+		CreatedAt: ts(now),
+		Delta:     lessor.UndeclaredSelfUseDelta,
+	}); err != nil {
+		return err
+	}
+	payload, err := json.Marshal(struct {
+		NodeID      string    `json:"node_id"`
+		OwnerID     string    `json:"owner_id"`
+		BatchID     string    `json:"batch_id"`
+		WindowStart time.Time `json:"window_start"`
+		WindowEnd   time.Time `json:"window_end"`
+		Kind        string    `json:"kind"`
+		Delta       string    `json:"delta"`
+	}{
+		NodeID: nodeRow.ID, OwnerID: ownerID, BatchID: in.BatchID,
+		WindowStart: in.WindowStart, WindowEnd: in.WindowEnd,
+		Kind: "violation", Delta: lessor.UndeclaredSelfUseDelta,
+	})
+	if err != nil {
+		return err
+	}
+	digest := sha256.Sum256(payload)
+	if err := q.InsertEvent(ctx, db.InsertEventParams{
+		WalletID:  "",
+		AgentID:   pgtype.Text{},
+		Type:      EventUndeclaredSelfUse,
+		Payload:   payload,
+		CreatedAt: ts(now),
+	}); err != nil {
+		return err
+	}
+	return q.InsertAuditLog(ctx, db.InsertAuditLogParams{
+		AgentID:      pgtype.Text{},
+		UserID:       nullableText(ownerID),
+		Action:       EventUndeclaredSelfUse,
+		ParamsDigest: digest[:],
+		Result:       nullableText("ok"),
+		CreatedAt:    ts(now),
+	})
 }
 
 // UsageBatchWindowNow is a small helper for tests/callers building gateway

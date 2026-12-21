@@ -44,6 +44,83 @@ func (q *Queries) CountAvailableNodes(ctx context.Context) ([]CountAvailableNode
 	return items, nil
 }
 
+const findSignedLeaseExcludingForUpdate = `-- name: FindSignedLeaseExcludingForUpdate :one
+SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id,
+       l.state, l.sla_status, l.period_start, l.period_end, l.version,
+       l.confirmation_id, l.created_at, l.period_days
+FROM leases l
+JOIN contracts c ON c.lease_id = l.id
+WHERE l.state = 'signed'
+  AND l.region_id = $1::text
+  AND l.node_id IS NULL
+  AND (c.body->'parties'->'lessor'->>'node_class')::text = $2::text
+  AND (c.body->'parties'->'lessor'->>'node_trust')::text = $3::text
+  AND (c.body->'node'->>'location_class')::text = $4::text
+  AND ($5::text[] IS NULL OR l.id <> ALL ($5::text[]))
+ORDER BY l.created_at ASC, l.id ASC
+LIMIT 1
+FOR UPDATE OF l SKIP LOCKED
+`
+
+type FindSignedLeaseExcludingForUpdateParams struct {
+	RegionID      string
+	NodeClass     string
+	NodeTrust     string
+	LocationClass string
+	ExcludeIds    []string
+}
+
+type FindSignedLeaseExcludingForUpdateRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+}
+
+// Lease pickup for heartbeat scheduling with a deterministic exclusion set
+// (B3-04): when a signed lease fails the §6.15 calendar admission for this
+// node it stays 'signed' and is skipped, its id added to the exclusion array,
+// and the query re-runs until an admitted lease (or none) is found. The
+// growing exclusion set keeps the retry order deterministic across ticks.
+// A nil array means "no exclusion" (first call of the scan).
+func (q *Queries) FindSignedLeaseExcludingForUpdate(ctx context.Context, arg FindSignedLeaseExcludingForUpdateParams) (FindSignedLeaseExcludingForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, findSignedLeaseExcludingForUpdate,
+		arg.RegionID,
+		arg.NodeClass,
+		arg.NodeTrust,
+		arg.LocationClass,
+		arg.ExcludeIds,
+	)
+	var i FindSignedLeaseExcludingForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.WalletID,
+		&i.AgentID,
+		&i.RegionID,
+		&i.NodeID,
+		&i.ContractID,
+		&i.State,
+		&i.SlaStatus,
+		&i.PeriodStart,
+		&i.PeriodEnd,
+		&i.Version,
+		&i.ConfirmationID,
+		&i.CreatedAt,
+		&i.PeriodDays,
+	)
+	return i, err
+}
+
 const findSignedLeaseForNodeForUpdate = `-- name: FindSignedLeaseForNodeForUpdate :one
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id,
        l.state, l.sla_status, l.period_start, l.period_end, l.version,

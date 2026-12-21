@@ -18,6 +18,7 @@ import (
 
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/region"
 )
 
@@ -180,16 +181,32 @@ type Assignment struct {
 	Suspended bool `json:"suspended,omitempty"`
 }
 
+// DrainState is the self-use drain the node gateway must enforce (B3-04,
+// §6.15): while set, the gateway answers 503 NODE_DRAINING for every
+// authenticated request (no upstream, no metering) until the window ends.
+// In-flight requests finish; the node agent reports drain-complete when it
+// stops serving.
+type DrainState struct {
+	// WindowID is the self_use window driving the drain (na_...).
+	WindowID string `json:"window_id"`
+	// Deadline is the window's ends_at: after it the worker cancels the
+	// window and the node returns to sale.
+	Deadline time.Time `json:"deadline"`
+}
+
 // NodeState is the desired-state response returned to a node agent.
 // Assignment (lease) and Pool (platform pool deployment) are mutually
 // exclusive: a dedicated pool node never carries a lease assignment and
-// vice versa.
+// vice versa. Drain applies at the NodeState level (a self-use drain can
+// overlap an in-flight lease or pool deployment — it gates the gateway,
+// not the state machine).
 type NodeState struct {
 	SpecVersion string          `json:"spec_version"`
 	NodeID      string          `json:"node_id"`
 	Status      string          `json:"status"`
 	Assignment  *Assignment     `json:"assignment,omitempty"`
 	Pool        *PoolAssignment `json:"pool,omitempty"`
+	Drain       *DrainState     `json:"drain,omitempty"`
 }
 
 // HealthcheckResult reports the outcome of a node healthcheck report.
@@ -376,6 +393,13 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 	if node.Status == NodeStatusDisabled {
 		return NodeState{}, ErrNodeDisabled
 	}
+	// The self-use drain (B3-04) rides the NodeState level on every path:
+	// a draining owner node may still carry an in-flight lease or pool
+	// deployment — the drain gates the gateway, not the state machine.
+	drain, err := loadDrain(ctx, q, node.ID)
+	if err != nil {
+		return NodeState{}, err
+	}
 	if _, err := q.UpdateNodeHeartbeat(ctx, db.UpdateNodeHeartbeatParams{
 		ID:            node.ID,
 		LastHeartbeat: ts(now),
@@ -427,7 +451,7 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 			return NodeState{}, err
 		}
 		return NodeState{
-			SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Assignment: assignment,
+			SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Assignment: assignment, Drain: drain,
 		}, nil
 	}
 	if poolAssignment != nil {
@@ -435,7 +459,7 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 			return NodeState{}, err
 		}
 		return NodeState{
-			SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Pool: poolAssignment,
+			SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Pool: poolAssignment, Drain: drain,
 		}, nil
 	}
 
@@ -443,26 +467,61 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 		if err := tx.Commit(ctx); err != nil {
 			return NodeState{}, err
 		}
-		return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status}, nil
+		return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Drain: drain}, nil
 	}
 
-	leaseRow, err := q.FindSignedLeaseForNodeForUpdate(ctx, db.FindSignedLeaseForNodeForUpdateParams{
-		RegionID:      node.RegionID,
-		NodeClass:     node.NodeClass,
-		NodeTrust:     string(node.Trust),
-		LocationClass: string(node.LocationClass),
-	})
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+	// Lease pickup with the §6.15 calendar admission gate (B3-04). The node
+	// row is locked by this transaction, so the admission state read here is
+	// consistent with concurrent calendar declares (they block on this same
+	// lock). A signed lease whose period the node's calendar rejects stays
+	// 'signed' and is skipped deterministically (its id joins the exclusion
+	// set and the query re-runs); it is never a client error on this path —
+	// the renter-facing 409 NO_CAPACITY surfaces at renewal and session
+	// creation. Platform nodes (no owner) skip the gate entirely (today's
+	// behaviour is unchanged).
+	var excluded []string
+	var leaseRow db.FindSignedLeaseExcludingForUpdateRow
+	for skipped := 0; ; skipped++ {
+		if skipped >= maxCalendarSkipLeases {
+			// Pathological tick: more calendar-blocked candidates than can
+			// exist under bounded wallets (every signed lease holds a
+			// hold). Stop and retry on the next heartbeat — fail closed,
+			// no unbounded loop.
 			if err := tx.Commit(ctx); err != nil {
 				return NodeState{}, err
 			}
-			return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status}, nil
+			return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Drain: drain}, nil
 		}
-		return NodeState{}, err
-	}
-	if leaseRow.RegionID != node.RegionID {
-		return NodeState{}, &region.RegionMismatchError{Expected: node.RegionID, Got: leaseRow.RegionID}
+		leaseRow, err = q.FindSignedLeaseExcludingForUpdate(ctx, db.FindSignedLeaseExcludingForUpdateParams{
+			RegionID:      node.RegionID,
+			NodeClass:     node.NodeClass,
+			NodeTrust:     string(node.Trust),
+			LocationClass: string(node.LocationClass),
+			ExcludeIds:    excluded,
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				if err := tx.Commit(ctx); err != nil {
+					return NodeState{}, err
+				}
+				return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Drain: drain}, nil
+			}
+			return NodeState{}, err
+		}
+		if nodeRow.OwnerID.Valid {
+			in, err := admissionContextForTx(ctx, q, node.ID, now)
+			if err != nil {
+				return NodeState{}, err
+			}
+			if lessor.EvaluateAdmission(in, timeFrom(leaseRow.PeriodStart), timeFrom(leaseRow.PeriodEnd), now) != lessor.AdmissionAllowed {
+				excluded = append(excluded, leaseRow.ID)
+				continue
+			}
+		}
+		if leaseRow.RegionID != node.RegionID {
+			return NodeState{}, &region.RegionMismatchError{Expected: node.RegionID, Got: leaseRow.RegionID}
+		}
+		break
 	}
 	rows, err := q.ScheduleLeaseToNode(ctx, db.ScheduleLeaseToNodeParams{
 		ID:      leaseRow.ID,
@@ -534,8 +593,53 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 		return NodeState{}, err
 	}
 	return NodeState{
-		SpecVersion: SpecVersion, NodeID: node.ID, Status: NodeStatusAssigned, Assignment: assignment,
+		SpecVersion: SpecVersion, NodeID: node.ID, Status: NodeStatusAssigned, Assignment: assignment, Drain: drain,
 	}, nil
+}
+
+// maxCalendarSkipLeases bounds the §6.15 admission skip loop in
+// heartbeatOnce (one tick must stay bounded even if a region is flooded with
+// calendar-blocked signed leases — every signed lease holds a wallet hold,
+// so the bound is far above any real queue).
+const maxCalendarSkipLeases = 64
+
+// loadDrain returns the node's active self-use drain (a self_use window in
+// draining/drained/active status — the whole pre-sale/owner-use span) for
+// the desired state, or nil when no drain is in flight. At most one exists
+// (ad-hoc windows never overlap).
+func loadDrain(ctx context.Context, q *db.Queries, nodeID string) (*DrainState, error) {
+	row, err := q.GetNodeActiveDrainWindow(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &DrainState{WindowID: row.ID, Deadline: timeFrom(row.EndsAt)}, nil
+}
+
+// admissionContextForTx loads the B3-04 §6.15 admission state for a node
+// inside a transaction. Callers that already hold the node row lock (the
+// heartbeat) read lock-free here: a concurrent calendar declare blocks on
+// the same node lock, so the window snapshot is consistent with it. A
+// missing node yields the NodeExists=false input (admission: no_capacity).
+func admissionContextForTx(ctx context.Context, q *db.Queries, nodeID string, now time.Time) (lessor.AdmissionInput, error) {
+	row, err := q.GetNodeAdmissionContext(ctx, db.GetNodeAdmissionContextParams{NodeID: nodeID, Now: ts(now)})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.AdmissionInput{}, nil
+		}
+		return lessor.AdmissionInput{}, err
+	}
+	windows, err := q.ListNodeCalendarWindows(ctx, nodeID)
+	if err != nil {
+		return lessor.AdmissionInput{}, err
+	}
+	owner := ""
+	if row.OwnerID.Valid {
+		owner = row.OwnerID.String
+	}
+	return lessor.AdmissionInputFromNodeRow(true, row.Status, owner, row.Timezone, row.Retiring, db.CalendarWindowsFromNodeRows(windows)), nil
 }
 
 // Heartbeat records liveness, assigns a matching signed lease when the node is
@@ -606,7 +710,11 @@ func (s *Service) DesiredState(ctx context.Context, nodeID string) (NodeState, e
 			return NodeState{}, err
 		}
 	}
-	return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Assignment: assignment, Pool: poolAssignment}, nil
+	drain, err := loadDrain(ctx, q, node.ID)
+	if err != nil {
+		return NodeState{}, err
+	}
+	return NodeState{SpecVersion: SpecVersion, NodeID: node.ID, Status: node.Status, Assignment: assignment, Pool: poolAssignment, Drain: drain}, nil
 }
 
 // ReportHealthcheck applies a node's healthcheck result: pass transitions the

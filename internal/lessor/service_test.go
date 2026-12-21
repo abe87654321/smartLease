@@ -56,6 +56,27 @@ type fakeLessorStore struct {
 	activeClasses []string
 	accounts      []OwnerAccount
 	revenueMonths []OwnerRevenueMonth
+
+	// Calendar (B3-04) fakes.
+	declareCalled   bool
+	declareParams   CalendarWriteParams
+	declareErr      error
+	cancelCalled    bool
+	cancelParams    CalendarCancelParams
+	cancelErr       error
+	calendarWindows []CalendarWindow
+	listCalledOwner string
+	listCalendarErr error
+	admission       AdmissionInput
+	admissionErr    error
+	drainDue        []CalendarWindow
+	lastDrainLead   time.Duration
+	markDrainingOK  bool
+	markActiveOK    bool
+	markCancelledOK bool
+	markErr         error
+	reportDrainOK   bool
+	reportDrainErr  error
 }
 
 func (f *fakeLessorStore) GetLessorActorContext(context.Context, string) (ActorContext, error) {
@@ -117,6 +138,62 @@ func (f *fakeLessorStore) ListOwnerRevenueByMonth(context.Context, string) ([]Ow
 func (f *fakeLessorStore) ListOwnerActiveNodeClasses(context.Context, string, string, time.Time) ([]string, error) {
 	f.activeClassesCalls++
 	return f.activeClasses, nil
+}
+func (f *fakeLessorStore) DeclareCalendarWindow(_ context.Context, p CalendarWriteParams) (CalendarWindow, error) {
+	f.declareCalled = true
+	f.declareParams = p
+	if f.declareErr != nil {
+		return CalendarWindow{}, f.declareErr
+	}
+	f.calendarWindows = append(f.calendarWindows, p.Window)
+	return p.Window, nil
+}
+func (f *fakeLessorStore) CancelCalendarWindow(_ context.Context, p CalendarCancelParams) (CalendarWindow, error) {
+	f.cancelCalled = true
+	f.cancelParams = p
+	if f.cancelErr != nil {
+		return CalendarWindow{}, f.cancelErr
+	}
+	for i := range f.calendarWindows {
+		if f.calendarWindows[i].ID == p.WindowID {
+			f.calendarWindows[i].Status = CalendarStatusCancelled
+			f.calendarWindows[i].UpdatedAt = p.Now
+			return f.calendarWindows[i], nil
+		}
+	}
+	return CalendarWindow{}, ErrCalendarWindowNotFound
+}
+func (f *fakeLessorStore) ListCalendarWindows(_ context.Context, ownerID string) ([]CalendarWindow, error) {
+	f.listCalledOwner = ownerID
+	if f.listCalendarErr != nil {
+		return nil, f.listCalendarErr
+	}
+	return f.calendarWindows, nil
+}
+func (f *fakeLessorStore) AdmissionContext(_ context.Context, _ string, _ time.Time) (AdmissionInput, error) {
+	return f.admission, f.admissionErr
+}
+func (f *fakeLessorStore) ListDueDrainWindows(_ context.Context, _ time.Time, drainLead time.Duration) ([]CalendarWindow, error) {
+	f.lastDrainLead = drainLead
+	return f.drainDue, nil
+}
+func (f *fakeLessorStore) MarkWindowDraining(_ context.Context, _ string, _ time.Time) (bool, error) {
+	return f.markDrainingOK, f.markErr
+}
+func (f *fakeLessorStore) ListSelfUseStarting(context.Context, time.Time) ([]CalendarWindow, error) {
+	return nil, nil
+}
+func (f *fakeLessorStore) MarkSelfUseActive(_ context.Context, _ string, _ time.Time) (bool, error) {
+	return f.markActiveOK, f.markErr
+}
+func (f *fakeLessorStore) ListSelfUseEnding(context.Context, time.Time) ([]CalendarWindow, error) {
+	return nil, nil
+}
+func (f *fakeLessorStore) MarkSelfUseCancelled(_ context.Context, _ string, _ time.Time) (bool, error) {
+	return f.markCancelledOK, f.markErr
+}
+func (f *fakeLessorStore) ReportDrainComplete(_ context.Context, _ string, _ time.Time) (bool, error) {
+	return f.reportDrainOK, f.reportDrainErr
 }
 
 // fakeLessorCatalog is an in-memory lessor.Catalog for unit tests.

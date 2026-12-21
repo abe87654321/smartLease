@@ -195,6 +195,11 @@ type Gateway struct {
 	mu     sync.RWMutex
 	leases map[string]*leaseState
 	pools  map[string]*poolState
+	// draining (B3-04, §6.15) is the gateway-wide self-use drain flag: while
+	// set, every authenticated request (lease or pool key) answers 503
+	// NODE_DRAINING before slot/upstream/metering. It is read once per
+	// request, so in-flight requests finish normally.
+	draining bool
 
 	batchCounter uint64
 }
@@ -476,6 +481,20 @@ func (g *Gateway) SetSuspended(leaseID string, suspended bool) {
 		g.leases[leaseID] = state
 	}
 	state.suspended = suspended
+}
+
+// SetDraining sets or clears the gateway-wide self-use drain flag (B3-04,
+// §6.15). While draining the gateway answers 503 NODE_DRAINING for every
+// authenticated request — lease keys and pool session keys alike — before
+// slot acquisition, any upstream call and metering: no new work starts and
+// no usage batch is emitted for a refused request. The node agent pushes the
+// flag from the control-plane desired state (NodeState.Drain) and clears it
+// when the window ends; it is cleared with a fresh desired state, never
+// sticky.
+func (g *Gateway) SetDraining(draining bool) {
+	g.mu.Lock()
+	g.draining = draining
+	g.mu.Unlock()
 }
 
 // SetLeaseDomain binds leaseID to its per-lease TLS SNI domain. When set, a
@@ -795,6 +814,22 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
 			return
 		}
+	}
+	// B3-04 (§6.15): the self-use drain gate. The node is being returned to
+	// its owner: every authenticated request (lease key or pool session key)
+	// is refused with 503 NODE_DRAINING before slot, upstream and metering —
+	// no new work starts and nothing is metered for a refused request. The
+	// flag is read ONCE per request, here, after auth: in-flight requests
+	// that already passed the gate finish and are metered normally (the
+	// drain never cuts in-flight work). Invalid keys keep the generic 401
+	// above — the drain is not an existence oracle. No SNI/TLS surface
+	// change (hard rule 11).
+	g.mu.RLock()
+	draining := g.draining
+	g.mu.RUnlock()
+	if draining {
+		writeGatewayError(w, apierr.New(apierr.CodeNodeDraining, "node is draining for owner self-use; in-flight requests finish, new requests are refused"))
+		return
 	}
 	if auth.kind == "pool" {
 		// Pool mode: no control-plane suspension (lease concept), and no

@@ -38,6 +38,7 @@ func TestCodesMatchSpecAndOpenAPI(t *testing.T) {
 		"DRAFT_EXPIRED",
 		"WEBHOOK_URL_REJECTED",
 		"RATE_LIMITED",
+		"NODE_DRAINING",
 		"INTERNAL",
 	}
 

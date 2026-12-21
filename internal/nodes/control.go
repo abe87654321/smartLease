@@ -25,6 +25,7 @@ type ControlBackend interface {
 	ReportDeployStage(ctx context.Context, nodeID, leaseID, stage string) (DeployStageResult, error)
 	ReportPoolHealthcheck(ctx context.Context, nodeID, deploymentID string, passed bool) (PoolHealthcheckResult, error)
 	ReportUsageBatch(ctx context.Context, nodeID string, batch UsageBatchInput) (UsageBatchResult, error)
+	ReportDrainComplete(ctx context.Context, nodeID string) (DrainCompleteResult, error)
 }
 
 type nodeContextKey struct{}
@@ -211,6 +212,38 @@ func NewControlHandler(backend ControlBackend) (http.Handler, error) {
 			return
 		}
 		res, err := backend.ReportPoolHealthcheck(r.Context(), node.ID, req.DeploymentID, req.Passed)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		res.SpecVersion = SpecVersion
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /node/v1/drain-complete", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeControlError(w, badControlRequest("invalid request body"))
+			return
+		}
+		// Strict JSON (B3-04, §6.15): the body carries NO fields — the node
+		// identity is the verified mTLS client certificate and the window is
+		// resolved server-side from the node's active drain. Any body is
+		// rejected, so a node can never steer the report to another window
+		// or node.
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := decodeControlJSON(raw, &struct{}{}); err != nil {
+				writeControlError(w, badControlRequest("drain-complete takes no body fields"))
+				return
+			}
+		}
+		res, err := backend.ReportDrainComplete(r.Context(), node.ID)
 		if err != nil {
 			writeControlError(w, mapControlError(err))
 			return

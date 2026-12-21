@@ -24,6 +24,7 @@ import (
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/region"
@@ -50,6 +51,45 @@ const (
 	ReasonInsufficientBalance = "INSUFFICIENT_BALANCE"
 	ReasonRenewalApproved     = "RENEWAL_APPROVED"
 )
+
+// ErrRenewalCalendarBlocked is returned when the lease node's sale calendar
+// does not admit the renewal period (B3-04, §6.15): the renewal is a HARD
+// 409 NO_CAPACITY and NEVER becomes pending_confirmation (DECISIONS B3-01
+// fix round 1, Q2). On the worker path blocked leases are skipped (logged,
+// retried next evaluation pass); on the Renew path the un-consumed
+// confirmation survives (the transaction rolls back) for a later attempt.
+var ErrRenewalCalendarBlocked = errors.New("lease: renewal blocked by the node's sale calendar")
+
+// renewalCalendarAdmitted checks the node's §6.15 admission over
+// [newStart, newEnd) under the node row lock (FOR UPDATE): a concurrent
+// calendar declare holding that lock is observed before the decision, so
+// the gate is authoritative at commit time. A missing node fails closed as
+// blocked; a platform node (no owner) is always allowed.
+func renewalCalendarAdmitted(ctx context.Context, q *db.Queries, nodeID string, newStart, newEnd, now time.Time) error {
+	if nodeID == "" {
+		return nil
+	}
+	row, err := q.GetNodeAdmissionContextForUpdate(ctx, db.GetNodeAdmissionContextForUpdateParams{NodeID: nodeID, Now: ts(now)})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrRenewalCalendarBlocked
+		}
+		return err
+	}
+	windows, err := q.ListNodeCalendarWindows(ctx, nodeID)
+	if err != nil {
+		return err
+	}
+	owner := ""
+	if row.OwnerID.Valid {
+		owner = row.OwnerID.String
+	}
+	in := lessor.AdmissionInputFromNodeRow(true, row.Status, owner, row.Timezone, row.Retiring, db.CalendarWindowsFromNodeRows(windows))
+	if lessor.EvaluateAdmission(in, newStart, newEnd, now) != lessor.AdmissionAllowed {
+		return ErrRenewalCalendarBlocked
+	}
+	return nil
+}
 
 // ErrRenewalDenied is returned when an approved renewal can no longer proceed
 // (policy off, stop_after reached, or agent inactive).
@@ -986,7 +1026,8 @@ func isSkippableLeaseJobError(err error) bool {
 		errors.Is(err, ErrVersionConflict) ||
 		errors.Is(err, billing.ErrNoOpenHold) ||
 		errors.Is(err, billing.ErrHoldState) ||
-		errors.Is(err, billing.ErrLeaseNotActive)
+		errors.Is(err, billing.ErrLeaseNotActive) ||
+		errors.Is(err, ErrRenewalCalendarBlocked)
 }
 
 func (s *Service) evaluateRenewalLease(ctx context.Context, leaseID string, now time.Time) (RenewalResult, error) {
@@ -1054,6 +1095,15 @@ func (s *Service) evaluateRenewalLease(ctx context.Context, leaseID string, now 
 		return RenewalResult{}, nil
 	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return RenewalResult{}, err
+	}
+
+	// B3-04 (§6.15, Q2): a calendar collision on the NEW period is a HARD
+	// rejection — never pending_confirmation. The cap path is orthogonal:
+	// it still applies when the calendar admits the period.
+	if leaseRow.NodeID.Valid {
+		if err := renewalCalendarAdmitted(ctx, q, leaseRow.NodeID.String, comp.NewPeriodStart, comp.NewPeriodEnd, now); err != nil {
+			return RenewalResult{}, err
+		}
 	}
 
 	switch comp.Decision.Action {
@@ -1289,6 +1339,16 @@ func (s *Service) Renew(ctx context.Context, in RenewInput) (RenewalResult, erro
 	}
 	if comp.Decision.Action == RenewalActionExpire {
 		return RenewalResult{}, ErrRenewalDenied
+	}
+	// B3-04 (§6.15, Q2): re-check the calendar over the new period under the
+	// locks (lease + node row). A self-use window declared after the
+	// confirmation was created is a HARD 409: the confirmation is NOT
+	// consumed (this transaction rolls back) and the lease stays expiring
+	// for the next attempt.
+	if leaseRow.NodeID.Valid {
+		if err := renewalCalendarAdmitted(ctx, q, leaseRow.NodeID.String, comp.NewPeriodStart, comp.NewPeriodEnd, now); err != nil {
+			return RenewalResult{}, err
+		}
 	}
 	freshSub, _, _, err := comp.subject(leaseRow, walletRow.Currency)
 	if err != nil {

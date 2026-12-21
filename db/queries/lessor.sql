@@ -177,3 +177,232 @@ WHERE e.owner_id = $1
   AND e.kind IN ('owner.revenue_accrual', 'owner.revenue_reversal')
 GROUP BY e.region_id, r.currency, to_char(e.created_at AT TIME ZONE r.timezone, 'YYYY-MM')
 ORDER BY e.region_id ASC, month ASC;
+
+-- ---------------------------------------------------------------------------
+-- Sale calendar, admission and self-use drain (B3-04, §6.15).
+-- Window validity CHECKs live in migration 0024; every state transition
+-- below is a guarded UPDATE (one winner, reruns are no-ops). weekday and the
+-- wall-clock columns are exchanged as text (NULL <-> '' / 'HH24:MI:SS') so
+-- the Go side never touches driver time-of-day types.
+
+-- name: GetNodeForCalendarUpdate :one
+-- Declare tx: locks the node row so the owner, region and retirement
+-- predicates are re-checked under the same lock the admission paths rely on
+-- (hard rule 10). The region timezone is the authoritative IANA zone for
+-- weekly wall-clock expansion (fetched here, never client-supplied).
+SELECT n.id, n.region_id, n.status, n.owner_id, r.timezone,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM node_retirements rt
+           WHERE rt.node_id = n.id
+             AND rt.status IN ('notice', 'retiring')
+             AND rt.effective_at > sqlc.arg(now)::timestamptz
+       ) THEN true ELSE false END AS retiring
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.id = sqlc.arg(node_id)::text
+FOR UPDATE;
+
+-- name: ListNodeCalendarWindows :many
+-- The node's non-cancelled calendar windows (deterministic order).
+SELECT w.id, w.node_id, w.owner_id, w.kind,
+       COALESCE(w.weekday::text, '')::text AS weekday,
+       COALESCE(to_char(w.start_local, 'HH24:MI:SS'), '')::text AS start_local,
+       COALESCE(to_char(w.end_local, 'HH24:MI:SS'), '')::text AS end_local,
+       w.starts_at, w.ends_at, w.status, w.min_lead_hours,
+       w.created_at, w.updated_at
+FROM node_availability w
+WHERE w.node_id = $1
+  AND w.status <> 'cancelled'
+ORDER BY w.created_at ASC, w.id ASC;
+
+-- name: ListOwnerCalendarWindows :many
+-- Owner-only calendar read (non-cancelled, deterministic order; cross-owner
+-- rows are simply absent — the query is owner-scoped, no oracle).
+SELECT w.id, w.node_id, w.owner_id, w.kind,
+       COALESCE(w.weekday::text, '')::text AS weekday,
+       COALESCE(to_char(w.start_local, 'HH24:MI:SS'), '')::text AS start_local,
+       COALESCE(to_char(w.end_local, 'HH24:MI:SS'), '')::text AS end_local,
+       w.starts_at, w.ends_at, w.status, w.min_lead_hours,
+       w.created_at, w.updated_at
+FROM node_availability w
+WHERE w.owner_id = $1
+  AND w.status <> 'cancelled'
+ORDER BY w.node_id ASC, w.created_at ASC, w.id ASC;
+
+-- name: InsertCalendarWindow :one
+-- New window, always 'declared' (the worker and the control channel move the
+-- state forward; the owner cannot skip the drain).
+INSERT INTO node_availability (
+    id, node_id, owner_id, kind,
+    weekday, start_local, end_local, starts_at, ends_at,
+    status, min_lead_hours, created_at, updated_at
+) VALUES (
+    $1, $2, $3, $4,
+    NULLIF(sqlc.narg('weekday')::text, '')::smallint,
+    NULLIF(sqlc.narg('start_local')::text, '')::time,
+    NULLIF(sqlc.narg('end_local')::text, '')::time,
+    sqlc.narg('starts_at')::timestamptz,
+    sqlc.narg('ends_at')::timestamptz,
+    'declared', $5, $6, $6
+)
+RETURNING id, node_id, owner_id, kind,
+          COALESCE(weekday::text, '')::text AS weekday,
+          COALESCE(to_char(start_local, 'HH24:MI:SS'), '')::text AS start_local,
+          COALESCE(to_char(end_local, 'HH24:MI:SS'), '')::text AS end_local,
+          starts_at, ends_at, status, min_lead_hours,
+          created_at, updated_at;
+
+-- name: GetCalendarWindowForUpdate :one
+-- Window row plus the node's region (event payloads), locking the WINDOW row
+-- only (drain/control txs never take the node lock — no contention with
+-- heartbeats).
+SELECT w.id, w.node_id, w.owner_id, w.kind,
+       COALESCE(w.weekday::text, '')::text AS weekday,
+       COALESCE(to_char(w.start_local, 'HH24:MI:SS'), '')::text AS start_local,
+       COALESCE(to_char(w.end_local, 'HH24:MI:SS'), '')::text AS end_local,
+       w.starts_at, w.ends_at, w.status, w.min_lead_hours,
+       n.region_id, r.timezone, w.created_at, w.updated_at
+FROM node_availability w
+JOIN nodes n ON n.id = w.node_id
+JOIN regions r ON r.id = n.region_id
+WHERE w.id = $1
+FOR UPDATE OF w;
+
+-- name: CancelCalendarWindow :execrows
+-- Guarded cancel: only a 'declared' window can be cancelled; the lead-boundary
+-- lock is enforced by the caller (the service) under this same window lock.
+UPDATE node_availability
+SET status = 'cancelled',
+    updated_at = $2
+WHERE id = $1
+  AND status = 'declared';
+
+-- name: GetNodeAdmissionContext :one
+-- Shared §6.15 admission state for one node: the node row (existence, status,
+-- owner), the region IANA timezone (weekly wall-clock expansion) and the
+-- B3-07 retirement predicate. Lock-free read.
+SELECT n.id AS node_id, n.region_id, n.status, n.owner_id, r.timezone,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM node_retirements rt
+           WHERE rt.node_id = n.id
+             AND rt.status IN ('notice', 'retiring')
+             AND rt.effective_at > sqlc.arg(now)::timestamptz
+       ) THEN true ELSE false END AS retiring
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.id = sqlc.arg(node_id)::text;
+
+-- name: GetNodeAdmissionContextForUpdate :one
+-- Same as GetNodeAdmissionContext but locking the node row: the session
+-- transaction uses it as its final calendar gate (a concurrent calendar
+-- declare holds this lock while inserting its window, so the session sees
+-- the calendar state under lock).
+SELECT n.id AS node_id, n.region_id, n.status, n.owner_id, r.timezone,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM node_retirements rt
+           WHERE rt.node_id = n.id
+             AND rt.status IN ('notice', 'retiring')
+             AND rt.effective_at > sqlc.arg(now)::timestamptz
+       ) THEN true ELSE false END AS retiring
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.id = sqlc.arg(node_id)::text
+FOR UPDATE OF n;
+
+-- name: GetNodeActiveDrainWindow :one
+-- The self-use drain the node gateway must enforce: a self_use window that
+-- is draining, drained or active (the whole pre-sale/owner-use span). At most
+-- one exists (ad-hoc windows never overlap).
+SELECT id, node_id, kind, status, starts_at, ends_at
+FROM node_availability
+WHERE node_id = $1
+  AND kind = 'self_use'
+  AND status IN ('draining', 'drained', 'active')
+ORDER BY starts_at ASC
+LIMIT 1;
+
+-- name: ListDueDrainWindows :many
+-- calendar.drain tick (1): 'declared' self_use windows whose drain deadline
+-- (starts_at - drain_lead) has arrived.
+SELECT id, node_id, kind, status, starts_at, ends_at
+FROM node_availability
+WHERE kind = 'self_use'
+  AND status = 'declared'
+  AND starts_at - sqlc.arg(drain_lead)::text::interval <= sqlc.arg(now)::timestamptz
+ORDER BY starts_at ASC, id ASC;
+
+-- name: MarkWindowDraining :execrows
+-- calendar.drain tick (1) transition: guarded declared -> draining (one
+-- winner; a concurrent tick or an already-moved window gets 0 rows).
+UPDATE node_availability
+SET status = 'draining',
+    updated_at = $2
+WHERE id = $1
+  AND status = 'declared';
+
+-- name: ListSelfUseStarting :many
+-- calendar.drain tick (2): self_use windows whose starts_at has arrived
+-- (any pre-active state: a missed drain tick must not block the start).
+SELECT id, node_id, kind, status, starts_at, ends_at
+FROM node_availability
+WHERE kind = 'self_use'
+  AND status IN ('declared', 'draining', 'drained')
+  AND starts_at <= sqlc.arg(now)::timestamptz
+ORDER BY starts_at ASC, id ASC;
+
+-- name: MarkSelfUseActive :execrows
+-- calendar.drain tick (2) transition: guarded -> active at starts_at.
+UPDATE node_availability
+SET status = 'active',
+    updated_at = $2
+WHERE id = $1
+  AND status IN ('declared', 'draining', 'drained');
+
+-- name: ListSelfUseEnding :many
+-- calendar.drain tick (3): self_use windows whose ends_at has arrived (the
+-- node returns to sale; every state cancels — a window that never drained
+-- still closes).
+SELECT id, node_id, kind, status, starts_at, ends_at
+FROM node_availability
+WHERE kind = 'self_use'
+  AND status IN ('declared', 'draining', 'drained', 'active')
+  AND ends_at <= sqlc.arg(now)::timestamptz
+ORDER BY ends_at ASC, id ASC;
+
+-- name: MarkSelfUseCancelled :execrows
+-- calendar.drain tick (3) transition: guarded -> cancelled at ends_at.
+UPDATE node_availability
+SET status = 'cancelled',
+    updated_at = $2
+WHERE id = $1
+  AND status IN ('declared', 'draining', 'drained', 'active');
+
+-- name: ReportDrainCompleteWindow :execrows
+-- Control channel drain_complete: guarded declared/draining -> drained
+-- (the node reports it stopped serving; a late report for an already
+-- active/cancelled window gets 0 rows and is answered idempotently).
+UPDATE node_availability
+SET status = 'drained',
+    updated_at = $2
+WHERE id = $1
+  AND status IN ('declared', 'draining');
+
+-- name: HasUndeclaredSelfUseViolation :one
+-- Undeclared self-use dedupe: at most one 'violation' reputation row per
+-- (owner, node, usage batch) — a replayed batch never double-counts.
+SELECT EXISTS (
+    SELECT 1 FROM lessor_reputation_events
+    WHERE owner_id = $1
+      AND node_id = $2
+      AND kind = 'violation'
+      AND ref_id = $3
+)::boolean AS "exists";
+
+-- name: InsertUndeclaredSelfUseViolation :exec
+-- Undeclared self-use record: the fixed 'violation' weight is written at
+-- record time (B3-06 recomputes the rolling score from these rows).
+INSERT INTO lessor_reputation_events (
+    owner_id, node_id, kind, delta, ref_id, created_at
+) VALUES (
+    $1, $2, 'violation', sqlc.arg(delta)::text::numeric, $3, $4
+);

@@ -6,6 +6,9 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -666,4 +669,585 @@ func numericToFloat64(n pgtype.Numeric) *float64 {
 	}
 	f := f8.Float64
 	return &f
+}
+
+// ---------------------------------------------------------------------------
+// Sale calendar, admission and self-use drain (B3-04, §6.15).
+// Window validity CHECKs live in migration 0024; every state transition is a
+// guarded UPDATE (one winner, reruns are no-ops). The node row lock is the
+// declare/cancel/admission gate (hard rule 10: region re-checked under it).
+
+// DeclareCalendarWindow implements lessor.Store atomically: it locks the
+// node row, re-checks the owner/region predicates (every failure is the
+// same no-oracle ErrNodeNotFound — a cross-owner or region-mismatched node
+// is indistinguishable from an unknown one), re-runs the authoritative
+// ad-hoc overlap and minimum-lead checks, inserts the window (status
+// 'declared') and writes the lessor.calendar.declared event + audit row in
+// one transaction.
+func (s *Store) DeclareCalendarWindow(ctx context.Context, params lessor.CalendarWriteParams) (lessor.CalendarWindow, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	w := params.Window
+	node, err := q.GetNodeForCalendarUpdate(ctx, GetNodeForCalendarUpdateParams{
+		NodeID: w.NodeID, Now: ts(params.Now),
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.CalendarWindow{}, lessor.ErrNodeNotFound
+		}
+		return lessor.CalendarWindow{}, err
+	}
+	if !node.OwnerID.Valid || node.OwnerID.String != params.OwnerID || node.RegionID != params.ProfileRegion {
+		return lessor.CalendarWindow{}, lessor.ErrNodeNotFound
+	}
+	// The region IANA zone is the authoritative input for weekly
+	// wall-clock expansion (fetched under the node lock, never supplied by
+	// the client). An unloadable zone is a server misconfiguration: fail
+	// closed with an internal error, never a client-visible calendar error.
+	loc, err := time.LoadLocation(node.Timezone)
+	if err != nil {
+		return lessor.CalendarWindow{}, fmt.Errorf("lessor: region timezone %q: %w", node.Timezone, err)
+	}
+	rows, err := q.ListNodeCalendarWindows(ctx, node.ID)
+	if err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	existing := CalendarWindowsFromNodeRows(rows)
+	// Authoritative ad-hoc overlap (under the node row lock): a new
+	// self_use/sold window may not overlap another non-cancelled ad-hoc
+	// window of the node. Weekly windows may underlap — the ad-hoc window
+	// wins at admission (§6.15, decision B).
+	if w.IsAdHoc() {
+		for i := range existing {
+			ex := &existing[i]
+			if ex.IsAdHoc() && !ex.StartsAt.IsZero() &&
+				ex.StartsAt.Before(w.EndsAt) && w.StartsAt.Before(ex.EndsAt) {
+				return lessor.CalendarWindow{}, lessor.ErrCalendarOverlap
+			}
+		}
+	}
+	// Authoritative minimum-lead: the window's next start must be at least
+	// min_lead_hours after now (default 24 h, per-row override).
+	lead := w.LeadDuration()
+	if lead > 0 {
+		ns := w.NextStart(params.Now, loc)
+		if ns.IsZero() || ns.Before(params.Now.Add(lead)) {
+			return lessor.CalendarWindow{}, lessor.ErrCalendarLead
+		}
+	}
+	row, err := q.InsertCalendarWindow(ctx, InsertCalendarWindowParams{
+		ID:           w.ID,
+		NodeID:       w.NodeID,
+		OwnerID:      w.OwnerID,
+		Kind:         w.Kind,
+		Weekday:      nullableText(w.WeekdayText()),
+		StartLocal:   nullableText(w.StartLocalText()),
+		EndLocal:     nullableText(w.EndLocalText()),
+		StartsAt:     tsOrNull(w.StartsAt),
+		EndsAt:       tsOrNull(w.EndsAt),
+		MinLeadHours: int32(w.MinLeadHours),
+		CreatedAt:    ts(params.Now),
+	})
+	if err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	payload, err := json.Marshal(struct {
+		WindowID string `json:"window_id"`
+		NodeID   string `json:"node_id"`
+		OwnerID  string `json:"owner_id"`
+		Kind     string `json:"kind"`
+		RegionID string `json:"region_id"`
+	}{
+		WindowID: w.ID, NodeID: w.NodeID, OwnerID: w.OwnerID,
+		Kind: w.Kind, RegionID: node.RegionID,
+	})
+	if err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	digest := sha256.Sum256(payload)
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  params.WalletID,
+		AgentID:   nullableText(params.AgentID),
+		Type:      "lessor.calendar.declared",
+		Payload:   payload,
+		CreatedAt: ts(params.Now),
+	}); err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(params.AgentID),
+		UserID:       nullableText(params.OwnerID),
+		Action:       "lessor.calendar.declared",
+		ParamsDigest: digest[:],
+		Result:       nullableText("ok"),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	return CalendarWindowFromInsertRow(row), nil
+}
+
+// CancelCalendarWindow implements lessor.Store atomically: it locks the
+// window row, re-checks the owner predicate (no-oracle ErrCalendarWindowNotFound)
+// and the lead-boundary lock (ErrCalendarLocked — no silent change under a
+// renter's feet), runs the guarded declared -> cancelled UPDATE (one
+// winner), writes the lessor.calendar.cancelled event + audit row and
+// returns the cancelled window.
+func (s *Store) CancelCalendarWindow(ctx context.Context, params lessor.CalendarCancelParams) (lessor.CalendarWindow, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	row, err := q.GetCalendarWindowForUpdate(ctx, params.WindowID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.CalendarWindow{}, lessor.ErrCalendarWindowNotFound
+		}
+		return lessor.CalendarWindow{}, err
+	}
+	// No oracle: a cross-owner window is indistinguishable from an unknown
+	// one (identical 404 at the API layer).
+	if row.OwnerID != params.OwnerID {
+		return lessor.CalendarWindow{}, lessor.ErrCalendarWindowNotFound
+	}
+	w := CalendarWindowFromWindowRow(row)
+	loc, err := time.LoadLocation(row.Timezone)
+	if err != nil {
+		return lessor.CalendarWindow{}, fmt.Errorf("lessor: region timezone %q: %w", row.Timezone, err)
+	}
+	if w.Locked(params.Now, loc) {
+		return lessor.CalendarWindow{}, lessor.ErrCalendarLocked
+	}
+	rows, err := q.CancelCalendarWindow(ctx, CancelCalendarWindowParams{
+		ID: w.ID, UpdatedAt: ts(params.Now),
+	})
+	if err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	if rows != 1 {
+		return lessor.CalendarWindow{}, lessor.ErrCalendarLocked
+	}
+	payload, err := json.Marshal(struct {
+		WindowID string `json:"window_id"`
+		NodeID   string `json:"node_id"`
+		OwnerID  string `json:"owner_id"`
+		Kind     string `json:"kind"`
+		RegionID string `json:"region_id"`
+	}{
+		WindowID: w.ID, NodeID: w.NodeID, OwnerID: w.OwnerID,
+		Kind: w.Kind, RegionID: row.RegionID,
+	})
+	if err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	digest := sha256.Sum256(payload)
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  params.WalletID,
+		AgentID:   nullableText(params.AgentID),
+		Type:      "lessor.calendar.cancelled",
+		Payload:   payload,
+		CreatedAt: ts(params.Now),
+	}); err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(params.AgentID),
+		UserID:       nullableText(params.OwnerID),
+		Action:       "lessor.calendar.cancelled",
+		ParamsDigest: digest[:],
+		Result:       nullableText("ok"),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return lessor.CalendarWindow{}, err
+	}
+	w.Status = lessor.CalendarStatusCancelled
+	w.UpdatedAt = params.Now
+	return w, nil
+}
+
+// ListCalendarWindows implements lessor.Store (owner-scoped read; cross-owner
+// rows are simply absent — no oracle).
+func (s *Store) ListCalendarWindows(ctx context.Context, ownerID string) ([]lessor.CalendarWindow, error) {
+	rows, err := s.q.ListOwnerCalendarWindows(ctx, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lessor.CalendarWindow, 0, len(rows))
+	for i := range rows {
+		out = append(out, CalendarWindowFromOwnerRow(rows[i]))
+	}
+	return out, nil
+}
+
+// AdmissionContext implements lessor.Store: the lock-free §6.15 admission
+// state for one node. A missing node is NOT an error — it yields
+// AdmissionInput{NodeExists: false} (admission: no_capacity).
+func (s *Store) AdmissionContext(ctx context.Context, nodeID string, now time.Time) (lessor.AdmissionInput, error) {
+	row, err := s.q.GetNodeAdmissionContext(ctx, GetNodeAdmissionContextParams{
+		NodeID: nodeID, Now: ts(now),
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.AdmissionInput{}, nil
+		}
+		return lessor.AdmissionInput{}, err
+	}
+	windows, err := s.q.ListNodeCalendarWindows(ctx, row.NodeID)
+	if err != nil {
+		return lessor.AdmissionInput{}, err
+	}
+	in := lessor.AdmissionInputFromNodeRow(true, row.Status, textOf(row.OwnerID), row.Timezone, row.Retiring, CalendarWindowsFromNodeRows(windows))
+	return in, nil
+}
+
+// ListDueDrainWindows implements lessor.Store (calendar.drain tick 1 scan).
+func (s *Store) ListDueDrainWindows(ctx context.Context, now time.Time, drainLead time.Duration) ([]lessor.CalendarWindow, error) {
+	rows, err := s.q.ListDueDrainWindows(ctx, ListDueDrainWindowsParams{
+		DrainLead: formatPGInterval(drainLead), Now: ts(now),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lessor.CalendarWindow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, calendarWindowFromTickRow(row.ID, row.NodeID, row.Kind, row.Status, row.StartsAt, row.EndsAt))
+	}
+	return out, nil
+}
+
+// MarkWindowDraining implements lessor.Store (calendar.drain tick 1): the
+// guarded declared -> draining transition plus its platform-scoped
+// node.self_use_draining event/audit in one transaction. ok=false when a
+// concurrent tick or cancel already moved the window (idempotent no-op).
+func (s *Store) MarkWindowDraining(ctx context.Context, windowID string, now time.Time) (bool, error) {
+	return s.markWindowTransition(ctx, windowID, "node.self_use_draining", func(ctx context.Context, q *Queries, id string, at pgtype.Timestamptz) (int64, error) {
+		return q.MarkWindowDraining(ctx, MarkWindowDrainingParams{ID: id, UpdatedAt: at})
+	}, now)
+}
+
+// ListSelfUseStarting implements lessor.Store (calendar.drain tick 2 scan).
+func (s *Store) ListSelfUseStarting(ctx context.Context, now time.Time) ([]lessor.CalendarWindow, error) {
+	rows, err := s.q.ListSelfUseStarting(ctx, ts(now))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lessor.CalendarWindow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, calendarWindowFromTickRow(row.ID, row.NodeID, row.Kind, row.Status, row.StartsAt, row.EndsAt))
+	}
+	return out, nil
+}
+
+// MarkSelfUseActive implements lessor.Store (calendar.drain tick 2): the
+// guarded -> active transition at starts_at plus the node.self_use_started
+// event/audit. A window that never drained still starts (the scan covers
+// every pre-active state).
+func (s *Store) MarkSelfUseActive(ctx context.Context, windowID string, now time.Time) (bool, error) {
+	return s.markWindowTransition(ctx, windowID, "node.self_use_started", func(ctx context.Context, q *Queries, id string, at pgtype.Timestamptz) (int64, error) {
+		return q.MarkSelfUseActive(ctx, MarkSelfUseActiveParams{ID: id, UpdatedAt: at})
+	}, now)
+}
+
+// ListSelfUseEnding implements lessor.Store (calendar.drain tick 3 scan).
+func (s *Store) ListSelfUseEnding(ctx context.Context, now time.Time) ([]lessor.CalendarWindow, error) {
+	rows, err := s.q.ListSelfUseEnding(ctx, ts(now))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lessor.CalendarWindow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, calendarWindowFromTickRow(row.ID, row.NodeID, row.Kind, row.Status, row.StartsAt, row.EndsAt))
+	}
+	return out, nil
+}
+
+// MarkSelfUseCancelled implements lessor.Store (calendar.drain tick 3): the
+// guarded -> cancelled transition at ends_at plus the node.self_use_ended
+// event/audit (the node returns to sale).
+func (s *Store) MarkSelfUseCancelled(ctx context.Context, windowID string, now time.Time) (bool, error) {
+	return s.markWindowTransition(ctx, windowID, "node.self_use_ended", func(ctx context.Context, q *Queries, id string, at pgtype.Timestamptz) (int64, error) {
+		return q.MarkSelfUseCancelled(ctx, MarkSelfUseCancelledParams{ID: id, UpdatedAt: at})
+	}, now)
+}
+
+// ReportDrainComplete implements lessor.Store: the node's control channel
+// reports it stopped serving for its drain window. The guarded
+// declared/draining -> drained transition plus the node.drain_completed
+// event/audit commit in one transaction. ok=false when the node has no
+// active drain window or the window already moved past 'drained' (a late or
+// duplicate report is answered as an idempotent no-op, never an error).
+func (s *Store) ReportDrainComplete(ctx context.Context, nodeID string, now time.Time) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	drain, err := q.GetNodeActiveDrainWindow(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.Commit(ctx); err != nil {
+				return false, err
+			}
+			return false, nil
+		}
+		return false, err
+	}
+	rows, err := q.ReportDrainCompleteWindow(ctx, ReportDrainCompleteWindowParams{
+		ID: drain.ID, UpdatedAt: ts(now),
+	})
+	if err != nil {
+		return false, err
+	}
+	if rows != 1 {
+		// Already drained (duplicate report) or already active/cancelled
+		// (late report): idempotent no-op ack.
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	w, err := q.GetCalendarWindowForUpdate(ctx, drain.ID)
+	if err != nil {
+		return false, err
+	}
+	payload, err := json.Marshal(struct {
+		WindowID string `json:"window_id"`
+		NodeID   string `json:"node_id"`
+		OwnerID  string `json:"owner_id"`
+		Kind     string `json:"kind"`
+		RegionID string `json:"region_id"`
+		Status   string `json:"status"`
+	}{
+		WindowID: w.ID, NodeID: w.NodeID, OwnerID: w.OwnerID,
+		Kind: w.Kind, RegionID: w.RegionID, Status: w.Status,
+	})
+	if err != nil {
+		return false, err
+	}
+	if err := writeCalendarDrainEvent(ctx, q, "node.drain_completed", w.OwnerID, payload, now); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// markWindowTransition runs one guarded calendar window transition in its
+// own transaction: the guarded UPDATE (one winner; 0 rows means a concurrent
+// tick or cancel already moved the window — reported as ok=false, committed
+// as a no-op), then the platform-scoped event + audit row for the new
+// status. Idempotent throughout (SI-36).
+func (s *Store) markWindowTransition(
+	ctx context.Context,
+	windowID string,
+	eventType string,
+	transition func(ctx context.Context, q *Queries, id string, at pgtype.Timestamptz) (int64, error),
+	now time.Time,
+) (bool, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	rows, err := transition(ctx, q, windowID, ts(now))
+	if err != nil {
+		return false, err
+	}
+	if rows != 1 {
+		if err := tx.Commit(ctx); err != nil {
+			return false, err
+		}
+		return false, nil
+	}
+	w, err := q.GetCalendarWindowForUpdate(ctx, windowID)
+	if err != nil {
+		return false, err
+	}
+	payload, err := json.Marshal(struct {
+		WindowID string `json:"window_id"`
+		NodeID   string `json:"node_id"`
+		OwnerID  string `json:"owner_id"`
+		Kind     string `json:"kind"`
+		RegionID string `json:"region_id"`
+		Status   string `json:"status"`
+	}{
+		WindowID: w.ID, NodeID: w.NodeID, OwnerID: w.OwnerID,
+		Kind: w.Kind, RegionID: w.RegionID, Status: w.Status,
+	})
+	if err != nil {
+		return false, err
+	}
+	if err := writeCalendarDrainEvent(ctx, q, eventType, w.OwnerID, payload, now); err != nil {
+		return false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// writeCalendarDrainEvent records a platform-scoped self-use lifecycle event
+// plus an audit row. The self-use drain is a platform operation driven by
+// the owner's calendar (no acting agent, no wallet stream), so the event
+// carries the empty wallet id — invisible to every wallet-scoped stream —
+// and the audit row's principal is the window owner (the
+// writePoolDeploymentEvent precedent).
+func writeCalendarDrainEvent(ctx context.Context, q *Queries, eventType, ownerID string, payload []byte, now time.Time) error {
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  "",
+		AgentID:   pgtype.Text{},
+		Type:      eventType,
+		Payload:   payload,
+		CreatedAt: ts(now),
+	}); err != nil {
+		return err
+	}
+	digest := sha256.Sum256(payload)
+	return q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      pgtype.Text{},
+		UserID:       nullableText(ownerID),
+		Action:       eventType,
+		ParamsDigest: digest[:],
+		Result:       nullableText("ok"),
+		CreatedAt:    ts(now),
+	})
+}
+
+// CalendarWindowsFromNodeRows converts the generated node-scoped calendar
+// window rows (shared by the admission paths in internal/nodes,
+// internal/lease and internal/tokenflow).
+func CalendarWindowsFromNodeRows(rows []ListNodeCalendarWindowsRow) []lessor.CalendarWindow {
+	out := make([]lessor.CalendarWindow, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, calendarWindowFromNodeRow(row))
+	}
+	return out
+}
+
+// CalendarWindowFromInsertRow converts the InsertCalendarWindow RETURNING row.
+func CalendarWindowFromInsertRow(row InsertCalendarWindowRow) lessor.CalendarWindow {
+	return calendarWindowFromWindowFields(
+		row.ID, row.NodeID, row.OwnerID, row.Kind, row.Weekday,
+		row.StartLocal, row.EndLocal, row.StartsAt, row.EndsAt,
+		row.CreatedAt, row.UpdatedAt, row.Status, row.MinLeadHours,
+	)
+}
+
+// CalendarWindowFromOwnerRow converts a ListOwnerCalendarWindows row.
+func CalendarWindowFromOwnerRow(row ListOwnerCalendarWindowsRow) lessor.CalendarWindow {
+	return calendarWindowFromWindowFields(
+		row.ID, row.NodeID, row.OwnerID, row.Kind, row.Weekday,
+		row.StartLocal, row.EndLocal, row.StartsAt, row.EndsAt,
+		row.CreatedAt, row.UpdatedAt, row.Status, row.MinLeadHours,
+	)
+}
+
+// CalendarWindowFromWindowRow converts a GetCalendarWindowForUpdate row.
+func CalendarWindowFromWindowRow(row GetCalendarWindowForUpdateRow) lessor.CalendarWindow {
+	return calendarWindowFromWindowFields(
+		row.ID, row.NodeID, row.OwnerID, row.Kind, row.Weekday,
+		row.StartLocal, row.EndLocal, row.StartsAt, row.EndsAt,
+		row.CreatedAt, row.UpdatedAt, row.Status, row.MinLeadHours,
+	)
+}
+
+func calendarWindowFromNodeRow(row ListNodeCalendarWindowsRow) lessor.CalendarWindow {
+	return calendarWindowFromWindowFields(
+		row.ID, row.NodeID, row.OwnerID, row.Kind, row.Weekday,
+		row.StartLocal, row.EndLocal, row.StartsAt, row.EndsAt,
+		row.CreatedAt, row.UpdatedAt, row.Status, row.MinLeadHours,
+	)
+}
+
+func calendarWindowFromTickRow(id, nodeID, kind, status string, startsAt, endsAt pgtype.Timestamptz) lessor.CalendarWindow {
+	return lessor.CalendarWindow{
+		ID: id, NodeID: nodeID, Kind: kind, Status: status,
+		StartsAt: timeFrom(startsAt), EndsAt: timeFrom(endsAt),
+	}
+}
+
+func calendarWindowFromWindowFields(
+	id, nodeID, ownerID, kind, weekday, startLocal, endLocal string,
+	startsAt, endsAt, createdAt, updatedAt pgtype.Timestamptz,
+	status string, minLeadHours int32,
+) lessor.CalendarWindow {
+	w := lessor.CalendarWindow{
+		ID:           id,
+		NodeID:       nodeID,
+		OwnerID:      ownerID,
+		Kind:         kind,
+		Status:       status,
+		MinLeadHours: int(minLeadHours),
+		StartsAt:     timeFrom(startsAt),
+		EndsAt:       timeFrom(endsAt),
+		CreatedAt:    timeFrom(createdAt),
+		UpdatedAt:    timeFrom(updatedAt),
+	}
+	if weekday != "" {
+		if v, err := strconv.Atoi(weekday); err == nil {
+			w.Weekday = &v
+		}
+	}
+	if startLocal != "" {
+		s := normalizeWallClock(startLocal)
+		w.StartLocal = &s
+	}
+	if endLocal != "" {
+		s := normalizeWallClock(endLocal)
+		w.EndLocal = &s
+	}
+	return w
+}
+
+// normalizeWallClock maps the driver's 'HH24:MI:SS' wall-clock text to the
+// 'HH:MM' wire form (windows are 1 h aligned, so seconds are always 00).
+func normalizeWallClock(s string) string {
+	if i := strings.IndexByte(s, ':'); i > 0 {
+		if j := strings.IndexByte(s[i+1:], ':'); j >= 0 {
+			return s[:i+j+1]
+		}
+	}
+	return s
+}
+
+// tsOrNull renders a time.Time for a nullable timestamptz parameter
+// (zero -> NULL; ad-hoc windows leave the wall-clock columns NULL and vice
+// versa per the migration 0024 CHECK).
+func tsOrNull(t time.Time) pgtype.Timestamptz {
+	if t.IsZero() {
+		return pgtype.Timestamptz{}
+	}
+	return ts(t)
+}
+
+// formatPGInterval renders a duration as an exact Postgres interval literal
+// (whole milliseconds; the drain lead is configured in minutes).
+func formatPGInterval(d time.Duration) string {
+	return fmt.Sprintf("%d milliseconds", d.Milliseconds())
+}
+
+func textOf(t pgtype.Text) string {
+	if t.Valid {
+		return t.String
+	}
+	return ""
 }

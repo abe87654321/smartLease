@@ -41,15 +41,18 @@ func (stubTxBeginner) Begin(context.Context) (pgx.Tx, error) {
 // recordingTx records the statements executed inside the session transaction
 // without touching a database. Only the methods used by the generated
 // queries (and Commit/Rollback) are overridden. QueryRow results are queued
-// in call order (the session transaction issues exactly two row reads: the
-// contract lock, then the pool key lock).
+// in call order (the session transaction issues the contract lock, the pool
+// key lock, and — per candidate node of the calendar gate (B3-04) — the node
+// admission row lock). Query results (the per-node calendar read) are queued
+// separately.
 type recordingTx struct {
-	pgx.Tx   // embedded: unoverridden methods must not be called
-	sqls     []string
-	args     [][]any
-	rows     []pgx.Row
-	commit   bool
-	rowCalls int
+	pgx.Tx    // embedded: unoverridden methods must not be called
+	sqls      []string
+	args      [][]any
+	rows      []pgx.Row
+	queryRows []pgx.Rows
+	commit    bool
+	rowCalls  int
 	// tag is the command tag Exec returns; the default ("UPDATE 1") keeps
 	// guarded UPDATE ... (execrows) queries reporting one affected row.
 	tag pgconn.CommandTag
@@ -74,8 +77,46 @@ func (r *recordingTx) QueryRow(_ context.Context, sql string, args ...any) pgx.R
 	r.rows = rest
 	return row
 }
+func (r *recordingTx) Query(_ context.Context, sql string, args ...any) (pgx.Rows, error) {
+	r.sqls = append(r.sqls, sql)
+	r.args = append(r.args, args)
+	if len(r.queryRows) == 0 {
+		return nil, fmt.Errorf("recordingTx: unexpected Query %q", sql)
+	}
+	batch, rest := r.queryRows[0], r.queryRows[1:]
+	r.queryRows = rest
+	return batch, nil
+}
 func (r *recordingTx) Commit(context.Context) error   { r.commit = true; return nil }
 func (r *recordingTx) Rollback(context.Context) error { return nil }
+
+// queuedRows is a canned pgx.Rows: one queuedRow per result row (the only
+// Query the session transaction issues is the per-node calendar read).
+type queuedRows struct {
+	rows []queuedRow
+	pos  int
+}
+
+func (q *queuedRows) Close()                                       {}
+func (q *queuedRows) Err() error                                   { return nil }
+func (q *queuedRows) CommandTag() pgconn.CommandTag                { return pgconn.NewCommandTag("SELECT 0") }
+func (q *queuedRows) FieldDescriptions() []pgconn.FieldDescription { return nil }
+func (q *queuedRows) Conn() *pgx.Conn                              { return nil }
+func (q *queuedRows) TypeMap() *pgtype.Map                         { return nil }
+
+func (q *queuedRows) Next() bool {
+	if q.pos >= len(q.rows) {
+		return false
+	}
+	q.pos++
+	return true
+}
+
+func (q *queuedRows) Scan(dest ...any) error { return q.rows[q.pos-1].Scan(dest...) }
+func (q *queuedRows) Values() ([]any, error) {
+	return nil, errors.New("queuedRows: Values not implemented")
+}
+func (q *queuedRows) RawValues() [][]byte { return nil }
 
 type recordingBeginner struct{ tx *recordingTx }
 
@@ -198,6 +239,17 @@ func planQuotasRow(contractID string, validUntil pgtype.Timestamptz, maxConcurre
 		int32(60), "52", "1500",
 	}}
 }
+
+// admissionContextRow is the GetNodeAdmissionContextForUpdate row the
+// calendar gate (B3-04) reads under the node row lock: a healthy platform
+// node (no owner, no retirement, a loadable region zone).
+func admissionContextRow(nodeID, regionID string) queuedRow {
+	return queuedRow{cols: []any{nodeID, regionID, "active", pgtype.Text{}, "Asia/Shanghai", false}}
+}
+
+// emptyCalendarRows is a ListNodeCalendarWindows result with no windows (the
+// node's calendar is empty: admission is allowed).
+func emptyCalendarRows() *queuedRows { return &queuedRows{} }
 
 // stubPoolKeys fakes the endpoint-key lookup side of session resolution.
 type stubPoolKeys struct {
@@ -527,16 +579,19 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
 	ctx := context.Background()
 	lookup := planSessionLookup(t, "ek_1", "ct_1", "ag_1", "w_1", "cn-gd")
-	dep := tokenflow.PoolDeploymentRef{ID: "pd_1", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"}
+	dep := tokenflow.PoolDeploymentRef{ID: "pd_1", NodeID: "nd_1", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"}
 	in := tokenflow.SessionInput{AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc"}
 
 	newEnv := func(pq pgx.Row, active int64) (*recordingTx, *tokenflow.Service) {
+		// The admission-context row + calendar read are only consumed by the
+		// subtest that admits; the rejecting subtests stop before the gate.
 		tx := &recordingTx{rows: []pgx.Row{
 			lockedContractRow("ct_1", tokencontract.KindPlan, true),
 			pq,
 			queuedRow{cols: []any{active}},
 			planLockedKeyRow("ek_1", "ct_1"),
-		}}
+			admissionContextRow("nd_1", "cn-gd"),
+		}, queryRows: []pgx.Rows{emptyCalendarRows()}}
 		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
 			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}, now)
 		return tx, svc
@@ -604,9 +659,10 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 			t.Fatalf("result ids = %+v", res)
 		}
 		// One transaction: contracts lock -> plan_quotas lock -> active
-		// count -> endpoint_keys lock -> session row -> event -> audit.
-		if len(tx.sqls) != 7 || len(tx.args) != 7 || !tx.commit {
-			t.Fatalf("transaction = %d statements committed=%v, want 7 committed", len(tx.sqls), tx.commit)
+		// count -> endpoint_keys lock -> node admission (row lock + calendar
+		// read) -> session row -> event -> audit.
+		if len(tx.sqls) != 9 || len(tx.args) != 9 || !tx.commit {
+			t.Fatalf("transaction = %d statements committed=%v, want 9 committed", len(tx.sqls), tx.commit)
 		}
 		if !strings.Contains(tx.sqls[0], "FROM contracts") || !strings.Contains(tx.sqls[0], "FOR UPDATE") {
 			t.Fatalf("statement 0 = %q, want the contracts row lock", tx.sqls[0])
@@ -620,13 +676,24 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 		if !strings.Contains(tx.sqls[3], "FROM endpoint_keys") || !strings.Contains(tx.sqls[3], "FOR UPDATE") {
 			t.Fatalf("statement 3 = %q, want the endpoint_keys row lock", tx.sqls[3])
 		}
-		if !strings.Contains(tx.sqls[4], "INSERT INTO token_sessions") ||
-			!strings.Contains(tx.sqls[5], "INSERT INTO events") ||
-			!strings.Contains(tx.sqls[6], "INSERT INTO audit_log") {
+		// The calendar gate (B3-04, §6.15) locks the winning node's row and
+		// reads its calendar inside the session transaction.
+		if !strings.Contains(tx.sqls[4], "FROM nodes n") || !strings.Contains(tx.sqls[4], "FOR UPDATE OF n") {
+			t.Fatalf("statement 4 = %q, want the node admission row lock", tx.sqls[4])
+		}
+		if !strings.Contains(tx.sqls[5], "FROM node_availability") {
+			t.Fatalf("statement 5 = %q, want the node calendar read", tx.sqls[5])
+		}
+		if !strings.Contains(tx.sqls[6], "INSERT INTO token_sessions") ||
+			!strings.Contains(tx.sqls[7], "INSERT INTO events") ||
+			!strings.Contains(tx.sqls[8], "INSERT INTO audit_log") {
 			t.Fatalf("statement order = %q", tx.sqls)
 		}
 		if tx.args[1][0] != "ct_1" {
 			t.Fatalf("plan_quotas lock target = %v, want ct_1", tx.args[1])
+		}
+		if tx.args[4][1] != "nd_1" || tx.args[5][0] != "nd_1" {
+			t.Fatalf("admission targets = %v / %v, want nd_1 (the deployment's node)", tx.args[4], tx.args[5])
 		}
 	})
 }
@@ -635,13 +702,14 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
 	ctx := context.Background()
 	lookup := flowSessionLookup(t, "ek_1", "ct_1", "ag_1", "w_1", "cn-gd")
-	dep := tokenflow.PoolDeploymentRef{ID: "pd_1", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"}
+	dep := tokenflow.PoolDeploymentRef{ID: "pd_1", NodeID: "nd_1", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"}
 	keys := &stubPoolKeys{lookup: lookup}
 	deps := &stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}
 	tx := &recordingTx{rows: []pgx.Row{
 		lockedContractRow("ct_1", tokencontract.KindFlow, true),
 		lockedKeyRow("ek_1", "ct_1", false, false, now),
-	}}
+		admissionContextRow("nd_1", "cn-gd"),
+	}, queryRows: []pgx.Rows{emptyCalendarRows()}}
 	svc := newSessionUnitService(t, recordingBeginner{tx}, keys, deps, now)
 
 	ttl := 2 * time.Hour
@@ -692,12 +760,13 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 		t.Fatalf("admission calls = %+v", deps.calls)
 	}
 
-	// One transaction: contract lock, key lock, session row, event, audit —
-	// then commit (the two FOR UPDATE reads serialize the insert against a
+	// One transaction: contract lock, key lock, node admission (row lock +
+	// calendar read — the B3-04 calendar gate), session row, event, audit —
+	// then commit (the FOR UPDATE reads serialize the insert against a
 	// concurrent RevokePoolKey, which takes the same locks in the same
 	// order).
-	if len(tx.sqls) != 5 || len(tx.args) != 5 || !tx.commit {
-		t.Fatalf("transaction = %d statements committed=%v, want 5 committed", len(tx.sqls), tx.commit)
+	if len(tx.sqls) != 7 || len(tx.args) != 7 || !tx.commit {
+		t.Fatalf("transaction = %d statements committed=%v, want 7 committed", len(tx.sqls), tx.commit)
 	}
 	if !strings.Contains(tx.sqls[0], "FROM contracts") || !strings.Contains(tx.sqls[0], "FOR UPDATE") {
 		t.Fatalf("first statement = %q, want the contracts row lock", tx.sqls[0])
@@ -705,10 +774,24 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 	if !strings.Contains(tx.sqls[1], "FROM endpoint_keys") || !strings.Contains(tx.sqls[1], "FOR UPDATE") {
 		t.Fatalf("second statement = %q, want the endpoint_keys row lock", tx.sqls[1])
 	}
-	if !strings.Contains(tx.sqls[2], "INSERT INTO token_sessions") ||
-		!strings.Contains(tx.sqls[3], "INSERT INTO events") ||
-		!strings.Contains(tx.sqls[4], "INSERT INTO audit_log") {
+	// The calendar gate locked the deployment's node row and read its
+	// calendar inside the session transaction (B3-04, §6.15).
+	if !strings.Contains(tx.sqls[2], "FROM nodes n") || !strings.Contains(tx.sqls[2], "FOR UPDATE OF n") {
+		t.Fatalf("third statement = %q, want the node admission row lock", tx.sqls[2])
+	}
+	if !strings.Contains(tx.sqls[3], "FROM node_availability") {
+		t.Fatalf("fourth statement = %q, want the node calendar read", tx.sqls[3])
+	}
+	if !strings.Contains(tx.sqls[4], "INSERT INTO token_sessions") ||
+		!strings.Contains(tx.sqls[5], "INSERT INTO events") ||
+		!strings.Contains(tx.sqls[6], "INSERT INTO audit_log") {
 		t.Fatalf("statement order = %q", tx.sqls)
+	}
+	if tx.args[2][1] != "nd_1" {
+		t.Fatalf("admission target = %v, want nd_1 (the deployment's node)", tx.args[2])
+	}
+	if tx.args[3][0] != "nd_1" {
+		t.Fatalf("calendar read target = %v, want nd_1", tx.args[3])
 	}
 	// The locks targeted the verified key and its contract, in lock order.
 	if tx.args[0][0] != "ct_1" {
@@ -717,7 +800,7 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 	if tx.args[1][0] != "ek_1" || tx.args[1][1] != (pgtype.Text{String: "ct_1", Valid: true}) {
 		t.Fatalf("key lock target = %v, want ek_1/ct_1", tx.args[1][:2])
 	}
-	row := tx.args[2]
+	row := tx.args[4]
 	keySum := sha256.Sum256([]byte(res.SessionKey))
 	if row[0] != res.SessionID || row[1] != "ct_1" || row[2] != "ek_1" || row[3] != "pd_1" {
 		t.Fatalf("session row ids = %v", row[:4])
@@ -731,7 +814,7 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 
 	// The event: documented payload fields, no key material.
 	// (InsertEvent Exec args: wallet, type, payload, created_at, agent.)
-	event := tx.args[3]
+	event := tx.args[5]
 	if event[0] != "w_1" || event[1] != tokenflow.EventSessionCreated {
 		t.Fatalf("event owner/type = %v / %v", event[0], event[1])
 	}
@@ -752,7 +835,7 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 
 	// The audit: action + hash digest, never the plaintext.
 	// (InsertAuditLog Exec args: agent, user, action, digest, result, ledger_seq, created_at.)
-	audit := tx.args[4]
+	audit := tx.args[6]
 	agentCol, ok := audit[0].(pgtype.Text)
 	if !ok || !agentCol.Valid || agentCol.String != "ag_1" {
 		t.Fatalf("audit agent = %v, want ag_1", audit[0])

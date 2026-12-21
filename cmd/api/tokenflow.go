@@ -335,6 +335,14 @@ func writeTokenFlowSessionError(w http.ResponseWriter, err error) {
 		apierr.Write(w, e)
 	case errors.Is(err, tokenflow.ErrPlanNotServiceable):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "plan is expired or refunded; no new sessions"))
+	case errors.Is(err, tokenflow.ErrCalendarNoCapacity):
+		// B3-04 (§6.15, Q2): deployments exist but no node admits the
+		// session window under the sale-calendar gate — a HARD 409, never a
+		// 503 retry (the calendar is the reason, not transient capacity).
+		e := apierr.New(apierr.CodeNoCapacity, "no node can serve the session window under its sale calendar",
+			"wait for the self-use window to end or ask the owner to cancel it")
+		e.HTTP = http.StatusConflict
+		apierr.Write(w, e)
 	case errors.Is(err, tokenflow.ErrNoCapacity):
 		apierr.WriteError(w, apierr.New(apierr.CodeNoCapacity, "no active pool deployment for the contract workload", "retry later or raise the workload to the platform"))
 	case errors.Is(err, region.ErrRegionMismatch), errors.Is(err, money.ErrCurrencyMismatch):

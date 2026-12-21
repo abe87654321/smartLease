@@ -85,6 +85,19 @@ type fakeLessorService struct {
 	revenue      lessor.OwnerRevenue
 	revenueErr   error
 	revenueCalls int
+
+	declareResult lessor.CalendarWindow
+	declareErr    error
+	declareCalls  []lessor.DeclareParams
+	declareAgent  string
+
+	cancelResult lessor.CalendarWindow
+	cancelErr    error
+	cancelCalls  []string
+
+	calendar      []lessor.CalendarWindow
+	calendarErr   error
+	calendarCalls int
 }
 
 func (f *fakeLessorService) Apply(_ context.Context, agentID, displayName, hardwareSummary string) (lessor.ApplicationResult, error) {
@@ -165,6 +178,37 @@ func (f *fakeLessorService) GetOwnerRevenue(_ context.Context, _ string) (lessor
 		return lessor.OwnerRevenue{}, f.revenueErr
 	}
 	return f.revenue, nil
+}
+
+func (f *fakeLessorService) DeclareCalendarWindow(_ context.Context, agentID string, in lessor.DeclareParams) (lessor.CalendarWindow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.declareAgent = agentID
+	f.declareCalls = append(f.declareCalls, in)
+	if f.declareErr != nil {
+		return lessor.CalendarWindow{}, f.declareErr
+	}
+	return f.declareResult, nil
+}
+
+func (f *fakeLessorService) CancelCalendarWindow(_ context.Context, agentID, windowID string) (lessor.CalendarWindow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cancelCalls = append(f.cancelCalls, agentID+"|"+windowID)
+	if f.cancelErr != nil {
+		return lessor.CalendarWindow{}, f.cancelErr
+	}
+	return f.cancelResult, nil
+}
+
+func (f *fakeLessorService) ListCalendarWindows(_ context.Context, _ string) ([]lessor.CalendarWindow, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calendarCalls++
+	if f.calendarErr != nil {
+		return nil, f.calendarErr
+	}
+	return f.calendar, nil
 }
 
 type lessorTestEnv struct {
@@ -302,6 +346,14 @@ func TestMapLessorError(t *testing.T) {
 		// The claim eligibility gap: 409 NO_CAPACITY (override of the
 		// NO_CAPACITY default 503).
 		{lessor.ErrNodeNotCommunityEligible, http.StatusConflict, apierr.CodeNoCapacity},
+		// Calendar (B3-04, SI-36): invalid shape is 400, a missing window
+		// joins the no-oracle 404 family, and every rejection is 409
+		// NO_CAPACITY (Q2: a collision is never pending_confirmation).
+		{lessor.ErrCalendarInvalid, http.StatusBadRequest, apierr.CodeInternal},
+		{lessor.ErrCalendarWindowNotFound, http.StatusNotFound, apierr.CodeInternal},
+		{lessor.ErrCalendarOverlap, http.StatusConflict, apierr.CodeNoCapacity},
+		{lessor.ErrCalendarLead, http.StatusConflict, apierr.CodeNoCapacity},
+		{lessor.ErrCalendarLocked, http.StatusConflict, apierr.CodeNoCapacity},
 		// Anything unexpected is a generic 500 (never a raw Go error).
 		{errors.New("unexpected store failure"), http.StatusInternalServerError, apierr.CodeInternal},
 	} {
@@ -311,7 +363,7 @@ func TestMapLessorError(t *testing.T) {
 		}
 	}
 	// No-oracle: the detail never names the missing resource.
-	for _, err := range []error{lessor.ErrOnboardingNotFound, lessor.ErrProfileNotFound, lessor.ErrNodeNotFound} {
+	for _, err := range []error{lessor.ErrOnboardingNotFound, lessor.ErrProfileNotFound, lessor.ErrNodeNotFound, lessor.ErrCalendarWindowNotFound} {
 		if e := mapLessorError(err); e.Detail != "not found" {
 			t.Errorf("mapLessorError(%v).Detail = %q, want the generic %q", err, e.Detail, "not found")
 		}
@@ -848,6 +900,9 @@ func TestLessorRouteAuth(t *testing.T) {
 		{http.MethodGet, "/v1/lessors/nodes"},
 		{http.MethodPost, "/v1/lessors/nodes/n_1/claim"},
 		{http.MethodGet, "/v1/lessors/me/revenue"},
+		{http.MethodGet, "/v1/lessors/calendar"},
+		{http.MethodPost, "/v1/lessors/calendar"},
+		{http.MethodPost, "/v1/lessors/calendar/nw_1/cancel"},
 	}
 	for _, p := range protected {
 		status, body := e.doNoSig(t, p.method, p.path, nil)
@@ -859,7 +914,8 @@ func TestLessorRouteAuth(t *testing.T) {
 			t.Errorf("%s %s unsigned: status=%d body=%s, want 401 UNAUTHENTICATED", p.method, p.path, status, body)
 		}
 	}
-	if len(fake.applyCalls)+len(fake.approveCalls)+fake.myCalls+fake.revenueCalls+fake.nodesCalls != 0 {
+	if len(fake.applyCalls)+len(fake.approveCalls)+fake.myCalls+fake.revenueCalls+fake.nodesCalls+
+		len(fake.declareCalls)+len(fake.cancelCalls)+fake.calendarCalls != 0 {
 		t.Fatal("protected handlers reached without valid credentials")
 	}
 
@@ -895,5 +951,207 @@ func TestLessorRateLimited(t *testing.T) {
 	}
 	if hdr.Get("Retry-After") == "" {
 		t.Errorf("429 without Retry-After header")
+	}
+}
+
+// TestLessorListCalendarHandler pins GET /v1/lessors/calendar: the owner-only
+// read (no-store), the server-built wire shape, and the no-oracle 404 for
+// non-owners.
+func TestLessorListCalendarHandler(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	fake := &fakeLessorService{
+		calendar: []lessor.CalendarWindow{
+			{ID: "nw_1", NodeID: "nd_1", OwnerID: "u_1", Kind: "weekly", Status: "declared",
+				MinLeadHours: 24, CreatedAt: now, UpdatedAt: now},
+			{ID: "nw_2", NodeID: "nd_1", OwnerID: "u_1", Kind: "self_use", Status: "draining",
+				StartsAt: now.Add(48 * time.Hour), EndsAt: now.Add(72 * time.Hour),
+				MinLeadHours: 24, CreatedAt: now, UpdatedAt: now},
+		},
+	}
+	e := newLessorTestEnv(t, fake, nil)
+
+	status, hdr, body := e.do(t, http.MethodGet, "/v1/lessors/calendar", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want 200", status, body)
+	}
+	if hdr.Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", hdr.Get("Cache-Control"))
+	}
+	var resp api.LessorCalendarListResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode: %v (%s)", err, body)
+	}
+	if resp.SpecVersion != api.N11 || len(resp.Windows) != 2 {
+		t.Fatalf("response = %+v", resp)
+	}
+	w := resp.Windows[0]
+	if w.Id != "nw_1" || w.NodeId != "nd_1" || w.OwnerId != "u_1" ||
+		w.Kind != api.LessorCalendarWindowKindWeekly || w.Status != api.LessorCalendarWindowStatusDeclared ||
+		w.MinLeadHours != 24 {
+		t.Fatalf("weekly window = %+v", w)
+	}
+	if w.Weekday != nil || w.StartLocal != nil || w.EndLocal != nil || w.StartsAt != nil || w.EndsAt != nil {
+		t.Fatalf("weekly window carries ad-hoc fields: %+v", w)
+	}
+	w2 := resp.Windows[1]
+	if w2.Kind != api.LessorCalendarWindowKindSelfUse || w2.Status != api.LessorCalendarWindowStatusDraining ||
+		w2.StartsAt == nil || w2.EndsAt == nil {
+		t.Fatalf("self_use window = %+v", w2)
+	}
+	if fake.calendarCalls != 1 {
+		t.Fatalf("calendar calls = %d, want 1", fake.calendarCalls)
+	}
+
+	// Non-lessor: the SAME no-oracle 404 as the other owner reads.
+	fake.calendarErr = lessor.ErrProfileNotFound
+	status, _, body = e.do(t, http.MethodGet, "/v1/lessors/calendar", nil, nil)
+	if status != http.StatusNotFound || errCodeOf(t, body) != apierr.CodeInternal {
+		t.Fatalf("non-lessor: status=%d body=%s, want 404", status, body)
+	}
+}
+
+// TestLessorDeclareCalendarWindowHandler pins POST /v1/lessors/calendar: the
+// 201 wire shape, no-store, principal-derived identity, the Idempotency-Key
+// requirement, and the sentinel matrix (Q2: every calendar rejection is 409
+// NO_CAPACITY).
+func TestLessorDeclareCalendarWindowHandler(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	fake := &fakeLessorService{
+		declareResult: lessor.CalendarWindow{
+			ID: "nw_1", NodeID: "nd_1", OwnerID: "u_1", Kind: "self_use", Status: "declared",
+			StartsAt: now.Add(48 * time.Hour), EndsAt: now.Add(72 * time.Hour),
+			MinLeadHours: 24, CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	e := newLessorTestEnv(t, fake, nil)
+
+	// Ad-hoc self_use window: 201 + no-store + the server-built shape.
+	status, hdr, body := e.do(t, http.MethodPost, "/v1/lessors/calendar",
+		[]byte(`{"node_id":"nd_1","kind":"self_use","starts_at":"2026-12-22T12:00:00Z","ends_at":"2026-12-24T12:00:00Z"}`),
+		map[string]string{"Idempotency-Key": "ag_lessor:cal-decl-1"})
+	if status != http.StatusCreated {
+		t.Fatalf("status=%d body=%s, want 201", status, body)
+	}
+	if hdr.Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", hdr.Get("Cache-Control"))
+	}
+	var resp api.LessorCalendarResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode: %v (%s)", err, body)
+	}
+	if resp.SpecVersion != api.N11 || resp.Window.Id != "nw_1" || resp.Window.NodeId != "nd_1" ||
+		resp.Window.Kind != api.LessorCalendarWindowKindSelfUse || resp.Window.Status != api.LessorCalendarWindowStatusDeclared {
+		t.Fatalf("response = %+v", resp)
+	}
+	if fake.declareAgent != e.agent || len(fake.declareCalls) != 1 ||
+		fake.declareCalls[0].NodeID != "nd_1" || fake.declareCalls[0].Kind != "self_use" ||
+		fake.declareCalls[0].StartsAt.UTC() != now.Add(48*time.Hour) {
+		t.Fatalf("declare agent=%q calls=%+v, want the principal and the parsed window", fake.declareAgent, fake.declareCalls)
+	}
+
+	// Weekly window: weekday + wall-clock fields + per-row lead override.
+	wd, lead := 3, 48
+	fake.declareResult = lessor.CalendarWindow{
+		ID: "nw_2", NodeID: "nd_1", OwnerID: "u_1", Kind: "weekly", Status: "declared",
+		Weekday: &wd, MinLeadHours: lead, CreatedAt: now, UpdatedAt: now,
+	}
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/calendar",
+		[]byte(`{"node_id":"nd_1","kind":"weekly","weekday":3,"start_local":"09:00","end_local":"18:00","min_lead_hours":48}`),
+		map[string]string{"Idempotency-Key": "ag_lessor:cal-decl-2"})
+	if status != http.StatusCreated {
+		t.Fatalf("weekly: status=%d body=%s, want 201", status, body)
+	}
+	call := fake.declareCalls[1]
+	if call.Weekday == nil || *call.Weekday != 3 || call.StartLocal != "09:00" || call.EndLocal != "18:00" ||
+		call.MinLeadHours == nil || *call.MinLeadHours != 48 {
+		t.Fatalf("weekly call = %+v", call)
+	}
+
+	// Missing Idempotency-Key: 400 from the idempotency middleware.
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/calendar",
+		[]byte(`{"node_id":"nd_1","kind":"weekly","weekday":1,"start_local":"09:00","end_local":"18:00"}`), nil)
+	if status != http.StatusBadRequest || errCodeOf(t, body) != apierr.CodeIdempotencyKeyRequired {
+		t.Fatalf("no key: status=%d body=%s, want 400", status, body)
+	}
+
+	// The sentinel matrix (Q2: rejections are 409 NO_CAPACITY, never a
+	// pending-confirmation state).
+	fake.declareErr = lessor.ErrCalendarInvalid
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/calendar",
+		[]byte(`{"node_id":"nd_1","kind":"weekly"}`), map[string]string{"Idempotency-Key": "ag_lessor:cal-decl-3"})
+	if status != http.StatusBadRequest || errCodeOf(t, body) != apierr.CodeInternal {
+		t.Fatalf("invalid: status=%d body=%s, want 400", status, body)
+	}
+	fake.declareErr = lessor.ErrNodeNotFound
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/calendar",
+		[]byte(`{"node_id":"nd_missing","kind":"weekly","weekday":1,"start_local":"09:00","end_local":"18:00"}`),
+		map[string]string{"Idempotency-Key": "ag_lessor:cal-decl-4"})
+	if status != http.StatusNotFound || errCodeOf(t, body) != apierr.CodeInternal {
+		t.Fatalf("no-oracle node: status=%d body=%s, want 404", status, body)
+	}
+	weeklyBody := []byte(`{"node_id":"nd_1","kind":"weekly","weekday":1,"start_local":"09:00","end_local":"18:00"}`)
+	for i, sentinel := range []error{lessor.ErrCalendarOverlap, lessor.ErrCalendarLead} {
+		fake.declareErr = sentinel
+		status, _, body = e.do(t, http.MethodPost, "/v1/lessors/calendar", weeklyBody,
+			map[string]string{"Idempotency-Key": fmt.Sprintf("ag_lessor:cal-decl-err-%d", i)})
+		if status != http.StatusConflict || errCodeOf(t, body) != apierr.CodeNoCapacity {
+			t.Fatalf("%v: status=%d body=%s, want 409 NO_CAPACITY", sentinel, status, body)
+		}
+	}
+}
+
+// TestLessorCancelCalendarWindowHandler pins
+// POST /v1/lessors/calendar/{id}/cancel: the 200 wire shape, no-store, the
+// Idempotency-Key requirement, the no-oracle 404, and the lead-boundary lock
+// (409 NO_CAPACITY).
+func TestLessorCancelCalendarWindowHandler(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	fake := &fakeLessorService{
+		cancelResult: lessor.CalendarWindow{
+			ID: "nw_1", NodeID: "nd_1", OwnerID: "u_1", Kind: "weekly", Status: "cancelled",
+			MinLeadHours: 24, CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	e := newLessorTestEnv(t, fake, nil)
+
+	status, hdr, body := e.do(t, http.MethodPost, "/v1/lessors/calendar/nw_1/cancel", nil,
+		map[string]string{"Idempotency-Key": "ag_lessor:cal-cancel-1"})
+	if status != http.StatusOK {
+		t.Fatalf("status=%d body=%s, want 200", status, body)
+	}
+	if hdr.Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", hdr.Get("Cache-Control"))
+	}
+	var resp api.LessorCalendarResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode: %v (%s)", err, body)
+	}
+	if resp.Window.Id != "nw_1" || resp.Window.Status != api.LessorCalendarWindowStatusCancelled {
+		t.Fatalf("response = %+v", resp)
+	}
+	if len(fake.cancelCalls) != 1 || fake.cancelCalls[0] != e.agent+"|nw_1" {
+		t.Fatalf("cancel calls = %v, want the principal and the window", fake.cancelCalls)
+	}
+
+	// Missing Idempotency-Key: 400.
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/calendar/nw_1/cancel", nil, nil)
+	if status != http.StatusBadRequest || errCodeOf(t, body) != apierr.CodeIdempotencyKeyRequired {
+		t.Fatalf("no key: status=%d body=%s, want 400", status, body)
+	}
+
+	// Unknown or cross-owner window: the SAME 404 (no oracle).
+	fake.cancelErr = lessor.ErrCalendarWindowNotFound
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/calendar/nw_missing/cancel", nil,
+		map[string]string{"Idempotency-Key": "ag_lessor:cal-cancel-2"})
+	if status != http.StatusNotFound || errCodeOf(t, body) != apierr.CodeInternal {
+		t.Fatalf("no-oracle: status=%d body=%s, want 404", status, body)
+	}
+
+	// Inside the lead boundary: 409 NO_CAPACITY (the window cannot move).
+	fake.cancelErr = lessor.ErrCalendarLocked
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/calendar/nw_1/cancel", nil,
+		map[string]string{"Idempotency-Key": "ag_lessor:cal-cancel-3"})
+	if status != http.StatusConflict || errCodeOf(t, body) != apierr.CodeNoCapacity {
+		t.Fatalf("locked: status=%d body=%s, want 409 NO_CAPACITY", status, body)
 	}
 }

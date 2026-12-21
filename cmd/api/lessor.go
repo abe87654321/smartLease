@@ -29,6 +29,9 @@ type lessorService interface {
 	AssignNode(ctx context.Context, agentID, nodeID string) (lessor.OwnerNode, error)
 	ListNodesForOwner(ctx context.Context, agentID string) ([]lessor.OwnerNode, error)
 	GetOwnerRevenue(ctx context.Context, agentID string) (lessor.OwnerRevenue, error)
+	DeclareCalendarWindow(ctx context.Context, agentID string, in lessor.DeclareParams) (lessor.CalendarWindow, error)
+	CancelCalendarWindow(ctx context.Context, agentID, windowID string) (lessor.CalendarWindow, error)
+	ListCalendarWindows(ctx context.Context, agentID string) ([]lessor.CalendarWindow, error)
 }
 
 // lessorCatalog adapts *pricing.Catalog to lessor.Catalog. It lives in the
@@ -338,6 +341,96 @@ func (s *apiServer) GetMyLessorRevenue(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ListLessorCalendar implements GET /v1/lessors/calendar (owner-only read;
+// cross-owner rows are simply absent — no oracle).
+func (s *apiServer) ListLessorCalendar(w http.ResponseWriter, r *http.Request) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	windows, err := s.lessors.ListCalendarWindows(r.Context(), p.AgentID)
+	if err != nil {
+		apierr.Write(w, mapLessorError(err))
+		return
+	}
+	items := make([]api.LessorCalendarWindow, 0, len(windows))
+	for i := range windows {
+		items = append(items, lessorCalendarWindowToAPI(windows[i]))
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, api.LessorCalendarListResponse{SpecVersion: api.N11, Windows: items})
+}
+
+// DeclareLessorCalendarWindow implements POST /v1/lessors/calendar. The
+// write re-checks Idempotency-Key (hard rule 9) and the authoritative
+// overlap/lead/owner/region predicates run under the node row lock in the
+// store transaction (SI-36).
+func (s *apiServer) DeclareLessorCalendarWindow(w http.ResponseWriter, r *http.Request, params api.DeclareLessorCalendarWindowParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if strings.TrimSpace(string(params.IdempotencyKey)) == "" {
+		apierr.WriteError(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var req api.LessorCalendarDeclareRequest
+	if err := decodeJSON(r, &req); err != nil {
+		apierr.WriteError(w, badRequest("invalid JSON request body"))
+		return
+	}
+	in := lessor.DeclareParams{NodeID: req.NodeId, Kind: string(req.Kind)}
+	if req.Weekday != nil {
+		wd := *req.Weekday
+		in.Weekday = &wd
+	}
+	if req.StartLocal != nil {
+		in.StartLocal = *req.StartLocal
+	}
+	if req.EndLocal != nil {
+		in.EndLocal = *req.EndLocal
+	}
+	if req.StartsAt != nil {
+		in.StartsAt = *req.StartsAt
+	}
+	if req.EndsAt != nil {
+		in.EndsAt = *req.EndsAt
+	}
+	in.MinLeadHours = req.MinLeadHours
+	window, err := s.lessors.DeclareCalendarWindow(r.Context(), p.AgentID, in)
+	if err != nil {
+		apierr.Write(w, mapLessorError(err))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, api.LessorCalendarResponse{SpecVersion: api.N11, Window: lessorCalendarWindowToAPI(window)})
+}
+
+// CancelLessorCalendarWindow implements POST /v1/lessors/calendar/{id}/cancel.
+// Only a declared window outside its lead boundary cancels (409 otherwise);
+// unknown and cross-owner windows are the same 404 (no oracle).
+func (s *apiServer) CancelLessorCalendarWindow(w http.ResponseWriter, r *http.Request, windowId string, params api.CancelLessorCalendarWindowParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if strings.TrimSpace(string(params.IdempotencyKey)) == "" {
+		apierr.WriteError(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
+		return
+	}
+	window, err := s.lessors.CancelCalendarWindow(r.Context(), p.AgentID, windowId)
+	if err != nil {
+		apierr.Write(w, mapLessorError(err))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, api.LessorCalendarResponse{SpecVersion: api.N11, Window: lessorCalendarWindowToAPI(window)})
+}
+
 // mapLessorError maps lessor sentinels to API errors. Every no-oracle case
 // is the SAME 404 with a generic detail: unknown id, cross-owner access,
 // wrong-kind confirmation and non-lessor reads are indistinguishable.
@@ -345,9 +438,12 @@ func mapLessorError(err error) apierr.Error {
 	switch {
 	case errors.Is(err, lessor.ErrInvalidProfile):
 		return badRequest("invalid profile: " + err.Error())
+	case errors.Is(err, lessor.ErrCalendarInvalid):
+		return badRequest("invalid calendar window: " + err.Error())
 	case errors.Is(err, lessor.ErrOnboardingNotFound),
 		errors.Is(err, lessor.ErrProfileNotFound),
 		errors.Is(err, lessor.ErrNodeNotFound),
+		errors.Is(err, lessor.ErrCalendarWindowNotFound),
 		errors.Is(err, lessor.ErrAgentNotFound):
 		e := apierr.New(apierr.CodeInternal, "not found")
 		e.HTTP = http.StatusNotFound
@@ -367,6 +463,21 @@ func mapLessorError(err error) apierr.Error {
 		return apierr.New(apierr.CodeAgentFrozen, "agent is not active")
 	case errors.Is(err, lessor.ErrNodeNotCommunityEligible):
 		e := apierr.New(apierr.CodeNoCapacity, "the node's class is not offered for its region and it cannot be a community node")
+		e.HTTP = http.StatusConflict
+		return e
+	// Calendar rejections (§6.15, DECISIONS B3-01 fix round 1 Q2): every
+	// calendar refusal is 409 NO_CAPACITY — an overlap, a too-short lead
+	// time and a locked window are all "the node cannot serve this".
+	case errors.Is(err, lessor.ErrCalendarOverlap):
+		e := apierr.New(apierr.CodeNoCapacity, "the window overlaps another declared self_use or sold window of the node")
+		e.HTTP = http.StatusConflict
+		return e
+	case errors.Is(err, lessor.ErrCalendarLead):
+		e := apierr.New(apierr.CodeNoCapacity, "the window does not satisfy its minimum lead time")
+		e.HTTP = http.StatusConflict
+		return e
+	case errors.Is(err, lessor.ErrCalendarLocked):
+		e := apierr.New(apierr.CodeNoCapacity, "the window is inside its lead boundary and can no longer be cancelled")
 		e.HTTP = http.StatusConflict
 		return e
 	default:
@@ -452,6 +563,42 @@ func lessorNodeToAPI(n lessor.OwnerNode) api.LessorNode {
 		Status:        api.LessorNodeStatus(n.Status),
 		Retiring:      n.Retiring,
 	}
+}
+
+// lessorCalendarWindowToAPI builds the wire window (server-built fields
+// only — no instructions, hard rule 7).
+func lessorCalendarWindowToAPI(w lessor.CalendarWindow) api.LessorCalendarWindow {
+	out := api.LessorCalendarWindow{
+		Id:           w.ID,
+		NodeId:       w.NodeID,
+		OwnerId:      w.OwnerID,
+		Kind:         api.LessorCalendarWindowKind(w.Kind),
+		Status:       api.LessorCalendarWindowStatus(w.Status),
+		MinLeadHours: w.MinLeadHours,
+		CreatedAt:    w.CreatedAt,
+		UpdatedAt:    w.UpdatedAt,
+	}
+	if w.Weekday != nil {
+		wd := *w.Weekday
+		out.Weekday = &wd
+	}
+	if w.StartLocal != nil {
+		s := *w.StartLocal
+		out.StartLocal = &s
+	}
+	if w.EndLocal != nil {
+		s := *w.EndLocal
+		out.EndLocal = &s
+	}
+	if !w.StartsAt.IsZero() {
+		s := w.StartsAt
+		out.StartsAt = &s
+	}
+	if !w.EndsAt.IsZero() {
+		s := w.EndsAt
+		out.EndsAt = &s
+	}
+	return out
 }
 
 // decimalFloat64 converts a display decimal to float64 (sizes and

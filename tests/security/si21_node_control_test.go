@@ -79,6 +79,12 @@ func (b *secNodeBackend) ReportUsageBatch(_ context.Context, nodeID string, batc
 	return nodes.UsageBatchResult{SpecVersion: nodes.SpecVersion, LeaseID: batch.LeaseID, BatchID: batch.BatchID, Accepted: true}, nil
 }
 
+func (b *secNodeBackend) ReportDrainComplete(_ context.Context, nodeID string) (nodes.DrainCompleteResult, error) {
+	b.calls++
+	b.lastNode = nodeID
+	return nodes.DrainCompleteResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, Status: nodes.DrainCompleteStatusNoActiveDrain}, nil
+}
+
 func secTestCert(t *testing.T, commonName string) *x509.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

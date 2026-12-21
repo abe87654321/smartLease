@@ -2348,6 +2348,129 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/lessors/calendar:
+    get:
+      tags: [lessor]
+      operationId: listLessorCalendar
+      summary: List the acting lessor's declared sale calendar windows
+      description: |
+        Owner-only calendar read (DESIGN section 9.3, IMPLEMENTATION section
+        6.15): the acting user's non-cancelled windows across all owned
+        nodes (weekly recurring, self_use, sold). Cross-owner rows are
+        simply absent - the read is owner-scoped, so a probe cannot
+        distinguish "not mine" from "does not exist" (no oracle).
+      responses:
+        '200':
+          description: Own calendar windows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LessorCalendarListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      tags: [lessor]
+      operationId: declareLessorCalendarWindow
+      summary: Declare a sale calendar window on an owned node
+      description: |
+        The owner declares availability on their own node (DESIGN section
+        9.3, IMPLEMENTATION section 6.15, decision B):
+        - kind weekly: recurring sellable window (weekday 0..6, 0 = Sunday,
+          node-local wall-clock start_local/end_local "HH:MM", 1 h aligned);
+        - kind self_use: ad-hoc owner-use window (exact UTC starts_at/
+          ends_at, 1 h aligned) - blocks sale and starts the drain
+          handshake at starts_at minus the server drain lead (default
+          15 min);
+        - kind sold: ad-hoc one-shot sale window (exact UTC, 1 h aligned).
+        Preconditions, all in one transaction under the node row lock: the
+        node is owned by the acting user (cross-owner -> the same 404 as an
+        unknown node, no oracle); the node region equals the profile region
+        (hard rule 10); a new ad-hoc window does not overlap another
+        non-cancelled ad-hoc window (409 NO_CAPACITY); the window's next
+        start is at least its min_lead_hours (default 24 h) in the future
+        (409 NO_CAPACITY). The window is created 'declared'; only the
+        calendar.drain worker and the node control channel move it on.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LessorCalendarDeclareRequest'
+      responses:
+        '201':
+          description: Calendar window declared
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LessorCalendarResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/lessors/calendar/{window_id}/cancel:
+    post:
+      tags: [lessor]
+      operationId: cancelLessorCalendarWindow
+      summary: Cancel a declared sale calendar window
+      description: |
+        Cancels one of the acting user's calendar windows (IMPLEMENTATION
+        section 6.15). Only a 'declared' window may be cancelled, and only
+        while outside its minimum-lead boundary - inside the boundary the
+        window is locked (no silent change under a renter's feet, 409
+        NO_CAPACITY). Unknown window, cross-owner window and locked window
+        states are all checked under the window row lock in one
+        transaction. A cancelled window no longer blocks admission.
+      parameters:
+        - name: window_id
+          in: path
+          required: true
+          description: Calendar window identifier (na_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: Window cancelled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LessorCalendarResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
 components:
   securitySchemes:
     bearerAuth:
@@ -2639,6 +2762,7 @@ components:
             - DRAFT_EXPIRED
             - WEBHOOK_URL_REJECTED
             - RATE_LIMITED
+            - NODE_DRAINING
             - INTERNAL
         http:
           type: integer
@@ -3145,6 +3269,114 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/LessorRevenueMonth'
+    LessorCalendarWindow:
+      type: object
+      additionalProperties: false
+      required: [id, node_id, owner_id, kind, status, min_lead_hours, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          description: Window identifier (na_...).
+        node_id:
+          type: string
+        owner_id:
+          type: string
+          description: The lessor user id (decision L).
+        kind:
+          type: string
+          enum: [weekly, self_use, sold]
+        weekday:
+          type: integer
+          minimum: 0
+          maximum: 6
+          description: Weekly windows only (0 = Sunday).
+        start_local:
+          type: string
+          pattern: '^[0-2][0-9]:00$'
+          description: 'Weekly windows only: node-local wall-clock start "HH:00" (1 h aligned).'
+        end_local:
+          type: string
+          pattern: '^[0-2][0-9]:00$'
+          description: 'Weekly windows only: node-local wall-clock end "HH:00" (1 h aligned).'
+        starts_at:
+          type: string
+          format: date-time
+          description: 'Ad-hoc windows only: exact UTC start (1 h aligned).'
+        ends_at:
+          type: string
+          format: date-time
+          description: 'Ad-hoc windows only: exact UTC end (1 h aligned, after starts_at).'
+        status:
+          type: string
+          enum: [declared, draining, drained, active, cancelled]
+          description: self_use windows walk declared -> draining -> drained -> active -> cancelled; weekly and sold windows stay declared until cancelled.
+        min_lead_hours:
+          type: integer
+          minimum: 0
+          description: Per-window minimum lead time (default 24 h); the window locks (no cancel) once inside its lead boundary.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    LessorCalendarDeclareRequest:
+      type: object
+      additionalProperties: false
+      required: [node_id, kind]
+      properties:
+        node_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+        kind:
+          type: string
+          enum: [weekly, self_use, sold]
+        weekday:
+          type: integer
+          minimum: 0
+          maximum: 6
+          description: Required for weekly.
+        start_local:
+          type: string
+          pattern: '^[0-2][0-9]:00$'
+          description: 'Required for weekly: node-local wall-clock "HH:00".'
+        end_local:
+          type: string
+          pattern: '^[0-2][0-9]:00$'
+          description: 'Required for weekly: node-local wall-clock "HH:00", a different hour than start_local.'
+        starts_at:
+          type: string
+          format: date-time
+          description: 'Required for self_use/sold: exact UTC, 1 h aligned, in the future.'
+        ends_at:
+          type: string
+          format: date-time
+          description: 'Required for self_use/sold: exact UTC, 1 h aligned, after starts_at.'
+        min_lead_hours:
+          type: integer
+          minimum: 0
+          description: Per-window minimum lead time; omitted = default 24 h.
+    LessorCalendarResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, window]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        window:
+          $ref: '#/components/schemas/LessorCalendarWindow'
+    LessorCalendarListResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, windows]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        windows:
+          type: array
+          items:
+            $ref: '#/components/schemas/LessorCalendarWindow'
     TokenResponse:
       type: object
       additionalProperties: false

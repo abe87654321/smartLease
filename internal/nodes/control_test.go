@@ -108,6 +108,8 @@ type fakeControlBackend struct {
 	lastPassed  bool
 	healthCalls int
 	usageBatch  func(nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error)
+	drain       func(context.Context, string) (nodes.DrainCompleteResult, error)
+	drainCalls  int
 }
 
 func (f *fakeControlBackend) Authenticate(ctx context.Context, certFp string) (nodes.Node, error) {
@@ -173,6 +175,15 @@ func (f *fakeControlBackend) ReportUsageBatch(_ context.Context, nodeID string, 
 		return f.usageBatch(nodeID, batch)
 	}
 	return nodes.UsageBatchResult{SpecVersion: nodes.SpecVersion, LeaseID: batch.LeaseID, BatchID: batch.BatchID, Accepted: true}, nil
+}
+
+func (f *fakeControlBackend) ReportDrainComplete(ctx context.Context, nodeID string) (nodes.DrainCompleteResult, error) {
+	f.lastNodeID = nodeID
+	f.drainCalls++
+	if f.drain != nil {
+		return f.drain(ctx, nodeID)
+	}
+	return nodes.DrainCompleteResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, Status: nodes.DrainCompleteStatusNoActiveDrain}, nil
 }
 
 type testCA struct {
@@ -800,5 +811,96 @@ func TestFakeNodeStepPoolDeployAndHealthcheck(t *testing.T) {
 	}
 	if step3.ReportedPoolHealthcheck || poolReports != 2 || lastPassed {
 		t.Fatalf("third step reported=%v reports=%d lastPassed=%v, want false/2/false", step3.ReportedPoolHealthcheck, poolReports, lastPassed)
+	}
+}
+
+// TestControlDrainCompleteUsesCertIdentity (B3-04, §6.15) verifies the
+// POST /node/v1/drain-complete route: the node identity comes from the
+// verified client certificate, the body carries NO fields (any field or
+// garbage is 400 before the backend is reached), and the ack is the
+// server-built DrainCompleteResult.
+func TestControlDrainCompleteUsesCertIdentity(t *testing.T) {
+	ca := newTestCA(t)
+	known := ca.issue(t, "known-node", true)
+	var gotNode string
+	backend := &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp != nodes.CertFingerprint(known) {
+				return nodes.Node{}, nodes.ErrNodeNotFound
+			}
+			return nodes.Node{ID: "nd_known", CertFp: fp, Status: nodes.NodeStatusAvailable}, nil
+		},
+		drain: func(_ context.Context, nodeID string) (nodes.DrainCompleteResult, error) {
+			gotNode = nodeID
+			if nodeID != "nd_known" {
+				return nodes.DrainCompleteResult{}, nodes.ErrNodeNotFound
+			}
+			return nodes.DrainCompleteResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, WindowID: "nw_1", Status: nodes.DrainCompleteStatusDrained}, nil
+		},
+	}
+	h, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty body: 200 with the server-resolved window + the drained ack.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/drain-complete", nil, known, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("drain-complete status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	var res nodes.DrainCompleteResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode drain-complete response: %v (%s)", err, rec.Body.String())
+	}
+	if res.NodeID != "nd_known" || res.WindowID != "nw_1" ||
+		res.Status != nodes.DrainCompleteStatusDrained || res.SpecVersion != nodes.SpecVersion {
+		t.Fatalf("drain-complete response = %+v", res)
+	}
+	if gotNode != "nd_known" || backend.lastNodeID != "nd_known" {
+		t.Fatalf("backend identity = %q/%q, want the certificate's node", gotNode, backend.lastNodeID)
+	}
+
+	// An explicit {} body is accepted too (still zero fields).
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/drain-complete", []byte(`{}`), known, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("drain-complete {} status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if backend.drainCalls != 2 {
+		t.Fatalf("drain calls = %d, want 2", backend.drainCalls)
+	}
+
+	// Any field at all is rejected 400 BEFORE the backend is reached: a node
+	// can never steer the report to another window or node.
+	for _, raw := range []string{`{"window_id":"nw_1"}`, `{"node_id":"nd_other"}`, `not-json`} {
+		rec = httptest.NewRecorder()
+		h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/drain-complete", []byte(raw), known, true))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("drain-complete %q status=%d body=%s, want 400", raw, rec.Code, rec.Body.String())
+		}
+	}
+	if backend.drainCalls != 2 {
+		t.Fatalf("rejected bodies reached the backend: drain calls = %d, want 2", backend.drainCalls)
+	}
+
+	// Without a verified client certificate: 401, backend untouched.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/drain-complete", nil, known, false))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("drain-complete unverified cert status=%d body=%s, want 401", rec.Code, rec.Body.String())
+	}
+	if backend.drainCalls != 2 {
+		t.Fatalf("unauthenticated call reached the backend: drain calls = %d, want 2", backend.drainCalls)
+	}
+
+	// A no-oracle backend sentinel maps to 401 (never a 404 oracle).
+	backend.drain = func(context.Context, string) (nodes.DrainCompleteResult, error) {
+		return nodes.DrainCompleteResult{}, nodes.ErrNodeNotFound
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/drain-complete", nil, known, true))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("drain-complete sentinel status=%d body=%s, want 401", rec.Code, rec.Body.String())
 	}
 }

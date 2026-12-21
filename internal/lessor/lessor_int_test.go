@@ -26,6 +26,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/pricing"
 )
 
@@ -834,5 +835,339 @@ func TestInt_LessorOwnerRevenueRead(t *testing.T) {
 	// December bucket, not the UTC November bucket.
 	if dec.Accrued != "1.50" || dec.Reversed != "0" {
 		t.Fatalf("december bucket = %+v, want accrued 1.50 (region-local month) reversed 0", dec)
+	}
+}
+
+// TestInt_CalendarLifecycle pins the B3-04 sale calendar end to end: the
+// owner-only write predicates (no-oracle 404s, region isolation under the
+// node lock), the authoritative overlap and minimum-lead re-checks, the
+// lead-boundary cancellation lock, the full drain lifecycle
+// (declared -> draining -> drained -> active -> cancelled with its
+// platform-scoped events + audit, idempotent throughout) and the shared
+// §6.15 admission predicate against the stored windows.
+func TestInt_CalendarLifecycle(t *testing.T) {
+	ctx := context.Background()
+	pool := openLessorTestPool(t)
+	suffix := fmt.Sprintf("cal_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	f := seedLessorFixture(t, ctx, pool, suffix, now)
+	store := db.NewStore(pool)
+	svc, err := lessor.NewService(store, lessor.Config{
+		Now:        func() time.Time { return now },
+		AppBaseURL: "https://app.ql.example",
+		Catalog:    lessorTestCatalog{cat: pricing.DefaultCatalog()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onboard(t, ctx, pool, svc, f, now, "Calendar farm", "hw")
+	// The other actor owns nd_owned_ already (seeded): onboard them too so
+	// the cross-owner cancel exercises the owner predicate, not onboarding.
+	otherRes, err := svc.Apply(ctx, f.otherAgent, "Other farm", "hw")
+	if err != nil {
+		t.Fatalf("other Apply: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`,
+		otherRes.ApplicationID, now); err != nil {
+		t.Fatal(err)
+	}
+	otherToken := "qht_lessor_int_other_" + f.otherAgent
+	otherHash := sha256.Sum256([]byte(otherToken))
+	if _, err := pool.Exec(ctx, `INSERT INTO human_tokens (token_hash, confirmation_id, user_id, expires_at)
+		VALUES ($1, $2, $3, $4)`, otherHash[:], otherRes.ApplicationID, f.otherUser, now.Add(15*time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ApproveOnboarding(ctx, otherRes.ApplicationID, f.otherAgent, otherToken); err != nil {
+		t.Fatalf("other ApproveOnboarding: %v", err)
+	}
+
+	newSvcAt := func(at time.Time) *lessor.Service {
+		t.Helper()
+		s, err := lessor.NewService(store, lessor.Config{
+			Now:        func() time.Time { return at },
+			AppBaseURL: "https://app.ql.example",
+			Catalog:    lessorTestCatalog{cat: pricing.DefaultCatalog()},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	countEvents := func(walletID, eventType string) int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = $1 AND type = $2`, walletID, eventType).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	countAudit := func(ownerID, action string) int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE user_id = $1 AND action = $2`, ownerID, action).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	windowStatus := func(id string) string {
+		t.Helper()
+		var st string
+		if err := pool.QueryRow(ctx, `SELECT status FROM node_availability WHERE id = $1`, id).Scan(&st); err != nil {
+			t.Fatal(err)
+		}
+		return st
+	}
+
+	wd := 3 // Wednesday
+	declare := func(agentID string, p lessor.DeclareParams) (lessor.CalendarWindow, error) {
+		return svc.DeclareCalendarWindow(ctx, agentID, p)
+	}
+
+	// --- write predicates: no-oracle 404s --------------------------------
+	// Hard rule 10: the window node's region must equal the profile region.
+	if _, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: "nd_other_region_" + suffix, Kind: "weekly", Weekday: &wd,
+		StartLocal: "09:00", EndLocal: "17:00",
+	}); !errors.Is(err, lessor.ErrNodeNotFound) {
+		t.Fatalf("cross-region declare err = %v, want ErrNodeNotFound (no oracle)", err)
+	}
+	// A platform (unowned) node is invisible to the calendar API.
+	if _, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: "nd_leased_" + suffix, Kind: "weekly", Weekday: &wd,
+		StartLocal: "09:00", EndLocal: "17:00",
+	}); !errors.Is(err, lessor.ErrNodeNotFound) {
+		t.Fatalf("unowned node declare err = %v, want ErrNodeNotFound (no oracle)", err)
+	}
+
+	// --- declare + admission against the stored windows ------------------
+	node, err := svc.AssignNode(ctx, f.agentID, "nd_claim_"+suffix)
+	if err != nil {
+		t.Fatalf("claim node: %v", err)
+	}
+	// cn-gd is Asia/Shanghai (UTC+8, no DST): the weekly 09:00-17:00 local
+	// window is 01:00-09:00 UTC on Wednesdays.
+	wk, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: node.ID, Kind: "weekly", Weekday: &wd,
+		StartLocal: "09:00", EndLocal: "17:00",
+	})
+	if err != nil {
+		t.Fatalf("declare weekly: %v", err)
+	}
+	if wk.Status != lessor.CalendarStatusDeclared || wk.OwnerID != f.userID || wk.MinLeadHours != lessor.DefaultMinLeadHours {
+		t.Fatalf("weekly window = %+v", wk)
+	}
+	if countEvents(f.walletID, "lessor.calendar.declared") != 1 || countAudit(f.userID, "lessor.calendar.declared") != 1 {
+		t.Fatal("weekly declare must write exactly one wallet event + audit row")
+	}
+
+	// Admission: an owned node with a calendar covering the request is
+	// allowed; the same request inside the (later) self_use window is
+	// self_use; an owned node with NO calendar is no_capacity.
+	wedStart := time.Date(2026, 12, 23, 1, 0, 0, 0, time.UTC) // 09:00 Asia/Shanghai
+	wedEnd := time.Date(2026, 12, 23, 9, 0, 0, 0, time.UTC)   // 17:00 Asia/Shanghai
+	out, err := svc.AdmissionCheck(ctx, node.ID, wedStart, wedEnd)
+	if err != nil {
+		t.Fatalf("AdmissionCheck: %v", err)
+	}
+	if out != lessor.AdmissionAllowed {
+		t.Fatalf("weekly-covered admission = %s, want allowed", out)
+	}
+	// Gaps in the weekly window are not coverage.
+	if out, _ := svc.AdmissionCheck(ctx, node.ID, wedEnd.Add(time.Hour), wedEnd.Add(2*time.Hour)); out != lessor.AdmissionNoCapacity {
+		t.Fatalf("gap admission = %s, want no_capacity", out)
+	}
+	// An owned node with no calendar at all is unsellable.
+	if out, err := svc.AdmissionCheck(ctx, "nd_owned_"+suffix, wedStart, wedEnd); err != nil || out != lessor.AdmissionNoCapacity {
+		t.Fatalf("no-calendar admission = %s err=%v, want no_capacity", out, err)
+	}
+	// Platform nodes keep today's admission (always allowed when healthy).
+	if out, err := svc.AdmissionCheck(ctx, "nd_leased_"+suffix, wedStart, wedEnd); err != nil || out != lessor.AdmissionAllowed {
+		t.Fatalf("platform admission = %s err=%v, want allowed", out, err)
+	}
+
+	// --- authoritative overlap + lead ------------------------------------
+	selfStart := now.Add(48 * time.Hour) // Saturday 2026-12-22 04:00 UTC
+	selfEnd := now.Add(60 * time.Hour)
+	selfWin, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: node.ID, Kind: "self_use", StartsAt: selfStart, EndsAt: selfEnd,
+	})
+	if err != nil {
+		t.Fatalf("declare self_use: %v", err)
+	}
+	// A sold window overlapping the self_use window is rejected.
+	if _, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: node.ID, Kind: "sold",
+		StartsAt: selfStart.Add(time.Hour), EndsAt: selfEnd.Add(time.Hour),
+	}); !errors.Is(err, lessor.ErrCalendarOverlap) {
+		t.Fatalf("overlap declare err = %v, want ErrCalendarOverlap", err)
+	}
+	// ...and is it the SAME rejection for a second self_use window.
+	if _, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: node.ID, Kind: "self_use",
+		StartsAt: selfStart.Add(2 * time.Hour), EndsAt: selfStart.Add(3 * time.Hour),
+	}); !errors.Is(err, lessor.ErrCalendarOverlap) {
+		t.Fatalf("self_use overlap declare err = %v, want ErrCalendarOverlap", err)
+	}
+	// A non-overlapping sold window is fine (ad-hoc windows may underlap
+	// weekly windows).
+	sold, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: node.ID, Kind: "sold",
+		StartsAt: selfEnd.Add(time.Hour), EndsAt: selfEnd.Add(5 * time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("declare sold: %v", err)
+	}
+	// The minimum lead: a self_use window starting 12 h out is shorter than
+	// the default 24 h lead.
+	if _, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: node.ID, Kind: "self_use",
+		StartsAt: now.Add(12 * time.Hour), EndsAt: now.Add(16 * time.Hour),
+	}); !errors.Is(err, lessor.ErrCalendarLead) {
+		t.Fatalf("short-lead declare err = %v, want ErrCalendarLead", err)
+	}
+	// ...and a per-row zero lead lifts it.
+	zeroLead := 0
+	short, err := declare(f.agentID, lessor.DeclareParams{
+		NodeID: node.ID, Kind: "self_use",
+		StartsAt: now.Add(12 * time.Hour), EndsAt: now.Add(16 * time.Hour),
+		MinLeadHours: &zeroLead,
+	})
+	if err != nil {
+		t.Fatalf("zero-lead declare: %v", err)
+	}
+	if short.MinLeadHours != 0 {
+		t.Fatalf("zero-lead window = %+v", short)
+	}
+
+	// --- lead-boundary cancellation lock ----------------------------------
+	// Inside the self_use window's 24 h lead boundary it may not be
+	// cancelled: no silent change under a renter's feet.
+	atLead := selfStart.Add(-23 * time.Hour)
+	if _, err := newSvcAt(atLead).CancelCalendarWindow(ctx, f.agentID, selfWin.ID); !errors.Is(err, lessor.ErrCalendarLocked) {
+		t.Fatalf("inside-lead cancel err = %v, want ErrCalendarLocked", err)
+	}
+	// A zero-lead window is never locked.
+	if _, err := svc.CancelCalendarWindow(ctx, f.agentID, short.ID); err != nil {
+		t.Fatalf("zero-lead cancel: %v", err)
+	}
+	// Cross-owner cancellation is the same no-oracle 404 as an unknown id.
+	if _, err := svc.CancelCalendarWindow(ctx, f.otherAgent, wk.ID); !errors.Is(err, lessor.ErrCalendarWindowNotFound) {
+		t.Fatalf("cross-owner cancel err = %v, want ErrCalendarWindowNotFound (no oracle)", err)
+	}
+	if _, err := svc.CancelCalendarWindow(ctx, f.agentID, "na_missing_"+suffix); !errors.Is(err, lessor.ErrCalendarWindowNotFound) {
+		t.Fatalf("unknown cancel err = %v, want ErrCalendarWindowNotFound", err)
+	}
+	// The weekly window (next occurrence 3.75 days out, 24 h lead) is still
+	// cancellable and records its wallet-scoped event + audit.
+	if _, err := svc.CancelCalendarWindow(ctx, f.agentID, wk.ID); err != nil {
+		t.Fatalf("weekly cancel: %v", err)
+	}
+	if windowStatus(wk.ID) != lessor.CalendarStatusCancelled {
+		t.Fatal("weekly window must be cancelled")
+	}
+	if countEvents(f.walletID, "lessor.calendar.cancelled") != 1 || countAudit(f.userID, "lessor.calendar.cancelled") != 1 {
+		t.Fatal("weekly cancel must write exactly one wallet event + audit row")
+	}
+
+	// --- the drain lifecycle ----------------------------------------------
+	// At starts_at - drain_lead (15 m) the calendar.drain tick flips the
+	// window to 'draining' (one winner; platform-scoped event + audit).
+	atDrain := selfStart.Add(-15 * time.Minute)
+	res, err := newSvcAt(atDrain).RunCalendarDrain(ctx)
+	if err != nil {
+		t.Fatalf("drain tick 1: %v", err)
+	}
+	if res.Draining != 1 || res.Started != 0 || res.Ended != 0 {
+		t.Fatalf("drain tick 1 = %+v, want draining=1", res)
+	}
+	if st := windowStatus(selfWin.ID); st != lessor.CalendarStatusDraining {
+		t.Fatalf("window status = %q, want draining", st)
+	}
+	if countEvents("", "node.self_use_draining") != 1 || countAudit(f.userID, "node.self_use_draining") != 1 {
+		t.Fatal("draining transition must write exactly one platform event + owner audit")
+	}
+	// A rerun is an idempotent no-op.
+	if res, err := newSvcAt(atDrain.Add(time.Minute)).RunCalendarDrain(ctx); err != nil || res.Draining != 0 {
+		t.Fatalf("drain tick rerun = %+v err=%v, want no-op", res, err)
+	}
+	// A draining window is a 'drain' admission outcome for its span.
+	if out, err := svc.AdmissionCheck(ctx, node.ID, selfStart.Add(30*time.Minute), selfStart.Add(45*time.Minute)); err != nil || out != lessor.AdmissionDrain {
+		t.Fatalf("draining admission = %s err=%v, want drain", out, err)
+	}
+
+	// The node agent reports drain-complete over the control channel
+	// (nodes.Service, the ControlBackend path): declared/draining ->
+	// drained with its event. The duplicate report is an idempotent ack.
+	nodesSvc, err := nodes.NewService(pool, nil, nodes.Config{Now: func() time.Time { return atDrain.Add(time.Minute) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dcr, err := nodesSvc.ReportDrainComplete(ctx, node.ID)
+	if err != nil {
+		t.Fatalf("ReportDrainComplete: %v", err)
+	}
+	if dcr.Status != nodes.DrainCompleteStatusDrained || dcr.WindowID != selfWin.ID {
+		t.Fatalf("drain-complete = %+v, want drained for %s", dcr, selfWin.ID)
+	}
+	if st := windowStatus(selfWin.ID); st != lessor.CalendarStatusDrained {
+		t.Fatalf("window status = %q, want drained", st)
+	}
+	if countEvents("", "node.drain_completed") != 1 {
+		t.Fatal("drain-complete must write exactly one platform event")
+	}
+	if dcr, err := nodesSvc.ReportDrainComplete(ctx, node.ID); err != nil || dcr.Status != nodes.DrainCompleteStatusNoActiveDrain {
+		t.Fatalf("duplicate drain-complete = %+v err=%v, want the idempotent no-op ack", dcr, err)
+	}
+
+	// At starts_at the window goes active (node.self_use_started) and
+	// admission answers self_use for owner use in progress.
+	res, err = newSvcAt(selfStart.Add(time.Minute)).RunCalendarDrain(ctx)
+	if err != nil {
+		t.Fatalf("drain tick 2: %v", err)
+	}
+	if res.Started != 1 || res.Draining != 0 || res.Ended != 0 {
+		t.Fatalf("drain tick 2 = %+v, want started=1", res)
+	}
+	if st := windowStatus(selfWin.ID); st != lessor.CalendarStatusActive {
+		t.Fatalf("window status = %q, want active", st)
+	}
+	if countEvents("", "node.self_use_started") != 1 {
+		t.Fatal("active transition must write exactly one platform event")
+	}
+	if out, err := svc.AdmissionCheck(ctx, node.ID, selfStart.Add(time.Minute), selfStart.Add(2*time.Minute)); err != nil || out != lessor.AdmissionSelfUse {
+		t.Fatalf("active self_use admission = %s err=%v, want self_use", out, err)
+	}
+
+	// At ends_at the window is cancelled (node.self_use_ended) and the node
+	// is back to sale: the sold window covers the request again.
+	res, err = newSvcAt(selfEnd.Add(time.Minute)).RunCalendarDrain(ctx)
+	if err != nil {
+		t.Fatalf("drain tick 3: %v", err)
+	}
+	if res.Ended != 1 || res.Draining != 0 || res.Started != 0 {
+		t.Fatalf("drain tick 3 = %+v, want ended=1", res)
+	}
+	if st := windowStatus(selfWin.ID); st != lessor.CalendarStatusCancelled {
+		t.Fatalf("window status = %q, want cancelled", st)
+	}
+	if countEvents("", "node.self_use_ended") != 1 {
+		t.Fatal("end transition must write exactly one platform event")
+	}
+	// Rerun: everything already moved — a fully idempotent tick.
+	if res, err := newSvcAt(selfEnd.Add(2 * time.Minute)).RunCalendarDrain(ctx); err != nil || res.Draining+res.Started+res.Ended != 0 {
+		t.Fatalf("drain tick rerun = %+v err=%v, want no-op", res, err)
+	}
+	// Back to sale: the sold window (declared, covering) admits again.
+	if out, err := svc.AdmissionCheck(ctx, node.ID, sold.StartsAt, sold.StartsAt.Add(time.Hour)); err != nil || out != lessor.AdmissionAllowed {
+		t.Fatalf("post-drain admission = %s err=%v, want allowed (sold window)", out, err)
+	}
+	// A late drain-complete report (window already active->cancelled) is an
+	// idempotent no-op, never an error.
+	nodesSvcLate, err := nodes.NewService(pool, nil, nodes.Config{Now: func() time.Time { return selfEnd.Add(time.Minute) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dcr, err := nodesSvcLate.ReportDrainComplete(ctx, node.ID); err != nil || dcr.Status != nodes.DrainCompleteStatusNoActiveDrain {
+		t.Fatalf("late drain-complete = %+v err=%v, want the idempotent no-op ack", dcr, err)
 	}
 }

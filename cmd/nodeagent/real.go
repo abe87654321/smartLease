@@ -207,8 +207,14 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 	}()
 
 	var (
-		activeLease    string
-		tunnelLease    string
+		activeLease string
+		tunnelLease string
+		// drainWindow (B3-04, §6.15) is the self_use window the gateway is
+		// currently draining for ("" = not draining). The flag rides the
+		// NodeState level: a draining node may still carry an in-flight lease
+		// or pool deployment — the drain gates the gateway, not the state
+		// machine.
+		drainWindow    string
 		loadedCerts    = map[string]bool{}
 		instances      = map[string]supervisor.Instance{}
 		runtimeStopped = map[string]bool{}
@@ -436,6 +442,10 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			poolID = step.State.Pool.DeploymentID
 			poolState = step.State.Pool.State
 		}
+		drainID := ""
+		if step.State.Drain != nil {
+			drainID = step.State.Drain.WindowID
+		}
 		cfg.Logger.Info("nodeagent heartbeat",
 			"mode", "real",
 			"node_id", step.State.NodeID,
@@ -444,9 +454,34 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			"lease_state", leaseState,
 			"pool_id", poolID,
 			"pool_state", poolState,
+			"drain_window", drainID,
 			"reported_healthcheck", step.ReportedHealthcheck,
 			"reported_pool_healthcheck", step.ReportedPoolHealthcheck,
 			"gateway_port", gwPort)
+
+		// B3-04 (§6.15): self-use drain reconciliation. When the control
+		// plane attaches the NodeState-level drain (a self_use window in
+		// draining/drained/active), the gateway answers 503 NODE_DRAINING
+		// for EVERY authenticated request — lease keys and pool session keys
+		// alike — before slot, upstream and metering. In-flight requests
+		// that already passed the gate finish and are metered normally.
+		// Once the flag is up, no new request can start: report drain
+		// complete for the window (exactly once per window id; the
+		// control-plane report is idempotent either way). The flag is
+		// cleared only by a fresh desired state without Drain (the window
+		// cancelled) — never sticky, never local.
+		switch {
+		case step.State.Drain != nil && drainWindow != step.State.Drain.WindowID:
+			gw.SetDraining(true)
+			if _, err := control.ReportDrainComplete(runCtx); err != nil {
+				return fmt.Errorf("nodeagent: report drain-complete for %s: %w", step.State.Drain.WindowID, err)
+			}
+			drainWindow = step.State.Drain.WindowID
+		case step.State.Drain == nil && drainWindow != "":
+			gw.SetDraining(false)
+			drainWindow = ""
+		}
+
 		a := step.State.Assignment
 		if a != nil {
 			// A live lease assignment takes exclusive ownership of the node;

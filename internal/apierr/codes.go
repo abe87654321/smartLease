@@ -35,7 +35,11 @@ const (
 	CodeDraftExpired             Code = "DRAFT_EXPIRED"
 	CodeWebhookURLRejected       Code = "WEBHOOK_URL_REJECTED"
 	CodeRateLimited              Code = "RATE_LIMITED"
-	CodeInternal                 Code = "INTERNAL"
+	// CodeNodeDraining: the node gateway refuses new requests for the
+	// duration of a declared self-use drain (§6.15) — the node is being
+	// returned to its owner, in-flight requests finish, none is metered.
+	CodeNodeDraining Code = "NODE_DRAINING"
+	CodeInternal     Code = "INTERNAL"
 )
 
 // codeOrder is the canonical order from IMPLEMENTATION.md §8 and the OpenAPI
@@ -69,6 +73,7 @@ var codeOrder = []Code{
 	CodeDraftExpired,
 	CodeWebhookURLRejected,
 	CodeRateLimited,
+	CodeNodeDraining,
 	CodeInternal,
 }
 
@@ -102,6 +107,7 @@ var codeHTTP = map[Code]int{
 	CodeDraftExpired:             http.StatusGone,
 	CodeWebhookURLRejected:       http.StatusBadRequest,
 	CodeRateLimited:              http.StatusTooManyRequests,
+	CodeNodeDraining:             http.StatusServiceUnavailable,
 	CodeInternal:                 http.StatusInternalServerError,
 }
 

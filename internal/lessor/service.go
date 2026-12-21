@@ -321,6 +321,51 @@ type Store interface {
 	ListOwnerAccounts(ctx context.Context, ownerID string) ([]OwnerAccount, error)
 	ListOwnerRevenueByMonth(ctx context.Context, ownerID string) ([]OwnerRevenueMonth, error)
 	ListOwnerActiveNodeClasses(ctx context.Context, ownerID, regionID string, now time.Time) ([]string, error)
+	// DeclareCalendarWindow inserts one calendar window atomically: it locks
+	// the node row, re-checks the owner/region predicates (no-oracle 404),
+	// re-runs the authoritative ad-hoc overlap and minimum-lead checks (409),
+	// writes the window (status 'declared'), the lessor.calendar.declared
+	// event and the audit row, and returns the stored window.
+	DeclareCalendarWindow(ctx context.Context, params CalendarWriteParams) (CalendarWindow, error)
+	// CancelCalendarWindow cancels one window atomically: it locks the
+	// window row, re-checks the owner predicate (no-oracle 404) and the
+	// lead-boundary lock (409), runs the guarded declared -> cancelled
+	// UPDATE (one winner), writes the lessor.calendar.cancelled event and
+	// the audit row, and returns the cancelled window.
+	CancelCalendarWindow(ctx context.Context, params CalendarCancelParams) (CalendarWindow, error)
+	// ListCalendarWindows is the owner-only calendar read (non-cancelled
+	// windows of every owned node, deterministic order).
+	ListCalendarWindows(ctx context.Context, ownerID string) ([]CalendarWindow, error)
+	// AdmissionContext loads the §6.15 admission state for one node
+	// (existence, disabled, retiring, owner, region IANA timezone,
+	// non-cancelled windows) outside any transaction. A missing node is not
+	// an error: it returns AdmissionInput{NodeExists: false}.
+	AdmissionContext(ctx context.Context, nodeID string, now time.Time) (AdmissionInput, error)
+	// ListDueDrainWindows lists the 'declared' self_use windows whose drain
+	// deadline (starts_at - drainLead) has arrived (calendar.drain tick 1).
+	ListDueDrainWindows(ctx context.Context, now time.Time, drainLead time.Duration) ([]CalendarWindow, error)
+	// MarkWindowDraining runs the guarded declared -> draining transition
+	// (calendar.drain tick 1) with its event/audit in one transaction.
+	// ok=false when a concurrent tick already moved the window.
+	MarkWindowDraining(ctx context.Context, windowID string, now time.Time) (bool, error)
+	// ListSelfUseStarting lists self_use windows whose starts_at has arrived
+	// (calendar.drain tick 2).
+	ListSelfUseStarting(ctx context.Context, now time.Time) ([]CalendarWindow, error)
+	// MarkSelfUseActive runs the guarded -> active transition at starts_at
+	// (calendar.drain tick 2) with its event/audit in one transaction.
+	MarkSelfUseActive(ctx context.Context, windowID string, now time.Time) (bool, error)
+	// ListSelfUseEnding lists self_use windows whose ends_at has arrived
+	// (calendar.drain tick 3).
+	ListSelfUseEnding(ctx context.Context, now time.Time) ([]CalendarWindow, error)
+	// MarkSelfUseCancelled runs the guarded -> cancelled transition at
+	// ends_at (calendar.drain tick 3) with its event/audit in one
+	// transaction (the node returns to sale).
+	MarkSelfUseCancelled(ctx context.Context, windowID string, now time.Time) (bool, error)
+	// ReportDrainComplete runs the guarded declared/draining -> drained
+	// transition for the node's active drain window (control channel
+	// drain_complete) with its event/audit in one transaction. ok=false when
+	// the window already moved past 'drained' (idempotent ack).
+	ReportDrainComplete(ctx context.Context, nodeID string, now time.Time) (bool, error)
 }
 
 // Config configures a Service.
@@ -335,15 +380,22 @@ type Config struct {
 	// OnboardingTTL bounds a pending application. Defaults to
 	// DefaultOnboardingTTL.
 	OnboardingTTL time.Duration
+	// DrainLead is the self-use drain lead: a declared self_use window
+	// starts draining at starts_at - DrainLead (DECISIONS B3-01: 15 min,
+	// configurable server-side via CALENDAR_DRAIN_LEAD). Defaults to
+	// DefaultDrainLead.
+	DrainLead time.Duration
 }
 
-// Service implements lessor onboarding, profiles and node ownership.
+// Service implements lessor onboarding, profiles, node ownership and the
+// sale calendar (B3-04).
 type Service struct {
-	store   Store
-	catalog Catalog
-	now     func() time.Time
-	appBase string
-	ttl     time.Duration
+	store     Store
+	catalog   Catalog
+	now       func() time.Time
+	appBase   string
+	ttl       time.Duration
+	drainLead time.Duration
 }
 
 // NewService builds a lessor service.
@@ -361,12 +413,17 @@ func NewService(store Store, cfg Config) (*Service, error) {
 	if ttl <= 0 {
 		ttl = DefaultOnboardingTTL
 	}
+	drainLead := cfg.DrainLead
+	if drainLead <= 0 {
+		drainLead = DefaultDrainLead
+	}
 	return &Service{
-		store:   store,
-		catalog: cfg.Catalog,
-		now:     cfg.Now,
-		appBase: strings.TrimRight(cfg.AppBaseURL, "/"),
-		ttl:     ttl,
+		store:     store,
+		catalog:   cfg.Catalog,
+		now:       cfg.Now,
+		appBase:   strings.TrimRight(cfg.AppBaseURL, "/"),
+		ttl:       ttl,
+		drainLead: drainLead,
 	}, nil
 }
 

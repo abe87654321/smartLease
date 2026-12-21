@@ -33,6 +33,29 @@ func (q *Queries) ActivateLessorProfile(ctx context.Context, arg ActivateLessorP
 	return result.RowsAffected(), nil
 }
 
+const cancelCalendarWindow = `-- name: CancelCalendarWindow :execrows
+UPDATE node_availability
+SET status = 'cancelled',
+    updated_at = $2
+WHERE id = $1
+  AND status = 'declared'
+`
+
+type CancelCalendarWindowParams struct {
+	ID        string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// Guarded cancel: only a 'declared' window can be cancelled; the lead-boundary
+// lock is enforced by the caller (the service) under this same window lock.
+func (q *Queries) CancelCalendarWindow(ctx context.Context, arg CancelCalendarWindowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, cancelCalendarWindow, arg.ID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const claimNodeForOwner = `-- name: ClaimNodeForOwner :execrows
 UPDATE nodes
 SET owner_id = $2,
@@ -61,6 +84,64 @@ func (q *Queries) ClaimNodeForOwner(ctx context.Context, arg ClaimNodeForOwnerPa
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const getCalendarWindowForUpdate = `-- name: GetCalendarWindowForUpdate :one
+SELECT w.id, w.node_id, w.owner_id, w.kind,
+       COALESCE(w.weekday::text, '')::text AS weekday,
+       COALESCE(to_char(w.start_local, 'HH24:MI:SS'), '')::text AS start_local,
+       COALESCE(to_char(w.end_local, 'HH24:MI:SS'), '')::text AS end_local,
+       w.starts_at, w.ends_at, w.status, w.min_lead_hours,
+       n.region_id, r.timezone, w.created_at, w.updated_at
+FROM node_availability w
+JOIN nodes n ON n.id = w.node_id
+JOIN regions r ON r.id = n.region_id
+WHERE w.id = $1
+FOR UPDATE OF w
+`
+
+type GetCalendarWindowForUpdateRow struct {
+	ID           string
+	NodeID       string
+	OwnerID      string
+	Kind         string
+	Weekday      string
+	StartLocal   string
+	EndLocal     string
+	StartsAt     pgtype.Timestamptz
+	EndsAt       pgtype.Timestamptz
+	Status       string
+	MinLeadHours int32
+	RegionID     string
+	Timezone     string
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
+}
+
+// Window row plus the node's region (event payloads), locking the WINDOW row
+// only (drain/control txs never take the node lock — no contention with
+// heartbeats).
+func (q *Queries) GetCalendarWindowForUpdate(ctx context.Context, id string) (GetCalendarWindowForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getCalendarWindowForUpdate, id)
+	var i GetCalendarWindowForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.NodeID,
+		&i.OwnerID,
+		&i.Kind,
+		&i.Weekday,
+		&i.StartLocal,
+		&i.EndLocal,
+		&i.StartsAt,
+		&i.EndsAt,
+		&i.Status,
+		&i.MinLeadHours,
+		&i.RegionID,
+		&i.Timezone,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const getLessorActorContext = `-- name: GetLessorActorContext :one
@@ -149,6 +230,185 @@ func (q *Queries) GetLessorProfileByUserForUpdate(ctx context.Context, userID st
 	return i, err
 }
 
+const getNodeActiveDrainWindow = `-- name: GetNodeActiveDrainWindow :one
+SELECT id, node_id, kind, status, starts_at, ends_at
+FROM node_availability
+WHERE node_id = $1
+  AND kind = 'self_use'
+  AND status IN ('draining', 'drained', 'active')
+ORDER BY starts_at ASC
+LIMIT 1
+`
+
+type GetNodeActiveDrainWindowRow struct {
+	ID       string
+	NodeID   string
+	Kind     string
+	Status   string
+	StartsAt pgtype.Timestamptz
+	EndsAt   pgtype.Timestamptz
+}
+
+// The self-use drain the node gateway must enforce: a self_use window that
+// is draining, drained or active (the whole pre-sale/owner-use span). At most
+// one exists (ad-hoc windows never overlap).
+func (q *Queries) GetNodeActiveDrainWindow(ctx context.Context, nodeID string) (GetNodeActiveDrainWindowRow, error) {
+	row := q.db.QueryRow(ctx, getNodeActiveDrainWindow, nodeID)
+	var i GetNodeActiveDrainWindowRow
+	err := row.Scan(
+		&i.ID,
+		&i.NodeID,
+		&i.Kind,
+		&i.Status,
+		&i.StartsAt,
+		&i.EndsAt,
+	)
+	return i, err
+}
+
+const getNodeAdmissionContext = `-- name: GetNodeAdmissionContext :one
+SELECT n.id AS node_id, n.region_id, n.status, n.owner_id, r.timezone,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM node_retirements rt
+           WHERE rt.node_id = n.id
+             AND rt.status IN ('notice', 'retiring')
+             AND rt.effective_at > $1::timestamptz
+       ) THEN true ELSE false END AS retiring
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.id = $2::text
+`
+
+type GetNodeAdmissionContextParams struct {
+	Now    pgtype.Timestamptz
+	NodeID string
+}
+
+type GetNodeAdmissionContextRow struct {
+	NodeID   string
+	RegionID string
+	Status   string
+	OwnerID  pgtype.Text
+	Timezone string
+	Retiring bool
+}
+
+// Shared §6.15 admission state for one node: the node row (existence, status,
+// owner), the region IANA timezone (weekly wall-clock expansion) and the
+// B3-07 retirement predicate. Lock-free read.
+func (q *Queries) GetNodeAdmissionContext(ctx context.Context, arg GetNodeAdmissionContextParams) (GetNodeAdmissionContextRow, error) {
+	row := q.db.QueryRow(ctx, getNodeAdmissionContext, arg.Now, arg.NodeID)
+	var i GetNodeAdmissionContextRow
+	err := row.Scan(
+		&i.NodeID,
+		&i.RegionID,
+		&i.Status,
+		&i.OwnerID,
+		&i.Timezone,
+		&i.Retiring,
+	)
+	return i, err
+}
+
+const getNodeAdmissionContextForUpdate = `-- name: GetNodeAdmissionContextForUpdate :one
+SELECT n.id AS node_id, n.region_id, n.status, n.owner_id, r.timezone,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM node_retirements rt
+           WHERE rt.node_id = n.id
+             AND rt.status IN ('notice', 'retiring')
+             AND rt.effective_at > $1::timestamptz
+       ) THEN true ELSE false END AS retiring
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.id = $2::text
+FOR UPDATE OF n
+`
+
+type GetNodeAdmissionContextForUpdateParams struct {
+	Now    pgtype.Timestamptz
+	NodeID string
+}
+
+type GetNodeAdmissionContextForUpdateRow struct {
+	NodeID   string
+	RegionID string
+	Status   string
+	OwnerID  pgtype.Text
+	Timezone string
+	Retiring bool
+}
+
+// Same as GetNodeAdmissionContext but locking the node row: the session
+// transaction uses it as its final calendar gate (a concurrent calendar
+// declare holds this lock while inserting its window, so the session sees
+// the calendar state under lock).
+func (q *Queries) GetNodeAdmissionContextForUpdate(ctx context.Context, arg GetNodeAdmissionContextForUpdateParams) (GetNodeAdmissionContextForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getNodeAdmissionContextForUpdate, arg.Now, arg.NodeID)
+	var i GetNodeAdmissionContextForUpdateRow
+	err := row.Scan(
+		&i.NodeID,
+		&i.RegionID,
+		&i.Status,
+		&i.OwnerID,
+		&i.Timezone,
+		&i.Retiring,
+	)
+	return i, err
+}
+
+const getNodeForCalendarUpdate = `-- name: GetNodeForCalendarUpdate :one
+
+SELECT n.id, n.region_id, n.status, n.owner_id, r.timezone,
+       CASE WHEN EXISTS (
+           SELECT 1 FROM node_retirements rt
+           WHERE rt.node_id = n.id
+             AND rt.status IN ('notice', 'retiring')
+             AND rt.effective_at > $1::timestamptz
+       ) THEN true ELSE false END AS retiring
+FROM nodes n
+JOIN regions r ON r.id = n.region_id
+WHERE n.id = $2::text
+FOR UPDATE
+`
+
+type GetNodeForCalendarUpdateParams struct {
+	Now    pgtype.Timestamptz
+	NodeID string
+}
+
+type GetNodeForCalendarUpdateRow struct {
+	ID       string
+	RegionID string
+	Status   string
+	OwnerID  pgtype.Text
+	Timezone string
+	Retiring bool
+}
+
+// ---------------------------------------------------------------------------
+// Sale calendar, admission and self-use drain (B3-04, §6.15).
+// Window validity CHECKs live in migration 0024; every state transition
+// below is a guarded UPDATE (one winner, reruns are no-ops). weekday and the
+// wall-clock columns are exchanged as text (NULL <-> '' / 'HH24:MI:SS') so
+// the Go side never touches driver time-of-day types.
+// Declare tx: locks the node row so the owner, region and retirement
+// predicates are re-checked under the same lock the admission paths rely on
+// (hard rule 10). The region timezone is the authoritative IANA zone for
+// weekly wall-clock expansion (fetched here, never client-supplied).
+func (q *Queries) GetNodeForCalendarUpdate(ctx context.Context, arg GetNodeForCalendarUpdateParams) (GetNodeForCalendarUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getNodeForCalendarUpdate, arg.Now, arg.NodeID)
+	var i GetNodeForCalendarUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.RegionID,
+		&i.Status,
+		&i.OwnerID,
+		&i.Timezone,
+		&i.Retiring,
+	)
+	return i, err
+}
+
 const getNodeRetirementByNode = `-- name: GetNodeRetirementByNode :one
 SELECT node_id, announced_at, effective_at, status, created_at, updated_at
 FROM node_retirements
@@ -200,6 +460,118 @@ func (q *Queries) HasLessorRole(ctx context.Context, userID string) (bool, error
 	var has_role bool
 	err := row.Scan(&has_role)
 	return has_role, err
+}
+
+const hasUndeclaredSelfUseViolation = `-- name: HasUndeclaredSelfUseViolation :one
+SELECT EXISTS (
+    SELECT 1 FROM lessor_reputation_events
+    WHERE owner_id = $1
+      AND node_id = $2
+      AND kind = 'violation'
+      AND ref_id = $3
+)::boolean AS "exists"
+`
+
+type HasUndeclaredSelfUseViolationParams struct {
+	OwnerID string
+	NodeID  pgtype.Text
+	RefID   pgtype.Text
+}
+
+// Undeclared self-use dedupe: at most one 'violation' reputation row per
+// (owner, node, usage batch) — a replayed batch never double-counts.
+func (q *Queries) HasUndeclaredSelfUseViolation(ctx context.Context, arg HasUndeclaredSelfUseViolationParams) (bool, error) {
+	row := q.db.QueryRow(ctx, hasUndeclaredSelfUseViolation, arg.OwnerID, arg.NodeID, arg.RefID)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const insertCalendarWindow = `-- name: InsertCalendarWindow :one
+INSERT INTO node_availability (
+    id, node_id, owner_id, kind,
+    weekday, start_local, end_local, starts_at, ends_at,
+    status, min_lead_hours, created_at, updated_at
+) VALUES (
+    $1, $2, $3, $4,
+    NULLIF($7::text, '')::smallint,
+    NULLIF($8::text, '')::time,
+    NULLIF($9::text, '')::time,
+    $10::timestamptz,
+    $11::timestamptz,
+    'declared', $5, $6, $6
+)
+RETURNING id, node_id, owner_id, kind,
+          COALESCE(weekday::text, '')::text AS weekday,
+          COALESCE(to_char(start_local, 'HH24:MI:SS'), '')::text AS start_local,
+          COALESCE(to_char(end_local, 'HH24:MI:SS'), '')::text AS end_local,
+          starts_at, ends_at, status, min_lead_hours,
+          created_at, updated_at
+`
+
+type InsertCalendarWindowParams struct {
+	ID           string
+	NodeID       string
+	OwnerID      string
+	Kind         string
+	MinLeadHours int32
+	CreatedAt    pgtype.Timestamptz
+	Weekday      pgtype.Text
+	StartLocal   pgtype.Text
+	EndLocal     pgtype.Text
+	StartsAt     pgtype.Timestamptz
+	EndsAt       pgtype.Timestamptz
+}
+
+type InsertCalendarWindowRow struct {
+	ID           string
+	NodeID       string
+	OwnerID      string
+	Kind         string
+	Weekday      string
+	StartLocal   string
+	EndLocal     string
+	StartsAt     pgtype.Timestamptz
+	EndsAt       pgtype.Timestamptz
+	Status       string
+	MinLeadHours int32
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
+}
+
+// New window, always 'declared' (the worker and the control channel move the
+// state forward; the owner cannot skip the drain).
+func (q *Queries) InsertCalendarWindow(ctx context.Context, arg InsertCalendarWindowParams) (InsertCalendarWindowRow, error) {
+	row := q.db.QueryRow(ctx, insertCalendarWindow,
+		arg.ID,
+		arg.NodeID,
+		arg.OwnerID,
+		arg.Kind,
+		arg.MinLeadHours,
+		arg.CreatedAt,
+		arg.Weekday,
+		arg.StartLocal,
+		arg.EndLocal,
+		arg.StartsAt,
+		arg.EndsAt,
+	)
+	var i InsertCalendarWindowRow
+	err := row.Scan(
+		&i.ID,
+		&i.NodeID,
+		&i.OwnerID,
+		&i.Kind,
+		&i.Weekday,
+		&i.StartLocal,
+		&i.EndLocal,
+		&i.StartsAt,
+		&i.EndsAt,
+		&i.Status,
+		&i.MinLeadHours,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const insertLessorOnboardingConfirmation = `-- name: InsertLessorOnboardingConfirmation :exec
@@ -259,6 +631,151 @@ func (q *Queries) InsertLessorProfilePending(ctx context.Context, arg InsertLess
 	return err
 }
 
+const insertUndeclaredSelfUseViolation = `-- name: InsertUndeclaredSelfUseViolation :exec
+INSERT INTO lessor_reputation_events (
+    owner_id, node_id, kind, delta, ref_id, created_at
+) VALUES (
+    $1, $2, 'violation', $5::text::numeric, $3, $4
+)
+`
+
+type InsertUndeclaredSelfUseViolationParams struct {
+	OwnerID   string
+	NodeID    pgtype.Text
+	RefID     pgtype.Text
+	CreatedAt pgtype.Timestamptz
+	Delta     string
+}
+
+// Undeclared self-use record: the fixed 'violation' weight is written at
+// record time (B3-06 recomputes the rolling score from these rows).
+func (q *Queries) InsertUndeclaredSelfUseViolation(ctx context.Context, arg InsertUndeclaredSelfUseViolationParams) error {
+	_, err := q.db.Exec(ctx, insertUndeclaredSelfUseViolation,
+		arg.OwnerID,
+		arg.NodeID,
+		arg.RefID,
+		arg.CreatedAt,
+		arg.Delta,
+	)
+	return err
+}
+
+const listDueDrainWindows = `-- name: ListDueDrainWindows :many
+SELECT id, node_id, kind, status, starts_at, ends_at
+FROM node_availability
+WHERE kind = 'self_use'
+  AND status = 'declared'
+  AND starts_at - $1::text::interval <= $2::timestamptz
+ORDER BY starts_at ASC, id ASC
+`
+
+type ListDueDrainWindowsParams struct {
+	DrainLead string
+	Now       pgtype.Timestamptz
+}
+
+type ListDueDrainWindowsRow struct {
+	ID       string
+	NodeID   string
+	Kind     string
+	Status   string
+	StartsAt pgtype.Timestamptz
+	EndsAt   pgtype.Timestamptz
+}
+
+// calendar.drain tick (1): 'declared' self_use windows whose drain deadline
+// (starts_at - drain_lead) has arrived.
+func (q *Queries) ListDueDrainWindows(ctx context.Context, arg ListDueDrainWindowsParams) ([]ListDueDrainWindowsRow, error) {
+	rows, err := q.db.Query(ctx, listDueDrainWindows, arg.DrainLead, arg.Now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDueDrainWindowsRow{}
+	for rows.Next() {
+		var i ListDueDrainWindowsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.NodeID,
+			&i.Kind,
+			&i.Status,
+			&i.StartsAt,
+			&i.EndsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listNodeCalendarWindows = `-- name: ListNodeCalendarWindows :many
+SELECT w.id, w.node_id, w.owner_id, w.kind,
+       COALESCE(w.weekday::text, '')::text AS weekday,
+       COALESCE(to_char(w.start_local, 'HH24:MI:SS'), '')::text AS start_local,
+       COALESCE(to_char(w.end_local, 'HH24:MI:SS'), '')::text AS end_local,
+       w.starts_at, w.ends_at, w.status, w.min_lead_hours,
+       w.created_at, w.updated_at
+FROM node_availability w
+WHERE w.node_id = $1
+  AND w.status <> 'cancelled'
+ORDER BY w.created_at ASC, w.id ASC
+`
+
+type ListNodeCalendarWindowsRow struct {
+	ID           string
+	NodeID       string
+	OwnerID      string
+	Kind         string
+	Weekday      string
+	StartLocal   string
+	EndLocal     string
+	StartsAt     pgtype.Timestamptz
+	EndsAt       pgtype.Timestamptz
+	Status       string
+	MinLeadHours int32
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
+}
+
+// The node's non-cancelled calendar windows (deterministic order).
+func (q *Queries) ListNodeCalendarWindows(ctx context.Context, nodeID string) ([]ListNodeCalendarWindowsRow, error) {
+	rows, err := q.db.Query(ctx, listNodeCalendarWindows, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListNodeCalendarWindowsRow{}
+	for rows.Next() {
+		var i ListNodeCalendarWindowsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.NodeID,
+			&i.OwnerID,
+			&i.Kind,
+			&i.Weekday,
+			&i.StartLocal,
+			&i.EndLocal,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.Status,
+			&i.MinLeadHours,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOwnerActiveNodeClasses = `-- name: ListOwnerActiveNodeClasses :many
 SELECT DISTINCT n.node_class
 FROM nodes n
@@ -296,6 +813,71 @@ func (q *Queries) ListOwnerActiveNodeClasses(ctx context.Context, arg ListOwnerA
 			return nil, err
 		}
 		items = append(items, node_class)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOwnerCalendarWindows = `-- name: ListOwnerCalendarWindows :many
+SELECT w.id, w.node_id, w.owner_id, w.kind,
+       COALESCE(w.weekday::text, '')::text AS weekday,
+       COALESCE(to_char(w.start_local, 'HH24:MI:SS'), '')::text AS start_local,
+       COALESCE(to_char(w.end_local, 'HH24:MI:SS'), '')::text AS end_local,
+       w.starts_at, w.ends_at, w.status, w.min_lead_hours,
+       w.created_at, w.updated_at
+FROM node_availability w
+WHERE w.owner_id = $1
+  AND w.status <> 'cancelled'
+ORDER BY w.node_id ASC, w.created_at ASC, w.id ASC
+`
+
+type ListOwnerCalendarWindowsRow struct {
+	ID           string
+	NodeID       string
+	OwnerID      string
+	Kind         string
+	Weekday      string
+	StartLocal   string
+	EndLocal     string
+	StartsAt     pgtype.Timestamptz
+	EndsAt       pgtype.Timestamptz
+	Status       string
+	MinLeadHours int32
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
+}
+
+// Owner-only calendar read (non-cancelled, deterministic order; cross-owner
+// rows are simply absent — the query is owner-scoped, no oracle).
+func (q *Queries) ListOwnerCalendarWindows(ctx context.Context, ownerID string) ([]ListOwnerCalendarWindowsRow, error) {
+	rows, err := q.db.Query(ctx, listOwnerCalendarWindows, ownerID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOwnerCalendarWindowsRow{}
+	for rows.Next() {
+		var i ListOwnerCalendarWindowsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.NodeID,
+			&i.OwnerID,
+			&i.Kind,
+			&i.Weekday,
+			&i.StartLocal,
+			&i.EndLocal,
+			&i.StartsAt,
+			&i.EndsAt,
+			&i.Status,
+			&i.MinLeadHours,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -459,6 +1041,168 @@ func (q *Queries) ListOwnerRevenueByMonth(ctx context.Context, ownerID pgtype.Te
 	return items, nil
 }
 
+const listSelfUseEnding = `-- name: ListSelfUseEnding :many
+SELECT id, node_id, kind, status, starts_at, ends_at
+FROM node_availability
+WHERE kind = 'self_use'
+  AND status IN ('declared', 'draining', 'drained', 'active')
+  AND ends_at <= $1::timestamptz
+ORDER BY ends_at ASC, id ASC
+`
+
+type ListSelfUseEndingRow struct {
+	ID       string
+	NodeID   string
+	Kind     string
+	Status   string
+	StartsAt pgtype.Timestamptz
+	EndsAt   pgtype.Timestamptz
+}
+
+// calendar.drain tick (3): self_use windows whose ends_at has arrived (the
+// node returns to sale; every state cancels — a window that never drained
+// still closes).
+func (q *Queries) ListSelfUseEnding(ctx context.Context, now pgtype.Timestamptz) ([]ListSelfUseEndingRow, error) {
+	rows, err := q.db.Query(ctx, listSelfUseEnding, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSelfUseEndingRow{}
+	for rows.Next() {
+		var i ListSelfUseEndingRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.NodeID,
+			&i.Kind,
+			&i.Status,
+			&i.StartsAt,
+			&i.EndsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listSelfUseStarting = `-- name: ListSelfUseStarting :many
+SELECT id, node_id, kind, status, starts_at, ends_at
+FROM node_availability
+WHERE kind = 'self_use'
+  AND status IN ('declared', 'draining', 'drained')
+  AND starts_at <= $1::timestamptz
+ORDER BY starts_at ASC, id ASC
+`
+
+type ListSelfUseStartingRow struct {
+	ID       string
+	NodeID   string
+	Kind     string
+	Status   string
+	StartsAt pgtype.Timestamptz
+	EndsAt   pgtype.Timestamptz
+}
+
+// calendar.drain tick (2): self_use windows whose starts_at has arrived
+// (any pre-active state: a missed drain tick must not block the start).
+func (q *Queries) ListSelfUseStarting(ctx context.Context, now pgtype.Timestamptz) ([]ListSelfUseStartingRow, error) {
+	rows, err := q.db.Query(ctx, listSelfUseStarting, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSelfUseStartingRow{}
+	for rows.Next() {
+		var i ListSelfUseStartingRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.NodeID,
+			&i.Kind,
+			&i.Status,
+			&i.StartsAt,
+			&i.EndsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const markSelfUseActive = `-- name: MarkSelfUseActive :execrows
+UPDATE node_availability
+SET status = 'active',
+    updated_at = $2
+WHERE id = $1
+  AND status IN ('declared', 'draining', 'drained')
+`
+
+type MarkSelfUseActiveParams struct {
+	ID        string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// calendar.drain tick (2) transition: guarded -> active at starts_at.
+func (q *Queries) MarkSelfUseActive(ctx context.Context, arg MarkSelfUseActiveParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markSelfUseActive, arg.ID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markSelfUseCancelled = `-- name: MarkSelfUseCancelled :execrows
+UPDATE node_availability
+SET status = 'cancelled',
+    updated_at = $2
+WHERE id = $1
+  AND status IN ('declared', 'draining', 'drained', 'active')
+`
+
+type MarkSelfUseCancelledParams struct {
+	ID        string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// calendar.drain tick (3) transition: guarded -> cancelled at ends_at.
+func (q *Queries) MarkSelfUseCancelled(ctx context.Context, arg MarkSelfUseCancelledParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markSelfUseCancelled, arg.ID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markWindowDraining = `-- name: MarkWindowDraining :execrows
+UPDATE node_availability
+SET status = 'draining',
+    updated_at = $2
+WHERE id = $1
+  AND status = 'declared'
+`
+
+type MarkWindowDrainingParams struct {
+	ID        string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// calendar.drain tick (1) transition: guarded declared -> draining (one
+// winner; a concurrent tick or an already-moved window gets 0 rows).
+func (q *Queries) MarkWindowDraining(ctx context.Context, arg MarkWindowDrainingParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markWindowDraining, arg.ID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const nodeHasActiveLease = `-- name: NodeHasActiveLease :one
 SELECT EXISTS (
     SELECT 1 FROM leases
@@ -514,6 +1258,30 @@ func (q *Queries) NodeIsRetiring(ctx context.Context, arg NodeIsRetiringParams) 
 	var retiring bool
 	err := row.Scan(&retiring)
 	return retiring, err
+}
+
+const reportDrainCompleteWindow = `-- name: ReportDrainCompleteWindow :execrows
+UPDATE node_availability
+SET status = 'drained',
+    updated_at = $2
+WHERE id = $1
+  AND status IN ('declared', 'draining')
+`
+
+type ReportDrainCompleteWindowParams struct {
+	ID        string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// Control channel drain_complete: guarded declared/draining -> drained
+// (the node reports it stopped serving; a late report for an already
+// active/cancelled window gets 0 rows and is answered idempotently).
+func (q *Queries) ReportDrainCompleteWindow(ctx context.Context, arg ReportDrainCompleteWindowParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reportDrainCompleteWindow, arg.ID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateLessorProfileFields = `-- name: UpdateLessorProfileFields :execrows

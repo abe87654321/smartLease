@@ -47,7 +47,7 @@ func (n nodeDeploymentLister) ListActivePoolDeployments(ctx context.Context, reg
 	out := make([]tokenflow.PoolDeploymentRef, 0, len(deps))
 	for _, d := range deps {
 		out = append(out, tokenflow.PoolDeploymentRef{
-			ID: d.ID, RegionID: d.RegionID, RecipeID: d.RecipeID, Model: d.Model,
+			ID: d.ID, NodeID: d.NodeID, RegionID: d.RegionID, RecipeID: d.RecipeID, Model: d.Model,
 		})
 	}
 	return out, nil

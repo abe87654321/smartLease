@@ -83,6 +83,18 @@ func (f *FakeNode) ReportUsageBatch(ctx context.Context, batch UsageBatchInput) 
 	return res, nil
 }
 
+// ReportDrainComplete posts the self-use drain-complete report to the
+// control channel (B3-04, §6.15). The body is strict: the endpoint takes no
+// fields — the identity is the client certificate and the drain window is
+// resolved server-side from the node's active drain.
+func (f *FakeNode) ReportDrainComplete(ctx context.Context) (DrainCompleteResult, error) {
+	var res DrainCompleteResult
+	if err := f.doJSON(ctx, http.MethodPost, "/node/v1/drain-complete", map[string]any{}, &res); err != nil {
+		return DrainCompleteResult{}, err
+	}
+	return res, nil
+}
+
 // FakeNodeStep is the result of one fake node poll/healthcheck cycle.
 type FakeNodeStep struct {
 	State                   NodeState

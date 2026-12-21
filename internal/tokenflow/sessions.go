@@ -30,6 +30,7 @@ import (
 
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
+	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/region"
 	"github.com/ql/compute-lease/internal/tokencontract"
 )
@@ -60,6 +61,13 @@ var (
 	// contract's region matches the contract's recipe + model. No session is
 	// created; the API maps it to 503 NO_CAPACITY.
 	ErrNoCapacity = errors.New("tokenflow: no active pool deployment for the contract workload")
+	// ErrCalendarNoCapacity is returned when deployments exist but NONE of
+	// their nodes admit the session window under the §6.15 sale-calendar
+	// admission (B3-04): every candidate node is self_use/drain/lead/
+	// no_capacity for [now, expires). No session is created; the API maps
+	// it to 409 NO_CAPACITY (a calendar rejection is never a 503 capacity
+	// retry — DECISIONS B3-01 fix round 1, Q2).
+	ErrCalendarNoCapacity = errors.New("tokenflow: no admitted node for the session window")
 	// ErrSessionContractKind is returned for token contract kinds that do not
 	// support token sessions (lease-kind ids only; flow and plan qualify).
 	ErrSessionContractKind = errors.New("tokenflow: contract kind does not support token sessions")
@@ -79,9 +87,13 @@ type PoolKeyLookup interface {
 
 // PoolDeploymentRef is one active pool deployment admitted for session
 // resolution. RecipeID/Model let the caller verify the workload match; the
-// adapter over *nodes.Service fills them from the deployment row.
+// adapter over *nodes.Service fills them from the deployment row. NodeID is
+// the §6.15 calendar admission input (B3-04): the session gate locks the
+// node row and evaluates the node's sale calendar before the session is
+// created.
 type PoolDeploymentRef struct {
 	ID       string
+	NodeID   string
 	RegionID string
 	RecipeID string
 	Model    string
@@ -226,7 +238,10 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	contract := lookup.Contract
 
 	// Admission: active pool deployments in the contract's region matching
-	// the signed recipe + model, deterministic first (ORDER BY id ASC).
+	// the signed recipe + model, deterministic (ORDER BY id ASC). The
+	// calendar gate (B3-04, §6.15) selects the first node that admits the
+	// session window INSIDE the session transaction, under each node row
+	// lock (a concurrent calendar declare is observed before the decision).
 	deployments, err := s.deployments.ListActivePoolDeployments(ctx, lookup.RegionID, contract.Workload.RecipeID, contract.Workload.Model)
 	if err != nil {
 		return SessionResult{}, err
@@ -234,21 +249,22 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	if len(deployments) == 0 {
 		return SessionResult{}, ErrNoCapacity
 	}
-	deployment := deployments[0]
-	if deployment.RegionID != lookup.RegionID {
-		// The lister query filters by region; a mismatch here means the
-		// admission query lied about its own filter (invariant violation,
-		// not a capacity condition): fail closed as a contract integrity
-		// error (500), never as NO_CAPACITY (503).
-		return SessionResult{}, fmt.Errorf("%w: admitted deployment region %q does not match contract region %q",
-			endpointkeys.ErrPoolContractInvalid, deployment.RegionID, lookup.RegionID)
-	}
-	nodeURL, err := endpointkeys.EndpointURL(deployment.ID, deployment.RegionID, s.endpointDomain)
-	if err != nil {
-		return SessionResult{}, fmt.Errorf("tokenflow: node url: %v", err)
+	// Lister invariant (pre-transaction, before admission): every candidate
+	// must sit in the contract's region (hard rule 10). A mismatch means the
+	// lister query lied about its own region filter — an admission invariant
+	// violation, NOT a capacity condition: fail closed as a contract
+	// integrity error (500), never NO_CAPACITY (503/409). Deployment regions
+	// are immutable, so the pre-transaction check is authoritative — a
+	// violating candidate must surface as 500 even if no node would admit
+	// it (the admission outcomes must not mask an invariant violation).
+	for i := range deployments {
+		if deployments[i].RegionID != lookup.RegionID {
+			return SessionResult{}, fmt.Errorf("%w: deployment %q region %q does not match contract region %q",
+				endpointkeys.ErrPoolContractInvalid, deployments[i].ID, deployments[i].RegionID, lookup.RegionID)
+		}
 	}
 
-	gen, err := GenerateSessionKey(deployment.RegionID)
+	gen, err := GenerateSessionKey(lookup.RegionID)
 	if err != nil {
 		return SessionResult{}, err
 	}
@@ -338,6 +354,52 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	}
 	if keyRow.ExpiresAt.Valid && !keyRow.ExpiresAt.Time.After(now) {
 		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
+	}
+
+	// B3-04 (§6.15): the calendar admission gate. Candidates are visited in
+	// the lister's deterministic order (ORDER BY id ASC) and each candidate
+	// node is locked FOR UPDATE before its calendar is read, so a concurrent
+	// calendar declare (which holds the same node lock while inserting) is
+	// observed before the decision — the gate is authoritative at commit
+	// time. The first admitted node wins; a rejected node is simply not
+	// used. If NO candidate admits [now, expires) the session is rejected
+	// with ErrCalendarNoCapacity (409) — distinct from ErrNoCapacity (503:
+	// no deployment at all, unchanged behaviour).
+	var deployment PoolDeploymentRef
+	admitted := false
+	for i := range deployments {
+		cand := &deployments[i]
+		row, err := q.GetNodeAdmissionContextForUpdate(ctx, db.GetNodeAdmissionContextForUpdateParams{
+			NodeID: cand.NodeID, Now: ts(now),
+		})
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				continue // the node row vanished: not a candidate
+			}
+			return SessionResult{}, err
+		}
+		windows, err := q.ListNodeCalendarWindows(ctx, cand.NodeID)
+		if err != nil {
+			return SessionResult{}, err
+		}
+		owner := ""
+		if row.OwnerID.Valid {
+			owner = row.OwnerID.String
+		}
+		in := lessor.AdmissionInputFromNodeRow(true, row.Status, owner, row.Timezone, row.Retiring, db.CalendarWindowsFromNodeRows(windows))
+		if lessor.EvaluateAdmission(in, now, expiresAt, now) != lessor.AdmissionAllowed {
+			continue
+		}
+		deployment = *cand
+		admitted = true
+		break
+	}
+	if !admitted {
+		return SessionResult{}, ErrCalendarNoCapacity
+	}
+	nodeURL, err := endpointkeys.EndpointURL(deployment.ID, deployment.RegionID, s.endpointDomain)
+	if err != nil {
+		return SessionResult{}, fmt.Errorf("tokenflow: node url: %v", err)
 	}
 
 	if err := q.InsertTokenSession(ctx, db.InsertTokenSessionParams{

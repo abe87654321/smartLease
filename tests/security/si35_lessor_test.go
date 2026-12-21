@@ -65,6 +65,39 @@ func (s *si35LessorStore) ListOwnerRevenueByMonth(context.Context, string) ([]le
 func (s *si35LessorStore) ListOwnerActiveNodeClasses(context.Context, string, string, time.Time) ([]string, error) {
 	return nil, nil
 }
+func (s *si35LessorStore) DeclareCalendarWindow(context.Context, lessor.CalendarWriteParams) (lessor.CalendarWindow, error) {
+	return lessor.CalendarWindow{}, errors.New("not implemented")
+}
+func (s *si35LessorStore) CancelCalendarWindow(context.Context, lessor.CalendarCancelParams) (lessor.CalendarWindow, error) {
+	return lessor.CalendarWindow{}, errors.New("not implemented")
+}
+func (s *si35LessorStore) ListCalendarWindows(context.Context, string) ([]lessor.CalendarWindow, error) {
+	return nil, nil
+}
+func (s *si35LessorStore) AdmissionContext(context.Context, string, time.Time) (lessor.AdmissionInput, error) {
+	return lessor.AdmissionInput{}, nil
+}
+func (s *si35LessorStore) ListDueDrainWindows(context.Context, time.Time, time.Duration) ([]lessor.CalendarWindow, error) {
+	return nil, nil
+}
+func (s *si35LessorStore) MarkWindowDraining(context.Context, string, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *si35LessorStore) ListSelfUseStarting(context.Context, time.Time) ([]lessor.CalendarWindow, error) {
+	return nil, nil
+}
+func (s *si35LessorStore) MarkSelfUseActive(context.Context, string, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *si35LessorStore) ListSelfUseEnding(context.Context, time.Time) ([]lessor.CalendarWindow, error) {
+	return nil, nil
+}
+func (s *si35LessorStore) MarkSelfUseCancelled(context.Context, string, time.Time) (bool, error) {
+	return false, nil
+}
+func (s *si35LessorStore) ReportDrainComplete(context.Context, string, time.Time) (bool, error) {
+	return false, nil
+}
 
 type si35LessorCatalog struct{}
 
@@ -157,6 +190,9 @@ func TestSec_SI35_LessorRouteSecurityPinned(t *testing.T) {
 		{"/v1/lessors/nodes", "GET"},
 		{"/v1/lessors/nodes/{node_id}/claim", "POST"},
 		{"/v1/lessors/me/revenue", "GET"},
+		{"/v1/lessors/calendar", "GET"},
+		{"/v1/lessors/calendar", "POST"},
+		{"/v1/lessors/calendar/{window_id}/cancel", "POST"},
 	}
 	for _, p := range protected {
 		op := lookup(p.path, p.method)
@@ -215,8 +251,8 @@ func TestSec_SI35_ApproveOnboardingRequiresHumanToken(t *testing.T) {
 	// Every lessor write route validates the Idempotency-Key header
 	// (hard rule 9; the middleware enforces it, so the handler re-checks
 	// as belt-and-suspenders for handler-level tests).
-	if got := strings.Count(text, "Idempotency-Key header is required"); got != 4 {
-		t.Errorf("lessor write handlers with Idempotency-Key check = %d, want 4 (apply, approve, update, claim)", got)
+	if got := strings.Count(text, "Idempotency-Key header is required"); got != 6 {
+		t.Errorf("lessor write handlers with Idempotency-Key check = %d, want 6 (apply, approve, update, claim, calendar declare, calendar cancel)", got)
 	}
 
 	// Service level: a missing human token is rejected before the store.

@@ -292,6 +292,13 @@ func writeLeaseError(w http.ResponseWriter, err error) {
 	case errors.Is(err, lease.ErrVersionConflict):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "lease version is stale",
 			"re-fetch the lease and retry with its current version"))
+	case errors.Is(err, lease.ErrRenewalCalendarBlocked):
+		// B3-04 (§6.15, Q2): a calendar collision on the renewal period is
+		// a HARD 409 — never pending_confirmation.
+		e := apierr.New(apierr.CodeNoCapacity, "the renewal period is blocked by the node's sale calendar",
+			"wait for the self-use window to end or ask the owner to cancel it")
+		e.HTTP = http.StatusConflict
+		apierr.Write(w, e)
 	case errors.Is(err, lease.ErrRenewalDenied), errors.Is(err, billing.ErrLeaseNotActive):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "lease is not in the required state"))
 	case errors.Is(err, lease.ErrInvalidStateTransition):
