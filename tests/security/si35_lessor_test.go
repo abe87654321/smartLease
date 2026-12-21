@@ -4,15 +4,20 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/getkin/kin-openapi/openapi3"
 
 	"github.com/ql/compute-lease/api"
+	"github.com/ql/compute-lease/internal/apierr"
+	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
 )
@@ -29,9 +34,9 @@ func (s *si35LessorStore) GetLessorActorContext(context.Context, string) (lessor
 func (s *si35LessorStore) ApplyOnboarding(context.Context, lessor.ApplyParams) error {
 	return errors.New("not implemented")
 }
-func (s *si35LessorStore) ApproveOnboarding(context.Context, lessor.ApproveParams) (lessor.Profile, error) {
+func (s *si35LessorStore) ApproveOnboarding(context.Context, lessor.ApproveParams) (lessor.ApproveResult, error) {
 	s.approveCalled = true
-	return lessor.Profile{}, lessor.ErrHumanTokenInvalid
+	return lessor.ApproveResult{}, lessor.ErrHumanTokenInvalid
 }
 func (s *si35LessorStore) GetProfile(context.Context, string) (lessor.Profile, error) {
 	return lessor.Profile{}, s.profileErr
@@ -355,5 +360,109 @@ func TestSec_SI35_UntrustedMarkingAndServerBuiltSubject(t *testing.T) {
 		if !wantKeys[k] {
 			t.Fatalf("subject contains non-server field %q: %v", k, m)
 		}
+	}
+}
+
+// SI-35 (e): the four lessor write routes go through the full security stack
+// in the same composition as the production API (cmd/api/server.go: the
+// signature middleware wraps the idempotency middleware, which wraps the
+// routes): an unsigned request is rejected 401 INVALID_SIGNATURE before any
+// idempotency handling, a signed write requires the per-agent
+// Idempotency-Key (400 IDEMPOTENCY_KEY_REQUIRED), a byte-identical replay
+// returns the stored response without re-execution, and a key reused for a
+// different body or path is rejected 409 IDEMPOTENCY_KEY_REUSED (SI-4,
+// SI-13, hard rule 9).
+func TestSec_SI35_LessorWriteRouteSecurityStack(t *testing.T) {
+	now := time.Date(2026, 12, 20, 14, 0, 0, 0, time.UTC)
+	f := newSI04Fixture(t, now)
+	idemMW, err := idempotency.New(newSI13IdemStore(), idempotency.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var calls int64
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt64(&calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"spec_version": "1.1", "ok": true, "path": r.URL.Path, "agent": f.agent,
+		})
+	})
+	h := f.mw.Wrap(idemMW.Wrap(next))
+
+	writes := []struct {
+		method string
+		path   string
+		body   []byte
+	}{
+		{http.MethodPost, "/v1/lessors/applications", []byte(`{"display_name":"Farm","hardware_summary":"hw"}`)},
+		{http.MethodPost, "/v1/lessors/applications/lo_1/approve", []byte(`{"human_token":"qht_si35"}`)},
+		{http.MethodPut, "/v1/lessors/me", []byte(`{"display_name":"Farm 2"}`)},
+		{http.MethodPost, "/v1/lessors/nodes/n_1/claim", nil},
+	}
+	for _, wt := range writes {
+		t.Run(wt.method+" "+wt.path, func(t *testing.T) {
+			// Unsigned: the signature middleware rejects before the
+			// idempotency layer; the handler is never reached.
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, f.requestWithSig(wt.method, wt.path, wt.body, ""))
+			if rec.Code != http.StatusUnauthorized || si04ErrCode(t, rec) != apierr.CodeInvalidSignature {
+				t.Fatalf("unsigned: status=%d body=%s, want 401 INVALID_SIGNATURE", rec.Code, rec.Body.String())
+			}
+
+			// Signed without an Idempotency-Key: 400 (hard rule 9).
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, f.signedRequest(f.priv, f.agent, wt.method, wt.path, wt.body, now.Unix()))
+			if rec.Code != http.StatusBadRequest || si04ErrCode(t, rec) != apierr.CodeIdempotencyKeyRequired {
+				t.Fatalf("signed without key: status=%d body=%s, want 400 IDEMPOTENCY_KEY_REQUIRED",
+					rec.Code, rec.Body.String())
+			}
+
+			// Signed + key: the write passes the stack and executes.
+			key := f.agent + ":" + wt.path + ":1"
+			req := f.signedRequest(f.priv, f.agent, wt.method, wt.path, wt.body, now.Unix())
+			req.Header.Set("Idempotency-Key", key)
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("signed with key: status=%d body=%s, want 200", rec.Code, rec.Body.String())
+			}
+			first := rec.Body.String()
+			before := atomic.LoadInt64(&calls)
+
+			// Byte-identical replay: the stored response is returned and the
+			// handler is NOT re-executed.
+			req = f.signedRequest(f.priv, f.agent, wt.method, wt.path, wt.body, now.Unix())
+			req.Header.Set("Idempotency-Key", key)
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK || rec.Body.String() != first {
+				t.Fatalf("replay: status=%d body=%s, want the original %s", rec.Code, rec.Body.String(), first)
+			}
+			if atomic.LoadInt64(&calls) != before {
+				t.Fatal("replay re-executed the handler")
+			}
+
+			// Key reuse with a different request: 409, no re-execution. The
+			// request hash binds method + path + canonical body.
+			var reuseReq *http.Request
+			if wt.body != nil {
+				reuseReq = f.signedRequest(f.priv, f.agent, wt.method, wt.path, []byte(`{"different":true}`), now.Unix())
+			} else {
+				// The claim write carries no body: reuse the key on a
+				// different path (a different method+path is also a
+				// different request).
+				reuseReq = f.signedRequest(f.priv, f.agent, http.MethodPut, "/v1/lessors/me", []byte(`{"display_name":"x"}`), now.Unix())
+			}
+			reuseReq.Header.Set("Idempotency-Key", key)
+			rec = httptest.NewRecorder()
+			h.ServeHTTP(rec, reuseReq)
+			if rec.Code != http.StatusConflict || si04ErrCode(t, rec) != apierr.CodeIdempotencyKeyReused {
+				t.Fatalf("key reuse: status=%d body=%s, want 409 IDEMPOTENCY_KEY_REUSED",
+					rec.Code, rec.Body.String())
+			}
+			if atomic.LoadInt64(&calls) != before {
+				t.Fatal("key reuse re-executed the handler")
+			}
+		})
 	}
 }

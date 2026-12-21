@@ -39,7 +39,7 @@ SET owner_id = $2,
     trust = 'community'
 WHERE id = $1
   AND owner_id IS NULL
-  AND status <> 'disabled'
+  AND status = 'available'
 `
 
 type ClaimNodeForOwnerParams struct {
@@ -47,10 +47,14 @@ type ClaimNodeForOwnerParams struct {
 	OwnerID pgtype.Text
 }
 
-// Guarded claim (§9.3): only an unowned, non-disabled node can be claimed;
-// a claimed node becomes a community node (node with an owner is a
-// community node — DESIGN §9.3). A concurrent claim or an already-owned
-// node gets 0 rows (no steal, no oracle).
+// Guarded claim (§9.3): only an unowned node in 'available' status can be
+// claimed; a claimed node becomes a community node (node with an owner is a
+// community node — DESIGN §9.3). 'available' is the only status in which a
+// node holds no contract: a leased node is 'assigned'/'active' (and an
+// offline one 'offline'), and the tx additionally verifies no active
+// lease/pool deployment row before the UPDATE (defense in depth — trust must
+// never flip under an active contract, fix F4). A concurrent claim or a
+// state flip gets 0 rows (no steal, no oracle).
 func (q *Queries) ClaimNodeForOwner(ctx context.Context, arg ClaimNodeForOwnerParams) (int64, error) {
 	result, err := q.db.Exec(ctx, claimNodeForOwner, arg.ID, arg.OwnerID)
 	if err != nil {
@@ -453,6 +457,41 @@ func (q *Queries) ListOwnerRevenueByMonth(ctx context.Context, ownerID pgtype.Te
 		return nil, err
 	}
 	return items, nil
+}
+
+const nodeHasActiveLease = `-- name: NodeHasActiveLease :one
+SELECT EXISTS (
+    SELECT 1 FROM leases
+    WHERE node_id = $1
+      AND state IN ('provisioning', 'active', 'expiring', 'terminating', 'suspended')
+)::boolean AS has_lease
+`
+
+// Claim guard (fix F4): the platform's active-assignment predicate — the
+// same lease state set as GetAssignmentForNode. A node under any of these
+// leases is occupied by a contract and must not become a community node.
+func (q *Queries) NodeHasActiveLease(ctx context.Context, nodeID pgtype.Text) (bool, error) {
+	row := q.db.QueryRow(ctx, nodeHasActiveLease, nodeID)
+	var has_lease bool
+	err := row.Scan(&has_lease)
+	return has_lease, err
+}
+
+const nodeHasActivePoolDeployment = `-- name: NodeHasActivePoolDeployment :one
+SELECT EXISTS (
+    SELECT 1 FROM pool_deployments
+    WHERE node_id = $1
+      AND status IN ('provisioning', 'active')
+)::boolean AS has_deployment
+`
+
+// Claim guard (fix F4): a live pool deployment occupies the node (same
+// predicate shape as GetPoolDeploymentByNode).
+func (q *Queries) NodeHasActivePoolDeployment(ctx context.Context, nodeID string) (bool, error) {
+	row := q.db.QueryRow(ctx, nodeHasActivePoolDeployment, nodeID)
+	var has_deployment bool
+	err := row.Scan(&has_deployment)
+	return has_deployment, err
 }
 
 const nodeIsRetiring = `-- name: NodeIsRetiring :one

@@ -142,12 +142,15 @@ func (s *Store) ApplyOnboarding(ctx context.Context, params lessor.ApplyParams) 
 // single-use human_token bound to this exact confirmation and its wallet
 // owner, then grants the lessor role, activates the pending profile,
 // consumes the token/confirmation and emits lessor.onboarded — all in one
-// transaction. Agent credentials alone can never reach the writes (hard
-// rule 3, SI-35).
-func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApproveParams) (lessor.Profile, error) {
+// transaction. The result carries the activated profile plus the owner's
+// active, non-retiring node classes in the profile region, read inside the
+// same transaction (fix F5): the API layer derives the public view from the
+// committed result and performs no post-commit read. Agent credentials
+// alone can never reach the writes (hard rule 3, SI-35).
+func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApproveParams) (lessor.ApproveResult, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := s.q.WithTx(tx)
@@ -155,14 +158,14 @@ func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApprovePara
 	conf, err := q.GetConfirmationForApprovalForUpdate(ctx, params.ConfirmationID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return lessor.Profile{}, lessor.ErrOnboardingNotFound
+			return lessor.ApproveResult{}, lessor.ErrOnboardingNotFound
 		}
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	// No oracle: a wrong kind or a wrong acting agent looks exactly like an
 	// unknown application (identical 404 at the API layer).
 	if conf.Kind != lessor.OnboardingConfirmationKind || conf.AgentID != params.AgentID {
-		return lessor.Profile{}, lessor.ErrOnboardingNotFound
+		return lessor.ApproveResult{}, lessor.ErrOnboardingNotFound
 	}
 	// Re-verify the server-built subject and its hash so a tampered
 	// confirmation row cannot approve a different onboarding (the subject
@@ -170,7 +173,7 @@ func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApprovePara
 	subjectHash, err := canonjson.Hash(conf.Subject)
 	if err != nil || len(conf.SubjectHash) != 32 ||
 		subtle.ConstantTimeCompare(subjectHash[:], conf.SubjectHash) != 1 {
-		return lessor.Profile{}, lessor.ErrOnboardingNotFound
+		return lessor.ApproveResult{}, lessor.ErrOnboardingNotFound
 	}
 	var subject struct {
 		Action        string `json:"action"`
@@ -185,65 +188,65 @@ func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApprovePara
 		subject.AgentID != conf.AgentID ||
 		subject.UserID == "" ||
 		subject.Region == "" {
-		return lessor.Profile{}, lessor.ErrOnboardingNotFound
+		return lessor.ApproveResult{}, lessor.ErrOnboardingNotFound
 	}
 	switch conf.Status {
 	case "approved":
 	case "expired":
-		return lessor.Profile{}, lessor.ErrOnboardingExpired
+		return lessor.ApproveResult{}, lessor.ErrOnboardingExpired
 	case "pending":
 		// The /confirm page ceremony (passkey + human_token mint) has not
 		// happened: agent credentials cannot proceed.
-		return lessor.Profile{}, lessor.ErrHumanApprovalRequired
+		return lessor.ApproveResult{}, lessor.ErrHumanApprovalRequired
 	default: // consumed, denied
-		return lessor.Profile{}, lessor.ErrOnboardingNotPending
+		return lessor.ApproveResult{}, lessor.ErrOnboardingNotPending
 	}
 	if !params.Now.Before(timeFrom(conf.Deadline)) {
-		return lessor.Profile{}, lessor.ErrOnboardingExpired
+		return lessor.ApproveResult{}, lessor.ErrOnboardingExpired
 	}
 
 	tok, err := q.GetHumanTokenForUpdate(ctx, params.TokenHash)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return lessor.Profile{}, lessor.ErrHumanTokenInvalid
+			return lessor.ApproveResult{}, lessor.ErrHumanTokenInvalid
 		}
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	if tok.ConfirmationID != conf.ID || tok.UserID != subject.UserID {
-		return lessor.Profile{}, lessor.ErrHumanTokenInvalid
+		return lessor.ApproveResult{}, lessor.ErrHumanTokenInvalid
 	}
 	if tok.UsedAt.Valid {
-		return lessor.Profile{}, lessor.ErrHumanTokenUsed
+		return lessor.ApproveResult{}, lessor.ErrHumanTokenUsed
 	}
 	if !params.Now.Before(timeFrom(tok.ExpiresAt)) {
-		return lessor.Profile{}, lessor.ErrHumanTokenExpired
+		return lessor.ApproveResult{}, lessor.ErrHumanTokenExpired
 	}
 
 	agent, err := q.GetAgentPolicyContext(ctx, conf.AgentID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return lessor.Profile{}, lessor.ErrOnboardingNotFound
+			return lessor.ApproveResult{}, lessor.ErrOnboardingNotFound
 		}
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	if agent.AgentStatus != "active" {
-		return lessor.Profile{}, lessor.ErrAgentNotActive
+		return lessor.ApproveResult{}, lessor.ErrAgentNotActive
 	}
 
 	profile, err := q.GetLessorProfileByUserForUpdate(ctx, subject.UserID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return lessor.Profile{}, lessor.ErrOnboardingNotFound
+			return lessor.ApproveResult{}, lessor.ErrOnboardingNotFound
 		}
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	if profile.Status != lessor.ProfilePending {
-		return lessor.Profile{}, lessor.ErrOnboardingNotPending
+		return lessor.ApproveResult{}, lessor.ErrOnboardingNotPending
 	}
 	// Region consistency (hard rule 10): the stored profile region and the
 	// server-built subject region must agree.
 	if profile.RegionID != subject.Region {
-		return lessor.Profile{}, lessor.ErrOnboardingNotFound
+		return lessor.ApproveResult{}, lessor.ErrOnboardingNotFound
 	}
 
 	if err := q.GrantLessorRole(ctx, GrantLessorRoleParams{
@@ -251,34 +254,34 @@ func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApprovePara
 		GrantedAt: ts(params.Now),
 		GrantedBy: nullableText(subject.UserID), // the approving wallet owner
 	}); err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	rows, err := q.ActivateLessorProfile(ctx, ActivateLessorProfileParams{
 		UserID:    subject.UserID,
 		UpdatedAt: ts(params.Now),
 	})
 	if err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	if rows != 1 {
-		return lessor.Profile{}, lessor.ErrOnboardingNotPending
+		return lessor.ApproveResult{}, lessor.ErrOnboardingNotPending
 	}
 	rows, err = q.MarkHumanTokenUsed(ctx, MarkHumanTokenUsedParams{
 		TokenHash: params.TokenHash,
 		UsedAt:    ts(params.Now),
 	})
 	if err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	if rows != 1 {
-		return lessor.Profile{}, lessor.ErrHumanTokenUsed
+		return lessor.ApproveResult{}, lessor.ErrHumanTokenUsed
 	}
 	rows, err = q.ConsumeConfirmation(ctx, conf.ID)
 	if err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	if rows != 1 {
-		return lessor.Profile{}, lessor.ErrOnboardingNotFound
+		return lessor.ApproveResult{}, lessor.ErrOnboardingNotFound
 	}
 
 	payload, err := json.Marshal(struct {
@@ -293,7 +296,7 @@ func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApprovePara
 		RegionID:      subject.Region,
 	})
 	if err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	if err := q.InsertEvent(ctx, InsertEventParams{
 		WalletID:  agent.WalletID,
@@ -302,7 +305,7 @@ func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApprovePara
 		Payload:   payload,
 		CreatedAt: ts(params.Now),
 	}); err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
 		AgentID:      nullableText(subject.AgentID),
@@ -312,14 +315,30 @@ func (s *Store) ApproveOnboarding(ctx context.Context, params lessor.ApprovePara
 		Result:       nullableText("approved"),
 		CreatedAt:    ts(params.Now),
 	}); err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
+	}
+	// Fix F5: read the derived-profile inputs (the owner's active,
+	// non-retiring node classes in the profile region) INSIDE this same
+	// transaction, before it commits. The approval result carries them so
+	// the API layer never performs a post-commit read — a transient read
+	// failure can never turn an already-committed approval into an error.
+	classes, err := q.ListOwnerActiveNodeClasses(ctx, ListOwnerActiveNodeClassesParams{
+		OwnerID:  subject.UserID,
+		RegionID: profile.RegionID,
+		Now:      ts(params.Now),
+	})
+	if err != nil {
+		return lessor.ApproveResult{}, err
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return lessor.Profile{}, err
+		return lessor.ApproveResult{}, err
 	}
 	profile.Status = lessor.ProfileActive
 	profile.UpdatedAt = ts(params.Now)
-	return lessorProfileFromRow(profile), nil
+	return lessor.ApproveResult{
+		Profile:           lessorProfileFromRow(profile),
+		ActiveNodeClasses: classes,
+	}, nil
 }
 
 // UpdateProfile implements lessor.Store atomically: it locks the profile row,
@@ -412,8 +431,10 @@ func (s *Store) GetNode(ctx context.Context, nodeID string, now time.Time) (less
 }
 
 // AssignNode implements lessor.Store atomically: it locks the node row,
-// re-checks every claim predicate, runs the guarded claim UPDATE (one
-// winner), emits lessor.node_assigned and returns the claimed node view.
+// re-checks every claim predicate (unowned, status 'available', no active
+// lease, no active pool deployment, region match, not retiring), runs the
+// guarded claim UPDATE (one winner), emits lessor.node_assigned and returns
+// the claimed node view.
 func (s *Store) AssignNode(ctx context.Context, params lessor.AssignNodeParams) (lessor.OwnerNode, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -430,9 +451,12 @@ func (s *Store) AssignNode(ctx context.Context, params lessor.AssignNodeParams) 
 		return lessor.OwnerNode{}, err
 	}
 	// Every failed predicate is the same no-oracle ErrNodeNotFound: a
-	// cross-owner, disabled or retiring node is indistinguishable from an
-	// unknown one.
-	if node.OwnerID.Valid || node.Status == "disabled" || node.RegionID != params.ExpectedRegion {
+	// cross-owner, non-available or retiring node is indistinguishable from
+	// an unknown one. Only 'available' nodes can be claimed: a node under an
+	// active lease or pool deployment is 'assigned'/'active' (or 'offline')
+	// in the node state machine, so a claim can never flip trust under an
+	// active contract (fix F4).
+	if node.OwnerID.Valid || node.Status != "available" || node.RegionID != params.ExpectedRegion {
 		return lessor.OwnerNode{}, lessor.ErrNodeNotFound
 	}
 	retiring, err := nodeRetiring(ctx, q, params.NodeID, params.Now)
@@ -440,6 +464,21 @@ func (s *Store) AssignNode(ctx context.Context, params lessor.AssignNodeParams) 
 		return lessor.OwnerNode{}, err
 	}
 	if retiring {
+		return lessor.OwnerNode{}, lessor.ErrNodeNotFound
+	}
+	// Defense in depth (fix F4): even though the state machine keeps a
+	// contract node out of 'available', verify no active lease or pool
+	// deployment row exists before the UPDATE, under the node row lock. An
+	// inconsistent status must not be able to claim a contracted node.
+	hasLease, err := q.NodeHasActiveLease(ctx, nullableText(params.NodeID))
+	if err != nil {
+		return lessor.OwnerNode{}, err
+	}
+	hasPool, err := q.NodeHasActivePoolDeployment(ctx, params.NodeID)
+	if err != nil {
+		return lessor.OwnerNode{}, err
+	}
+	if hasLease || hasPool {
 		return lessor.OwnerNode{}, lessor.ErrNodeNotFound
 	}
 	rows, err := q.ClaimNodeForOwner(ctx, ClaimNodeForOwnerParams{

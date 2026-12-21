@@ -218,6 +218,21 @@ func seedLessorFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 	}
 	seedNode("nd_other_region_"+suffix, "us-east", "dgx-spark-128g", "available", nil)
 	seedNode("nd_unoffered_"+suffix, "cn-gd", "l40s-48g", "available", nil)
+	// F4: contract nodes must never be claimable (trust must not flip under
+	// an active contract). nd_leased holds an active lease and nd_pooled a
+	// live pool deployment; both are 'active' in the node state machine.
+	seedNode("nd_leased_"+suffix, "cn-gd", "dgx-spark-128g", "active", nil)
+	if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, node_id, state, period_start, period_end)
+		VALUES ($1, $2, $3, 'cn-gd', $4, 'active', $5, $6)`,
+		"ls_leased_"+suffix, f.walletID, f.agentID, "nd_leased_"+suffix, now, now.Add(30*24*time.Hour)); err != nil {
+		t.Fatalf("seed lease: %v", err)
+	}
+	seedNode("nd_pooled_"+suffix, "cn-gd", "dgx-spark-128g", "active", nil)
+	if _, err := pool.Exec(ctx, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
+		VALUES ($1, $2, 'cn-gd', 'dgx-spark-128g', 'r_pooled', 'm_pooled', 'active', $3, $3)`,
+		"pd_pooled_"+suffix, "nd_pooled_"+suffix, now); err != nil {
+		t.Fatalf("seed pool deployment: %v", err)
+	}
 	return f
 }
 
@@ -669,9 +684,22 @@ func TestInt_LessorNodeClaimAndList(t *testing.T) {
 		"nd_retiring_" + suffix,     // retirement notice with future effective_at (B3-07 predicate)
 		"nd_other_region_" + suffix, // hard rule 10: region mismatch
 		"nd_missing_" + suffix,      // unknown node
+		"nd_leased_" + suffix,       // F4: active lease — trust must not flip under a contract
+		"nd_pooled_" + suffix,       // F4: live pool deployment — trust must not flip under a contract
 	} {
 		if err := claim(nodeID); !errors.Is(err, lessor.ErrNodeNotFound) {
 			t.Fatalf("claim %s err = %v, want ErrNodeNotFound", nodeID, err)
+		}
+	}
+	// F4: the rejected claims left the contract nodes untouched.
+	for _, nodeID := range []string{"nd_leased_" + suffix, "nd_pooled_" + suffix} {
+		var ownerID, trust, status string
+		if err := pool.QueryRow(ctx, `SELECT coalesce(owner_id, ''), trust, status FROM nodes WHERE id = $1`, nodeID).Scan(&ownerID, &trust, &status); err != nil {
+			t.Fatal(err)
+		}
+		if ownerID != "" || trust != "platform" || status != "active" {
+			t.Fatalf("%s after rejected claim = owner %q trust %q status %q, want unowned platform active",
+				nodeID, ownerID, trust, status)
 		}
 	}
 	// The eligibility gap is typed (409 NO_CAPACITY at the API layer): the

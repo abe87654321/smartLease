@@ -22,7 +22,7 @@ import (
 // (implemented by *lessor.Service; an interface so handler tests can stub it).
 type lessorService interface {
 	Apply(ctx context.Context, agentID, displayName, hardwareSummary string) (lessor.ApplicationResult, error)
-	ApproveOnboarding(ctx context.Context, applicationID, agentID, humanToken string) (lessor.Profile, error)
+	ApproveOnboarding(ctx context.Context, applicationID, agentID, humanToken string) (lessor.PublicProfile, error)
 	GetPublicProfile(ctx context.Context, lessorID string) (lessor.PublicProfile, error)
 	GetMyProfile(ctx context.Context, agentID string) (lessor.PublicProfile, error)
 	UpdateProfile(ctx context.Context, agentID, displayName, hardwareSummary string) (lessor.PublicProfile, error)
@@ -188,12 +188,11 @@ func (s *apiServer) ApproveLessorOnboarding(w http.ResponseWriter, r *http.Reque
 		apierr.Write(w, humanApprovalRequired("agent credentials cannot approve lessor onboarding"))
 		return
 	}
-	if _, err := s.lessors.ApproveOnboarding(r.Context(), id, p.AgentID, req.HumanToken); err != nil {
-		apierr.Write(w, mapLessorError(err))
-		return
-	}
-	// Return the derived public view (the approval tx already committed).
-	profile, err := s.lessors.GetMyProfile(r.Context(), p.AgentID)
+	// The returned profile is the derived public view built from the
+	// COMMITTED approval transaction result (fix F5): no post-commit read
+	// whose transient failure could turn an approved onboarding into an
+	// error (the approval itself stays committed and is not rolled back).
+	profile, err := s.lessors.ApproveOnboarding(r.Context(), id, p.AgentID, req.HumanToken)
 	if err != nil {
 		apierr.Write(w, mapLessorError(err))
 		return

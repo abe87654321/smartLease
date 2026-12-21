@@ -29,10 +29,10 @@ type fakeLessorStore struct {
 	applyParams ApplyParams
 	applyErr    error
 
-	approveCalled  bool
-	approveParams  ApproveParams
-	approveErr     error
-	approveProfile Profile
+	approveCalled bool
+	approveParams ApproveParams
+	approveErr    error
+	approveResult ApproveResult
 
 	updateCalled bool
 	updateParams UpdateProfileParams
@@ -41,6 +41,12 @@ type fakeLessorStore struct {
 	getNodeCalled bool
 	node          OwnerNode
 	nodeErr       error
+
+	// Read counters pin the no-post-commit-read property of the approve
+	// path (fix F5): after store.ApproveOnboarding returns, the service must
+	// not read the profile or the node classes again.
+	getProfileCalls    int
+	activeClassesCalls int
 
 	assignCalled bool
 	assignParams AssignNodeParams
@@ -60,15 +66,16 @@ func (f *fakeLessorStore) ApplyOnboarding(_ context.Context, p ApplyParams) erro
 	f.applyParams = p
 	return f.applyErr
 }
-func (f *fakeLessorStore) ApproveOnboarding(_ context.Context, p ApproveParams) (Profile, error) {
+func (f *fakeLessorStore) ApproveOnboarding(_ context.Context, p ApproveParams) (ApproveResult, error) {
 	f.approveCalled = true
 	f.approveParams = p
 	if f.approveErr != nil {
-		return Profile{}, f.approveErr
+		return ApproveResult{}, f.approveErr
 	}
-	return f.approveProfile, nil
+	return f.approveResult, nil
 }
 func (f *fakeLessorStore) GetProfile(context.Context, string) (Profile, error) {
+	f.getProfileCalls++
 	return f.profile, f.profileErr
 }
 func (f *fakeLessorStore) HasLessorRole(context.Context, string) (bool, error) {
@@ -108,6 +115,7 @@ func (f *fakeLessorStore) ListOwnerRevenueByMonth(context.Context, string) ([]Ow
 	return f.revenueMonths, nil
 }
 func (f *fakeLessorStore) ListOwnerActiveNodeClasses(context.Context, string, string, time.Time) ([]string, error) {
+	f.activeClassesCalls++
 	return f.activeClasses, nil
 }
 
@@ -450,6 +458,59 @@ func TestApproveOnboarding(t *testing.T) {
 		}
 		if strings.Contains(string(p.TokenHash), "qht_secret") {
 			t.Fatal("plaintext token leaked into store params")
+		}
+	})
+
+	t.Run("committed result carries the derived public view, no post-commit read (F5)", func(t *testing.T) {
+		store := &fakeLessorStore{
+			approveResult: ApproveResult{
+				Profile: Profile{
+					UserID: "u_1", DisplayName: "New farm", RegionID: "cn-gd",
+					Status: ProfileActive, HardwareSummary: "2x GPU",
+					CreatedAt: testNow.Add(-time.Hour), UpdatedAt: testNow,
+				},
+				ActiveNodeClasses: []string{"dgx-spark-128g"},
+			},
+		}
+		cat := &fakeLessorCatalog{
+			recipes: map[string][]RecipeRef{
+				"cn-gd": {{RecipeID: "r_f5", Model: "m1", Quant: "q", Engine: "vllm"}},
+			},
+			rates: map[string]struct {
+				amount money.Amount
+				from   time.Time
+				err    error
+			}{
+				classKey("cn-gd", "dgx-spark-128g"): {amount: money.MustParse("69.00", "CNY"), from: testNow},
+			},
+			touRef: "tou_f5",
+			touOK:  true,
+		}
+		svc := newTestService(t, store, cat)
+		pub, err := svc.ApproveOnboarding(context.Background(), "lo_f5", "ag_1", "qht_f5")
+		if err != nil {
+			t.Fatalf("ApproveOnboarding: %v", err)
+		}
+		// The public view is derived from the committed tx result alone.
+		if pub.LessorID != "u_1" || pub.UserID != "u_1" || pub.Status != ProfileActive ||
+			pub.DisplayName != "New farm" || pub.HardwareSummary != "2x GPU" {
+			t.Fatalf("profile = %+v", pub)
+		}
+		if len(pub.Recipes) != 1 || pub.Recipes[0].RecipeID != "r_f5" {
+			t.Fatalf("recipes = %+v, want the catalog recipe derived from the tx classes", pub.Recipes)
+		}
+		if len(pub.Price) != 1 || pub.Price[0].NodeClass != "dgx-spark-128g" ||
+			pub.Price[0].RatePerDay.ValueString() != "69.00" || pub.Price[0].RatePerDay.Currency() != "CNY" {
+			t.Fatalf("price = %+v, want one 69.00 CNY entry", pub.Price)
+		}
+		if pub.TOUScheduleRef != "tou_f5" {
+			t.Fatalf("tou ref = %q, want tou_f5", pub.TOUScheduleRef)
+		}
+		// The approval result supplied everything: the service performed no
+		// post-commit read (fix F5).
+		if store.getProfileCalls != 0 || store.activeClassesCalls != 0 {
+			t.Fatalf("post-commit reads after approval: GetProfile=%d ListOwnerActiveNodeClasses=%d, want 0/0",
+				store.getProfileCalls, store.activeClassesCalls)
 		}
 	})
 }
@@ -804,6 +865,47 @@ func TestAssignNode(t *testing.T) {
 				s := activeLessor()
 				n := claimableNode
 				n.Status = "disabled"
+				s.node = n
+				return s
+			}(),
+			nodeID:  "nd_9",
+			wantErr: ErrNodeNotFound,
+		},
+		{
+			// F4: a node under an active lease is 'assigned' in the node
+			// state machine and must never have its trust flipped by a claim.
+			name: "node under an active lease (assigned) is not claimable (F4)",
+			store: func() *fakeLessorStore {
+				s := activeLessor()
+				n := claimableNode
+				n.Status = "assigned"
+				s.node = n
+				return s
+			}(),
+			nodeID:  "nd_9",
+			wantErr: ErrNodeNotFound,
+		},
+		{
+			// F4: an active (leased or pool-deployed) node is not claimable.
+			name: "node with an active deployment (active) is not claimable (F4)",
+			store: func() *fakeLessorStore {
+				s := activeLessor()
+				n := claimableNode
+				n.Status = "active"
+				s.node = n
+				return s
+			}(),
+			nodeID:  "nd_9",
+			wantErr: ErrNodeNotFound,
+		},
+		{
+			// F4: an offline node (heartbeat lost, possibly still holding an
+			// assignment) is not claimable either.
+			name: "offline node is not claimable (F4)",
+			store: func() *fakeLessorStore {
+				s := activeLessor()
+				n := claimableNode
+				n.Status = "offline"
 				s.node = n
 				return s
 			}(),

@@ -102,16 +102,39 @@ WHERE n.owner_id = $1
 ORDER BY n.id ASC;
 
 -- name: ClaimNodeForOwner :execrows
--- Guarded claim (§9.3): only an unowned, non-disabled node can be claimed;
--- a claimed node becomes a community node (node with an owner is a
--- community node — DESIGN §9.3). A concurrent claim or an already-owned
--- node gets 0 rows (no steal, no oracle).
+-- Guarded claim (§9.3): only an unowned node in 'available' status can be
+-- claimed; a claimed node becomes a community node (node with an owner is a
+-- community node — DESIGN §9.3). 'available' is the only status in which a
+-- node holds no contract: a leased node is 'assigned'/'active' (and an
+-- offline one 'offline'), and the tx additionally verifies no active
+-- lease/pool deployment row before the UPDATE (defense in depth — trust must
+-- never flip under an active contract, fix F4). A concurrent claim or a
+-- state flip gets 0 rows (no steal, no oracle).
 UPDATE nodes
 SET owner_id = $2,
     trust = 'community'
 WHERE id = $1
   AND owner_id IS NULL
-  AND status <> 'disabled';
+  AND status = 'available';
+
+-- name: NodeHasActiveLease :one
+-- Claim guard (fix F4): the platform's active-assignment predicate — the
+-- same lease state set as GetAssignmentForNode. A node under any of these
+-- leases is occupied by a contract and must not become a community node.
+SELECT EXISTS (
+    SELECT 1 FROM leases
+    WHERE node_id = $1
+      AND state IN ('provisioning', 'active', 'expiring', 'terminating', 'suspended')
+)::boolean AS has_lease;
+
+-- name: NodeHasActivePoolDeployment :one
+-- Claim guard (fix F4): a live pool deployment occupies the node (same
+-- predicate shape as GetPoolDeploymentByNode).
+SELECT EXISTS (
+    SELECT 1 FROM pool_deployments
+    WHERE node_id = $1
+      AND status IN ('provisioning', 'active')
+)::boolean AS has_deployment;
 
 -- name: GetNodeRetirementByNode :one
 SELECT node_id, announced_at, effective_at, status, created_at, updated_at

@@ -89,7 +89,9 @@ var (
 	// allow field updates.
 	ErrProfileNotUpdatable = errors.New("lessor: profile is not updatable")
 	// ErrNodeNotFound is the no-oracle sentinel for node claims: unknown node,
-	// cross-owner node, disabled/retiring node or region mismatch. Maps to 404.
+	// cross-owner node, a node that is not in 'available' status (disabled,
+	// offline, or under an active lease/pool deployment), a retiring node, or
+	// a region mismatch. Maps to 404.
 	ErrNodeNotFound = errors.New("lessor: node not found")
 	// ErrNodeNotCommunityEligible is returned when the node's class is not
 	// offered for the node's region, so it cannot be a community node (§9.3).
@@ -153,6 +155,17 @@ type ApproveParams struct {
 	AgentID        string
 	TokenHash      []byte
 	Now            time.Time
+}
+
+// ApproveResult is the committed result of the onboarding approval
+// transaction: the activated profile plus the owner's active, non-retiring
+// node classes in the profile region, read INSIDE the same transaction. The
+// service derives the public view from this alone — the approve path
+// performs no post-commit database read, so a transient read failure can
+// never surface as an error after the approval has committed (fix F5).
+type ApproveResult struct {
+	Profile           Profile
+	ActiveNodeClasses []string
 }
 
 // UpdateProfileParams is passed to Store.UpdateProfile atomically. The acting
@@ -290,16 +303,19 @@ type ApplicationResult struct {
 type Store interface {
 	GetLessorActorContext(ctx context.Context, agentID string) (ActorContext, error)
 	ApplyOnboarding(ctx context.Context, params ApplyParams) error
-	ApproveOnboarding(ctx context.Context, params ApproveParams) (Profile, error)
+	// ApproveOnboarding commits the human-approved onboarding (role grant +
+	// profile activation in one tx) and returns the activated profile plus
+	// the owner's active node classes read inside the same tx (fix F5).
+	ApproveOnboarding(ctx context.Context, params ApproveParams) (ApproveResult, error)
 	GetProfile(ctx context.Context, userID string) (Profile, error)
 	HasLessorRole(ctx context.Context, userID string) (bool, error)
 	UpdateProfile(ctx context.Context, params UpdateProfileParams) (Profile, error)
 	GetNode(ctx context.Context, nodeID string, now time.Time) (OwnerNode, error)
 	// AssignNode claims the node for the owner in ONE transaction: it locks
-	// the node row, re-checks every claim predicate (unowned, not disabled,
-	// region match, not retiring), runs the guarded claim UPDATE (one
-	// winner), writes the lessor.node_assigned event + audit, and returns
-	// the claimed node view.
+	// the node row, re-checks every claim predicate (unowned, status
+	// 'available', no active lease, no active pool deployment, region match,
+	// not retiring), runs the guarded claim UPDATE (one winner), writes the
+	// lessor.node_assigned event + audit, and returns the claimed node view.
 	AssignNode(ctx context.Context, params AssignNodeParams) (OwnerNode, error)
 	ListOwnerNodes(ctx context.Context, ownerID string, now time.Time) ([]OwnerNode, error)
 	ListOwnerAccounts(ctx context.Context, ownerID string) ([]OwnerAccount, error)
@@ -477,21 +493,28 @@ func (s *Service) Apply(ctx context.Context, agentID, displayName, hardwareSumma
 // credentials alone can NEVER approve (hard rule 3): a single-use
 // human_token bound to this exact confirmation (minted on the /confirm page
 // by the wallet owner's passkey ceremony) is mandatory. The role grant and
-// the pending -> active profile transition happen in one transaction.
-func (s *Service) ApproveOnboarding(ctx context.Context, applicationID, agentID, humanToken string) (Profile, error) {
+// the pending -> active profile transition happen in one transaction. The
+// returned PublicProfile is derived from the committed transaction result
+// (fix F5): no post-commit read is performed, so a transient read failure
+// can never turn an approved onboarding into an error.
+func (s *Service) ApproveOnboarding(ctx context.Context, applicationID, agentID, humanToken string) (PublicProfile, error) {
 	if strings.TrimSpace(applicationID) == "" || strings.TrimSpace(agentID) == "" {
-		return Profile{}, ErrOnboardingNotFound
+		return PublicProfile{}, ErrOnboardingNotFound
 	}
 	if strings.TrimSpace(humanToken) == "" {
-		return Profile{}, ErrHumanApprovalRequired
+		return PublicProfile{}, ErrHumanApprovalRequired
 	}
 	tokenHash := sha256.Sum256([]byte(humanToken))
-	return s.store.ApproveOnboarding(ctx, ApproveParams{
+	res, err := s.store.ApproveOnboarding(ctx, ApproveParams{
 		ConfirmationID: applicationID,
 		AgentID:        agentID,
 		TokenHash:      tokenHash[:],
 		Now:            s.now().UTC(),
 	})
+	if err != nil {
+		return PublicProfile{}, err
+	}
+	return s.toPublicProfileWithClasses(res.Profile, res.ActiveNodeClasses), nil
 }
 
 // newID builds a timestamp-prefixed base32 id, e.g. lo_....

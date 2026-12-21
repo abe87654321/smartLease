@@ -25,17 +25,23 @@ func (s *Service) ListNodesForOwner(ctx context.Context, agentID string) ([]Owne
 // the node becomes a community node owned by the user. Preconditions:
 //   - the acting user is an ACTIVE lessor (lessor role + active profile);
 //     a non-lessor or pending lessor gets the no-oracle ErrNodeNotFound (404);
-//   - the node exists, is not disabled, and is unowned — a cross-owner claim
-//     is the same 404 as an unknown node (no steal, no oracle);
+//   - the node exists, is unowned, and is in 'available' status — a cross-
+//     owner claim is the same 404 as an unknown node (no steal, no oracle).
+//     'available' is the only status in which a node holds no contract: a
+//     node under an active lease or pool deployment is 'assigned'/'active'
+//     (or 'offline'), so a claim can never flip trust under an active
+//     contract (fix F4);
 //   - the node's region equals the profile region (hard rule 10);
 //   - the node is not retiring (no node_retirements row in notice/retiring
 //     with effective_at > now — the B3-07 predicate);
 //   - the node's class is offered for its region (the §9.3 community-node
 //     eligibility rule, read from the pricing catalog).
 //
-// The claim itself is a guarded UPDATE (owner_id IS NULL AND status <>
-// 'disabled') inside the store transaction: a concurrent claim or a state
-// flip gets 0 rows and rolls back — one winner, no oracle.
+// The claim itself is a guarded UPDATE (owner_id IS NULL AND status =
+// 'available') inside the store transaction, which additionally re-verifies
+// no active lease or pool deployment row exists under the node row lock
+// (fix F4 defense in depth): a concurrent claim or a state flip gets 0 rows
+// and rolls back — one winner, no oracle.
 func (s *Service) AssignNode(ctx context.Context, agentID, nodeID string) (OwnerNode, error) {
 	actor, err := s.actor(ctx, agentID)
 	if err != nil {
@@ -72,7 +78,11 @@ func (s *Service) AssignNode(ctx context.Context, agentID, nodeID string) (Owner
 	if node.OwnerID != "" {
 		return OwnerNode{}, ErrNodeNotFound
 	}
-	if node.Status == "disabled" || node.Retiring {
+	// Only 'available' nodes are claimable: a node under an active lease or
+	// pool deployment is 'assigned'/'active' (or 'offline') and must not
+	// have its trust flipped under a contract (fix F4). The store tx
+	// re-checks the status plus the lease/pool rows under the row lock.
+	if node.Status != "available" || node.Retiring {
 		return OwnerNode{}, ErrNodeNotFound
 	}
 	if node.RegionID != profile.RegionID {

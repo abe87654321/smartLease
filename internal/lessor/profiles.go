@@ -64,12 +64,26 @@ func (s *Service) buildPublicProfile(ctx context.Context, userID string) (Public
 }
 
 // toPublicProfile derives the read-time fields (recipes/price/TOU ref/tier,
-// §6.15 — NEVER stored) for a stored profile. The derivation never fails on
-// catalog gaps: node classes without a list rate in the profile region are
-// skipped, and a region without an active TOU schedule simply omits the ref.
-// An owner with no active, non-retiring nodes in the region gets
-// recipes = [] and price = nil (the profile still exists).
+// §6.15 — NEVER stored) for a stored profile by reading the owner's active,
+// non-retiring node classes in the profile region. The derivation never
+// fails on catalog gaps: node classes without a list rate in the profile
+// region are skipped, and a region without an active TOU schedule simply
+// omits the ref. An owner with no active, non-retiring nodes in the region
+// gets recipes = [] and price = nil (the profile still exists).
 func (s *Service) toPublicProfile(ctx context.Context, profile Profile) (PublicProfile, error) {
+	classes, err := s.store.ListOwnerActiveNodeClasses(ctx, profile.UserID, profile.RegionID, s.now().UTC())
+	if err != nil {
+		return PublicProfile{}, err
+	}
+	return s.toPublicProfileWithClasses(profile, classes), nil
+}
+
+// toPublicProfileWithClasses is the pure derivation half of toPublicProfile
+// for a profile whose active node classes are already supplied. The
+// onboarding approval path uses it with the classes read INSIDE the
+// approval transaction (fix F5), so the approve path performs no
+// post-commit read.
+func (s *Service) toPublicProfileWithClasses(profile Profile, classes []string) PublicProfile {
 	out := PublicProfile{
 		LessorID:        profile.UserID,
 		UserID:          profile.UserID,
@@ -86,11 +100,6 @@ func (s *Service) toPublicProfile(ctx context.Context, profile Profile) (PublicP
 		UpdatedAt:       profile.UpdatedAt,
 	}
 	now := s.now().UTC()
-
-	classes, err := s.store.ListOwnerActiveNodeClasses(ctx, profile.UserID, profile.RegionID, now)
-	if err != nil {
-		return PublicProfile{}, err
-	}
 	if len(classes) > 0 {
 		out.Recipes = s.deriveRecipes(profile.RegionID, classes)
 		out.Price = s.derivePrice(profile.RegionID, classes)
@@ -98,7 +107,7 @@ func (s *Service) toPublicProfile(ctx context.Context, profile Profile) (PublicP
 			out.TOUScheduleRef = ref
 		}
 	}
-	return out, nil
+	return out
 }
 
 // deriveRecipes returns the union of the catalog recipes runnable on any of
