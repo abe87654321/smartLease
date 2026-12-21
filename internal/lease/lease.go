@@ -1290,6 +1290,16 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (SignResult, error) {
 		if periodStart.IsZero() || periodEnd.IsZero() || !periodEnd.After(periodStart) {
 			return SignResult{}, fmt.Errorf("%w: invalid lease period", ErrContractInvalid)
 		}
+		// B3-05 fix round 1: a slot whose window has already started at sign
+		// time can NEVER be scheduled (the heartbeat pickup skips elapsed
+		// slot windows deterministically), so signing it would leave the
+		// lease in signed forever with an open hold. Refuse it at the
+		// boundary (400 INVALID_INPUT) before the calendar pre-check — the
+		// draft survives (the agent creates a slot at a later window).
+		if !now.Before(periodStart) {
+			return SignResult{}, fmt.Errorf("%w: slot period_start %s is not in the future at sign time",
+				ErrInvalidInput, periodStart.Format(time.RFC3339))
+		}
 		if err := s.slotFits(ctx, q, leaseRow.RegionID, c.Parties.Lessor.NodeClass, periodStart, periodEnd, now); err != nil {
 			return SignResult{}, err
 		}

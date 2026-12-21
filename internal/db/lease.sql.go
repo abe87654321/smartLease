@@ -848,6 +848,78 @@ func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentPa
 	return items, nil
 }
 
+const listSignedSlotLeasesForTimers = `-- name: ListSignedSlotLeasesForTimers :many
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
+FROM leases
+WHERE state = 'signed'
+  AND period_hours IS NOT NULL
+  AND node_id IS NULL
+  AND period_start <= $1::timestamptz
+ORDER BY id
+`
+
+type ListSignedSlotLeasesForTimersRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+	PeriodHours    pgtype.Int4
+}
+
+// B3-05 fix round 1: signed SHORT-SLOT leases whose window has started
+// (period_start <= now) can never be picked up — the heartbeat pickup skips
+// elapsed slot windows deterministically (and overlapping ones), so without
+// resolution they would sit signed forever with an OPEN prepay hold (frozen
+// wallet.held + cap headroom). The lease timer resolves them: signed ->
+// failed (scheduling_fail) with the hold released in full. Day-based signed
+// leases are NOT listed: a late pickup of a day-based lease is still valid.
+func (q *Queries) ListSignedSlotLeasesForTimers(ctx context.Context, now pgtype.Timestamptz) ([]ListSignedSlotLeasesForTimersRow, error) {
+	rows, err := q.db.Query(ctx, listSignedSlotLeasesForTimers, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSignedSlotLeasesForTimersRow{}
+	for rows.Next() {
+		var i ListSignedSlotLeasesForTimersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.NodeID,
+			&i.ContractID,
+			&i.State,
+			&i.SlaStatus,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Version,
+			&i.ConfirmationID,
+			&i.CreatedAt,
+			&i.PeriodDays,
+			&i.PeriodHours,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSuspendedLeasesForRelease = `-- name: ListSuspendedLeasesForRelease :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days, period_hours

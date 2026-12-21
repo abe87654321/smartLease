@@ -234,6 +234,12 @@ const (
 	// closes every open hold immediately, releasing the unused remainder to
 	// the wallet balance (auto-release of a suspended lease).
 	settleRelease
+	// settleSchedulingFail closes every open hold of a SIGNED lease with NO
+	// charge, releasing the full hold to the wallet balance (B3-05 fix round
+	// 1: a signed short slot whose window elapsed before pickup can never be
+	// scheduled — the lease never activated, so no time is billable — and
+	// the lease timer fails it instead of leaving the hold open forever).
+	settleSchedulingFail
 )
 
 func (s *Service) settleLease(ctx context.Context, leaseID string, now time.Time, cancel bool) (Settlement, error) {
@@ -312,6 +318,27 @@ func SettleReleaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog,
 	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleRelease)
 }
 
+// SettleSchedulingFailInTx settles open holds for leaseID inside the
+// caller's transaction and closes them, releasing the FULL hold back to the
+// wallet balance — with NO charge: a signed lease never activated, so no
+// time is billable (B3-05 fix round 1). Only a SIGNED lease may use it. A
+// second call finds no open hold and returns ErrNoOpenHold without moving
+// money again. lease.timers uses it to resolve a signed short slot whose
+// window elapsed before pickup (signed -> failed, reason
+// SCHEDULING_FAILED) in the same transaction as the transition.
+func SettleSchedulingFailInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time) (Settlement, error) {
+	if tx == nil {
+		return Settlement{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
+	}
+	if catalog == nil {
+		return Settlement{}, fmt.Errorf("%w: pricing catalog is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
+		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
+	}
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleSchedulingFail)
+}
+
 func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, mode settleMode) (Settlement, error) {
 	q := db.New(tx)
 
@@ -355,6 +382,14 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		// the release worker settles before the suspended->terminated
 		// transition commits, so no other state may reach this path.
 		if leaseRow.State != "suspended" {
+			return Settlement{}, ErrLeaseNotActive
+		}
+	case settleSchedulingFail:
+		// B3-05 fix round 1: scheduling-fail settlement runs only on a
+		// SIGNED lease — the lease timer resolves it in the same
+		// transaction as the signed->failed transition, so no other state
+		// may reach this path.
+		if leaseRow.State != "signed" {
 			return Settlement{}, ErrLeaseNotActive
 		}
 	default: // settleNormal
@@ -510,7 +545,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	// both modes.
 	downtimeNotBilled := c.Pricing.Billing.Downtime == contract.DowntimeNotBilled
 	var downAt []time.Time
-	if downtimeNotBilled {
+	if downtimeNotBilled && mode != settleSchedulingFail {
 		downRows, err := q.ListPlatformDownSlaWindowsForLease(ctx, db.ListPlatformDownSlaWindowsForLeaseParams{
 			LeaseID:     leaseRow.ID,
 			WindowStart: ts(billingTimeFrom(holdRows[0].PeriodStart)),
@@ -731,6 +766,12 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			// is closing the hold as the suspended lease terminates.
 			kind = "billing.released"
 			reason = "suspend_release"
+		case settleSchedulingFail:
+			// B3-05 fix round 1: the lease timer resolved a signed short slot
+			// whose window elapsed before pickup — nothing was billed and the
+			// full hold goes back to the wallet balance.
+			kind = "billing.released"
+			reason = "scheduling_failed"
 		}
 		payload, err := json.Marshal(struct {
 			LeaseID     string       `json:"lease_id"`
@@ -821,25 +862,30 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		if holdStart.IsZero() || holdEnd.IsZero() || !holdEnd.After(holdStart) {
 			return Settlement{}, fmt.Errorf("%w: invalid hold period", ErrHoldState)
 		}
-		lines, err := ComputeHourlyCharges(ComputeInput{
-			PeriodStart:      holdStart,
-			PeriodEnd:        holdEnd,
-			Now:              now,
-			Location:         loc,
-			ListRatePerDay:   listRate,
-			Schedule:         schedule,
-			MinBillableHours: 0,
-		})
-		if err != nil {
-			return Settlement{}, err
-		}
-		for _, line := range lines {
-			if err := chargeLine(holdRow, &holdAmount, &holdCaptured, line); err != nil {
+		// B3-05 fix round 1: a signed lease never activated, so no hourly
+		// charge is computed for it — the hold is closed with zero capture
+		// and the full amount released below.
+		if mode != settleSchedulingFail {
+			lines, err := ComputeHourlyCharges(ComputeInput{
+				PeriodStart:      holdStart,
+				PeriodEnd:        holdEnd,
+				Now:              now,
+				Location:         loc,
+				ListRatePerDay:   listRate,
+				Schedule:         schedule,
+				MinBillableHours: 0,
+			})
+			if err != nil {
 				return Settlement{}, err
+			}
+			for _, line := range lines {
+				if err := chargeLine(holdRow, &holdAmount, &holdCaptured, line); err != nil {
+					return Settlement{}, err
+				}
 			}
 		}
 		state := openHoldState{row: holdRow, amount: holdAmount, captured: holdCaptured, start: holdStart, end: holdEnd, periodDay: int(holdRow.PeriodDays)}
-		if mode == settleCancel || mode == settleRelease {
+		if mode == settleCancel || mode == settleRelease || mode == settleSchedulingFail {
 			states = append(states, state)
 			continue
 		}
@@ -877,7 +923,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			}
 		}
 	}
-	if mode == settleCancel || mode == settleRelease {
+	if mode == settleCancel || mode == settleRelease || mode == settleSchedulingFail {
 		for _, state := range states {
 			if err := closeHold(state.row, state.amount, state.captured, state.start, state.end); err != nil {
 				return Settlement{}, err

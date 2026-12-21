@@ -1052,7 +1052,10 @@ func TestInt_HeartbeatCalendarSkipLoopPicksAdmittedAndStaysBounded(t *testing.T)
 
 	// --- Node A: one blocked + one admitted lease --------------------------
 	nodeA := "nd_hbskip_a_" + suffix
-	registerOwnedNode(nodeA, "aa")
+	// B3-05 fix round 1: the registry validates cert fingerprints against
+	// ^sha256:[0-9a-f]{64}$ (the B3-04 cert-identity tightening) — the
+	// original "aa"/"ab" fingerprints failed Register and broke this test.
+	registerOwnedNode(nodeA, strings.Repeat("a", 64))
 	// The self_use window blocks the lease's default period [now, now+24h);
 	// the sold window admits the second lease's moved period.
 	declareWindow("na_hbskip_self_"+suffix, nodeA, "self_use", now.Add(time.Hour), now.Add(2*time.Hour))
@@ -1094,7 +1097,7 @@ func TestInt_HeartbeatCalendarSkipLoopPicksAdmittedAndStaysBounded(t *testing.T)
 
 	// --- Node B: 65 calendar-blocked candidates -> bounded, no assignment -
 	nodeB := "nd_hbskip_b_" + suffix
-	registerOwnedNode(nodeB, "ab")
+	registerOwnedNode(nodeB, strings.Repeat("b", 64))
 	declareWindow("na_hbskip_b_self_"+suffix, nodeB, "self_use", now, now.Add(2*time.Hour))
 	// 65 > maxCalendarSkipLeases (64): the tick must terminate (no
 	// assignment, no error) with every candidate still signed.

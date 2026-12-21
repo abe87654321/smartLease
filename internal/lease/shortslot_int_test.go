@@ -245,15 +245,21 @@ func TestInt_ShortSlotBoundaryAndCalendarRejects(t *testing.T) {
 	// Each calendar refusal needs its own owned node with a different window
 	// state; the well-shaped slot request is identical in every case.
 	calendarRefusals := []struct {
-		name    string
-		kind    string
-		status  string
-		minLead int
+		name        string
+		kind        string
+		status      string
+		minLead     int
+		startOffset time.Duration // window starts_at offset from now0
 	}{
-		{"no sellable coverage", "", "", 0},
-		{"self_use window over the slot", "self_use", "declared", 0},
-		{"draining window over the slot", "self_use", "draining", 0},
-		{"lead boundary (24h lead, window starts in 1h)", "sold", "declared", 24},
+		{"no sellable coverage", "", "", 0, -time.Hour},
+		{"self_use window over the slot", "self_use", "declared", 0, -time.Hour},
+		{"draining window over the slot", "self_use", "draining", 0, -time.Hour},
+		// B3-05 fix round 1: the window must START in the future (1 h) for
+		// the 24 h lead boundary to fire — a window that already started
+		// admits normally (the lead step never sees it), so the original
+		// past-started fixture was admitted and the test could not pin the
+		// lead refusal.
+		{"lead boundary (24h lead, window starts in 1h)", "sold", "declared", 24, time.Hour},
 	}
 	for i, tc := range calendarRefusals {
 		t.Run(tc.name, func(t *testing.T) {
@@ -267,7 +273,7 @@ func TestInt_ShortSlotBoundaryAndCalendarRejects(t *testing.T) {
 			}
 			if tc.kind != "" {
 				declareRawSlotWindow(t, ctx, pool, "na_"+f.agentID, nodeID, f.userID, tc.kind, tc.status,
-					now0.Add(-time.Hour), now0.Add(9*time.Hour), now0, tc.minLead)
+					now0.Add(tc.startOffset), now0.Add(9*time.Hour), now0, tc.minLead)
 			}
 			if _, err := svc.Create(ctx, slotInput(f, slotStart, 4)); !errors.Is(err, lease.ErrSlotNoCapacity) {
 				t.Fatalf("slot over %s err = %v, want ErrSlotNoCapacity (HARD 409, never pending)", tc.name, err)
@@ -299,6 +305,83 @@ func TestInt_ShortSlotBoundaryAndCalendarRejects(t *testing.T) {
 			t.Fatalf("day-based Create = %+v err=%v, want draft (day-based path unchanged)", day, err)
 		}
 		assertNothingWritten(t, f.walletID)
+	})
+
+	// B3-05 fix round 1: the sign-time pre-check re-runs the admission over
+	// the stored calendar. A window declared after create makes the Sign a
+	// HARD 409 ErrSlotNoCapacity: no hold, no state change — the draft
+	// survives for a retry once the window is sellable again.
+	t.Run("calendar refusal at sign time keeps the draft and writes nothing", func(t *testing.T) {
+		f := newFixture(t, "sign")
+		svc, _ := newLeaseService(t, pool, func() time.Time { return now0 })
+		nodeID := "nd_slotbr_sign_" + f.agentID
+		if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+			VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'available', $3)`,
+			nodeID, "certfp_"+nodeID, f.userID); err != nil {
+			t.Fatal(err)
+		}
+		declareRawSlotWindow(t, ctx, pool, "na_sign_"+f.agentID, nodeID, f.userID, "sold", "declared",
+			now0.Add(-time.Hour), now0.Add(9*time.Hour), now0, 0)
+		draft, err := svc.Create(ctx, slotInput(f, slotStart, 4))
+		if err != nil || draft.Pending {
+			t.Fatalf("Create = %+v err=%v, want draft (the sold window admits the slot)", draft, err)
+		}
+		// Before the agent signs, the lessor declares self_use over the slot
+		// window (step 2 outranks the sold coverage, step 5).
+		declareRawSlotWindow(t, ctx, pool, "na_sign_self_"+f.agentID, nodeID, f.userID, "self_use", "declared",
+			slotStart, slotStart.Add(4*time.Hour), now0, 0)
+		sig := lesseeSignature(t, draft.Contract, f.lesseePriv, now0)
+		if _, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig}); !errors.Is(err, lease.ErrSlotNoCapacity) {
+			t.Fatalf("Sign err = %v, want ErrSlotNoCapacity (the calendar changed since create — HARD 409, never pending)", err)
+		}
+		assertNothingWritten(t, f.walletID)
+		var state string
+		var version int
+		if err := pool.QueryRow(ctx, `SELECT state, version FROM leases WHERE id = $1`, draft.LeaseID).Scan(&state, &version); err != nil {
+			t.Fatal(err)
+		}
+		if state != "draft" || version != 0 {
+			t.Fatalf("lease after refused Sign = %s v%d, want draft v0 (the draft survives for a retry)", state, version)
+		}
+	})
+
+	// B3-05 fix round 1: a slot whose window has already started at sign
+	// time can never be scheduled (the pickup skips elapsed windows), so
+	// signing it is a 400 INVALID_INPUT boundary error — never a lease that
+	// sits signed with an open hold. The draft survives (the agent creates a
+	// slot at a later window). The sign time sits inside the 15-min DraftTTL
+	// so the TTL check (which runs first) does not shadow the slot check.
+	t.Run("signing a slot whose window has started is a 400 boundary error", func(t *testing.T) {
+		f := newFixture(t, "late")
+		createNow := slotStart.Add(-10 * time.Minute) // 03:50 UTC
+		signNow := slotStart.Add(2 * time.Minute)     // 04:02 UTC: after start, inside DraftTTL
+		nodeID := "nd_slotbr_late_" + f.agentID
+		if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+			VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'available', $3)`,
+			nodeID, "certfp_"+nodeID, f.userID); err != nil {
+			t.Fatal(err)
+		}
+		declareRawSlotWindow(t, ctx, pool, "na_late_"+f.agentID, nodeID, f.userID, "sold", "declared",
+			now0.Add(-time.Hour), now0.Add(9*time.Hour), createNow, 0)
+		svcCreate, _ := newLeaseService(t, pool, func() time.Time { return createNow })
+		draft, err := svcCreate.Create(ctx, slotInput(f, slotStart, 4))
+		if err != nil || draft.Pending {
+			t.Fatalf("Create = %+v err=%v, want draft (the slot is still in the future at create)", draft, err)
+		}
+		svcSign, _ := newLeaseService(t, pool, func() time.Time { return signNow })
+		sig := lesseeSignature(t, draft.Contract, f.lesseePriv, signNow)
+		if _, err := svcSign.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig}); !errors.Is(err, lease.ErrInvalidInput) {
+			t.Fatalf("late Sign err = %v, want ErrInvalidInput (400 — the slot window already started)", err)
+		}
+		assertNothingWritten(t, f.walletID)
+		var state string
+		var version int
+		if err := pool.QueryRow(ctx, `SELECT state, version FROM leases WHERE id = $1`, draft.LeaseID).Scan(&state, &version); err != nil {
+			t.Fatal(err)
+		}
+		if state != "draft" || version != 0 {
+			t.Fatalf("lease after refused Sign = %s v%d, want draft v0", state, version)
+		}
 	})
 }
 
@@ -439,6 +522,125 @@ func TestInt_ShortSlotElapsedWindowIsSkippedByHeartbeat(t *testing.T) {
 	}
 	if nodeStatus != "available" {
 		t.Fatalf("node status = %q, want available (an elapsed slot is skipped, not assigned)", nodeStatus)
+	}
+}
+
+// TestInt_ShortSlotExpiredSignedSweepResolvesHold pins the B3-05 fix
+// round 1 liveness rule: a signed short slot whose window started before
+// pickup is skipped by the heartbeat forever — the lease timer then
+// RESOLVES it (signed -> failed, reason SCHEDULING_FAILED) with the prepay
+// hold released in full (NO charge — the lease never activated): the wallet
+// balance/held is restored, the ledger/event/audit rows are written once,
+// and a rerun is a no-op.
+func TestInt_ShortSlotExpiredSignedSweepResolvesHold(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	now0 := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	slotStart := now0.Add(2 * time.Hour) // [04:00, 08:00) UTC
+	suffix := fmt.Sprintf("slotsweep%d", time.Now().UnixNano())
+	f := seedLeaseFixture(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), now0)
+
+	clockNow := now0
+	svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
+	nodesSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return clockNow }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodeID := "nd_slotsweep_" + suffix
+	registerOwnedSlotNode(t, ctx, pool, nodesSvc, nodeID, f.userID)
+	declareRawSlotWindow(t, ctx, pool, "na_slotsweep_"+suffix, nodeID, f.userID, "sold", "declared",
+		now0.Add(-time.Hour), now0.Add(11*time.Hour), now0, 0)
+
+	in := leaseCreateInput(f)
+	in.PeriodDays = 0
+	in.PeriodHours = 4
+	in.Start = slotStart
+	draft, err := svc.Create(ctx, in)
+	if err != nil || draft.Pending {
+		t.Fatalf("Create = %+v err=%v", draft, err)
+	}
+	sig := lesseeSignature(t, draft.Contract, f.lesseePriv, clockNow)
+	signed, err := svc.Sign(ctx, lease.SignInput{LeaseID: draft.LeaseID, AgentID: f.agentID, LesseeSig: sig})
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	assertRenewalHold(t, ctx, pool, signed.HoldID, "open", "11.500000", "0.000000")
+	assertWallet(t, ctx, pool, f.walletID, "988.500000", "11.500000")
+
+	// The window starts while the lease is still signed (the node is never
+	// scheduled): the heartbeat pickup skips the elapsed slot
+	// deterministically — no assignment, the lease stays signed.
+	clockNow = slotStart.Add(30 * time.Minute) // 04:30 UTC
+	if st, err := nodesSvc.Heartbeat(ctx, nodeID, 0); err != nil || st.Assignment != nil {
+		t.Fatalf("Heartbeat = %+v err=%v, want the elapsed slot skipped (no assignment)", st, err)
+	}
+	assertLeaseSlotRow(t, ctx, pool, draft.LeaseID, lease.StateSigned, 1, 4, "")
+
+	// The lease timer RESOLVES it: signed -> failed (scheduling_fail) with
+	// the hold released in full — no charge, wallet restored.
+	timerSvc := newRenewalService(t, pool, func() time.Time { return clockNow })
+	results, err := timerSvc.RunLeaseTimers(ctx)
+	if err != nil {
+		t.Fatalf("RunLeaseTimers: %v", err)
+	}
+	if len(results) != 1 {
+		t.Fatalf("RunLeaseTimers = %+v, want exactly 1 (the expired signed slot)", results)
+	}
+	res := results[0]
+	if res.From != lease.StateSigned || res.To != lease.StateFailed || res.Version != 2 || res.EventType != "lease.failed" {
+		t.Fatalf("sweep result = %+v, want signed->failed v2 lease.failed", res)
+	}
+	assertLeaseSlotRow(t, ctx, pool, draft.LeaseID, lease.StateFailed, 2, 4, "")
+	assertRenewalHold(t, ctx, pool, signed.HoldID, "released", "11.500000", "0.000000")
+	assertWallet(t, ctx, pool, f.walletID, "1000.000000", "0.000000")
+
+	// No charge was billed for the unscheduled slot...
+	var charges int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges WHERE lease_id = $1`, draft.LeaseID).Scan(&charges); err != nil {
+		t.Fatal(err)
+	}
+	if charges != 0 {
+		t.Fatalf("charges for the failed slot = %d, want 0 (the lease never activated)", charges)
+	}
+	// ...and the ledger carries the sign, the failed transition (with the
+	// allow-listed reason + remediation) and the hold release — each once.
+	var failedBody, releasedBody string
+	if err := pool.QueryRow(ctx, `SELECT body::text FROM ledger_entries WHERE ref_id = $1 AND kind = 'lease.failed'`, draft.LeaseID).Scan(&failedBody); err != nil {
+		t.Fatalf("lease.failed ledger: %v", err)
+	}
+	if !strings.Contains(failedBody, "SCHEDULING_FAILED") || !strings.Contains(failedBody, "create a new lease") {
+		t.Fatalf("lease.failed body = %s, want the SCHEDULING_FAILED reason + remediation", failedBody)
+	}
+	if err := pool.QueryRow(ctx, `SELECT body::text FROM ledger_entries WHERE ref_id = $1 AND kind = 'billing.released'`, draft.LeaseID).Scan(&releasedBody); err != nil {
+		t.Fatalf("billing.released ledger: %v", err)
+	}
+	if !strings.Contains(releasedBody, "scheduling_failed") {
+		t.Fatalf("billing.released body = %s, want reason scheduling_failed", releasedBody)
+	}
+	var ledgerRows, events, audits int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1`, draft.LeaseID).Scan(&ledgerRows); err != nil {
+		t.Fatal(err)
+	}
+	if ledgerRows != 3 {
+		t.Fatalf("ledger rows for the lease = %d, want 3 (lease.signed + lease.failed + billing.released — each once)", ledgerRows)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE wallet_id = $1 AND type IN ('lease.signed', 'lease.failed', 'invoice.issued')`, f.walletID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 3 {
+		t.Fatalf("events for the wallet = %d, want 3 (lease.signed + lease.failed + invoice.issued — each once)", events)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE ledger_seq IN (SELECT seq FROM ledger_entries WHERE ref_id = $1)`, draft.LeaseID).Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if audits != 3 {
+		t.Fatalf("audit rows for the lease = %d, want 3 (one per ledger entry — each once)", audits)
+	}
+
+	// Rerun is a no-op: the resolution is idempotent by the state guard.
+	again, err := timerSvc.RunLeaseTimers(ctx)
+	if err != nil || len(again) != 0 {
+		t.Fatalf("rerun RunLeaseTimers = %+v err=%v, want none (idempotent)", again, err)
 	}
 }
 

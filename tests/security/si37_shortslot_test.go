@@ -57,7 +57,9 @@ func TestSec_SI37_SlotAdmissionHard409(t *testing.T) {
 	if iSignSlot < 0 {
 		t.Fatal("Sign: the slot pre-check (slotFits) is missing")
 	}
-	if guard := tail(signBody[:iSignSlot], 600); !strings.Contains(guard, "c.Term.PeriodHours > 0") {
+	// The guard is a fixed distance above slotFits (the period parse + the
+	// fix-round-1 elapsed-start 400 check sit between them).
+	if guard := tail(signBody[:iSignSlot], 1500); !strings.Contains(guard, "c.Term.PeriodHours > 0") {
 		t.Fatal("Sign: the slot pre-check must guard the signed contract's period_hours (day-based path unchanged)")
 	}
 	if iReserve := strings.Index(signBody, "billing.Reserve(ctx, tx, billing.ReserveInput"); iReserve < 0 || iSignSlot > iReserve {
@@ -324,5 +326,109 @@ func TestSec_SI37_MinSlotBoundary(t *testing.T) {
 	}
 	if !strings.Contains(string(mainSrc), "LEASE_MIN_SLOT_HOURS") {
 		t.Fatal("cmd/api/main.go must read LEASE_MIN_SLOT_HOURS")
+	}
+}
+
+// SI-37 (i) B3-05 fix round 1: signing a slot whose window has already
+// started is a 400 INVALID_INPUT boundary error — the pickup would skip the
+// elapsed window forever, so the lease must not be signed into a state it
+// can never leave by scheduling. The check sits in the sign-time slot guard,
+// before the calendar pre-check (which is a 409).
+func TestSec_SI37_SignRefusesStartedSlot(t *testing.T) {
+	leaseSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "lease", "lease.go"))
+	if err != nil {
+		t.Fatalf("read internal/lease/lease.go: %v", err)
+	}
+	leaseText := string(leaseSrc)
+	signBody := si35FuncBody(leaseText, "func (s *Service) Sign(ctx context.Context, in SignInput)")
+	if signBody == "" {
+		t.Fatal("lease.go: Service.Sign missing")
+	}
+	iSlot := strings.Index(signBody, "slotFits(ctx, q, leaseRow.RegionID")
+	if iSlot < 0 {
+		t.Fatal("Sign: the slot pre-check (slotFits) is missing")
+	}
+	guard := tail(signBody[:iSlot], 1500)
+	for _, want := range []string{
+		"c.Term.PeriodHours > 0",   // the check lives in the slot guard (day-based path untouched)
+		"!now.Before(periodStart)", // elapsed (or starting now) window
+		"ErrInvalidInput",          // 400 boundary error, never a calendar 409
+		"not in the future at sign time",
+	} {
+		if !strings.Contains(guard, want) {
+			t.Fatalf("Sign slot guard missing %q (a started slot must be refused at sign time)", want)
+		}
+	}
+}
+
+// SI-37 (j) B3-05 fix round 1: the resolution sweep. A signed short slot
+// whose window has elapsed is resolved by the lease timer — signed -> failed
+// (scheduling_fail, allow-listed reason SCHEDULING_FAILED) with the prepay
+// hold released in full (NO charge: the lease never activated) in one
+// transaction, written once, idempotent. Only SLOTS are swept (a late
+// day-based pickup is still valid), only unassigned, and only once the
+// window has started.
+func TestSec_SI37_ExpiredSignedSlotSweep(t *testing.T) {
+	leaseSQL, err := os.ReadFile(filepath.Join("..", "..", "db", "queries", "lease.sql"))
+	if err != nil {
+		t.Fatalf("read db/queries/lease.sql: %v", err)
+	}
+	q := sqlcQueryBlock(string(leaseSQL), "ListSignedSlotLeasesForTimers")
+	if q == "" {
+		t.Fatal("lease.sql: ListSignedSlotLeasesForTimers missing")
+	}
+	for _, want := range []string{
+		"state = 'signed'",
+		"period_hours IS NOT NULL", // slots only — day-based leases are NOT swept
+		"node_id IS NULL",          // unassigned only
+		"period_start <= sqlc.arg(now)",
+	} {
+		if !strings.Contains(q, want) {
+			t.Fatalf("ListSignedSlotLeasesForTimers missing %q", want)
+		}
+	}
+
+	renewalSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "lease", "renewal.go"))
+	if err != nil {
+		t.Fatalf("read internal/lease/renewal.go: %v", err)
+	}
+	renewalText := string(renewalSrc)
+	timersBody := si35FuncBody(renewalText, "func (s *Service) RunLeaseTimers(ctx context.Context)")
+	if timersBody == "" {
+		t.Fatal("renewal.go: RunLeaseTimers missing")
+	}
+	if !strings.Contains(timersBody, "ListSignedSlotLeasesForTimers") || !strings.Contains(timersBody, "failSignedExpiredSlot") {
+		t.Fatal("RunLeaseTimers must run the signed-expired-slot sweep")
+	}
+	failBody := si35FuncBody(renewalText, "func (s *Service) failSignedExpiredSlot(ctx context.Context")
+	if failBody == "" {
+		t.Fatal("renewal.go: failSignedExpiredSlot missing")
+	}
+	for _, want := range []string{
+		"billing.SettleSchedulingFailInTx", // the hold settlement in the same tx
+		"!= StateSigned",                   // state guard (idempotent; a moved lease is skipped)
+		"TriggerSchedulingFail",            // the supported signed->failed edge
+		`"SCHEDULING_FAILED"`,              // server-allow-listed reason
+		"create a new lease",               // server-allow-listed remediation
+	} {
+		if !strings.Contains(failBody, want) {
+			t.Fatalf("failSignedExpiredSlot missing %q", want)
+		}
+	}
+
+	billingSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "billing", "service.go"))
+	if err != nil {
+		t.Fatalf("read internal/billing/service.go: %v", err)
+	}
+	billingText := string(billingSrc)
+	i := strings.Index(billingText, "case settleSchedulingFail:")
+	if i < 0 {
+		t.Fatal("billing: the settleSchedulingFail mode is missing")
+	}
+	if !strings.Contains(billingText[i:i+400], `leaseRow.State != "signed"`) {
+		t.Fatal("settleSchedulingFail must run only on a signed lease (state gate)")
+	}
+	if !strings.Contains(billingText, `"scheduling_failed"`) {
+		t.Fatal("billing: the scheduling_failed hold-release reason is missing")
 	}
 }

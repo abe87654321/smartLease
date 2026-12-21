@@ -1440,7 +1440,12 @@ func TestInt_CalendarBlockedRenewalExpiringAndGraceTerminates(t *testing.T) {
 		}
 		newPeriodEnd := f.periodEnd.AddDate(0, 0, 1)
 		assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateActive, 5, newPeriodEnd, 1)
-		assertRenewalHold(t, ctx, pool, f.holdID, "released", "69.000000", "0.000000")
+		// B3-05 fix round 1: the current period's hold is NOT settled at
+		// renewal — holds settle at PERIOD END (DESIGN §4.3), and the old
+		// period still has 22 h left at the renewal instant. It stays open
+		// alongside the new period's hold (the auto-renewal test pins the
+		// same shape).
+		assertRenewalHold(t, ctx, pool, f.holdID, "open", "69.000000", "0.000000")
 	})
 }
 

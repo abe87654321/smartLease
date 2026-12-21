@@ -174,6 +174,23 @@ WHERE state = 'suspended'
   AND suspend_release_at <= sqlc.arg(now)::timestamptz
 ORDER BY id;
 
+-- name: ListSignedSlotLeasesForTimers :many
+-- B3-05 fix round 1: signed SHORT-SLOT leases whose window has started
+-- (period_start <= now) can never be picked up — the heartbeat pickup skips
+-- elapsed slot windows deterministically (and overlapping ones), so without
+-- resolution they would sit signed forever with an OPEN prepay hold (frozen
+-- wallet.held + cap headroom). The lease timer resolves them: signed ->
+-- failed (scheduling_fail) with the hold released in full. Day-based signed
+-- leases are NOT listed: a late pickup of a day-based lease is still valid.
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
+FROM leases
+WHERE state = 'signed'
+  AND period_hours IS NOT NULL
+  AND node_id IS NULL
+  AND period_start <= sqlc.arg(now)::timestamptz
+ORDER BY id;
+
 -- name: UpdateLeaseRenewed :execrows
 UPDATE leases
 SET state = 'active',
