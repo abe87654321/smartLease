@@ -410,6 +410,7 @@ func TestMiddlewareProtectsOnlyNonPublicV1Routes(t *testing.T) {
 		{http.MethodGet, "/v1/catalog/machines"},
 		{http.MethodGet, "/v1/catalog/recipes"},
 		{http.MethodGet, "/v1/catalog/benchmarks"},
+		{http.MethodGet, "/v1/catalog/market-data"},
 		{http.MethodGet, "/v1/token-market/catalog"},
 		{http.MethodGet, "/link"},
 		{http.MethodPost, "/link/approve/begin"},

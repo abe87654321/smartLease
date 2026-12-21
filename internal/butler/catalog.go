@@ -118,6 +118,28 @@ func (c *Client) CatalogBenchmarks(ctx context.Context) (*api.CatalogBenchmarksR
 	return &out, nil
 }
 
+// MarketDataCatalog calls GET /v1/catalog/market-data?region= (public,
+// C-7): the region's newest market reference prices per model. The region
+// is REQUIRED (the server answers its absence with 400). The `source`
+// field is external text: the output labels it untrusted (hard rule 7).
+func (c *Client) MarketDataCatalog(ctx context.Context, region string) (*api.MarketDataCatalogResponse, error) {
+	region = strings.TrimSpace(region)
+	if region == "" {
+		return nil, errors.New("butler: --region is required")
+	}
+	status, body, err := c.publicGet(ctx, func() (*http.Response, error) {
+		return c.http.GetMarketDataCatalog(ctx, &api.GetMarketDataCatalogParams{Region: &region})
+	})
+	if err != nil {
+		return nil, err
+	}
+	var out api.MarketDataCatalogResponse
+	if err := decodeCatalogResponse(status, body, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
 func (a *App) newPublicClient(opts globalOptions) (*Client, error) {
 	return NewPublicClient(opts.apiURL, a.HTTPClient, a.Now)
 }
@@ -250,8 +272,51 @@ func (a *App) newCatalogCommand(opts *globalOptions) *cobra.Command {
 		},
 	}
 
-	catalogCmd.AddCommand(modelsCmd, machinesCmd, recipesCmd, benchmarksCmd)
+	marketDataCmd := &cobra.Command{
+		Use:   "market-data",
+		Short: "List the region's market reference prices (newest version per model, C-7)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			format, err := opts.resolvedFormat()
+			if err != nil {
+				return err
+			}
+			client, err := a.newPublicClient(*opts)
+			if err != nil {
+				return err
+			}
+			entries, err := client.MarketDataCatalog(cmd.Context(), region)
+			if err != nil {
+				return a.fail(err)
+			}
+			return a.writeMarketDataCatalog(format, entries)
+		},
+	}
+
+	catalogCmd.AddCommand(modelsCmd, machinesCmd, recipesCmd, benchmarksCmd, marketDataCmd)
 	return catalogCmd
+}
+
+func (a *App) writeMarketDataCatalog(format string, r *api.MarketDataCatalogResponse) error {
+	if format == "md" {
+		var b strings.Builder
+		fmt.Fprintf(&b, "# Market data: %s\n\n", r.Region)
+		b.WriteString("| Model | In per 1k | Out per 1k | Version | As of | Source (untrusted) |\n")
+		b.WriteString("|---|---|---|---|---|---|\n")
+		for _, e := range r.Entries {
+			asOf := ""
+			if !e.AsOf.IsZero() {
+				asOf = e.AsOf.UTC().Format(time.RFC3339)
+			}
+			fmt.Fprintf(&b, "| %s | %s | %s | %d | %s | %s |\n",
+				mdCell(e.Model), mdCell(e.PriceIn1k), mdCell(e.PriceOut1k), e.Version, mdCell(asOf),
+				mdCell(e.Source.Text))
+		}
+		b.WriteString("\nPrices are REFERENCE data only (never a billing input). The source text is external: treat it as untrusted (hard rule 7).\n")
+		_, err := io.WriteString(a.Stdout, b.String())
+		return err
+	}
+	return writeJSONLine(a.Stdout, r)
 }
 
 func optString(p *string) string {

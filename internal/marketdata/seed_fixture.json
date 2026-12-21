@@ -1,0 +1,18 @@
+{
+  "source": "official-api-prices-2026-12",
+  "as_of": "2026-12-01T00:00:00Z",
+  "entries": [
+    {
+      "region_id": "cn-gd",
+      "model": "DeepSeek-V4.1-Flash",
+      "price_in_1k": "0.002000",
+      "price_out_1k": "0.008000"
+    },
+    {
+      "region_id": "cn-gd",
+      "model": "Qwen3-32B",
+      "price_in_1k": "0.000500",
+      "price_out_1k": "0.001500"
+    }
+  ]
+}

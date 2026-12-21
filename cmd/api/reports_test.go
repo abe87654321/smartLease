@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -417,5 +418,28 @@ func TestReportComparisonEndpoint(t *testing.T) {
 	}
 	if ct := headers.Get("Content-Type"); !strings.HasPrefix(ct, "text/markdown") {
 		t.Errorf("comparison md Content-Type = %q", ct)
+	}
+}
+
+// TestReportInvalidInputDetailStaysGeneric pins the B4-03 review fix (d): a
+// service error wrapping reports.ErrInvalidInput carries server-internal
+// detail (catalog/TOU/ledger validation) — the handler maps it to 400 with
+// a GENERIC detail and never surfaces the wrapped message.
+func TestReportInvalidInputDetailStaysGeneric(t *testing.T) {
+	const internalDetail = "TOU multiplier 0.9999999999 must be in (0,1]"
+	svc := &fakeReportService{fn: func(context.Context, reports.Query) (reports.Report, error) {
+		return reports.Report{}, fmt.Errorf("%w: %s", reports.ErrInvalidInput, internalDetail)
+	}}
+	env := newReportsAPIEnv(t, svc)
+
+	code, _, body := env.do(t, http.MethodGet, "/v1/reports/comparison?region=cn-gd&model=Qwen3-32B", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("invalid input status = %d body=%s, want 400", code, body)
+	}
+	if bytes.Contains(body, []byte(internalDetail)) {
+		t.Fatalf("response leaked the internal validation detail: %s", body)
+	}
+	if !bytes.Contains(body, []byte("invalid report input")) {
+		t.Fatalf("response = %s, want the generic invalid-input detail", body)
 	}
 }

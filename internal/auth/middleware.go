@@ -92,6 +92,7 @@ var bearerExemptV1Routes = map[string]struct{}{
 	"GET /v1/catalog/machines":     {},
 	"GET /v1/catalog/recipes":      {},
 	"GET /v1/catalog/benchmarks":   {},
+	"GET /v1/catalog/market-data":  {},
 	"GET /v1/token-market/catalog": {},
 }
 

@@ -77,8 +77,16 @@ func (s *apiServer) serveReport(w http.ResponseWriter, r *http.Request, reportTy
 	})
 	if err != nil {
 		switch {
-		case errors.Is(err, reports.ErrInvalidWindow), errors.Is(err, reports.ErrInvalidInput):
+		case errors.Is(err, reports.ErrInvalidWindow):
+			// The detail describes the CALLER's window (RFC 3339 parse
+			// failures, reversed bounds) — echoing it is safe and useful.
 			apierr.WriteError(w, badRequest(err.Error()))
+		case errors.Is(err, reports.ErrInvalidInput):
+			// The wrapped detail is server-internal (catalog/TOU/ledger
+			// validation) and must never be surfaced (no internal-value
+			// leak) — the code says invalid input, the detail stays
+			// generic.
+			apierr.WriteError(w, badRequest("invalid report input"))
 		case errors.Is(err, reports.ErrRegionMismatch):
 			// Hard rule 10: generic detail — the wallet's region is not
 			// disclosed (no oracle).

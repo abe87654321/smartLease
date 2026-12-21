@@ -58,15 +58,41 @@ func (s *routerCatalogStore) TOUSchedule(_ context.Context, regionID string, at 
 
 // Benchmarks returns the measured benchmarks for one (node class, recipe)
 // pair, in any order (the router picks the freshest admitted record itself).
-func (s *routerCatalogStore) Benchmarks(_ context.Context, nodeClass, recipeID string) ([]router.Benchmark, error) {
+// Since B4-04 (C-6) the seam reads the UNION of the platform seed
+// benchmarks and the recorded user-run benchmark records (immutable,
+// validated through the C-6 gate): a store error degrades the term to the
+// seed rows only — a ranking read NEVER fails a session (the store.go
+// contract), and the router's freshness gate applies to every row.
+func (s *routerCatalogStore) Benchmarks(ctx context.Context, nodeClass, recipeID string) ([]router.Benchmark, error) {
+	seen := make(map[string]struct{})
 	out := make([]router.Benchmark, 0)
 	for _, b := range s.catalog.Benchmarks() {
 		if b.NodeClass != nodeClass || b.RecipeID != recipeID {
 			continue
 		}
+		seen[b.ID] = struct{}{}
 		out = append(out, router.Benchmark{
 			ID: b.ID, CtxIn: b.CtxIn,
 			DecodeTokS: b.DecodeTokS, TtftMs: b.TtftMs, MeasuredAt: b.MeasuredAt,
+		})
+	}
+	records, err := s.store.ListBenchmarkRecords(ctx)
+	if err != nil {
+		// Degraded, never failed: seed rows only (a DB outage must not
+		// break session routing).
+		return out, nil
+	}
+	for _, rec := range records {
+		if rec.NodeClass != nodeClass || rec.RecipeID != recipeID {
+			continue
+		}
+		if _, dup := seen[rec.ID]; dup {
+			continue
+		}
+		seen[rec.ID] = struct{}{}
+		out = append(out, router.Benchmark{
+			ID: rec.ID, CtxIn: rec.CtxIn,
+			DecodeTokS: rec.DecodeTokS, TtftMs: rec.TtftMs, MeasuredAt: rec.MeasuredAt,
 		})
 	}
 	return out, nil

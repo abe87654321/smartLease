@@ -25,9 +25,11 @@ import (
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/ledger"
 	"github.com/ql/compute-lease/internal/lessor"
+	"github.com/ql/compute-lease/internal/marketdata"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/region"
 	"github.com/ql/compute-lease/internal/sla"
 )
 
@@ -65,6 +67,15 @@ const (
 	// every lessor profile is recomputed from scratch over the trailing
 	// 30-day window under one advisory lock (IMPLEMENTATION §6.15).
 	lessorReputationJobLockKey = "worker:lessor.reputation"
+	// marketDataImportJobLockKey guards the marketdata.import job (B4-04,
+	// C-7): the MarketDataSource snapshot import (one new immutable version
+	// per region/model pair) under one advisory lock (IMPLEMENTATION §6.20).
+	marketDataImportJobLockKey = "worker:marketdata.import"
+	// defaultMarketDataImportInterval is the marketdata.import tick cadence
+	// (IMPLEMENTATION §6.20: 1 h, env MARKETDATA_IMPORT_INTERVAL). The tick
+	// itself is gated OFF by default (MARKETDATA_IMPORT — an explicit
+	// operator action, never a background behaviour).
+	defaultMarketDataImportInterval = time.Hour
 	// defaultLessorReputationInterval is the lessor.reputation tick cadence
 	// (IMPLEMENTATION §6.15: 15 min).
 	defaultLessorReputationInterval = 15 * time.Minute
@@ -142,6 +153,14 @@ type Config struct {
 	// OWNER_REVENUE_SHARE_BPS, default 7000 = 70 %). 0 is a legal value
 	// (the platform keeps 100 %); the range is 0..10000.
 	OwnerRevenueShareBPS int
+	// MarketDataImport gates the marketdata.import tick (B4-04, C-7) —
+	// env MARKETDATA_IMPORT=on|off, DEFAULT OFF: the market-data feed is
+	// an explicit operator action (no live scraping or external fetches
+	// in the default config, IMPLEMENTATION §6.20).
+	MarketDataImport bool
+	// MarketDataImportInterval is the marketdata.import tick cadence (env
+	// MARKETDATA_IMPORT_INTERVAL, default 1 h).
+	MarketDataImportInterval time.Duration
 }
 
 func main() {
@@ -283,6 +302,24 @@ func configFromEnv() (Config, error) {
 		}
 		ownerRevenueShareBPS = bps
 	}
+	// MARKETDATA_IMPORT (B4-04, C-7): the marketdata.import worker gate —
+	// DEFAULT OFF. The market-data feed (the B4 seed-fixture import) is an
+	// explicit operator action: no live scraping, no API keys, no network
+	// calls in the default config (IMPLEMENTATION §6.20).
+	marketDataImport := false
+	if raw := strings.TrimSpace(os.Getenv("MARKETDATA_IMPORT")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "on", "true", "1":
+			marketDataImport = true
+		case "off", "false", "0":
+		default:
+			return Config{}, errors.New("MARKETDATA_IMPORT must be on or off")
+		}
+	}
+	marketDataImportInterval, err := parsePositiveDuration("MARKETDATA_IMPORT_INTERVAL", os.Getenv("MARKETDATA_IMPORT_INTERVAL"), defaultMarketDataImportInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:              dsn,
 		AppBaseURL:               appBase,
@@ -307,6 +344,8 @@ func configFromEnv() (Config, error) {
 		NodeRetireInterval:       nodeRetireInterval,
 		RetirementNoticeDays:     nodeRetirementNotice,
 		OwnerRevenueShareBPS:     ownerRevenueShareBPS,
+		MarketDataImport:         marketDataImport,
+		MarketDataImportInterval: marketDataImportInterval,
 		Now:                      time.Now,
 		Logger:                   slog.Default(),
 	}, nil
@@ -375,6 +414,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.RetirementNoticeDays <= 0 {
 		cfg.RetirementNoticeDays = defaultNodeRetirementNotice
+	}
+	if cfg.MarketDataImportInterval <= 0 {
+		cfg.MarketDataImportInterval = defaultMarketDataImportInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -506,6 +548,11 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runNodeRetireTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("node.retire failed", "error", err)
 		}
+		if cfg.MarketDataImport {
+			if err := runMarketDataImportTick(ctx, pool, store, cfg.Now, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("marketdata.import failed", "error", err)
+			}
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -540,6 +587,16 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer lessorReputationTicker.Stop()
 	nodeRetireTicker := time.NewTicker(cfg.NodeRetireInterval)
 	defer nodeRetireTicker.Stop()
+	// The marketdata.import ticker is created ONLY when the gate is on:
+	// the select receives from a nil channel otherwise (a nil channel
+	// blocks forever — the default-off deployment never runs the feed;
+	// IMPLEMENTATION §6.20).
+	var marketDataTick <-chan time.Time
+	if cfg.MarketDataImport {
+		marketDataTicker := time.NewTicker(cfg.MarketDataImportInterval)
+		defer marketDataTicker.Stop()
+		marketDataTick = marketDataTicker.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -607,6 +664,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-nodeRetireTicker.C:
 			if err := runNodeRetireTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("node.retire failed", "error", err)
+			}
+		case <-marketDataTick:
+			if err := runMarketDataImportTick(ctx, pool, store, cfg.Now, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("marketdata.import failed", "error", err)
 			}
 		}
 	}
@@ -972,6 +1033,34 @@ func runNodeRetireTick(ctx context.Context, pool *pgxpool.Pool, svc *lessor.Serv
 				"revoked_endpoint_keys", res.RevokedEndpointKeys,
 				"revoked_sessions", res.RevokedSessions,
 				"pool_deployments_disabled", res.PoolDeploymentDisabled)
+		}
+		return nil
+	})
+}
+
+// runMarketDataImportTick runs the 'marketdata.import' worker (B4-04, C-7,
+// IMPLEMENTATION §6.20) under the worker:marketdata.import advisory lock:
+// fetch the MarketDataSource snapshot (the B4 deployment is the embedded
+// seed fixture — NO live scraping, no API keys, no network calls),
+// validate it fail-closed and import it as ONE new immutable version per
+// (region, model) pair — the market_data.updated event and the audit row
+// are in the same transaction (marketdata.Store). The tick is gated OFF by
+// default (MARKETDATA_IMPORT). The tick logs one line only when rows were
+// imported.
+func runMarketDataImportTick(ctx context.Context, pool *pgxpool.Pool, store *db.Store, now func() time.Time, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, marketDataImportJobLockKey, logger, func(ctx context.Context) error {
+		svc, err := marketdata.NewService(region.DefaultRegistry(), store, now)
+		if err != nil {
+			return err
+		}
+		res, err := svc.Import(ctx, marketdata.NewSeedSource())
+		if err != nil {
+			return err
+		}
+		if res.Imported > 0 {
+			logger.Info("marketdata.import tick",
+				"imported", res.Imported,
+				"source", marketdata.NewSeedSource().Name())
 		}
 		return nil
 	})

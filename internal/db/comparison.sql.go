@@ -65,6 +65,7 @@ SELECT user_id, display_name, status,
        uptime_pct::text AS uptime_pct
 FROM lessor_profiles
 WHERE user_id = ANY($1::text[])
+  AND status = 'active'
 ORDER BY user_id
 `
 
@@ -76,11 +77,14 @@ type ListLessorPublicProfilesRow struct {
 	UptimePct       string
 }
 
-// The public profile fields for offering lines (hard rule 7: display_name is
-// third-party text — the builder marks it untrusted: true; reputation_score /
-// uptime_pct are objective, server-computed — B3-06). Owners without a
-// profile row simply have no row (the builder keeps the owner id, omits the
-// name). Exact decimal strings (never float — hard rule 1).
+// The public profile fields for offering lines — ACTIVE profiles only (the
+// same lessor-active predicate as ListRegionPoolDeploymentsForModel and the
+// router's admission gate: a suspended/pending/rejected owner's name never
+// appears on a sellable offering line). hard rule 7: display_name is
+// third-party text — the builder marks it untrusted: true; reputation_score
+// / uptime_pct are objective, server-computed (B3-06). Owners without an
+// active profile row simply have no row (the builder keeps the owner id,
+// omits the name). Exact decimal strings (never float — hard rule 1).
 func (q *Queries) ListLessorPublicProfiles(ctx context.Context, ids []string) ([]ListLessorPublicProfilesRow, error) {
 	rows, err := q.db.Query(ctx, listLessorPublicProfiles, ids)
 	if err != nil {
@@ -115,12 +119,23 @@ JOIN nodes n ON n.id = pd.node_id
 WHERE pd.region_id = $1
   AND pd.model = $2
   AND pd.status = 'active'
+  AND n.status <> 'disabled'
+  AND NOT EXISTS (
+      SELECT 1 FROM node_retirements r
+      WHERE r.node_id = n.id
+        AND r.status IN ('notice','retiring')
+        AND r.effective_at > $3::timestamptz)
+  AND (n.owner_id IS NULL
+       OR EXISTS (SELECT 1 FROM lessor_profiles lp
+                  WHERE lp.user_id = n.owner_id
+                    AND lp.status = 'active'))
 ORDER BY pd.id
 `
 
 type ListRegionPoolDeploymentsForModelParams struct {
 	RegionID string
 	Model    string
+	Now      pgtype.Timestamptz
 }
 
 type ListRegionPoolDeploymentsForModelRow struct {
@@ -131,12 +146,23 @@ type ListRegionPoolDeploymentsForModelRow struct {
 	Trust     string
 }
 
-// The region's ACTIVE pool deployments for one model (the offerings the
-// strategy router can actually route to — read-time catalog data, region-
-// isolated). owner_id NULL = platform node; the builder marks lessor-owned
-// lines with the owner's public profile (untrusted display name, hard rule 7).
+// The region's ACTIVE pool deployments for one model that the strategy
+// router can actually route to (read-time catalog data, region-isolated):
+// the SAME eligibility the router's admission requires (B4-04 fix — the
+// offerings must never list a deployment the router would reject):
+//   - node not disabled (the §6.15 step-1 node-status gate);
+//   - NOT retiring — the B3-07 predicate (a notice/retiring row with
+//     effective_at after the report clock; a retirement already in effect
+//     has the node/disabled deployment excluded by the status filters);
+//   - lessor-active — an owned node is sellable only while its owner's
+//     lessor profile exists and is 'active' (the B4-03 router admission
+//     gate; suspended/pending/rejected/MISSING owners are excluded, fail
+//     closed), platform nodes (owner_id NULL) are always eligible.
+//
+// owner_id NULL = platform node; the builder marks lessor-owned lines with
+// the owner's public profile (untrusted display name, hard rule 7).
 func (q *Queries) ListRegionPoolDeploymentsForModel(ctx context.Context, arg ListRegionPoolDeploymentsForModelParams) ([]ListRegionPoolDeploymentsForModelRow, error) {
-	rows, err := q.db.Query(ctx, listRegionPoolDeploymentsForModel, arg.RegionID, arg.Model)
+	rows, err := q.db.Query(ctx, listRegionPoolDeploymentsForModel, arg.RegionID, arg.Model, arg.Now)
 	if err != nil {
 		return nil, err
 	}

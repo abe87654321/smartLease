@@ -9,6 +9,7 @@ package reports
 // untrusted: true (hard rule 7).
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -334,6 +335,67 @@ func TestBuildComparisonEffectivePrice(t *testing.T) {
 	}
 	if _, _, ok, err := effectivePer1KOut("CNY", "cn-gd", nowPeak, loc, cat, nil); err != nil || ok {
 		t.Fatalf("no contracts: ok=%v err=%v, want null without error", ok, err)
+	}
+}
+
+// TestTouMultiplierGateCorruptFailsClosed pins the B4-03 review fix (e): a
+// corrupt TOU multiplier (outside the billing (0,1] contract — zero,
+// negative, or above the list-price bound) fails closed with a wrapped
+// ErrInvalidInput — the comparison never computes a silently wrong
+// effective price. The boundary values (1, the list price, and a fractional
+// valley multiplier) pass.
+func TestTouMultiplierGateCorruptFailsClosed(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 2026-12-18 10:00 UTC = 18:00 Asia/Shanghai: the gate reads hour 18.
+	at := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+
+	const goodHour = 18
+	schedule := func(mult string) pricing.TOUSchedule {
+		var hours [24]decimal.Decimal
+		for i := range hours {
+			hours[i] = decimal.RequireFromString("0.60")
+		}
+		hours[goodHour] = decimal.RequireFromString(mult)
+		return pricing.TOUSchedule{
+			ID: "tou-cn-gd-test", Region: "cn-gd", Hours: hours,
+			ValidFrom: at.Add(-24 * time.Hour),
+		}
+	}
+
+	cases := []struct {
+		name      string
+		mult      string
+		wantErr   bool
+		wantValue string
+	}{
+		{"zero multiplier", "0", true, ""},
+		{"negative multiplier", "-0.10", true, ""},
+		{"multiplier above list price bound", "1.20", true, ""},
+		{"list price bound (1)", "1", false, "1"},
+		{"valley multiplier (0.60)", "0.60", false, "0.60"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := touMultiplierGate(schedule(tc.mult), at, loc)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("corrupt multiplier %s accepted: %s", tc.mult, got)
+				}
+				if !errors.Is(err, ErrInvalidInput) {
+					t.Fatalf("err = %v, want wrapped ErrInvalidInput", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("valid multiplier %s rejected: %v", tc.mult, err)
+			}
+			if !got.Equal(decimal.RequireFromString(tc.wantValue)) {
+				t.Fatalf("multiplier = %s, want %s", got, tc.wantValue)
+			}
+		})
 	}
 }
 

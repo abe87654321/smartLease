@@ -26,6 +26,7 @@ import (
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/audit"
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/benchmarks"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
@@ -33,12 +34,14 @@ import (
 	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/lessor"
+	"github.com/ql/compute-lease/internal/marketdata"
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/payments"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/ratelimit"
 	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/region"
 	"github.com/ql/compute-lease/internal/reports"
 	"github.com/ql/compute-lease/internal/requestid"
 	"github.com/ql/compute-lease/internal/router"
@@ -122,6 +125,13 @@ type Config struct {
 	sla             slaService
 	audit           auditService
 	lessor          lessorService
+	// B4-04 (C-6): the user-run benchmark service (the composition root
+	// wires *benchmarks.Service with the B4 StubRunner).
+	benchmark benchmarkService
+	// B4-04 (C-7): the market-data feed service (the composition root
+	// wires *marketdata.Service; the import runs only from the worker
+	// tick, never from the API).
+	marketdataFeed marketDataService
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -242,6 +252,24 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.audit = auditSvc
+	// B4-04 (C-6): the user-run benchmark service. The B4 deployment is
+	// the StubRunner (records without executing — no model download, no
+	// execution of untrusted input, no network); a real runner is a later
+	// task behind the same BenchmarkRunner interface (IMPLEMENTATION §6.20).
+	benchSvc, err := benchmarks.NewService(store, benchmarks.NewStubRunner(), norm.Now)
+	if err != nil {
+		return nil, fmt.Errorf("benchmarks: %w", err)
+	}
+	norm.benchmark = benchSvc
+	// B4-04 (C-7): the market-data feed service. The region gate uses the
+	// same registry as the pricing catalog; the API only READS
+	// (ListLatestForRegion) — the import is the worker's marketdata.import
+	// tick (gated off by default), never an API surface.
+	mdSvc, err := marketdata.NewService(region.DefaultRegistry(), store, norm.Now)
+	if err != nil {
+		return nil, fmt.Errorf("marketdata: %w", err)
+	}
+	norm.marketdataFeed = mdSvc
 	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
 
@@ -427,6 +455,8 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		sla:             cfg.sla,
 		audit:           cfg.audit,
 		lessors:         cfg.lessor,
+		benchmarks:      cfg.benchmark,
+		marketdata:      cfg.marketdataFeed,
 		authMW:          authMW,
 		appBaseURL:      cfg.AppBaseURL,
 		devFakePayments: cfg.DevFakePayments,
@@ -474,6 +504,8 @@ type apiServer struct {
 	sla             slaService
 	audit           auditService
 	lessors         lessorService
+	benchmarks      benchmarkService
+	marketdata      marketDataService
 	authMW          *auth.Middleware
 	appBaseURL      string
 	devFakePayments bool

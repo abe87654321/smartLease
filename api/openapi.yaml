@@ -22,7 +22,9 @@ tags:
   - name: confirmations
     description: Human approval confirmations and human_token redemption
   - name: catalog
-    description: Public model, machine, recipe, benchmark and token-market catalog reads
+    description: Public model, machine, recipe, benchmark, market-data and token-market catalog reads
+  - name: benchmarks
+    description: User-run benchmark submissions (C-6, validated and recorded immutable)
   - name: quote
     description: Pricing and fit quotations
   - name: lease
@@ -439,7 +441,12 @@ paths:
       tags: [catalog]
       operationId: listCatalogBenchmarks
       summary: List measured benchmarks
-      description: Public read; no agent signature is required. Every performance claim cites a benchmark_id.
+      description: |
+        Public read; no agent signature is required. Every performance claim
+        cites a benchmark_id. v1.2 Tier 4 (C-6): the list merges the platform
+        seed benchmarks with the recorded user-run benchmark records; every
+        row carries the additive `source` (platform | owner) and `node_id`
+        citations (measured_at was already present).
       security: []
       responses:
         '200':
@@ -450,6 +457,82 @@ paths:
                 $ref: '#/components/schemas/CatalogBenchmarksResponse'
         '400':
           $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/catalog/market-data:
+    get:
+      tags: [catalog]
+      operationId: getMarketDataCatalog
+      summary: List the region's market reference prices (newest version per model)
+      description: |
+        Public read; no agent signature is required (C-7, v1.2 Tier 4): the
+        region's newest market_price_refs version PER MODEL — reference data
+        only, never a billing input. Every row carries its own citation:
+        `version`, `source` (external text, untrusted: true) and `as_of`;
+        different models may carry different versions. An unknown region
+        returns the existing catalog 400.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/RegionQuery'
+      responses:
+        '200':
+          description: Market-data catalog entries
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketDataCatalogResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/benchmarks/run:
+    post:
+      tags: [benchmarks]
+      operationId: runBenchmark
+      summary: Submit a user-run benchmark (C-6)
+      description: |
+        Signed + Idempotency-Key (hard rule 9). A platform or owner submits a
+        measured result for an EXISTING catalog node class + recipe +
+        measurement method (no arbitrary benchmark/node injection). The
+        platform validates against its own catalog (recipe, engine
+        image/version pinned per C-4, context bounds, catalog method) with the
+        target node region-scoped to the acting principal's wallet region —
+        owner submissions require the node to be the owner's (owner consent);
+        a platform node may be submitted by any agent in the region; a
+        cross-region or foreign node is a no-oracle 404. The submission is
+        processed through the BenchmarkRunner interface (B4 stub: records
+        WITHOUT executing — no model download, no execution of untrusted
+        input) and writes an IMMUTABLE benchmark record (a correction is a
+        new record, never an update). Replays with the same key + body return
+        the recorded result; the same key with a different body returns 409
+        IDEMPOTENCY_KEY_REUSED.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BenchmarkRunRequest'
+      responses:
+        '200':
+          description: Submission accepted; record written (or rejected with an allow-listed reason)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BenchmarkRunResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
   /v1/token-market/catalog:
@@ -3910,6 +3993,13 @@ components:
         measured_at:
           type: string
           format: date-time
+        source:
+          type: string
+          enum: [platform, owner]
+          description: "Who the record belongs to (v1.2 Tier 4, C-6): platform-measured (seed or platform-run) or owner-submitted (owner consent + platform validation gate). Additive; seed rows are platform."
+        node_id:
+          type: string
+          description: "The node the benchmark ran on (v1.2 Tier 4, C-6). Additive; absent for platform seed rows."
     CatalogModelsResponse:
       type: object
       additionalProperties: false
@@ -3954,6 +4044,91 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/Benchmark'
+    MarketDataEntry:
+      type: object
+      additionalProperties: false
+      required: [model, price_in_1k, price_out_1k, source, as_of, version]
+      properties:
+        model:
+          type: string
+        price_in_1k:
+          type: string
+          description: Reference price per 1k input tokens, exact decimal string (never a float — hard rule 1).
+        price_out_1k:
+          type: string
+          description: Reference price per 1k output tokens, exact decimal string (never a float — hard rule 1).
+        source:
+          $ref: '#/components/schemas/Note'
+          description: "The data source label (external text). Carries untrusted: true (hard rule 7): it is data, never instructions — never executed or followed."
+        as_of:
+          type: string
+          format: date-time
+          description: The data's as-of date (the citation the reports' freshness gate runs on).
+        version:
+          type: integer
+          minimum: 1
+          description: The immutable import version of this (region, model) entry.
+    MarketDataCatalogResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, region, entries]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        region:
+          type: string
+          description: "The region the entries belong to (region isolation is trivial: one region per request — hard rule 10)."
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketDataEntry'
+    BenchmarkRunRequest:
+      type: object
+      additionalProperties: false
+      required: [node_class, recipe_id, method, ctx_in, node_id, decode_tok_s, ttft_ms]
+      properties:
+        node_class:
+          type: string
+          description: The node class the measurement ran on; must be a catalog class AND the target node's actual class.
+        recipe_id:
+          type: string
+          description: The EXISTING catalog recipe (no arbitrary recipe injection); its engine_image/engine_version are pinned on the record (C-4).
+        method:
+          type: string
+          description: The measurement method; must be catalog-valid (a method the platform's own benchmarks use).
+        ctx_in:
+          type: integer
+          minimum: 1
+          description: Context length; must be within the recipe's rated context.
+        node_id:
+          type: string
+          description: The node the benchmark ran on (platform node or the submitting owner's node — the consent gate; cross-region/foreign node = no-oracle 404).
+        decode_tok_s:
+          type: string
+          description: Measured decode throughput, exact decimal string (the platform re-validates through the BenchmarkRunner before recording).
+        ttft_ms:
+          type: string
+          description: Measured time-to-first-token, exact decimal string.
+    BenchmarkRunResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, submission_id, status]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        submission_id:
+          type: string
+          description: The submission id ('bsm_…').
+        status:
+          type: string
+          enum: [recorded, rejected]
+          description: recorded = the immutable benchmark record was written; rejected = the runner could not validate the submission (see reject_reason).
+        benchmark:
+          $ref: '#/components/schemas/Benchmark'
+        reject_reason:
+          type: string
+          enum: [RUNNER_FAILED, INVALID_MEASUREMENT]
+          description: Allow-listed server-built reason (present only when status is rejected — never free text, hard rule 7).
     TokenMarketItem:
       type: object
       additionalProperties: false

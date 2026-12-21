@@ -150,6 +150,7 @@ func TestSec_SI04_EveryProtectedRouteRequiresSignature(t *testing.T) {
 		"GET /v1/catalog/machines":     true,
 		"GET /v1/catalog/recipes":      true,
 		"GET /v1/catalog/benchmarks":   true,
+		"GET /v1/catalog/market-data":  true,
 		"GET /v1/token-market/catalog": true,
 		// The public lessor profile read: GET /v1/lessors/{id} for a single
 		// non-reserved {id} segment (applications/calendar/nodes/me stay

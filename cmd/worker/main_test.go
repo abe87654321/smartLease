@@ -35,6 +35,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("NODE_RETIRE_INTERVAL", "")
 	t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
 	t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
+	t.Setenv("MARKETDATA_IMPORT", "")
+	t.Setenv("MARKETDATA_IMPORT_INTERVAL", "")
 	cfg, err := configFromEnv()
 	if err != nil {
 		t.Fatalf("configFromEnv defaults: %v", err)
@@ -57,6 +59,8 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.NodeRetireInterval != defaultNodeRetireInterval ||
 		cfg.RetirementNoticeDays != defaultNodeRetirementNotice ||
 		cfg.OwnerRevenueShareBPS != billing.DefaultOwnerRevenueShareBPS ||
+		cfg.MarketDataImport || // the market-data feed is DEFAULT OFF (C-7)
+		cfg.MarketDataImportInterval != defaultMarketDataImportInterval ||
 		cfg.AppBaseURL != "https://app.ql.example" ||
 		cfg.DatabaseURL == "" || cfg.Now == nil {
 		t.Fatalf("config defaults = %+v", cfg)
@@ -82,6 +86,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("NODE_RETIRE_INTERVAL", "1m")
 	t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "7")
 	t.Setenv("OWNER_REVENUE_SHARE_BPS", "6000")
+	t.Setenv("MARKETDATA_IMPORT", "on")
+	t.Setenv("MARKETDATA_IMPORT_INTERVAL", "30m")
 	t.Setenv("APP_BASE_URL", "https://app.example.test")
 	cfg, err = configFromEnv()
 	if err != nil {
@@ -102,12 +108,42 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.NodeRetireInterval != 1*time.Minute ||
 		cfg.RetirementNoticeDays != 7 ||
 		cfg.OwnerRevenueShareBPS != 6000 ||
+		!cfg.MarketDataImport ||
+		cfg.MarketDataImportInterval != 30*time.Minute ||
 		cfg.EndpointDomain != "ep.example.test" ||
 		cfg.AppBaseURL != "https://app.example.test" {
 		t.Fatalf("custom config = %+v", cfg)
 	}
 
-	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL"} {
+	// MARKETDATA_IMPORT: "off" explicitly and "on" are the only legal
+	// values (case-insensitive on/off/true/false/0/1); anything else fails
+	// the whole config (fail closed — the default stays OFF).
+	for _, tc := range []struct {
+		raw  string
+		want bool
+	}{
+		{"off", false}, {"OFF", false}, {"false", false}, {"0", false},
+		{"on", true}, {"ON", true}, {"true", true}, {"1", true},
+	} {
+		t.Setenv("MARKETDATA_IMPORT", tc.raw)
+		t.Setenv("MARKETDATA_IMPORT_INTERVAL", "")
+		got, err := configFromEnv()
+		if err != nil {
+			t.Fatalf("configFromEnv MARKETDATA_IMPORT=%q: %v", tc.raw, err)
+		}
+		if got.MarketDataImport != tc.want {
+			t.Fatalf("MARKETDATA_IMPORT=%q parsed %v, want %v", tc.raw, got.MarketDataImport, tc.want)
+		}
+	}
+	for _, bad := range []string{"maybe", "yes", "2"} {
+		t.Setenv("MARKETDATA_IMPORT", bad)
+		if _, err := configFromEnv(); err == nil {
+			t.Fatalf("configFromEnv accepted MARKETDATA_IMPORT=%q", bad)
+		}
+	}
+	t.Setenv("MARKETDATA_IMPORT", "")
+
+	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL", "MARKETDATA_IMPORT_INTERVAL"} {
 		for _, bad := range []string{"garbage", "0s", "-5s"} {
 			t.Setenv("BILLING_INTERVAL", "")
 			t.Setenv("USAGE_INTERVAL", "")
@@ -128,6 +164,8 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("NODE_RETIRE_INTERVAL", "")
 			t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
 			t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
+			t.Setenv("MARKETDATA_IMPORT", "")
+			t.Setenv("MARKETDATA_IMPORT_INTERVAL", "")
 			t.Setenv(env, bad)
 			if _, err := configFromEnv(); err == nil {
 				t.Errorf("configFromEnv accepted %s=%q", env, bad)
@@ -147,6 +185,7 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("NODE_RETIRE_INTERVAL", "")
 			t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
 			t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
+			t.Setenv("MARKETDATA_IMPORT", "")
 			t.Setenv(env, bad)
 			if _, err := configFromEnv(); err == nil {
 				t.Errorf("configFromEnv accepted %s=%q", env, bad)

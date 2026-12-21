@@ -224,24 +224,38 @@ func loadComparisonData(ctx context.Context, q *db.Queries, walletID, currency, 
 // TOU-adjusted price (priceDisplayPlaces).
 const per1KPlaces = 6
 
+// touMultiplierGate returns the current local hour's TOU multiplier, or a
+// wrapped ErrInvalidInput when the schedule is corrupt (the multiplier
+// outside (0,1]). The (0,1] contract is the BILLING one (the list price is
+// the upper bound of the hourly charge): a corrupt schedule fails closed —
+// never a silently wrong comparison. The catalog constructor already
+// rejects corrupt schedules (pricing package tests); this gate is the
+// read-time re-check (the defense-in-depth branch of effectivePer1KOut),
+// extracted as a pure function so the invariant is unit-testable.
+func touMultiplierGate(sched pricing.TOUSchedule, at time.Time, loc *time.Location) (decimal.Decimal, error) {
+	m := sched.Hours[at.In(loc).Hour()]
+	if !m.IsPositive() || m.GreaterThan(decimal.NewFromInt(1)) {
+		return decimal.Decimal{}, fmt.Errorf("%w: TOU multiplier %s must be in (0,1]", ErrInvalidInput, m)
+	}
+	return m, nil
+}
+
 // effectivePer1KOut computes the wallet's current effective per-1k OUTPUT
 // price: the MINIMUM TOU-adjusted per-1k output price over its active
 // (signed) flow + serviceable plan contracts for the model — the same price
 // the router ranks on (Per1MOut × the region's current local-hour TOU
 // multiplier ÷ 1000, rounded 6 places). It returns ok=false (no error) when
 // no active contract carries a usable pinned price; the builder then emits a
-// null figure + a note instead of a fabricated price.
+// null figure + a note instead of a fabricated price. A corrupt TOU schedule
+// is an error (fail closed — touMultiplierGate).
 func effectivePer1KOut(currency string, region string, now time.Time, loc *time.Location, cat *pricing.Catalog, contracts []activeModelContract) (money.Amount, string, bool, error) {
 	multiplier := decimal.NewFromInt(1)
 	touID := ""
 	sched, err := cat.TOUSchedule(region, now)
 	if err == nil {
-		// The (0,1] multiplier contract is the billing one: a schedule
-		// outside it is corrupt server data — fail closed (never a
-		// silently wrong comparison).
-		m := sched.Hours[now.In(loc).Hour()]
-		if !m.IsPositive() || m.GreaterThan(decimal.NewFromInt(1)) {
-			return money.Amount{}, "", false, fmt.Errorf("%w: TOU multiplier %s must be in (0,1]", ErrInvalidInput, m)
+		m, err := touMultiplierGate(sched, now, loc)
+		if err != nil {
+			return money.Amount{}, "", false, err
 		}
 		multiplier = m
 		touID = sched.ID

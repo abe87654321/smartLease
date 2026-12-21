@@ -39,7 +39,7 @@ var (
 	// a region different from the wallet's region (hard rule 10: the
 	// comparison report's wallet figures are wallet-scoped, and the wallet,
 	// the region and the model comparison share one region). The handler
-	// maps it to 400 REGION_MISMATCH with a generic (no-oracle) detail.
+	// maps it to 422 REGION_MISMATCH with a generic (no-oracle) detail.
 	ErrRegionMismatch = errors.New("reports: region does not match the wallet's region")
 )
 

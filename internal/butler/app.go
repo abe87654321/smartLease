@@ -167,6 +167,7 @@ func (a *App) newRootCommand() *cobra.Command {
 	root.AddCommand(a.newAuditCommand(opts))
 	root.AddCommand(a.newAskCommand(opts))
 	root.AddCommand(a.newLessorCommand(opts))
+	root.AddCommand(a.newBenchmarkCommand(opts))
 	return root
 }
 
