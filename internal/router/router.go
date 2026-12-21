@@ -55,6 +55,11 @@ const (
 // workload can never land on a community node through any strategy.
 const DataClassConfidential = "confidential"
 
+// LessorProfileActive is the only lessor_profiles.status that admits the
+// owner's nodes to routing (B4-03 ruling — mirrors lessor.ProfileActive; the
+// router stays free of the lessor import, so the constant lives here).
+const LessorProfileActive = "active"
+
 // contractKindPlan mirrors tokencontract.KindPlan (the router stays free of
 // the tokencontract import).
 const contractKindPlan = "plan"
@@ -203,15 +208,43 @@ func (s *Service) Select(ctx context.Context, in SelectInput) (SelectResult, err
 	}
 
 	admitted := make([]Candidate, 0, len(cands))
+	// B4-03 (DECISIONS B4-03): an owned node is a routing candidate only
+	// while its owner's lessor profile exists and is ACTIVE — suspended /
+	// pending / rejected owners have no sellable supply. The profile read is
+	// a plain (unlocked) read at Select time: the session transaction locks
+	// the node rows, not the profile row, so a concurrent status flip is
+	// observed at the NEXT session creation, never mid-session (D2 sticky).
+	// A store error or a missing profile fails closed: the owner's nodes are
+	// excluded and the result stays generic (no oracle about other owners).
+	// Platform nodes (owner "") are unaffected and never read a profile.
+	profileCache := make(map[string]*LessorProfile, len(cands))
 	for i := range cands {
-		if cands[i].admits(in) {
+		if cands[i].admits(in) && s.admissionLessorActive(ctx, cands[i], profileCache) {
 			admitted = append(admitted, cands[i])
 		}
 	}
 	if len(admitted) == 0 {
 		return SelectResult{}, ErrNoCapacity
 	}
-	return s.rank(ctx, in, admitted)
+	return s.rank(ctx, in, admitted, profileCache)
+}
+
+// admissionLessorActive applies the B4-03 owner gate after the §6.18 filter:
+// a platform node (owner "") always passes; an owned node passes only when
+// the owner's profile exists and its Status is LessorProfileActive (a
+// missing profile or a store error excludes — fail closed, no oracle). The
+// lookup is memoised per Select: admission and the ranking terms share one
+// store call per owner.
+func (s *Service) admissionLessorActive(ctx context.Context, c Candidate, cache map[string]*LessorProfile) bool {
+	if c.OwnerID == "" {
+		return true
+	}
+	p, ok := cache[c.OwnerID]
+	if !ok {
+		p = s.lessorProfile(ctx, c.OwnerID) // nil on missing profile or store error
+		cache[c.OwnerID] = p
+	}
+	return p != nil && p.Status == LessorProfileActive
 }
 
 func selectInputOK(in *SelectInput) error {

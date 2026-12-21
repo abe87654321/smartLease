@@ -335,3 +335,87 @@ func TestReportEndpointsPassWindowAndValidate(t *testing.T) {
 		t.Errorf("error code %q is not in the published list", envErr.Error.Code)
 	}
 }
+
+// TestReportComparisonEndpoint pins the B4-03 comparison handler:
+// ?region= (optional, must equal the wallet's region) + ?model= (required)
+// pass through to the service, the response envelope carries report_type
+// "comparison" with ETag/304, and the region mismatch maps to the generic
+// 422 REGION_MISMATCH (no oracle about the wallet's region).
+func TestReportComparisonEndpoint(t *testing.T) {
+	svc := &fakeReportService{}
+	env := newReportsAPIEnv(t, svc)
+
+	// region + model pass through; the acting wallet is used (never a
+	// query param).
+	code, headers, body := env.do(t, http.MethodGet, "/v1/reports/comparison?region=cn-gd&model=DeepSeek-V4.1-Flash", nil)
+	if code != http.StatusOK {
+		t.Fatalf("comparison status = %d body=%s", code, body)
+	}
+	var resp struct {
+		ReportType string `json:"report_type"`
+		Region     string `json:"region"`
+	}
+	if err := json.Unmarshal(body, &resp); err != nil || resp.ReportType != "comparison" {
+		t.Fatalf("comparison response = %q err=%v body=%s", resp.ReportType, err, body)
+	}
+	etag := headers.Get("ETag")
+	if etag == "" {
+		t.Fatalf("comparison ETag = %q", etag)
+	}
+	code, _, b304 := env.do(t, http.MethodGet, "/v1/reports/comparison?region=cn-gd&model=DeepSeek-V4.1-Flash", map[string]string{"If-None-Match": etag})
+	if code != http.StatusNotModified || len(b304) != 0 {
+		t.Errorf("comparison 304 status = %d body=%q", code, b304)
+	}
+	calls := svc.snapshotCalls()
+	if len(calls) != 2 || calls[0].WalletID != "w_reports" || calls[0].Type != reports.TypeComparison ||
+		calls[0].Region != "cn-gd" || calls[0].Model != "DeepSeek-V4.1-Flash" || calls[0].From != "" || calls[0].To != "" {
+		t.Fatalf("service calls = %+v, want the region/model passthrough with the acting wallet", calls)
+	}
+
+	// ?region= omitted: the service sees an empty region (it uses the
+	// wallet's own region).
+	svc.fn = nil
+	code, _, _ = env.do(t, http.MethodGet, "/v1/reports/comparison?model=Qwen3-32B", nil)
+	if code != http.StatusOK {
+		t.Fatalf("comparison without region status = %d", code)
+	}
+	calls = svc.snapshotCalls()
+	if calls[len(calls)-1].Region != "" || calls[len(calls)-1].Model != "Qwen3-32B" {
+		t.Fatalf("omitted region call = %+v, want empty region", calls[len(calls)-1])
+	}
+
+	// Region mismatch: the generic 422 REGION_MISMATCH (hard rule 10 — the
+	// wallet's region is not disclosed).
+	svc.fn = func(context.Context, reports.Query) (reports.Report, error) {
+		return reports.Report{}, reports.ErrRegionMismatch
+	}
+	code, _, body = env.do(t, http.MethodGet, "/v1/reports/comparison?region=us-east&model=Qwen3-32B", nil)
+	if code != http.StatusUnprocessableEntity {
+		t.Fatalf("region mismatch status = %d body=%s, want 422", code, body)
+	}
+	if !bytes.Contains(body, []byte("REGION_MISMATCH")) {
+		t.Fatalf("region mismatch body = %s, want the REGION_MISMATCH code", body)
+	}
+	if bytes.Contains(body, []byte("cn-gd")) {
+		t.Fatalf("region mismatch body leaked the wallet region: %s", body)
+	}
+
+	// Missing model: 400 input error (the service validates pre-DB).
+	svc.fn = func(context.Context, reports.Query) (reports.Report, error) {
+		return reports.Report{}, reports.ErrInvalidInput
+	}
+	code, _, body = env.do(t, http.MethodGet, "/v1/reports/comparison", nil)
+	if code != http.StatusBadRequest {
+		t.Fatalf("missing model status = %d body=%s, want 400", code, body)
+	}
+
+	// Markdown is additive for the comparison type too.
+	svc.fn = nil
+	code, headers, body = env.do(t, http.MethodGet, "/v1/reports/comparison?model=Qwen3-32B&format=md", nil)
+	if code != http.StatusOK {
+		t.Fatalf("comparison md status = %d body=%s", code, body)
+	}
+	if ct := headers.Get("Content-Type"); !strings.HasPrefix(ct, "text/markdown") {
+		t.Errorf("comparison md Content-Type = %q", ct)
+	}
+}

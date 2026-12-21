@@ -48,7 +48,10 @@ func etagMatches(ifNoneMatch, etag string) bool {
 // sets a content ETag and honours If-None-Match with 304. groupBy is "" for
 // every report but usage/cost (B3-08: ?group_by=lessor); the service
 // validates the combination (unknown values and non-usage/cost types are 400).
-func (s *apiServer) serveReport(w http.ResponseWriter, r *http.Request, reportType, from, to, format, groupBy string) {
+// region and model are "" for every report but the B4-03 comparison report
+// (?region= optional — must equal the wallet's region when set; ?model=
+// required).
+func (s *apiServer) serveReport(w http.ResponseWriter, r *http.Request, reportType, from, to, format, groupBy, region, model string) {
 	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
 		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
@@ -70,11 +73,16 @@ func (s *apiServer) serveReport(w http.ResponseWriter, r *http.Request, reportTy
 	}
 	report, err := s.reports.Generate(r.Context(), reports.Query{
 		WalletID: p.WalletID, Type: typ, From: from, To: to, GroupBy: groupBy,
+		Region: region, Model: model,
 	})
 	if err != nil {
 		switch {
 		case errors.Is(err, reports.ErrInvalidWindow), errors.Is(err, reports.ErrInvalidInput):
 			apierr.WriteError(w, badRequest(err.Error()))
+		case errors.Is(err, reports.ErrRegionMismatch):
+			// Hard rule 10: generic detail — the wallet's region is not
+			// disclosed (no oracle).
+			apierr.WriteError(w, apierr.New(apierr.CodeRegionMismatch, "the region does not match the wallet's region"))
 		case errors.Is(err, reports.ErrUnsupportedType):
 			apierr.WriteError(w, badRequest("unknown report type"))
 		case errors.Is(err, reports.ErrWalletNotFound):
@@ -125,32 +133,47 @@ func (s *apiServer) GetReportSummary(w http.ResponseWriter, r *http.Request, par
 	if params.Format != nil {
 		format = string(*params.Format)
 	}
-	s.serveReport(w, r, string(reports.TypeSummary), "", "", format, "")
+	s.serveReport(w, r, string(reports.TypeSummary), "", "", format, "", "", "")
 }
 
 // GetReportUsage implements GET /v1/reports/usage.
 func (s *apiServer) GetReportUsage(w http.ResponseWriter, r *http.Request, params api.GetReportUsageParams) {
-	s.serveReport(w, r, string(reports.TypeUsage), derefString(params.From), derefString(params.To), derefFormat(params.Format), derefFormat(params.GroupBy))
+	s.serveReport(w, r, string(reports.TypeUsage), derefString(params.From), derefString(params.To), derefFormat(params.Format), derefFormat(params.GroupBy), "", "")
 }
 
 // GetReportCost implements GET /v1/reports/cost.
 func (s *apiServer) GetReportCost(w http.ResponseWriter, r *http.Request, params api.GetReportCostParams) {
-	s.serveReport(w, r, string(reports.TypeCost), derefString(params.From), derefString(params.To), derefFormat(params.Format), derefFormat(params.GroupBy))
+	s.serveReport(w, r, string(reports.TypeCost), derefString(params.From), derefString(params.To), derefFormat(params.Format), derefFormat(params.GroupBy), "", "")
 }
 
 // GetReportPerformance implements GET /v1/reports/performance.
 func (s *apiServer) GetReportPerformance(w http.ResponseWriter, r *http.Request, params api.GetReportPerformanceParams) {
-	s.serveReport(w, r, string(reports.TypePerformance), derefString(params.From), derefString(params.To), derefFormat(params.Format), "")
+	s.serveReport(w, r, string(reports.TypePerformance), derefString(params.From), derefString(params.To), derefFormat(params.Format), "", "", "")
 }
 
 // GetReportSLA implements GET /v1/reports/sla.
 func (s *apiServer) GetReportSLA(w http.ResponseWriter, r *http.Request, params api.GetReportSLAParams) {
-	s.serveReport(w, r, string(reports.TypeSLA), derefString(params.From), derefString(params.To), derefFormat(params.Format), "")
+	s.serveReport(w, r, string(reports.TypeSLA), derefString(params.From), derefString(params.To), derefFormat(params.Format), "", "", "")
 }
 
 // GetReportAnomalies implements GET /v1/reports/anomalies.
 func (s *apiServer) GetReportAnomalies(w http.ResponseWriter, r *http.Request, params api.GetReportAnomaliesParams) {
-	s.serveReport(w, r, string(reports.TypeAnomalies), derefString(params.From), derefString(params.To), derefFormat(params.Format), "")
+	s.serveReport(w, r, string(reports.TypeAnomalies), derefString(params.From), derefString(params.To), derefFormat(params.Format), "", "", "")
+}
+
+// GetReportComparison implements GET /v1/reports/comparison (B4-03,
+// IMPLEMENTATION §6.19): the wallet's cost_per_1k_tokens (C-3) + effective
+// per-1k price for one model against the official-API baseline (C-7 market
+// data — cited, stale/missing omitted with a note) and the region's
+// alternative offerings. ?region= is optional (must equal the wallet's
+// region when set — 422 REGION_MISMATCH, generic); ?model= is required
+// (400 when missing).
+func (s *apiServer) GetReportComparison(w http.ResponseWriter, r *http.Request, params api.GetReportComparisonParams) {
+	region := ""
+	if params.Region != nil {
+		region = string(*params.Region)
+	}
+	s.serveReport(w, r, string(reports.TypeComparison), "", "", derefFormat(params.Format), "", region, string(params.Model))
 }
 
 func derefString(s *string) string {

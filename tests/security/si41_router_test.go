@@ -46,6 +46,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/router"
 )
 
@@ -117,14 +118,36 @@ func TestSec_SI41_AdmissionBeforeRanking(t *testing.T) {
 	if body == "" {
 		t.Fatal("router.go: Select missing")
 	}
-	// The admission filter runs, then the empty-admitted exit, then the
-	// rank call — in that order.
+	// The admission filter runs, then the B4-03 owner gate, then the
+	// empty-admitted exit, then the rank call — in that order.
 	admitIdx := strings.Index(body, "cands[i].admits(in)")
+	gateIdx := strings.Index(body, "s.admissionLessorActive(ctx, cands[i], profileCache)")
 	emptyIdx := strings.Index(body, "len(admitted) == 0")
-	rankIdx := strings.Index(body, "s.rank(ctx, in, admitted)")
-	if admitIdx < 0 || emptyIdx < 0 || rankIdx < 0 ||
-		admitIdx > emptyIdx || emptyIdx > rankIdx {
-		t.Fatalf("Select order wrong: admits=%d empty-check=%d rank=%d", admitIdx, emptyIdx, rankIdx)
+	rankIdx := strings.Index(body, "s.rank(ctx, in, admitted, profileCache)")
+	if admitIdx < 0 || gateIdx < 0 || emptyIdx < 0 || rankIdx < 0 ||
+		admitIdx > gateIdx || gateIdx > emptyIdx || emptyIdx > rankIdx {
+		t.Fatalf("Select order wrong: admits=%d lessor-gate=%d empty-check=%d rank=%d", admitIdx, gateIdx, emptyIdx, rankIdx)
+	}
+	// The B4-03 owner gate: a platform node (owner "") always passes and
+	// never reads a profile; an owned node passes ONLY with a non-nil
+	// profile whose status is active — a missing profile or a store error
+	// EXCLUDES (fail closed, no oracle), and the lookup is memoised per
+	// Select (one store call per owner, shared with the ranking terms).
+	gateBody := si40Flat(si35FuncBody(src, "func (s *Service) admissionLessorActive("))
+	for _, frag := range []string{
+		`if c.OwnerID == "" { return true }`,
+		"p = s.lessorProfile(ctx, c.OwnerID)",
+		"cache[c.OwnerID] = p",
+		"return p != nil && p.Status == LessorProfileActive",
+	} {
+		if !strings.Contains(gateBody, frag) {
+			t.Errorf("admissionLessorActive missing %q", frag)
+		}
+	}
+	// The admission gate constant mirrors lessor.ProfileActive (the router
+	// stays free of the lessor import).
+	if !strings.Contains(src, "LessorProfileActive = \"active\"") {
+		t.Error("router.go: LessorProfileActive must pin the active status")
 	}
 	// The admission predicate itself: region/recipe/model exact (hard rule
 	// 10), not retiring, the §9.3 confidential gate as ADMISSION, then the
@@ -141,10 +164,117 @@ func TestSec_SI41_AdmissionBeforeRanking(t *testing.T) {
 			t.Errorf("admits missing %q", frag)
 		}
 	}
-	// The rank function receives ONLY the admitted set.
+	// The rank function receives ONLY the admitted set, plus the per-Select
+	// owner-profile memo populated by the B4-03 admission gate (so ranking
+	// reuses the gate's store reads — no second call per owner).
 	score := si41Read(t, "internal/router/score.go")
-	if !strings.Contains(score, "func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate)") {
-		t.Error("score.go: rank must take the admitted set, not the raw candidates")
+	if !strings.Contains(score, "func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate, profileCache map[string]*LessorProfile)") {
+		t.Error("score.go: rank must take the admitted set + the admission memo, not the raw candidates")
+	}
+}
+
+// SI-41(a2, B4-03 ruling): an owned node is a routing candidate only while
+// its owner's lessor profile exists and is active — suspended/pending/
+// rejected owners have no sellable supply, and a missing profile or a store
+// error fails closed (excluded). The result stays the generic
+// ErrNoCapacity (no oracle about which owner was the problem), and platform
+// nodes are never affected (they never read a profile).
+type si41ProfileStore struct {
+	profile *router.LessorProfile
+	err     error
+	calls   int
+}
+
+func (s *si41ProfileStore) UsagePrice(context.Context, string) (router.UsagePrice, error) {
+	return router.UsagePrice{}, nil
+}
+func (s *si41ProfileStore) TOUSchedule(context.Context, string, time.Time) (*router.TOUSchedule, error) {
+	return nil, nil
+}
+func (s *si41ProfileStore) Benchmarks(context.Context, string, string) ([]router.Benchmark, error) {
+	return nil, nil
+}
+func (s *si41ProfileStore) LessorProfile(_ context.Context, _ string) (*router.LessorProfile, error) {
+	s.calls++
+	return s.profile, s.err
+}
+
+func TestSec_SI41_LessorActiveAdmissionGate(t *testing.T) {
+	ctx := context.Background()
+	owned := si41Cand("pd_c")
+	owned.OwnerID = "u_c"
+	owned.Trust = router.TrustCommunity
+	// An owned node needs a sellable calendar window to pass the §6.15
+	// predicate (the platform short-circuit does not apply to it).
+	owned.Windows = []lessor.CalendarWindow{lessor.CalendarWindow{
+		Kind: lessor.CalendarKindSold, Status: lessor.CalendarStatusDeclared,
+		MinLeadHours: 0, StartsAt: time.Date(2026, 12, 20, 23, 0, 0, 0, time.UTC),
+		EndsAt: time.Date(2026, 12, 21, 3, 0, 0, 0, time.UTC),
+	}}
+	newSvc := func(st *si41ProfileStore) *router.Service {
+		svc, err := router.New(st, router.Config{
+			Weights:            router.DefaultBestValueWeights,
+			BenchmarkFreshness: router.DefaultBenchmarkFreshness,
+		})
+		if err != nil {
+			t.Fatalf("router.New: %v", err)
+		}
+		return svc
+	}
+	active := &router.LessorProfile{DisplayName: "Acme", Status: router.LessorProfileActive}
+	for name, tc := range map[string]struct {
+		store    *si41ProfileStore
+		wantErr  error
+		wantID   string
+		wantCall int
+	}{
+		"active owner admits": {
+			store:  &si41ProfileStore{profile: active},
+			wantID: "pd_c", wantCall: 1,
+		},
+		"suspended owner is excluded (generic, fail closed)": {
+			store:   &si41ProfileStore{profile: &router.LessorProfile{DisplayName: "Acme", Status: "suspended"}},
+			wantErr: router.ErrNoCapacity, wantCall: 1,
+		},
+		"pending owner is excluded": {
+			store:   &si41ProfileStore{profile: &router.LessorProfile{Status: "pending"}},
+			wantErr: router.ErrNoCapacity, wantCall: 1,
+		},
+		"rejected owner is excluded": {
+			store:   &si41ProfileStore{profile: &router.LessorProfile{Status: "rejected"}},
+			wantErr: router.ErrNoCapacity, wantCall: 1,
+		},
+		"missing profile fails closed (excluded, not degraded)": {
+			store:   &si41ProfileStore{},
+			wantErr: router.ErrNoCapacity, wantCall: 1,
+		},
+		"profile store error fails closed (excluded, not degraded)": {
+			store:   &si41ProfileStore{err: errors.New("boom")},
+			wantErr: router.ErrNoCapacity, wantCall: 1,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			st := tc.store
+			_, err := newSvc(st).Select(ctx, si41Input(owned))
+			if tc.wantErr != nil {
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v (the generic sentinel — no oracle)", err, tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("err = %v, want success", err)
+			}
+			if st.calls != tc.wantCall {
+				t.Fatalf("profile calls = %d, want %d (one store call per owner per Select)", st.calls, tc.wantCall)
+			}
+		})
+	}
+	// Platform nodes never read a profile: the gate is a no-op for owner "".
+	st := &si41ProfileStore{}
+	if _, err := newSvc(st).Select(ctx, si41Input(si41Cand("pd_p"))); err != nil {
+		t.Fatalf("platform node: err = %v, want a normal selection", err)
+	}
+	if st.calls != 0 {
+		t.Fatalf("platform node profile calls = %d, want 0", st.calls)
 	}
 }
 

@@ -50,8 +50,11 @@ type candidateScore struct {
 
 // rank resolves the ranking inputs of every admitted candidate (degrading
 // missing data per strategy) and applies the strategy's comparator with the
-// deterministic deployment-id tie-break.
-func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate) (SelectResult, error) {
+// deterministic deployment-id tie-break. profileCache is the per-Select
+// owner-profile memo shared with the B4-03 admission gate: an admitted
+// owner's profile was already read (and found active) during admission, so
+// the ranking terms reuse it without a second store call.
+func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate, profileCache map[string]*LessorProfile) (SelectResult, error) {
 	price, priceOK, err := s.requestPrice(ctx, in)
 	if err != nil {
 		return SelectResult{}, err
@@ -69,7 +72,6 @@ func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate
 		benchCache[nodeClass] = b
 		return b
 	}
-	profileCache := make(map[string]*LessorProfile)
 	lessorData := func(ownerID string) *LessorProfile {
 		if ownerID == "" {
 			return nil // platform node: no profile, never a store call
@@ -280,9 +282,11 @@ func (s *Service) freshBenchmark(ctx context.Context, in SelectInput, nodeClass 
 	return pick
 }
 
-// lessorProfile resolves the owner's ranking profile. A store error or a
-// missing profile is NO DATA (nil) — a missing term, never a failure of an
-// admitted session.
+// lessorProfile resolves the owner's lessor profile (ranking terms + the
+// B4-03 admission Status). A store error or a missing profile is NO DATA
+// (nil) — for admission that EXCLUDES the owner's nodes (fail closed); for
+// the ranking terms of a surviving owner it is a missing weight, never a
+// session failure.
 func (s *Service) lessorProfile(ctx context.Context, ownerID string) *LessorProfile {
 	p, err := s.store.LessorProfile(ctx, ownerID)
 	if err != nil {

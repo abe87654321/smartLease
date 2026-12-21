@@ -262,6 +262,18 @@ func configFromEnv() (Config, error) {
 		}
 		cfg.RouterConfig.BenchmarkFreshness = time.Duration(days) * 24 * time.Hour
 	}
+	// MARKET_DATA_MAX_AGE_DAYS (B4-03, DESIGN §9.3): the comparison report's
+	// official-API baseline freshness bound in whole days (default 90,
+	// applied by normalizeConfig): the newest market_price_refs entry is
+	// cited only when its as_of is within the bound; a stale or missing
+	// entry omits the baseline with a note (IMPLEMENTATION §6.19).
+	if raw := strings.TrimSpace(os.Getenv("MARKET_DATA_MAX_AGE_DAYS")); raw != "" {
+		days, err := strconv.Atoi(raw)
+		if err != nil || days < 1 {
+			return Config{}, errors.New("MARKET_DATA_MAX_AGE_DAYS must be a positive integer number of days")
+		}
+		cfg.MarketDataMaxAgeDays = days
+	}
 	// OWNER_REVENUE_SHARE_BPS (B3-08): the owner share of the revenue on
 	// the owner's node (DESIGN §0.3 decision C), in basis points, 0..10000
 	// (default 7000 = 70 %). 0 is a legal value (the platform keeps 100 %),

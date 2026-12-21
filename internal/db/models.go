@@ -50,6 +50,25 @@ type Benchmark struct {
 	DecodeTokS    pgtype.Numeric
 	TtftMs        pgtype.Numeric
 	MeasuredAt    pgtype.Timestamptz
+	EngineImage   string
+	NodeID        pgtype.Text
+	Source        string
+}
+
+type BenchmarkSubmission struct {
+	ID           string
+	OwnerID      pgtype.Text
+	NodeID       pgtype.Text
+	NodeClass    string
+	RecipeID     string
+	Method       string
+	CtxIn        int32
+	DecodeTokS   pgtype.Numeric
+	TtftMs       pgtype.Numeric
+	Status       string
+	RejectReason pgtype.Text
+	CreatedAt    pgtype.Timestamptz
+	UpdatedAt    pgtype.Timestamptz
 }
 
 type Charge struct {
@@ -234,6 +253,18 @@ type MaintenanceWindow struct {
 	EndsAt      pgtype.Timestamptz
 	AnnouncedAt pgtype.Timestamptz
 	CreatedAt   pgtype.Timestamptz
+}
+
+type MarketPriceRef struct {
+	ID         string
+	Version    int32
+	Source     string
+	AsOf       pgtype.Timestamptz
+	RegionID   string
+	Model      string
+	PriceIn1k  pgtype.Numeric
+	PriceOut1k pgtype.Numeric
+	ImportedAt pgtype.Timestamptz
 }
 
 type MigrationOffer struct {

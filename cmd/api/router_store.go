@@ -72,9 +72,11 @@ func (s *routerCatalogStore) Benchmarks(_ context.Context, nodeClass, recipeID s
 	return out, nil
 }
 
-// LessorProfile returns the owner's exact-decimal ranking profile. Platform
-// nodes (empty owner) have no profile and never reach the database; a
-// missing or unrenderable value is a missing term, never zero.
+// LessorProfile returns the owner's exact-decimal ranking profile, including
+// its status (the B4-03 admission gate reads Status; the ranking terms read
+// reputation/uptime). Platform nodes (empty owner) have no profile and never
+// reach the database; a missing or unrenderable value is a missing term,
+// never zero.
 func (s *routerCatalogStore) LessorProfile(ctx context.Context, ownerID string) (*router.LessorProfile, error) {
 	if ownerID == "" {
 		return nil, nil
@@ -83,7 +85,7 @@ func (s *routerCatalogStore) LessorProfile(ctx context.Context, ownerID string) 
 	if err != nil || row == nil {
 		return nil, err
 	}
-	p := &router.LessorProfile{DisplayName: row.DisplayName}
+	p := &router.LessorProfile{DisplayName: row.DisplayName, Status: row.Status}
 	// Exact decimal strings (hard rule 1: ranking decimals never pass
 	// through a float); an unrenderable value leaves the term missing.
 	if v, ok := db.NumericDecimalString(row.ReputationScore); ok {

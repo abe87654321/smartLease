@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Type is one of the six report endpoints in DESIGN.md §6.1.
+// Type is one of the report endpoints in DESIGN.md §6.1.
 type Type string
 
 const (
@@ -18,6 +18,11 @@ const (
 	TypePerformance Type = "performance"
 	TypeSLA         Type = "sla"
 	TypeAnomalies   Type = "anomalies"
+	// TypeComparison is the v1.2 Tier 4 (B4-03) cost comparison report:
+	// the wallet's cost_per_1k_tokens (C-3) for one model against the
+	// official-API baseline (C-7 market data) and the region's alternative
+	// offerings (IMPLEMENTATION.md §6.19).
+	TypeComparison Type = "comparison"
 )
 
 var (
@@ -30,6 +35,12 @@ var (
 	ErrUnsupportedType = errors.New("reports: unsupported report type")
 	// ErrWalletNotFound is returned when the principal's wallet does not exist.
 	ErrWalletNotFound = errors.New("reports: wallet not found")
+	// ErrRegionMismatch is returned when a region-scoped report query names
+	// a region different from the wallet's region (hard rule 10: the
+	// comparison report's wallet figures are wallet-scoped, and the wallet,
+	// the region and the model comparison share one region). The handler
+	// maps it to 400 REGION_MISMATCH with a generic (no-oracle) detail.
+	ErrRegionMismatch = errors.New("reports: region does not match the wallet's region")
 )
 
 // ParseType parses and validates a report type name.
@@ -44,7 +55,7 @@ func ParseType(s string) (Type, error) {
 // Valid reports whether t is a supported report type.
 func (t Type) Valid() bool {
 	switch t {
-	case TypeSummary, TypeUsage, TypeCost, TypePerformance, TypeSLA, TypeAnomalies:
+	case TypeSummary, TypeUsage, TypeCost, TypePerformance, TypeSLA, TypeAnomalies, TypeComparison:
 		return true
 	default:
 		return false
@@ -65,6 +76,14 @@ type Query struct {
 	To       string
 	// GroupBy is an optional additive grouping (GroupByLessor); "" = none.
 	GroupBy string
+	// Region (TypeComparison only, B4-03): the region to compare in. When
+	// empty the wallet's own region is used; when set it MUST equal the
+	// wallet's region (hard rule 10 — a mismatch is ErrRegionMismatch, never
+	// a cross-region figure). The window params are ignored for the
+	// comparison report (it always reports the current local month).
+	Region string
+	// Model (TypeComparison only, B4-03): the model to compare; required.
+	Model string
 }
 
 // Report is the generated report content rendered as JSON or Markdown. Data and

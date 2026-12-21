@@ -24,16 +24,25 @@ type DB interface {
 	BeginTx(ctx context.Context, txOptions pgx.TxOptions) (pgx.Tx, error)
 }
 
-// Config configures the reports service clock.
+// Config configures the reports service clock and the B4-03 market-data
+// freshness bound.
 type Config struct {
 	Now func() time.Time
+	// MarketDataMaxAgeDays (B4-03, MARKET_DATA_MAX_AGE_DAYS, default 90 —
+	// applied at the cmd/api entry point) bounds the official-API baseline
+	// of the comparison report: the newest market_price_refs entry is used
+	// only when its as_of is within the bound; a stale or missing entry
+	// omits the baseline section with a note (never a silent mix of
+	// vintages, IMPLEMENTATION.md §6.19). Must be positive.
+	MarketDataMaxAgeDays int
 }
 
 // Service builds wallet-scoped reports from the control-plane database.
 type Service struct {
-	db      DB
-	catalog *pricing.Catalog
-	now     func() time.Time
+	db                   DB
+	catalog              *pricing.Catalog
+	now                  func() time.Time
+	marketDataMaxAgeDays int
 }
 
 // NewService validates dependencies and builds the reports service.
@@ -47,7 +56,13 @@ func NewService(database DB, catalog *pricing.Catalog, cfg Config) (*Service, er
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Service{db: database, catalog: catalog, now: cfg.Now}, nil
+	if cfg.MarketDataMaxAgeDays <= 0 {
+		return nil, fmt.Errorf("%w: MarketDataMaxAgeDays must be positive (MARKET_DATA_MAX_AGE_DAYS)", ErrInvalidInput)
+	}
+	return &Service{
+		db: database, catalog: catalog, now: cfg.Now,
+		marketDataMaxAgeDays: cfg.MarketDataMaxAgeDays,
+	}, nil
 }
 
 // Generate builds one report for the wallet in q in a read-only repeatable-read
@@ -73,6 +88,17 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 	default:
 		return Report{}, fmt.Errorf("%w: unknown group_by %q", ErrInvalidInput, q.GroupBy)
 	}
+	// B4-03: the comparison report is scoped to one model (required — a
+	// missing model is a 400 input error, checked pre-DB like every other
+	// input validation) and to the wallet's region (an explicit ?region=
+	// that differs from the wallet's region is a 400 REGION_MISMATCH — the
+	// wallet figures are wallet-scoped and hard rule 10 keeps them in one
+	// region; the detail is generic, no oracle).
+	q.Region = strings.TrimSpace(q.Region)
+	q.Model = strings.TrimSpace(q.Model)
+	if q.Type == TypeComparison && q.Model == "" {
+		return Report{}, fmt.Errorf("%w: model is required for the comparison report", ErrInvalidInput)
+	}
 	now := s.now().UTC()
 	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -88,13 +114,42 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 		}
 		return Report{}, fmt.Errorf("reports: load wallet: %w", err)
 	}
-	tz, err := qdb.GetRegionTimezone(ctx, wallet.RegionID)
+	region := wallet.RegionID
+	if q.Type == TypeComparison && q.Region != "" && q.Region != region {
+		return Report{}, ErrRegionMismatch
+	}
+	tz, err := qdb.GetRegionTimezone(ctx, region)
 	if err != nil {
 		return Report{}, fmt.Errorf("reports: load region timezone: %w", err)
 	}
 	loc, err := time.LoadLocation(tz)
 	if err != nil {
 		return Report{}, fmt.Errorf("reports: load timezone %q: %w", tz, err)
+	}
+	// B4-03: the comparison report always covers the CURRENT local month
+	// (the C-3 month-to-date basis of reports/summary) — the endpoint takes
+	// no from/to, and any passed values are ignored by construction.
+	if q.Type == TypeComparison {
+		w, err := resolveWindow(q.Type, now, loc, "", "")
+		if err != nil {
+			return Report{}, err
+		}
+		meta := buildMeta{
+			Region: region, Currency: wallet.Currency, Timezone: tz,
+			Window: w, Now: now,
+		}
+		comp, err := loadComparisonData(ctx, qdb, wallet.ID, wallet.Currency, region, q.Model, now, w.From, w.To)
+		if err != nil {
+			return Report{}, err
+		}
+		report, err := BuildComparison(meta, comp, s.catalog, s.marketDataMaxAgeDays)
+		if err != nil {
+			return Report{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return Report{}, fmt.Errorf("reports: commit read tx: %w", err)
+		}
+		return report, nil
 	}
 	w, err := resolveWindow(q.Type, now, loc, q.From, q.To)
 	if err != nil {
@@ -109,7 +164,7 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 		return Report{}, err
 	}
 	meta := buildMeta{
-		Region: wallet.RegionID, Currency: wallet.Currency, Timezone: tz,
+		Region: region, Currency: wallet.Currency, Timezone: tz,
 		Window: w, Now: now, GroupByLessor: q.GroupBy == GroupByLessor,
 	}
 	var report Report

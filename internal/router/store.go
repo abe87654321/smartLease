@@ -8,9 +8,13 @@
 // shared §6.15 sale-calendar predicate (B3-04: allowed only — self_use,
 // drain, lead and no_capacity all exclude). A confidential contract never
 // admits a community node (DESIGN.md §9.3): trust is admission, never a
-// ranking term. Plan contracts additionally require a serviceable plan (not
-// expired/refunded — B2-04 — and NOT throttled — the deliberate B4 behaviour
-// change over B2's admit-and-429).
+// ranking term. An OWNED node is admitted only while its owner's lessor
+// profile exists and is ACTIVE (B4-03 ruling: suspended/pending/rejected
+// owners have no sellable supply — their nodes are excluded, fail closed on
+// a missing profile or store error; platform nodes are unaffected). Plan
+// contracts additionally require a serviceable plan (not expired/refunded —
+// B2-04 — and NOT throttled — the deliberate B4 behaviour change over B2's
+// admit-and-429).
 //
 // Ranking (exact decimal, never float — SI-41): over the ADMITTED set only —
 // cheapest = lowest TOU-adjusted per-1k output price; strongest =
@@ -68,17 +72,23 @@ type TOUSchedule struct {
 // LessorProfile is the lessor ranking data for one node owner. The decimals
 // are exact (never float — SI-41); a nil field means "no data" (the term is
 // missing and its weight is redistributed proportionally — never zeroed,
-// never disqualifying).
+// never disqualifying). Status is lessor_profiles.status (pending | active |
+// suspended | rejected); it gates ADMISSION of the owner's nodes (B4-03
+// ruling: only an ACTIVE profile's nodes are routing candidates —
+// LessorProfileActive).
 type LessorProfile struct {
 	DisplayName string
+	Status      string
 	Reputation  *decimal.Decimal
 	Uptime      *decimal.Decimal
 }
 
-// Store is the data seam for the router's RANKING inputs. Admission state is
-// never read from the Store: the caller passes it per candidate (the session
-// transaction's locked node rows). Ranking reads NEVER fail a session: a
-// store error or a missing record degrades the affected term.
+// Store is the data seam for the router's ranking inputs. Admission state is
+// never read from the Store, EXCEPT the owner gate: an owned candidate's
+// admission depends on the owner's lessor profile (B4-03 ruling) — a store
+// error or a missing profile there fails closed (the owner's nodes are
+// excluded, the result stays generic). All other ranking reads NEVER fail a
+// session: a store error or a missing record degrades the affected term.
 type Store interface {
 	// UsagePrice resolves the contract's pinned usage price reference.
 	UsagePrice(ctx context.Context, refID string) (UsagePrice, error)
@@ -89,9 +99,12 @@ type Store interface {
 	// recipe) pair in any order; the router picks the freshest admitted
 	// record itself.
 	Benchmarks(ctx context.Context, nodeClass, recipeID string) ([]Benchmark, error)
-	// LessorProfile returns the owner's ranking profile; nil means no data
-	// (a platform node or an owner without a profile — a missing term, not
-	// an error).
+	// LessorProfile returns the owner's ranking profile. For an owned
+	// candidate it is read during ADMISSION (B4-03): nil — missing profile
+	// or store error — or a non-active Status excludes the owner's nodes;
+	// for a surviving owner it carries the reputation/uptime terms (a nil
+	// term is a missing weight, never zero). Platform nodes (owner "")
+	// never reach this call.
 	LessorProfile(ctx context.Context, ownerID string) (*LessorProfile, error)
 }
 

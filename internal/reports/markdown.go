@@ -42,6 +42,8 @@ func RenderMarkdown(r Report) ([]byte, error) {
 		sections = slaSections(r.Data)
 	case TypeAnomalies:
 		sections = anomaliesSections(r.Data)
+	case TypeComparison:
+		sections = comparisonSections(r.Data)
 	default:
 		return nil, fmt.Errorf("%w: %q", ErrUnsupportedType, r.Type)
 	}
@@ -250,6 +252,111 @@ func summarySections(data map[string]any) []mdSection {
 		{"SLA", slaBody},
 		{"Suggestions", suggestions.String()},
 	}
+}
+
+// comparisonSections renders the B4-03 comparison report: the wallet's
+// current cost + effective per-1k price, the cited official-API baseline
+// (or the stale/missing note), and the region's alternative offerings with
+// honest (possibly negative) savings.
+func comparisonSections(data map[string]any) []mdSection {
+	wallet := asMap(data["wallet"])
+	baseline := asMap(data["baseline"])
+	charges := asMap(wallet["charges"])
+
+	walletBody := strings.Join([]string{
+		fmt.Sprintf("- Model: %s", fmtAny(wallet["model"])),
+		fmt.Sprintf("- Output tokens (current month): %s", fmtAny(wallet["tokens_out"])),
+		fmt.Sprintf("- Cost per 1k output tokens: %s", costPer1KV(wallet["cost_per_1k_tokens"])),
+		fmt.Sprintf("- Effective per-1k output price: %s", fmtMoney(wallet["effective_per_1k_out"])),
+	}, "\n")
+	if len(charges) > 0 {
+		walletBody += fmt.Sprintf("\n- Charges (model, month): rental %s + usage %s - credits %s = net %s",
+			fmtMoney(charges["rental"]), fmtMoney(charges["usage"]), fmtMoney(charges["credits"]), fmtMoney(charges["net"]))
+	}
+	if cons := asSlice(wallet["contracts"]); len(cons) > 0 {
+		walletBody += "\n- Active contracts:"
+		for _, raw := range cons {
+			c := asMap(raw)
+			walletBody += fmt.Sprintf("\n  - %s (%s) price ref %s",
+				fmtAny(c["contract_id"]), fmtAny(c["kind"]), fmtAny(c["usage_price_ref"]))
+		}
+	}
+	walletBody += "\n"
+
+	var baselineBody string
+	if len(baseline) == 0 {
+		baselineBody = "No fresh official-API baseline (see suggestions).\n"
+	} else {
+		src := asMap(baseline["source"])
+		baselineBody = strings.Join([]string{
+			fmt.Sprintf("- Source: %s (untrusted)", fmtAny(src["text"])),
+			fmt.Sprintf("- As of: %s (version %s)", fmtAny(baseline["as_of"]), fmtAny(baseline["version"])),
+			fmt.Sprintf("- Per 1k in: %s / out: %s", fmtMoney(baseline["per_1k_in"]), fmtMoney(baseline["per_1k_out"])),
+			fmt.Sprintf("- Savings vs. wallet effective (per 1k out): %s", fmtMoney(baseline["savings_per_1k_out"])),
+		}, "\n") + "\n"
+	}
+
+	var offerBody string
+	offerings := asSlice(data["offerings"])
+	if len(offerings) == 0 {
+		offerBody = "No alternative offerings for this model in the region.\n"
+	} else {
+		rows := make([][]string, 0, len(offerings))
+		for _, raw := range offerings {
+			o := asMap(raw)
+			lessor := ""
+			if l := asMap(o["lessor"]); len(l) > 0 {
+				name := ""
+				if n := asMap(l["display_name"]); len(n) > 0 {
+					name = fmtAny(n["text"]) + " (untrusted)"
+				}
+				lessor = fmt.Sprintf("%s rep %s up %s", name, fmtAny(l["reputation_score"]), fmtAny(l["uptime_pct"]))
+			}
+			rows = append(rows, []string{
+				fmtAny(o["kind"]),
+				fmtAny(firstPresent(o, "deployment_id", "node_class")),
+				fmtAny(o["recipe_id"]),
+				fmtMoney(firstPresent(o, "rate_per_day")),
+				fmtMoney(o["per_1k_in"]),
+				fmtMoney(o["per_1k_out"]),
+				fmtMoney(o["savings_per_1k_out"]),
+				lessor,
+			})
+		}
+		offerBody = mdTable([]string{"Kind", "ID / class", "Recipe", "Rate/day", "Per 1k in", "Per 1k out", "Savings (per 1k out)", "Lessor"}, rows)
+	}
+
+	var suggestions strings.Builder
+	sugg := asSlice(data["suggestions"])
+	if len(sugg) == 0 {
+		suggestions.WriteString("No notes.\n")
+	} else {
+		for _, raw := range sugg {
+			item := asMap(raw)
+			note := asMap(item["note"])
+			fmt.Fprintf(&suggestions, "- %s: %s\n", fmtAny(item["code"]), fmtAny(note["text"]))
+		}
+	}
+
+	return []mdSection{
+		{"Wallet", walletBody},
+		{"Official-API baseline", baselineBody},
+		{"Alternative offerings", offerBody},
+		{"Notes", suggestions.String()},
+	}
+}
+
+// firstPresent returns the first non-nil value among the named keys.
+func firstPresent(m map[string]any, keys ...string) any {
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if v, ok := m[k]; ok && v != nil {
+			return v
+		}
+	}
+	return nil
 }
 
 // --- usage ---

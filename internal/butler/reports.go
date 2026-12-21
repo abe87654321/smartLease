@@ -26,7 +26,7 @@ func (c *Client) GetReport(ctx context.Context, typ reports.Type, from, to, form
 	to = strings.TrimSpace(to)
 	format = strings.ToLower(strings.TrimSpace(format))
 	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
-		return c.doReportRequest(ctx, typ, from, to, format, ed)
+		return c.doReportRequest(ctx, typ, from, to, format, "", "", ed)
 	})
 	if err != nil {
 		return nil, err
@@ -37,7 +37,35 @@ func (c *Client) GetReport(ctx context.Context, typ reports.Type, from, to, form
 	return body, nil
 }
 
-func (c *Client) doReportRequest(ctx context.Context, typ reports.Type, from, to, format string, ed api.RequestEditorFn) (*http.Response, error) {
+// GetReportComparison calls GET /v1/reports/comparison?region=&model=
+// (B4-03): the wallet's cost_per_1k_tokens and effective per-1k price for one
+// model against the official-API baseline and the region's alternative
+// offerings. region may be empty (the wallet's region is used); model is
+// required.
+func (c *Client) GetReportComparison(ctx context.Context, region, model, format string) ([]byte, error) {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil, &apiError{Status: http.StatusBadRequest, Body: []byte(`{"code":"INVALID_INPUT","detail":"model is required for the comparison report"}`)}
+	}
+	region = strings.TrimSpace(region)
+	format = strings.ToLower(strings.TrimSpace(format))
+	creds, err := c.loadCredentials()
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
+		return c.doReportRequest(ctx, reports.TypeComparison, "", "", format, region, model, ed)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	return body, nil
+}
+
+func (c *Client) doReportRequest(ctx context.Context, typ reports.Type, from, to, format, region, model string, ed api.RequestEditorFn) (*http.Response, error) {
 	switch typ {
 	case reports.TypeSummary:
 		params := &api.GetReportSummaryParams{}
@@ -81,6 +109,17 @@ func (c *Client) doReportRequest(ctx context.Context, typ reports.Type, from, to
 			params.Format = &f
 		}
 		return c.http.GetReportAnomalies(ctx, params, ed)
+	case reports.TypeComparison:
+		params := &api.GetReportComparisonParams{Model: api.ModelQuery(model)}
+		if region != "" {
+			v := api.RegionQuery(region)
+			params.Region = &v
+		}
+		if format == "md" {
+			f := api.GetReportComparisonParamsFormatMd
+			params.Format = &f
+		}
+		return c.http.GetReportComparison(ctx, params, ed)
 	default:
 		return nil, reports.ErrUnsupportedType
 	}
@@ -105,7 +144,7 @@ func reportToQuery(s string) *api.ToQuery {
 func (a *App) newReportsCommand(opts *globalOptions) *cobra.Command {
 	reportsCmd := &cobra.Command{
 		Use:   "reports",
-		Short: "Wallet reports (summary, usage, cost, performance, sla, anomalies)",
+		Short: "Wallet reports (summary, usage, cost, performance, sla, anomalies, comparison)",
 	}
 	for _, spec := range []struct {
 		typ      reports.Type
@@ -145,6 +184,35 @@ func (a *App) newReportsCommand(opts *globalOptions) *cobra.Command {
 			cmd.Flags().StringVar(&from, "from", "", "window start (RFC 3339 or relative duration, e.g. 24h, 7d)")
 			cmd.Flags().StringVar(&to, "to", "", "window end (RFC 3339 timestamp, default now)")
 		}
+		reportsCmd.AddCommand(cmd)
+	}
+	// B4-03: the comparison report is model-scoped (no window params — the
+	// window is always the current local month).
+	{
+		var region, model string
+		cmd := &cobra.Command{
+			Use:   string(reports.TypeComparison),
+			Short: "Cost comparison and recommendation report for one model (current month vs. official-API baseline + regional offerings)",
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				format, err := opts.resolvedFormat()
+				if err != nil {
+					return err
+				}
+				client, err := a.newClient(*opts)
+				if err != nil {
+					return err
+				}
+				body, err := client.GetReportComparison(cmd.Context(), region, model, format)
+				if err != nil {
+					return a.fail(err)
+				}
+				return writeRawOutput(a.Stdout, body)
+			},
+		}
+		cmd.Flags().StringVar(&region, "region", "", "region to compare in (default: the wallet's region)")
+		cmd.Flags().StringVar(&model, "model", "", "model to compare (required)")
+		_ = cmd.MarkFlagRequired("model")
 		reportsCmd.AddCommand(cmd)
 	}
 	return reportsCmd

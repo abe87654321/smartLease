@@ -96,6 +96,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"lessor_accounts",
 		"payouts",
 		"node_retirements",
+		"benchmark_submissions",
+		"market_price_refs",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -802,6 +804,66 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		VALUES ('u_27r', 'Rejected Lessor', 'cn-gd', 'rejected', now(), now())`); err == nil {
 		t.Fatal("'rejected' profile accepted after the three-value CHECK restore, want CHECK violation")
 	}
+	// 0028: B4 routing benchmarks + market-data reference prices (B4-03
+	// schema, IMPLEMENTATION §5): benchmark_submissions (C-6 user-run
+	// submissions — the service lands in B4-04), the immutable benchmark
+	// record extension (engine_image/node_id/source) and market_price_refs
+	// (C-7 versioned reference prices — REFERENCE DATA ONLY, never a
+	// billing input).
+	if err := goose.UpToContext(ctx, db, dir, 28); err != nil {
+		t.Fatalf("goose up to 28: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 28)
+	assertB4BenchmarkSchema(t, ctx, db, true)
+	// C-6 submission smoke: an owner submission for an existing catalog
+	// class/recipe; 'bogus' status is rejected; owner_id NULL = platform-run.
+	mustExec(t, ctx, db, `INSERT INTO benchmark_submissions (id, owner_id, node_id, node_class, recipe_id, method, ctx_in, decode_tok_s, ttft_ms, status, created_at, updated_at)
+		VALUES ('bsm_1', 'u_1', 'nd_1', 'dgx-spark-128g', 'rc_1', 'vllm-bench-serving', 300000, 55, 1400, 'submitted', now(), now())`)
+	mustExec(t, ctx, db, `INSERT INTO benchmark_submissions (id, node_class, recipe_id, method, ctx_in, status, created_at, updated_at)
+		VALUES ('bsm_p', 'dgx-spark-128g', 'rc_1', 'vllm-bench-serving', 300000, 'submitted', now(), now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO benchmark_submissions (id, node_class, recipe_id, method, ctx_in, status, created_at, updated_at)
+		VALUES ('bsm_bad', 'dgx-spark-128g', 'rc_1', 'vllm-bench-serving', 300000, 'bogus', now(), now())`); err == nil {
+		t.Fatal("submission with status 'bogus' accepted, want CHECK violation")
+	}
+	// C-6 record extension: an owner-sourced immutable record (the B4-04
+	// service writes these after its validation gate); the source CHECK
+	// pins platform|owner, and the pre-0028 seed row keeps its 'platform'
+	// default.
+	mustExec(t, ctx, db, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_image, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at, node_id, source)
+		VALUES ('bm_28', 'dgx-spark-128g', 'rc_1', 'vllm/vllm-openai', '0.11.0', 'vllm-bench-serving', 128000, 60, 1300, now(), 'nd_1', 'owner')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at, source)
+		VALUES ('bm_28bad', 'dgx-spark-128g', 'rc_1', '0.11.0', 'vllm-bench-serving', 64000, 60, 1300, now(), 'bogus')`); err == nil {
+		t.Fatal("benchmark with source 'bogus' accepted, want CHECK violation")
+	}
+	var seedSource string
+	if err := db.QueryRowContext(ctx, `SELECT source FROM benchmarks WHERE id = 'bm_1'`).Scan(&seedSource); err != nil || seedSource != "platform" {
+		t.Fatalf("bm_1 source = %q err=%v, want the 'platform' default on the pre-0028 seed row", seedSource, err)
+	}
+	// C-7: one version per (version, region, model) — a second row of the
+	// same version is the unique violation (an import writes a NEW version,
+	// never mutating an existing one); prices are exact decimal, >= 0.
+	mustExec(t, ctx, db, `INSERT INTO market_price_refs (id, version, source, as_of, region_id, model, price_in_1k, price_out_1k, imported_at)
+		VALUES ('mpr_1', 1, 'official-api-prices-2026-12', '2026-12-01T00:00:00Z', 'cn-gd', 'DeepSeek-V4.1-Flash', 0.280000, 0.420000, now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO market_price_refs (id, version, source, as_of, region_id, model, price_in_1k, price_out_1k, imported_at)
+		VALUES ('mpr_dup', 1, 'official-api-prices-2026-12', '2026-12-01T00:00:00Z', 'cn-gd', 'DeepSeek-V4.1-Flash', 0.280000, 0.420000, now())`); err == nil {
+		t.Fatal("duplicate (version, region_id, model) market ref accepted, want the unique-index violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO market_price_refs (id, version, source, as_of, region_id, model, price_in_1k, price_out_1k, imported_at)
+		VALUES ('mpr_neg', 2, 's', '2026-12-01T00:00:00Z', 'cn-gd', 'DeepSeek-V4.1-Flash', -0.28, 0.42, now())`); err == nil {
+		t.Fatal("negative market price accepted, want the >= 0 CHECK violation")
+	}
+	// 0028 down: the two new tables (with their rows and indexes) and the
+	// benchmarks extension columns are dropped; the pre-0028 benchmark rows
+	// survive the column drop (a plain drop never touches the 0020 data).
+	if err := goose.DownToContext(ctx, db, dir, 27); err != nil {
+		t.Fatalf("goose down to 27: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 27)
+	assertB4BenchmarkSchema(t, ctx, db, false)
+	var bmCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM benchmarks`).Scan(&bmCount); err != nil || bmCount < 1 {
+		t.Fatalf("benchmarks after 0028 down = %d err=%v, want the pre-0028 rows to survive the column drop", bmCount, err)
+	}
 	// 0029: strategy router session routing (B4-02). token_sessions
 	// records HOW each session was routed: strategy (NOT NULL, default
 	// 'cheapest', three-value CHECK pinning the §6.18 vocabulary) plus the
@@ -1049,6 +1111,37 @@ func assertLessorConsoleSchema(t *testing.T, ctx context.Context, db *sql.DB, wa
 	}
 	if hasRejected := strings.Contains(def, "'rejected'"); hasRejected != wantRejected {
 		t.Fatalf("lessor_profiles_status_check 'rejected' = %v, want %v: %s", hasRejected, wantRejected, def)
+	}
+}
+
+// assertB4BenchmarkSchema pins the 0028 B4 benchmark/market-data schema
+// (B4-03, IMPLEMENTATION §5): the two new tables with their indexes and the
+// additive benchmarks columns. want=false after the 0028 down: everything 0028
+// added is gone, and the pre-0028 benchmarks rows survive the column drop.
+func assertB4BenchmarkSchema(t *testing.T, ctx context.Context, db *sql.DB, want bool) {
+	assertTableExists(t, ctx, db, "benchmark_submissions", want)
+	assertTableExists(t, ctx, db, "market_price_refs", want)
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'benchmarks'
+		AND column_name IN ('engine_image','node_id','source')`).Scan(&n); err != nil {
+		t.Fatalf("count benchmarks 0028 columns: %v", err)
+	}
+	if want && n != 3 {
+		t.Fatalf("benchmarks 0028 columns = %d, want 3 (engine_image, node_id, source)", n)
+	}
+	if !want && n != 0 {
+		t.Fatalf("benchmarks 0028 columns = %d after down, want 0", n)
+	}
+	for _, idx := range []string{"benchmark_submissions_owner_idx", "market_price_refs_region_model_idx"} {
+		var m int
+		if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_indexes
+			WHERE schemaname = 'public' AND indexname = $1`, idx).Scan(&m); err != nil {
+			t.Fatalf("count index %s: %v", idx, err)
+		}
+		if (want && m != 1) || (!want && m != 0) {
+			t.Fatalf("index %s present = %d, want %v", idx, m, want)
+		}
 	}
 }
 

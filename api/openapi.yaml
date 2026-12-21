@@ -2059,6 +2059,57 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/reports/comparison:
+    get:
+      tags: [reports]
+      operationId: getReportComparison
+      summary: Cost comparison and recommendation report (v1.2 Tier 4, B4-03)
+      description: |
+        Answers "is renting this model here a good deal?" for the acting
+        agent's wallet: the wallet's cost_per_1k_tokens (C-3 basis: rental +
+        usage - credits, exact decimal, ledger source_refs) and current
+        effective per-1k output price (TOU-adjusted, the same price the
+        strategy router ranks on) over the current local month, compared
+        against the official-API baseline (the newest C-7 market-data entry
+        within MARKET_DATA_MAX_AGE_DAYS — source + as_of + version cited,
+        source text untrusted: true; a stale or missing entry omits the
+        baseline section with a note, never a silent mix of vintages) and the
+        region's alternative offerings (usage/plan per-1k prices, node-class
+        list rates, active pool deployments with the lessor's public
+        reputation/uptime and the display name as untrusted: true) with
+        per-1k savings that may be negative (an honest comparison). Wallet
+        and region isolation (hard rule 10): the wallet section is the
+        isolated part — a wallet without rows for the model gets an empty
+        wallet section (still a 200). ?region= is optional and, when set,
+        MUST equal the wallet's region (422 REGION_MISMATCH, generic detail);
+        ?model= is required (400 when missing). market_price_refs is
+        reference data only — never a billing input.
+      parameters:
+        - $ref: '#/components/parameters/RegionQuery'
+        - $ref: '#/components/parameters/ModelQuery'
+        - $ref: '#/components/parameters/FormatQuery'
+      responses:
+        '200':
+          $ref: '#/components/responses/Report'
+        '304':
+          description: Not modified (ETag matches If-None-Match)
+          headers:
+            ETag:
+              description: Entity tag for cheap polling
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/lessors/applications:
     post:
       tags: [lessor]
@@ -2613,6 +2664,15 @@ components:
         type: string
         enum: [json, md]
         default: json
+    ModelQuery:
+      name: model
+      in: query
+      required: true
+      description: Model identifier, e.g. DeepSeek-V4.1-Flash (required by the comparison report).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 200
     GroupByQuery:
       name: group_by
       in: query
@@ -5338,7 +5398,7 @@ components:
           $ref: '#/components/schemas/SpecVersion'
         report_type:
           type: string
-          enum: [summary, usage, cost, performance, sla, anomalies]
+          enum: [summary, usage, cost, performance, sla, anomalies, comparison]
         generated_at:
           type: string
           format: date-time

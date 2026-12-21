@@ -74,6 +74,12 @@ type Config struct {
 	// server computes effective_at = now + notice; the owner never sets it.
 	// <= 0 uses lessor.DefaultRetirementNotice.
 	RetirementNoticeDays int
+	// MarketDataMaxAgeDays is the B4-03 comparison-report baseline freshness
+	// bound in whole days (DESIGN §9.3: default 90, env
+	// MARKET_DATA_MAX_AGE_DAYS): the newest market_price_refs entry is cited
+	// only when its as_of is within the bound (IMPLEMENTATION §6.19). <= 0
+	// uses 90.
+	MarketDataMaxAgeDays int
 	// RouterConfig configures the B4-02 strategy router (DESIGN §9.3):
 	// the best_value weights (exact decimals, must sum to 1 — env
 	// ROUTER_BEST_VALUE_WEIGHTS, comma-separated, defaults applied by
@@ -218,7 +224,10 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.webhooks = webhookSvc
-	reportSvc, err := reports.NewService(pool, catalog, reports.Config{Now: norm.Now})
+	reportSvc, err := reports.NewService(pool, catalog, reports.Config{
+		Now:                  norm.Now,
+		MarketDataMaxAgeDays: norm.MarketDataMaxAgeDays,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -282,6 +291,9 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if cfg.RetirementNoticeDays <= 0 {
 		cfg.RetirementNoticeDays = int(lessor.DefaultRetirementNotice / (24 * time.Hour))
+	}
+	if cfg.MarketDataMaxAgeDays <= 0 {
+		cfg.MarketDataMaxAgeDays = 90
 	}
 	if cfg.RateLimitPerMinute <= 0 {
 		cfg.RateLimitPerMinute = 240

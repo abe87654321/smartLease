@@ -669,3 +669,207 @@ func TestInt_ReportsPlanContractInclusion(t *testing.T) {
 	assertMoney(t, w2Cost.Data, "totals/plan_purchase", "999.00", "CNY")
 	assertMoney(t, w2Cost.Data, "totals/credits", "0.00", "CNY") // none of w1's
 }
+
+// TestInt_ReportsComparison pins the B4-03 comparison report end to end
+// (IMPLEMENTATION.md §6.19): the wallet's exact C-3 cost per 1k tokens +
+// TOU-adjusted effective per-1k price (the router's price), the cited
+// fresh/stale official-API baseline (stale omitted with a note, never
+// mixed), the region's offerings (catalog + pool deployments, the lessor
+// display name untrusted), wallet/region isolation (hard rule 10) and the
+// 400-class input errors.
+func TestInt_ReportsComparison(t *testing.T) {
+	ctx := context.Background()
+	pool := openReportsTestPool(t)
+	suffix := fmt.Sprintf("cmp_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC) // 18:00 Asia/Shanghai (TOU peak)
+
+	mustExec(t, pool, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`)
+	u1, u2, w1, w2, ag1 := "u_c1_"+suffix, "u_c2_"+suffix, "w_c1_"+suffix, "w_c2_"+suffix, "ag_c1_"+suffix
+	mustExec(t, pool, `INSERT INTO users (id, created_at) VALUES ($1, now()), ($2, now())`, u1, u2)
+	mustExec(t, pool, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'cn-gd', 'CNY', 500, 0), ($3, $4, 'cn-gd', 'CNY', 500, 0)`, w1, u1, w2, u2)
+	mustExec(t, pool, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'cmp agent', '\x21', 'ed25519:0000', 'active', now())`, ag1, w1)
+	// One platform + one lessor-owned node with an active profile.
+	mustExec(t, pool, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ('nd_c1_'+$1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-cmp-1', 'active', NULL),
+		       ('nd_c2_'+$1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-cmp-2', 'active', $2)`,
+		suffix, u2)
+	mustExec(t, pool, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
+		VALUES ('pd_c1_'+$1, 'nd_c1_'+$1, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now()),
+		       ('pd_c2_'+$1, 'nd_c2_'+$1, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now())`,
+		suffix)
+	mustExec(t, pool, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, reputation_score, uptime_pct, created_at, updated_at)
+		VALUES ($1, 'Acme GPUs', 'cn-gd', 'active', 87.50, 99.10, now(), now())`, u2)
+	// The wallet's signed ACTIVE flow contract for the model, with a usage
+	// price pin (the seed catalog's cn-gd DSV41F price: 8.00 CNY / 1M out).
+	ctID := "ct_c1_" + suffix
+	body := fmt.Sprintf(`{"contract_id": %q, "workload": {"model": "DeepSeek-V4.1-Flash", "recipe_id": "rc-12"},
+		"pricing": {"usage": {"enabled": true, "price_ref": "usage-cn-gd-dsv41f-2026-12"}}}`, ctID)
+	mustExec(t, pool, `INSERT INTO contracts (id, kind, wallet_id, agent_id, region_id, body, body_hash, lessee_sig, lessor_sig)
+		VALUES ($1, 'flow', $2, $3, 'cn-gd', $4::jsonb, sha256($4::bytea), '\xaa', '\xbb')`,
+		ctID, w1, ag1, body)
+	// Model-scoped month figures: one usage charge + one usage batch.
+	inWindow := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+	mustExec(t, pool, `INSERT INTO charges (id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
+		VALUES ($1, $2, 'usage', 10.00, 'CNY', $3, $3 + interval '1 hour', 50)`,
+		"ch_c1_"+suffix, ctID, inWindow)
+	mustExec(t, pool, `INSERT INTO usage_batches (node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, ingested_at)
+		VALUES ('nd_c1_'+$1, 'b_c1', $2, 1000, 2000, 0, $3, $3 + interval '1 minute', now())`,
+		suffix, ctID, inWindow)
+	// C-7 market data: a FRESH DSV41F entry (as-of 2026-12-08 — 10 days
+	// before the pinned clock) and a STALE Qwen3-32B entry (as-of
+	// 2026-08-01 — 139 days before it, beyond the 90-day bound). Explicit
+	// as-of literals: the service clock is pinned, so now() would drift.
+	mustExec(t, pool, `INSERT INTO market_price_refs (id, version, source, as_of, region_id, model, price_in_1k, price_out_1k, imported_at)
+		VALUES ('mpr_c1', 1, 'official-api-prices-2026-12', '2026-12-08T00:00:00Z', 'cn-gd', 'DeepSeek-V4.1-Flash', 0.28, 0.42, now()),
+		       ('mpr_c2', 5, 'official-api-prices-2026-03', '2026-08-01T00:00:00Z', 'cn-gd', 'Qwen3-32B', 0.30, 0.40, now())`)
+
+	clock := now
+	svc, err := NewService(pool, pricing.DefaultCatalog(), Config{Now: func() time.Time { return clock }, MarketDataMaxAgeDays: 90})
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+
+	// 1. The full comparison: wallet figures (C-3 exact) + effective price
+	// (the router's TOU-adjusted price: 8.00 x peak 1.00 / 1000 = 0.008) +
+	// the cited fresh baseline (savings 0.008 - 0.42 = -0.412, honest
+	// negative) + the offerings with the untrusted lessor name.
+	rep, err := svc.Generate(ctx, Query{WalletID: w1, Type: TypeComparison, Model: "DeepSeek-V4.1-Flash"})
+	if err != nil {
+		t.Fatalf("Generate comparison: %v", err)
+	}
+	if rep.Region != "cn-gd" || rep.Currency != "CNY" {
+		t.Fatalf("meta = %+v", rep)
+	}
+	assertMoney(t, rep.Data, "wallet/cost_per_1k_tokens", "5.00", "CNY") // 10.00 / (2000/1000)
+	assertMoney(t, rep.Data, "wallet/effective_per_1k_out", "0.008", "CNY")
+	assertInt(t, rep.Data, "wallet/tokens_out", 2000)
+	if v, _ := lookup(rep.Data, "baseline"); v == nil {
+		t.Fatal("the fresh baseline must be present")
+	}
+	assertInt(t, rep.Data, "baseline/version", 1)
+	assertMoney(t, rep.Data, "baseline/per_1k_out", "0.42", "CNY")
+	assertMoney(t, rep.Data, "baseline/savings_per_1k_out", "-0.412", "CNY")
+	if v := asMap(rep.Data["baseline"])["source"]; asMap(v)["untrusted"] != true {
+		t.Errorf("baseline source = %#v, want untrusted: true", v)
+	}
+	kinds := map[string]bool{}
+	var lessorSeen bool
+	for _, raw := range asSlice(rep.Data["offerings"]) {
+		o := asMap(raw)
+		kinds[o["kind"].(string)] = true
+		if l := asMap(o["lessor"]); len(l) > 0 {
+			lessorSeen = true
+			name := asMap(l["display_name"])
+			if name["text"] != "Acme GPUs" || name["untrusted"] != true {
+				t.Errorf("offering lessor = %#v, want the untrusted-marked name", l)
+			}
+			if l["reputation_score"] != "87.50" || l["uptime_pct"] != "99.10" {
+				t.Errorf("offering lessor terms = %#v, want 87.50 / 99.10", l)
+			}
+		}
+	}
+	for _, want := range []string{"usage", "plan", "node_class", "pool_deployment"} {
+		if !kinds[want] {
+			t.Errorf("offerings missing kind %q: %v", want, kinds)
+		}
+	}
+	if !lessorSeen {
+		t.Error("the owned pool deployment is missing its lessor line")
+	}
+	// Every figure carries a source_ref.
+	for _, path := range []string{"wallet/cost_per_1k_tokens", "wallet/effective_per_1k_out", "baseline/per_1k_out", "baseline/savings_per_1k_out"} {
+		if rep.SourceRefs[path] == "" {
+			t.Errorf("source_refs missing %q", path)
+		}
+	}
+	if md, err := RenderMarkdown(rep); err != nil {
+		t.Fatalf("RenderMarkdown: %v", err)
+	} else if !strings.Contains(string(md), "Acme GPUs (untrusted)") {
+		t.Errorf("markdown missing the untrusted lessor label:\n%s", md)
+	}
+
+	// 2. The STALE newest entry omits the baseline and cites it (never
+	// replaced by an older fresh version — there is none here, and the
+	// query returns only the newest anyway).
+	rep, err = svc.Generate(ctx, Query{WalletID: w1, Type: TypeComparison, Model: "Qwen3-32B"})
+	if err != nil {
+		t.Fatalf("Generate stale-baseline comparison: %v", err)
+	}
+	if v, _ := lookup(rep.Data, "baseline"); v != nil {
+		t.Fatalf("stale baseline must be omitted: %#v", v)
+	}
+	var staleNote string
+	for _, raw := range asSlice(rep.Data["suggestions"]) {
+		s := asMap(raw)
+		if s["code"] == "baseline_stale" {
+			staleNote = asMap(s["note"])["text"].(string)
+			if asMap(s["note"])["untrusted"] != true {
+				t.Errorf("stale note must be untrusted (it names the source): %#v", s["note"])
+			}
+		}
+	}
+	if !strings.Contains(staleNote, "version 5") || !strings.Contains(staleNote, "official-api-prices-2026-03") || !strings.Contains(staleNote, "139 days old") {
+		t.Fatalf("stale note = %q, want the cited version/source/age", staleNote)
+	}
+
+	// 3. A model the wallet has no rows for: an EMPTY wallet section (still
+	// a 200 — the offerings are public catalog data).
+	rep, err = svc.Generate(ctx, Query{WalletID: w1, Type: TypeComparison, Model: "No-Such-Model"})
+	if err != nil {
+		t.Fatalf("Generate unknown-model comparison: %v", err)
+	}
+	if v, _ := lookup(rep.Data, "wallet/cost_per_1k_tokens"); v != nil {
+		t.Fatalf("unknown model wallet section = %#v, want null", v)
+	}
+	if v, _ := lookup(rep.Data, "baseline"); v != nil {
+		t.Fatalf("unknown model baseline = %#v, want omitted", v)
+	}
+	if !suggestionCodePresent(rep, "no_wallet_data") {
+		t.Errorf("suggestions = %v, want no_wallet_data", suggestionCodes(rep))
+	}
+
+	// 4. Hard rule 10: an explicit region that is not the wallet's region
+	// is a generic region mismatch (no cross-region figure, no oracle).
+	if _, err := svc.Generate(ctx, Query{WalletID: w1, Type: TypeComparison, Region: "us-east", Model: "Qwen3-32B"}); !errors.Is(err, ErrRegionMismatch) {
+		t.Fatalf("cross-region comparison err = %v, want ErrRegionMismatch", err)
+	}
+	// The same model in the wallet's own region (omitted) is fine.
+	if _, err := svc.Generate(ctx, Query{WalletID: w1, Type: TypeComparison, Region: "cn-gd", Model: "Qwen3-32B"}); err != nil {
+		t.Fatalf("same-region comparison err = %v, want nil", err)
+	}
+
+	// 5. The model is required (400-class input error, pre-DB).
+	if _, err := svc.Generate(ctx, Query{WalletID: w1, Type: TypeComparison}); !errors.Is(err, ErrInvalidInput) {
+		t.Fatalf("missing model err = %v, want ErrInvalidInput", err)
+	}
+
+	// 6. Wallet isolation: the second wallet sees none of w1's figures.
+	rep, err = svc.Generate(ctx, Query{WalletID: w2, Type: TypeComparison, Model: "DeepSeek-V4.1-Flash"})
+	if err != nil {
+		t.Fatalf("Generate other-wallet comparison: %v", err)
+	}
+	if v, _ := lookup(rep.Data, "wallet/cost_per_1k_tokens"); v != nil {
+		t.Fatalf("other wallet cost = %#v, want null (isolation)", v)
+	}
+	assertInt(t, rep.Data, "wallet/tokens_out", 0)
+}
+
+func suggestionCodePresent(rep Report, code string) bool {
+	for _, raw := range asSlice(rep.Data["suggestions"]) {
+		if s := asMap(raw); s["code"] == code {
+			return true
+		}
+	}
+	return false
+}
+
+func suggestionCodes(rep Report) []string {
+	var out []string
+	for _, raw := range asSlice(rep.Data["suggestions"]) {
+		out = append(out, asMap(raw)["code"].(string))
+	}
+	return out
+}

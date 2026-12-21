@@ -133,7 +133,9 @@ func bench(id, nodeClass, recipeID string, ctxIn int, decode, ttft string, measu
 }
 
 func profileOf(name, rep, up string) *LessorProfile {
-	p := &LessorProfile{DisplayName: name}
+	// B4-03: an owned node is a routing candidate only while its owner's
+	// profile is ACTIVE, so the test fixtures are active by default.
+	p := &LessorProfile{DisplayName: name, Status: LessorProfileActive}
 	if rep != "" {
 		r := dec(rep)
 		p.Reputation = &r
@@ -457,6 +459,13 @@ func TestSelectAdmission(t *testing.T) {
 				benchCalls:   map[string]int{},
 				profileCalls: map[string]int{},
 			}
+			// B4-03: owned candidates need an ACTIVE owner profile to be
+			// routing candidates — the table exercises the OTHER admission
+			// rules, so the owners get active profiles by default.
+			store.profile = map[string]*LessorProfile{
+				"u_1": profileOf("Owner 1", "", ""),
+				"u_c": profileOf("Owner C", "", ""),
+			}
 			in := baseInput(StrategyCheapest, tc.cands...)
 			if tc.mutate != nil {
 				tc.mutate(&in)
@@ -766,6 +775,24 @@ func TestSelectStrongest(t *testing.T) {
 	if res.ScoreComponents[1].Score != "" || len(res.ScoreComponents[1].Terms) != 0 {
 		t.Fatalf("degraded component = %+v, want empty score and no terms", res.ScoreComponents[1])
 	}
+
+	// measured_at tie: the benchmark id picks the record — assert the
+	// winner's TERMS come from b_a1 (ttft 10), not b_a2 (ttft 90): a tie
+	// broken on the id must surface in the snapshot, not just the ranking.
+	store = &fakeStore{
+		bench: map[string][]Benchmark{
+			"nc_a\x00rc-12": {
+				bench("b_a2", "nc_a", "rc-12", 200000, "100", "90", fresh),
+				bench("b_a1", "nc_a", "rc-12", 200000, "100", "10", fresh),
+			},
+		},
+		benchCalls:   map[string]int{},
+		profileCalls: map[string]int{},
+	}
+	res = mustSelect(t, testRouter(t, store), baseInput(StrategyStrongest, baseCandidate("pd_a", "nc_a", "")))
+	if res.ScoreComponents[0].Terms["decode_tok_s"] != "100" || res.ScoreComponents[0].Terms["ttft_ms"] != "10" {
+		t.Fatalf("measured_at tie: winner terms = %v, want decode 100 / ttft 10 (b_a1, the lower id)", res.ScoreComponents[0].Terms)
+	}
 }
 
 // TestSelectBestValue pins the exact-rational composite: the pinned weights,
@@ -858,10 +885,31 @@ func TestSelectBestValue(t *testing.T) {
 		}
 	})
 
-	t.Run("owned winner without a profile: missing-term reasons", func(t *testing.T) {
+	t.Run("owned winner without a profile: fail-closed exclusion (B4-03)", func(t *testing.T) {
+		// Ruling: an owned node whose owner has NO lessor profile is not a
+		// routing candidate (pending review = no sellable supply). The
+		// result is the generic NO_CAPACITY — no oracle about why.
 		store := baseStore()
 		store.bench = map[string][]Benchmark{
 			"nc_a\x00rc-12": {bench("b_a", "nc_a", "rc-12", 200000, "100", "50", fresh)},
+		}
+		_, err := testRouter(t, store).Select(context.Background(), baseInput(StrategyBestValue,
+			owned("pd_a", "nc_a", "u_a")))
+		if !errors.Is(err, ErrNoCapacity) {
+			t.Fatalf("err = %v, want ErrNoCapacity (owner without a profile is excluded)", err)
+		}
+		if store.profileCalls["u_a"] != 1 {
+			t.Fatalf("profile calls = %v, want exactly 1 for u_a", store.profileCalls)
+		}
+	})
+
+	t.Run("owned winner with an active profile lacking terms: missing-term reasons", func(t *testing.T) {
+		store := baseStore()
+		store.bench = map[string][]Benchmark{
+			"nc_a\x00rc-12": {bench("b_a", "nc_a", "rc-12", 200000, "100", "50", fresh)},
+		}
+		store.profile = map[string]*LessorProfile{
+			"u_a": profileOf("Acme GPUs", "", ""), // active: admitted, terms missing
 		}
 		res := mustSelect(t, testRouter(t, store), baseInput(StrategyBestValue,
 			owned("pd_a", "nc_a", "u_a")))
@@ -875,6 +923,115 @@ func TestSelectBestValue(t *testing.T) {
 		// 0.40*1 + 0.35*1 over present weights 0.40+0.35 = 1.0
 		if res.ScoreComponents[0].Score != "1.0000000000" {
 			t.Fatalf("score = %q, want 1.0000000000", res.ScoreComponents[0].Score)
+		}
+	})
+
+	t.Run("non-active owner profiles are not routing candidates (B4-03 ruling)", func(t *testing.T) {
+		// suspended / pending / rejected owners have no sellable supply:
+		// their nodes are excluded at admission (fail closed — a store
+		// error excludes too). The platform node is never affected and
+		// never triggers a profile read.
+		for name, tc := range map[string]struct {
+			profile    map[string]*LessorProfile
+			profileErr error
+			cands      []Candidate
+			wantErr    error
+			wantID     string
+			wantCalls  map[string]int
+		}{
+			"suspended owner excluded": {
+				profile: map[string]*LessorProfile{"u_a": {DisplayName: "Acme", Status: "suspended"}},
+				cands:   []Candidate{owned("pd_a", "nc_a", "u_a")},
+				wantErr: ErrNoCapacity,
+			},
+			"pending owner excluded": {
+				profile: map[string]*LessorProfile{"u_a": {DisplayName: "Acme", Status: "pending"}},
+				cands:   []Candidate{owned("pd_a", "nc_a", "u_a")},
+				wantErr: ErrNoCapacity,
+			},
+			"rejected owner excluded": {
+				profile: map[string]*LessorProfile{"u_a": {DisplayName: "Acme", Status: "rejected"}},
+				cands:   []Candidate{owned("pd_a", "nc_a", "u_a")},
+				wantErr: ErrNoCapacity,
+			},
+			"active owner admitted": {
+				profile: map[string]*LessorProfile{"u_a": {DisplayName: "Acme", Status: LessorProfileActive}},
+				cands:   []Candidate{owned("pd_a", "nc_a", "u_a")},
+				wantID:  "pd_a",
+			},
+			"profile store error fails closed": {
+				profile:    map[string]*LessorProfile{"u_a": {DisplayName: "Acme", Status: LessorProfileActive}},
+				profileErr: errors.New("boom"),
+				cands:      []Candidate{owned("pd_a", "nc_a", "u_a")},
+				wantErr:    ErrNoCapacity,
+			},
+			"only the active owner's node is ranked": {
+				profile: map[string]*LessorProfile{
+					"u_a": {DisplayName: "Acme", Status: "suspended"},
+					"u_c": {DisplayName: "Cada", Status: LessorProfileActive},
+				},
+				cands:  []Candidate{owned("pd_a", "nc_a", "u_a"), owned("pd_c", "nc_c", "u_c")},
+				wantID: "pd_c",
+			},
+			"platform node unaffected by the gate": {
+				profile: map[string]*LessorProfile{},
+				cands:   []Candidate{baseCandidate("pd_b", "nc_b", ""), owned("pd_a", "nc_a", "u_a")},
+				wantID:  "pd_b",
+			},
+			"two nodes of one owner: one profile call (memoised per Select)": {
+				profile: map[string]*LessorProfile{"u_a": {DisplayName: "Acme", Status: LessorProfileActive}},
+				cands:   []Candidate{owned("pd_a", "nc_a", "u_a"), owned("pd_a2", "nc_a", "u_a")},
+				wantID:  "pd_a",
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				store := baseStore()
+				store.bench = map[string][]Benchmark{
+					"nc_a\x00rc-12": {bench("b_a", "nc_a", "rc-12", 200000, "100", "50", fresh)},
+					"nc_c\x00rc-12": {bench("b_c", "nc_c", "rc-12", 200000, "50", "100", fresh)},
+				}
+				store.profile = tc.profile
+				store.profileErr = tc.profileErr
+				res, err := testRouter(t, store).Select(context.Background(), baseInput(StrategyBestValue, tc.cands...))
+				if tc.wantErr != nil {
+					if !errors.Is(err, tc.wantErr) {
+						t.Fatalf("err = %v, want %v", err, tc.wantErr)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("err = %v, want success", err)
+				}
+				if res.DeploymentID != tc.wantID {
+					t.Fatalf("deployment = %q, want %q", res.DeploymentID, tc.wantID)
+				}
+				if _, called := store.profileCalls[""]; called {
+					t.Fatal("platform node (owner \"\") must never call the profile store")
+				}
+				if tc.wantCalls == nil {
+					return
+				}
+				for owner, n := range tc.wantCalls {
+					if store.profileCalls[owner] != n {
+						t.Fatalf("profile calls = %v, want %v", store.profileCalls, tc.wantCalls)
+					}
+				}
+			})
+		}
+		// The memo pin (the table returns early on wantErr/wantID checks):
+		// two owned candidates of ONE owner share one store call per Select.
+		store := baseStore()
+		store.bench = map[string][]Benchmark{
+			"nc_a\x00rc-12": {bench("b_a", "nc_a", "rc-12", 200000, "100", "50", fresh)},
+		}
+		store.profile = map[string]*LessorProfile{"u_a": {DisplayName: "Acme", Status: LessorProfileActive}}
+		_, err := testRouter(t, store).Select(context.Background(), baseInput(StrategyBestValue,
+			owned("pd_a", "nc_a", "u_a"), owned("pd_a2", "nc_a", "u_a")))
+		if err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if store.profileCalls["u_a"] != 1 {
+			t.Fatalf("profile calls = %v, want u_a exactly once (admission + ranking share the memo)", store.profileCalls)
 		}
 	})
 
