@@ -405,3 +405,148 @@ func TestInt_PendingBatchFailClosedWithoutPlatformSigner(t *testing.T) {
 		t.Fatalf("pool wallet balance = %s, want 999.900000 (1000.00 - 0.10 flow charge)", poolBalance)
 	}
 }
+
+// TestInt_UndeclaredSelfUseViolationDedupeAndFailOpen pins the B3-04 §6.15
+// undeclared-self-use recording (DECISIONS B3-04(7)): runtime use on an OWNED
+// node outside ANY declared window is exactly one deduped reputation
+// 'violation' per usage batch (ref_id = batch_id, one event, no drain); a
+// batch covered by a declared window records nothing; a replayed batch never
+// double-counts; a platform (unowned) node never records; and an unknown
+// region zone fails OPEN for the record — an uncheckable calendar must never
+// mint a false violation (the admission gate stays the fail-closed authority).
+func TestInt_UndeclaredSelfUseViolationDedupeAndFailOpen(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("undself_%d", time.Now().UnixNano())
+	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+	leaseID, _ := createSignedLease(t, ctx, pool, f)
+
+	nodesSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerID := f.userID
+	nodeID := "nd_undself_" + suffix
+	if _, err := nodesSvc.Register(ctx, nodes.RegisterInput{
+		ID: nodeID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform,
+		CertFp: "sha256:" + strings.Repeat("ae", 32),
+	}); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE leases SET node_id = $1, state = 'active' WHERE id = $2`, nodeID, leaseID); err != nil {
+		t.Fatalf("attach node: %v", err)
+	}
+	// The node is owned by the fixture user: the undeclared-self-use path
+	// only exists for owned nodes.
+	if _, err := pool.Exec(ctx, `UPDATE nodes SET owner_id = $2 WHERE id = $1`, nodeID, ownerID); err != nil {
+		t.Fatalf("set owner: %v", err)
+	}
+
+	violations := func() (int, string) {
+		t.Helper()
+		var n int
+		var ref string
+		if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(min(ref_id), '') FROM lessor_reputation_events
+			WHERE owner_id = $1 AND kind = 'violation'`, ownerID).Scan(&n, &ref); err != nil {
+			t.Fatalf("count violations: %v", err)
+		}
+		return n, ref
+	}
+	useEvents := func(node string) int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = $1 AND payload->>'node_id' = $2`,
+			nodes.EventUndeclaredSelfUse, node).Scan(&n); err != nil {
+			t.Fatalf("count events: %v", err)
+		}
+		return n
+	}
+	report := func(node, batchID string, ws, we time.Time) {
+		t.Helper()
+		res, err := nodesSvc.ReportUsageBatch(ctx, node, nodes.UsageBatchInput{
+			BatchID: batchID, LeaseID: leaseID,
+			TokensIn: 1_000_000, TokensOut: 0, TokensCache: 0,
+			WindowStart: ws, WindowEnd: we,
+		})
+		if err != nil || !res.Accepted {
+			t.Fatalf("ReportUsageBatch %s = %+v err=%v", batchID, res, err)
+		}
+	}
+
+	// (1) Uncovered use on an owned node: exactly one deduped violation with
+	// ref_id = batch_id and one platform-scoped event. The node is NOT
+	// drained on this path (no drain window may appear).
+	report(nodeID, "ub_uncov_"+suffix, now, now.Add(time.Second))
+	if n, ref := violations(); n != 1 || ref != "ub_uncov_"+suffix {
+		t.Fatalf("violations after uncovered batch = %d ref=%q, want 1 / the batch id", n, ref)
+	}
+	if n := useEvents(nodeID); n != 1 {
+		t.Fatalf("node.undeclared_self_use events = %d, want 1", n)
+	}
+	var drainCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM node_availability WHERE node_id = $1 AND status IN ('draining','drained','active')`, nodeID).
+		Scan(&drainCount); err != nil || drainCount != 0 {
+		t.Fatalf("drain windows = %d err=%v, want 0 (a violation is never drained)", drainCount, err)
+	}
+
+	// (2) Replay of the SAME batch: accepted as duplicate, never double-counted.
+	report(nodeID, "ub_uncov_"+suffix, now, now.Add(time.Second))
+	if n, _ := violations(); n != 1 {
+		t.Fatalf("violations after replay = %d, want 1 (deduped by batch id)", n)
+	}
+	if n := useEvents(nodeID); n != 1 {
+		t.Fatalf("events after replay = %d, want 1", n)
+	}
+
+	// (3) Use inside a DECLARED self_use window is covered -> no violation.
+	if _, err := pool.Exec(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, status, min_lead_hours, created_at, updated_at)
+		VALUES ($1, $2, $3, 'self_use', $4, $5, 'declared', 0, $6, $6)`,
+		"na_undself_"+suffix, nodeID, ownerID, now.Add(2*time.Minute), now.Add(4*time.Minute), now); err != nil {
+		t.Fatalf("declare self_use window: %v", err)
+	}
+	report(nodeID, "ub_cov_"+suffix, now.Add(3*time.Minute), now.Add(3*time.Minute+time.Second))
+	if n, _ := violations(); n != 1 {
+		t.Fatalf("violations after covered batch = %d, want 1 (covered use is not undeclared)", n)
+	}
+
+	// (4) Platform node (no owner): never records, even for uncovered use.
+	platformNode := "nd_undself_plat_" + suffix
+	if _, err := nodesSvc.Register(ctx, nodes.RegisterInput{
+		ID: platformNode, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform,
+		CertFp: "sha256:" + strings.Repeat("af", 32),
+	}); err != nil {
+		t.Fatalf("Register platform node: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE leases SET node_id = $1 WHERE id = $2`, platformNode, leaseID); err != nil {
+		t.Fatalf("attach platform node: %v", err)
+	}
+	report(platformNode, "ub_plat_"+suffix, now.Add(time.Minute), now.Add(time.Minute+time.Second))
+	if n, _ := violations(); n != 1 {
+		t.Fatalf("violations after platform batch = %d, want 1 (platform nodes are never recorded)", n)
+	}
+
+	// (5) Unknown region zone: fail OPEN for the reputation record — the
+	// batch is accepted and NO violation is minted (an uncheckable calendar
+	// must never produce a false positive).
+	badRegion := "zz-bad_" + suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ($1, 'CNY', 'Not/AZone', 'XX', true)`, badRegion); err != nil {
+		t.Fatalf("seed bad-zone region: %v", err)
+	}
+	badNode := "nd_undself_badtz_" + suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ($1, $2, 'dgx-spark-128g', 'same_city', 'platform', $3, 'available', $4)`,
+		badNode, badRegion, "certfp_"+badNode, ownerID); err != nil {
+		t.Fatalf("seed bad-zone node: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE leases SET region_id = $2, node_id = $3 WHERE id = $1`, leaseID, badRegion, badNode); err != nil {
+		t.Fatalf("move lease to bad-zone region: %v", err)
+	}
+	report(badNode, "ub_badtz_"+suffix, now.Add(90*time.Second), now.Add(90*time.Second+time.Second))
+	if n, _ := violations(); n != 1 {
+		t.Fatalf("violations after unknown-zone batch = %d, want 1 (unknown zone fails open for the record)", n)
+	}
+}

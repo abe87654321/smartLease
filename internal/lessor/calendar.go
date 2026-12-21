@@ -237,12 +237,16 @@ func (w CalendarWindow) windowLocked(now time.Time, loc *time.Location) bool {
 	return !s.After(now.Add(lead))
 }
 
-// parseWallClock parses a "HH:MM" (or "HH:MM:SS") wall-clock string.
+// parseWallClock parses a "HH:MM" wall-clock string — the stored weekly
+// window format. A third component (seconds) is REJECTED, not tolerated:
+// weekly windows are 1 h aligned, the validation layer only ever writes
+// "HH:00", and silently dropping seconds would let a non-hour-aligned window
+// be stored that the 1 h alignment invariant says cannot exist.
 func parseWallClock(s string) (hour, minute int, err error) {
 	s = strings.TrimSpace(s)
 	parts := strings.Split(s, ":")
-	if len(parts) != 2 && len(parts) != 3 {
-		return 0, 0, fmt.Errorf("%w: wall clock %q must be HH:MM", ErrCalendarInvalid, s)
+	if len(parts) != 2 {
+		return 0, 0, fmt.Errorf("%w: wall clock %q must be HH:MM (seconds are not allowed)", ErrCalendarInvalid, s)
 	}
 	vals := make([]int, len(parts))
 	for i, p := range parts {
@@ -257,8 +261,8 @@ func parseWallClock(s string) (hour, minute int, err error) {
 		if i == 0 && v > 23 {
 			return 0, 0, fmt.Errorf("%w: wall clock %q has an invalid hour", ErrCalendarInvalid, s)
 		}
-		if i >= 1 && v > 59 {
-			return 0, 0, fmt.Errorf("%w: wall clock %q has an invalid minute/second", ErrCalendarInvalid, s)
+		if i == 1 && v > 59 {
+			return 0, 0, fmt.Errorf("%w: wall clock %q has an invalid minute", ErrCalendarInvalid, s)
 		}
 		vals[i] = v
 	}
@@ -273,7 +277,10 @@ func isHourAligned(t time.Time) bool {
 // weeklyOccurrences returns the UTC intervals of every occurrence of a
 // weekly window that intersects [spanStart, spanEnd), expanded in the
 // node's local timezone (wall-clock semantics, DST-safe via time.Date).
-// Weekly windows never cross midnight (StartLocal < EndLocal is validated).
+// Weekly windows never cross midnight: ValidateCalendarDeclare rejects
+// start_local >= end_local, so every occurrence fits inside one local day
+// (the `!e.After(s)` guard below is defense in depth against rows written
+// before that validation existed).
 func weeklyOccurrences(w CalendarWindow, loc *time.Location, spanStart, spanEnd time.Time) [][2]time.Time {
 	if w.Weekday == nil || w.StartLocal == nil || w.EndLocal == nil {
 		return nil
@@ -571,8 +578,13 @@ func ValidateCalendarDeclare(in DeclareParams, now time.Time) (CalendarWindow, e
 		if m1 != 0 || m2 != 0 {
 			return CalendarWindow{}, fmt.Errorf("%w: weekly windows are 1 h aligned (minutes must be 00)", ErrCalendarInvalid)
 		}
-		if h1 == h2 {
-			return CalendarWindow{}, fmt.Errorf("%w: a weekly window needs a non-zero length", ErrCalendarInvalid)
+		// Midnight-crossing windows (end before start, e.g. 22:00 -> 06:00)
+		// are rejected: weeklyOccurrences expands each occurrence within a
+		// single local day, so such a window would expand to ZERO occurrences
+		// — a silently dead window (never sellable, never covering). The
+		// window must be a proper same-day interval: start < end.
+		if !(h1 < h2) {
+			return CalendarWindow{}, fmt.Errorf("%w: weekly windows must not cross midnight (start_local must be before end_local)", ErrCalendarInvalid)
 		}
 		startLocal := fmt.Sprintf("%02d:00", h1)
 		endLocal := fmt.Sprintf("%02d:00", h2)

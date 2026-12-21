@@ -992,3 +992,136 @@ func assertLeaseNodeState(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 		t.Fatalf("lease state=%s version=%d node=%v, want %s/%d/%s", state, version, nodeID, wantState, wantVersion, wantNodeID)
 	}
 }
+
+// TestInt_HeartbeatCalendarSkipLoopPicksAdmittedAndStaysBounded pins the
+// B3-04 §6.15 heartbeat lease pickup (DECISIONS B3-04(7)): on an owned node
+// a signed lease whose period the node's calendar rejects stays 'signed'
+// and is skipped (its id joins the deterministic exclusion set), the NEXT
+// admitted lease is picked; and the skip loop is bounded — a tick flooded
+// with more calendar-blocked candidates than maxCalendarSkipLeases (64)
+// terminates without an assignment instead of looping, leaving every
+// candidate signed for the next tick. It is never a client error.
+func TestInt_HeartbeatCalendarSkipLoopPicksAdmittedAndStaysBounded(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("hbskip_%d", time.Now().UnixNano())
+	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+
+	nodesSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownerID := f.userID
+	registerOwnedNode := func(id, certFp string) {
+		t.Helper()
+		if _, err := nodesSvc.Register(ctx, nodes.RegisterInput{
+			ID: id, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+			LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform,
+			CertFp: "sha256:" + certFp,
+		}); err != nil {
+			t.Fatalf("Register %s: %v", id, err)
+		}
+		if _, err := pool.Exec(ctx, `UPDATE nodes SET owner_id = $2 WHERE id = $1`, id, ownerID); err != nil {
+			t.Fatalf("set owner on %s: %v", id, err)
+		}
+	}
+	declareWindow := func(id, nodeID, kind string, ws, we time.Time) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, status, min_lead_hours, created_at, updated_at)
+			VALUES ($1, $2, $3, $4, $5, $6, 'declared', 0, $7, $7)`,
+			id, nodeID, ownerID, kind, ws, we, now); err != nil {
+			t.Fatalf("declare %s window: %v", kind, err)
+		}
+	}
+	seedRawSignedLease := func(id string, ws, we, createdAt time.Time) {
+		t.Helper()
+		body := `{"parties":{"lessor":{"node_class":"dgx-spark-128g","node_trust":"platform"}},"node":{"location_class":"same_city"}}`
+		if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end, created_at)
+			VALUES ($1, $2, $3, 'cn-gd', 'signed', $4, $5, $6)`,
+			id, f.walletID, f.agentID, ws, we, createdAt); err != nil {
+			t.Fatalf("seed lease %s: %v", id, err)
+		}
+		hash := make([]byte, 32)
+		copy(hash, []byte(id))
+		if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash)
+			VALUES ($1, $2, $3::jsonb, $4)`, "ct_"+id, id, body, hash); err != nil {
+			t.Fatalf("seed contract for %s: %v", id, err)
+		}
+	}
+
+	// --- Node A: one blocked + one admitted lease --------------------------
+	nodeA := "nd_hbskip_a_" + suffix
+	registerOwnedNode(nodeA, "aa")
+	// The self_use window blocks the lease's default period [now, now+24h);
+	// the sold window admits the second lease's moved period.
+	declareWindow("na_hbskip_self_"+suffix, nodeA, "self_use", now.Add(time.Hour), now.Add(2*time.Hour))
+	declareWindow("na_hbskip_sold_"+suffix, nodeA, "sold", now.Add(3*time.Hour), now.Add(5*time.Hour))
+
+	// Both leases are signed on this node's class with the default period
+	// [now, now+24h); the blocked one keeps it (it overlaps the self_use
+	// window), the admitted one is moved inside the sold window. created_at
+	// orders the deterministic pickup: blocked first.
+	leaseBlocked, _ := createSignedLease(t, ctx, pool, f)
+	leaseAdmitted, _ := createSignedLease(t, ctx, pool, f)
+	if _, err := pool.Exec(ctx, `UPDATE leases SET period_start = $2, period_end = $3, created_at = $4 WHERE id = $1`,
+		leaseAdmitted, now.Add(3*time.Hour+30*time.Minute), now.Add(4*time.Hour+30*time.Minute), now.Add(time.Microsecond)); err != nil {
+		t.Fatalf("move admitted lease period: %v", err)
+	}
+
+	state, err := nodesSvc.Heartbeat(ctx, nodeA, 0)
+	if err != nil {
+		t.Fatalf("Heartbeat nodeA: %v", err)
+	}
+	if state.Assignment == nil || state.Assignment.LeaseID != leaseAdmitted {
+		t.Fatalf("nodeA assignment = %+v, want the ADMITTED lease %s (the calendar-blocked lease %s must be skipped, not returned as an error)",
+			state.Assignment, leaseAdmitted, leaseBlocked)
+	}
+	leaseState := func(id string) string {
+		t.Helper()
+		var st string
+		if err := pool.QueryRow(ctx, `SELECT state FROM leases WHERE id = $1`, id).Scan(&st); err != nil {
+			t.Fatalf("query lease %s: %v", id, err)
+		}
+		return st
+	}
+	if st := leaseState(leaseBlocked); st != "signed" {
+		t.Fatalf("calendar-blocked lease state = %q, want signed (stays signed, skipped deterministically)", st)
+	}
+	if st := leaseState(leaseAdmitted); st != "provisioning" {
+		t.Fatalf("admitted lease state = %q, want provisioning (picked up)", st)
+	}
+
+	// --- Node B: 65 calendar-blocked candidates -> bounded, no assignment -
+	nodeB := "nd_hbskip_b_" + suffix
+	registerOwnedNode(nodeB, "ab")
+	declareWindow("na_hbskip_b_self_"+suffix, nodeB, "self_use", now, now.Add(2*time.Hour))
+	// 65 > maxCalendarSkipLeases (64): the tick must terminate (no
+	// assignment, no error) with every candidate still signed.
+	for i := 0; i < 65; i++ {
+		id := fmt.Sprintf("ls_hbskipb%02d_%s", i, suffix)
+		seedRawSignedLease(id, now.Add(30*time.Minute), now.Add(60*time.Minute), now.Add(time.Duration(i+1)*time.Microsecond))
+	}
+	stateB, err := nodesSvc.Heartbeat(ctx, nodeB, 0)
+	if err != nil {
+		t.Fatalf("Heartbeat nodeB: %v (a flooded tick must terminate, not loop or error)", err)
+	}
+	if stateB.Assignment != nil {
+		t.Fatalf("nodeB assignment = %+v, want none (all candidates calendar-blocked)", stateB.Assignment)
+	}
+	var signedCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM leases WHERE region_id = 'cn-gd' AND state = 'signed' AND node_id IS NULL
+		AND id LIKE 'ls_hbskipb%%' || $1`, suffix).Scan(&signedCount); err != nil {
+		t.Fatal(err)
+	}
+	if signedCount != 65 {
+		t.Fatalf("nodeB signed candidates = %d, want 65 (none consumed or mutated by the bounded tick)", signedCount)
+	}
+	var nodeBStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, nodeB).Scan(&nodeBStatus); err != nil {
+		t.Fatal(err)
+	}
+	if nodeBStatus != "available" {
+		t.Fatalf("nodeB status = %q, want available (a bounded tick never assigns)", nodeBStatus)
+	}
+}

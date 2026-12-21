@@ -429,10 +429,9 @@ func TestSec_SI36_AdmissionFailsClosedAndOrdered(t *testing.T) {
 		t.Fatalf("store-error outcome = %s, want no_capacity (fail closed)", out)
 	}
 
-	// A calendar collision on the renewal period is a HARD 409 — never
-	// pending_confirmation: the API maps the dedicated renewal error to
-	// 409 NO_CAPACITY, and the renewal job treats it as skippable (it does
-	// not fail the queue).
+	// A calendar collision on the explicit renewal period is a HARD 409 —
+	// never pending_confirmation: the API maps the dedicated renewal error
+	// to 409 NO_CAPACITY.
 	leaseSrc, err := os.ReadFile(filepath.Join("..", "..", "cmd", "api", "lease.go"))
 	if err != nil {
 		t.Fatalf("read cmd/api/lease.go: %v", err)
@@ -446,13 +445,37 @@ func TestSec_SI36_AdmissionFailsClosedAndOrdered(t *testing.T) {
 			t.Errorf("ErrRenewalCalendarBlocked must map to 409 NO_CAPACITY (missing %q)", want)
 		}
 	}
+	// B3-04 fix round 1: the renewal JOB never skips a calendar block. The
+	// block is a DENIAL that the evaluator resolves by moving the lease to
+	// expiring (calendarDeniedExpiring) — if ErrRenewalCalendarBlocked ever
+	// escaped the evaluator, the job would have to fail loudly instead of
+	// silently leaving the lease active past period_end. And the gate sits
+	// INSIDE the decision switch: renewing decisions are gated, the expire
+	// branch never is (a self-use window must not block a non-extension).
 	renewalSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "lease", "renewal.go"))
 	if err != nil {
 		t.Fatalf("read internal/lease/renewal.go: %v", err)
 	}
 	jobBody := si35FuncBody(string(renewalSrc), "func isSkippableLeaseJobError(")
-	if jobBody == "" || !strings.Contains(jobBody, "ErrRenewalCalendarBlocked") {
-		t.Error("isSkippableLeaseJobError must include ErrRenewalCalendarBlocked (the renewal job skips, it does not fail)")
+	if jobBody == "" {
+		t.Fatal("isSkippableLeaseJobError not found in renewal.go")
+	}
+	if strings.Contains(jobBody, "ErrRenewalCalendarBlocked") {
+		t.Error("isSkippableLeaseJobError must NOT include ErrRenewalCalendarBlocked (a calendar block is a denial, not a skip)")
+	}
+	if !strings.Contains(string(renewalSrc), "func calendarDeniedExpiring(") {
+		t.Error("calendarDeniedExpiring missing: a blocked renewal must move the lease to expiring, not escape as an error")
+	}
+	switchBody := si35FuncBody(string(renewalSrc), "func (s *Service) applyRenewalDecision(")
+	if switchBody == "" {
+		t.Fatal("applyRenewalDecision not found in renewal.go")
+	}
+	if !strings.Contains(switchBody, "renewalCalendarGate(") {
+		t.Error("applyRenewalDecision must run the §6.15 calendar gate for renewing decisions")
+	}
+	expireCase := si36SameCaseBlock(switchBody, "case RenewalActionExpire:")
+	if strings.Contains(expireCase, "renewalCalendarGate(") || strings.Contains(expireCase, "calendarDeniedExpiring(") {
+		t.Error("the expire branch must never run the calendar gate (a self-use window must not block the expiry of a lease that is not being extended)")
 	}
 }
 
@@ -616,5 +639,75 @@ func TestSec_SI36_DrainCompleteStrictBody(t *testing.T) {
 		if rec.Code != http.StatusBadRequest || backend.calls != before {
 			t.Fatalf("%s status=%d calls=%d, want 400/no backend call", name, rec.Code, backend.calls)
 		}
+	}
+}
+
+// SI-36 (e): the §6.15 calendar's two remaining enforcement points.
+// (1) The heartbeat lease-pickup skip loop is BOUNDED (maxCalendarSkipLeases)
+// and deterministic (each calendar-blocked signed lease joins the exclusion
+// set); the gate runs ONLY for owned nodes (platform nodes keep today's
+// behaviour), and a blocked lease is skipped, never an error.
+// (2) Undeclared self-use records are owner-gated (platform nodes never
+// record), deduped (Has before Insert), and fail OPEN on an unknown region
+// zone — an uncheckable calendar must never mint a false violation.
+func TestSec_SI36_PickupLoopBoundedAndUndeclaredSelfUseSound(t *testing.T) {
+	regSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "nodes", "registry.go"))
+	if err != nil {
+		t.Fatalf("read internal/nodes/registry.go: %v", err)
+	}
+	body := si35FuncBody(string(regSrc), "func (s *Service) heartbeatOnce(")
+	if body == "" {
+		t.Fatal("heartbeatOnce not found in registry.go")
+	}
+	if !strings.Contains(body, "maxCalendarSkipLeases") {
+		t.Error("the pickup skip loop must be bounded by maxCalendarSkipLeases (a flooded tick must terminate)")
+	}
+	loop := si36SameCaseBlock(body, "for skipped := 0; ; skipped++ {")
+	if loop == "" {
+		// si36SameCaseBlock is switch-oriented; fall back to the whole body.
+		loop = body
+	}
+	if !strings.Contains(loop, "excluded = append(excluded, leaseRow.ID)") {
+		t.Error("a calendar-blocked lease must join the exclusion set (deterministic skip across ticks)")
+	}
+	if !strings.Contains(loop, "OwnerID.Valid") || !strings.Contains(loop, "admissionContextForTx(") {
+		t.Error("the pickup admission gate must run for owned nodes (admissionContextForTx under the node lock)")
+	}
+	if !strings.Contains(body, "FindSignedLeaseExcludingForUpdate(") {
+		t.Error("pickup must use the exclusion-aware query (FindSignedLeaseExcludingForUpdate)")
+	}
+
+	usageSrc, err := os.ReadFile(filepath.Join("..", "..", "internal", "nodes", "usage.go"))
+	if err != nil {
+		t.Fatalf("read internal/nodes/usage.go: %v", err)
+	}
+	reportBody := si35FuncBody(string(usageSrc), "func (s *Service) ReportUsageBatch(")
+	if reportBody == "" {
+		t.Fatal("ReportUsageBatch not found in usage.go")
+	}
+	if !strings.Contains(reportBody, "nodeRow.OwnerID.Valid") || !strings.Contains(reportBody, "recordUndeclaredSelfUse(") {
+		t.Error("undeclared self-use must be owner-gated (nodeRow.OwnerID.Valid) — platform nodes never record")
+	}
+	recBody := si35FuncBody(string(usageSrc), "func (s *Service) recordUndeclaredSelfUse(")
+	if recBody == "" {
+		t.Fatal("recordUndeclaredSelfUse not found in usage.go")
+	}
+	if !strings.Contains(recBody, "time.LoadLocation(") || !strings.Contains(recBody, "HasUndeclaredSelfUseViolation(") ||
+		!strings.Contains(recBody, "InsertUndeclaredSelfUseViolation(") {
+		t.Error("recordUndeclaredSelfUse must read the zone, dedupe (Has) and insert the violation row")
+	}
+	hasIdx := strings.Index(recBody, "HasUndeclaredSelfUseViolation(")
+	insIdx := strings.Index(recBody, "InsertUndeclaredSelfUseViolation(")
+	if hasIdx < 0 || insIdx < 0 || hasIdx > insIdx {
+		t.Error("the dedupe check (HasUndeclaredSelfUseViolation) must run BEFORE the violation insert — a replay must never double-count")
+	}
+	// The unknown-zone branch fails OPEN for the REPUTATION record: the zone
+	// is read before the dedupe check, and its error path returns nil (no
+	// violation) — an uncheckable calendar must never mint a false positive.
+	loadIdx := strings.Index(recBody, "time.LoadLocation(")
+	if loadIdx < 0 || loadIdx > hasIdx {
+		t.Error("recordUndeclaredSelfUse must resolve the region zone (time.LoadLocation) before recording")
+	} else if !strings.Contains(recBody[loadIdx:hasIdx], "return nil") {
+		t.Error("an unknown region zone must fail open (return nil, no violation) — the admission gate stays the fail-closed authority")
 	}
 }

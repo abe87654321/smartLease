@@ -1,6 +1,7 @@
 package lease
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math/rand"
@@ -10,8 +11,10 @@ import (
 
 	"github.com/shopspring/decimal"
 
+	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/caps"
 	"github.com/ql/compute-lease/internal/contract"
+	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/policy"
 )
@@ -567,5 +570,31 @@ func TestSec_SI17_RenewalNeverExceedsCapsOrMaxCostWithoutConfirmation(t *testing
 		if effectiveMode == "ask" && dec.Action == RenewalActionRenewAuto {
 			t.Fatalf("iter %d: ask mode auto-renewed: %+v", iter, dec)
 		}
+	}
+}
+
+// B3-04 fix round 1: a calendar block on a renewal decision is a DENIAL, not
+// a skip. If ErrRenewalCalendarBlocked ever escapes the evaluator, the
+// renewal job must fail loudly instead of leaving the lease active past
+// period_end; and a lease with no node is never calendar-gated (the gate
+// must not even touch the store).
+func TestRenewalCalendarGateSkippableAndNodeless(t *testing.T) {
+	if isSkippableLeaseJobError(ErrRenewalCalendarBlocked) {
+		t.Fatal("ErrRenewalCalendarBlocked must not be skippable: the evaluator resolves a block by moving the lease to expiring, so the job must fail loudly if it ever escapes")
+	}
+	// The other job errors stay skippable (the job keeps serving healthy
+	// leases).
+	for _, err := range []error{
+		ErrInvalidStateTransition, ErrLeaseNotFound, ErrContractNotFound,
+		ErrAgentNotActive, billing.ErrNoOpenHold,
+	} {
+		if !isSkippableLeaseJobError(err) {
+			t.Errorf("isSkippableLeaseJobError(%v) = false, want true", err)
+		}
+	}
+	// No node -> never gated, no store access at all (q is nil on purpose).
+	gated, err := renewalCalendarGate(context.Background(), nil, db.Lease{}, renewalComputation{}, time.Now())
+	if err != nil || gated {
+		t.Fatalf("renewalCalendarGate(no node) = (%v, %v), want (false, nil)", gated, err)
 	}
 }

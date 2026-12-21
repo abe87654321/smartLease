@@ -50,14 +50,24 @@ const (
 	ReasonMaxCostExceeded     = "MAX_COST_PER_RENEWAL_EXCEEDED"
 	ReasonInsufficientBalance = "INSUFFICIENT_BALANCE"
 	ReasonRenewalApproved     = "RENEWAL_APPROVED"
+	// ReasonRenewalCalendarBlocked marks a calendar-DENIED renewal (B3-04
+	// fix round 1): the evaluator moved the lease to expiring without a
+	// confirmation because the node's sale calendar does not admit the new
+	// period. It rides the RenewalResult; the transition ledger payload
+	// carries only the server-owned trigger (renewal_off_or_denied).
+	ReasonRenewalCalendarBlocked = "RENEWAL_CALENDAR_BLOCKED"
 )
 
-// ErrRenewalCalendarBlocked is returned when the lease node's sale calendar
-// does not admit the renewal period (B3-04, §6.15): the renewal is a HARD
-// 409 NO_CAPACITY and NEVER becomes pending_confirmation (DECISIONS B3-01
-// fix round 1, Q2). On the worker path blocked leases are skipped (logged,
-// retried next evaluation pass); on the Renew path the un-consumed
-// confirmation survives (the transaction rolls back) for a later attempt.
+// ErrRenewalCalendarBlocked is returned from the EXPLICIT Renew path when
+// the lease node's sale calendar does not admit the renewal period
+// (B3-04, §6.15): a HARD 409 NO_CAPACITY, NEVER pending_confirmation
+// (DECISIONS B3-01 fix round 1, Q2). The transaction rolls back, so the
+// un-consumed confirmation survives for a later attempt.
+//
+// The renewal JOB never returns it (B3-04 fix round 1): a calendar block on
+// a renewal decision is a DENIAL, not a skip — the evaluator transitions
+// the lease to expiring (applyRenewalDecision) so no lease stays active
+// past period_end on a node the lessor took back for self-use.
 var ErrRenewalCalendarBlocked = errors.New("lease: renewal blocked by the node's sale calendar")
 
 // renewalCalendarAdmitted checks the node's §6.15 admission over
@@ -985,6 +995,13 @@ func applyRenewalLocked(ctx context.Context, tx pgx.Tx, leaseRow db.Lease, comp 
 // its notice window. Auto-renewals extend the lease and reserve a new hold;
 // ask/fallback outcomes create a pending renew confirmation and move the lease
 // to expiring; off/inactive/stop_after outcomes move it to expiring.
+//
+// B3-04 (§6.15): the node's sale calendar gates every decision that would
+// take a NEW period. A blocked renewal is a denial — the lease moves to
+// expiring with NO confirmation (never pending_confirmation) and the grace
+// timer (RunLeaseTimers) terminates it at period_end + GracePeriod. An
+// expire decision is never gated: a self-use window must not block the
+// expiry of a lease that is not being extended.
 func (s *Service) RunRenewalEvaluation(ctx context.Context) ([]RenewalResult, error) {
 	now := s.now().UTC()
 	tx, err := s.db.Begin(ctx)
@@ -1015,6 +1032,15 @@ func (s *Service) RunRenewalEvaluation(ctx context.Context) ([]RenewalResult, er
 	return results, errors.Join(skipped...)
 }
 
+// isSkippableLeaseJobError reports errors for which the renewal job may
+// safely skip one lease and continue with the next (the lease will be
+// re-listed on a later tick, or is in a state that makes evaluation moot).
+//
+// ErrRenewalCalendarBlocked is deliberately NOT skippable (B3-04 fix
+// round 1): a calendar block is a DENIAL that the evaluator handles by
+// moving the lease to expiring, so the error can no longer escape
+// evaluateRenewalLease — if it ever did, the job must fail loudly instead
+// of silently leaving the lease active past period_end.
 func isSkippableLeaseJobError(err error) bool {
 	return errors.Is(err, ErrInvalidStateTransition) ||
 		errors.Is(err, ErrLeaseNotFound) ||
@@ -1026,8 +1052,7 @@ func isSkippableLeaseJobError(err error) bool {
 		errors.Is(err, ErrVersionConflict) ||
 		errors.Is(err, billing.ErrNoOpenHold) ||
 		errors.Is(err, billing.ErrHoldState) ||
-		errors.Is(err, billing.ErrLeaseNotActive) ||
-		errors.Is(err, ErrRenewalCalendarBlocked)
+		errors.Is(err, billing.ErrLeaseNotActive)
 }
 
 func (s *Service) evaluateRenewalLease(ctx context.Context, leaseID string, now time.Time) (RenewalResult, error) {
@@ -1097,15 +1122,75 @@ func (s *Service) evaluateRenewalLease(ctx context.Context, leaseID string, now 
 		return RenewalResult{}, err
 	}
 
-	// B3-04 (§6.15, Q2): a calendar collision on the NEW period is a HARD
-	// rejection — never pending_confirmation. The cap path is orthogonal:
-	// it still applies when the calendar admits the period.
-	if leaseRow.NodeID.Valid {
-		if err := renewalCalendarAdmitted(ctx, q, leaseRow.NodeID.String, comp.NewPeriodStart, comp.NewPeriodEnd, now); err != nil {
-			return RenewalResult{}, err
-		}
-	}
+	// B3-04 fix round 1: the §6.15 calendar gate applies per decision in
+	// applyRenewalDecision — it covers the NEW period, which only exists
+	// if the lease is actually being renewed.
+	return s.applyRenewalDecision(ctx, tx, q, leaseRow, walletRow, comp, now)
+}
 
+// renewalCalendarGate runs the §6.15 admission over the NEW period under
+// the node row lock. It reports (true, nil) when the calendar BLOCKS the
+// period and (false, nil) when it admits it (no node, or a platform node).
+// A real store error is returned unchanged: it must fail the evaluation,
+// never be read as "blocked" (a store error is not a calendar decision).
+func renewalCalendarGate(ctx context.Context, q *db.Queries, leaseRow db.Lease, comp renewalComputation, now time.Time) (bool, error) {
+	if !leaseRow.NodeID.Valid {
+		return false, nil
+	}
+	err := renewalCalendarAdmitted(ctx, q, leaseRow.NodeID.String, comp.NewPeriodStart, comp.NewPeriodEnd, now)
+	if err == nil {
+		return false, nil
+	}
+	if errors.Is(err, ErrRenewalCalendarBlocked) {
+		return true, nil
+	}
+	return false, err
+}
+
+// calendarDeniedExpiring moves a calendar-blocked renewal to expiring
+// (B3-04 fix round 1): the renewal is DENIED — no confirmation is created,
+// no hold is reserved — and the grace timer (RunLeaseTimers) terminates the
+// lease at period_end + GracePeriod. This is what keeps an active lease
+// from outliving its period on a node the lessor took back for self-use
+// (the old code returned ErrRenewalCalendarBlocked here, the job skipped
+// it, and the lease sat active past period_end forever). The renter-facing
+// HARD 409 NO_CAPACITY remains on the explicit Renew path and on session
+// creation.
+func calendarDeniedExpiring(ctx context.Context, tx pgx.Tx, leaseRow db.Lease, comp renewalComputation, now time.Time) (RenewalResult, error) {
+	tr, err := transitionLocked(ctx, tx, leaseRow, TriggerRenewalOffOrDenied, "", nil, now)
+	if err != nil {
+		return RenewalResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RenewalResult{}, err
+	}
+	return RenewalResult{
+		LeaseID:         leaseRow.ID,
+		Action:          "expiring",
+		Mode:            comp.Decision.Mode,
+		ReasonCode:      ReasonRenewalCalendarBlocked,
+		RenewPeriodDays: comp.Decision.RenewPeriodDays,
+		Hold:            comp.Decision.Hold,
+		PeriodStart:     comp.NewPeriodStart.UTC(),
+		PeriodEnd:       comp.NewPeriodEnd.UTC(),
+		Note:            "renewal denied: the node's sale calendar does not admit the new period",
+		LedgerSeq:       tr.LedgerSeq,
+	}, nil
+}
+
+// applyRenewalDecision executes one computed renewal decision in the
+// caller's transaction (the caller already locked wallet/agent/lease and
+// computed comp, and rolls the transaction back on error). The §6.15
+// calendar gate (Q2: never pending_confirmation) applies ONLY to decisions
+// that renew the lease:
+//   - expire: no new period is taken, so the gate does not run at all —
+//     the lease moves to expiring (a self-use window on the node must never
+//     reject the expiry of a lease that is not being extended);
+//   - renew_auto / needs_confirmation: the gate runs over the NEW period
+//     under the node row lock. Admitted -> the pre-existing paths
+//     (confirmation+expiring / renewed hold). BLOCKED -> the renewal is
+//     denied via calendarDeniedExpiring (no confirmation, no hold).
+func (s *Service) applyRenewalDecision(ctx context.Context, tx pgx.Tx, q *db.Queries, leaseRow db.Lease, walletRow db.GetWalletByIDForUpdateRow, comp renewalComputation, now time.Time) (RenewalResult, error) {
 	switch comp.Decision.Action {
 	case RenewalActionExpire:
 		tr, err := transitionLocked(ctx, tx, leaseRow, TriggerRenewalOffOrDenied, "", nil, now)
@@ -1127,6 +1212,13 @@ func (s *Service) evaluateRenewalLease(ctx context.Context, leaseID string, now 
 			LedgerSeq:       tr.LedgerSeq,
 		}, nil
 	case RenewalActionNeedsConfirmation:
+		blocked, err := renewalCalendarGate(ctx, q, leaseRow, comp, now)
+		if err != nil {
+			return RenewalResult{}, err
+		}
+		if blocked {
+			return calendarDeniedExpiring(ctx, tx, leaseRow, comp, now)
+		}
 		_, subjectBytes, subjectHash, err := comp.subject(leaseRow, walletRow.Currency)
 		if err != nil {
 			return RenewalResult{}, err
@@ -1222,6 +1314,13 @@ func (s *Service) evaluateRenewalLease(ctx context.Context, leaseID string, now 
 			LedgerSeq:       tr.LedgerSeq,
 		}, nil
 	case RenewalActionRenewAuto:
+		blocked, err := renewalCalendarGate(ctx, q, leaseRow, comp, now)
+		if err != nil {
+			return RenewalResult{}, err
+		}
+		if blocked {
+			return calendarDeniedExpiring(ctx, tx, leaseRow, comp, now)
+		}
 		res, err := applyRenewalLocked(ctx, tx, leaseRow, comp, now, "auto", "")
 		if err != nil {
 			return RenewalResult{}, err

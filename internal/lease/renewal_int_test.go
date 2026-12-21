@@ -1205,3 +1205,240 @@ func TestInt_LeaseTimersAutoReleaseSuspendedLeaseBeforePeriodEnd(t *testing.T) {
 	assertRenewalHold(t, ctx, pool, f.holdID, "released", "2070.000000", "30.740000")
 	assertWallet(t, ctx, pool, f.walletID, "2969.260000", "0.000000")
 }
+
+// seedOwnedCalendarNode seeds an owned node (owner = ownerID) in cn-gd with
+// one declared self_use window covering [winStart, winEnd) — the §6.15
+// calendar-block fixture for renewal and admission tests.
+func seedOwnedCalendarNode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID, ownerID string, winStart, winEnd, now time.Time) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'available', $3)`,
+		nodeID, "certfp_"+nodeID, ownerID); err != nil {
+		t.Fatalf("seed node %s: %v", nodeID, err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, status, min_lead_hours, created_at, updated_at)
+		VALUES ($1, $2, $3, 'self_use', $4, $5, 'declared', 0, $6, $6)`,
+		"na_"+nodeID, nodeID, ownerID, winStart, winEnd, now); err != nil {
+		t.Fatalf("seed self_use window on %s: %v", nodeID, err)
+	}
+}
+
+func attachLeaseNode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID, nodeID string) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `UPDATE leases SET node_id = $2 WHERE id = $1`, leaseID, nodeID); err != nil {
+		t.Fatalf("attach node to lease: %v", err)
+	}
+}
+
+func countRenewalConfirmations(t *testing.T, ctx context.Context, pool *pgxpool.Pool, agentID string) int {
+	t.Helper()
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM confirmations WHERE agent_id = $1 AND kind = 'renew'`, agentID).
+		Scan(&n); err != nil {
+		t.Fatalf("count confirmations: %v", err)
+	}
+	return n
+}
+
+// TestInt_CalendarBlockedRenewalExpiringAndGraceTerminates pins B3-04 fix
+// round 1. The renewal evaluator runs the §6.15 calendar gate per DECISION,
+// not unconditionally before it:
+//   - an expire decision (renewal off) is never gated — a self-use window on
+//     the node must not reject the expiry of a lease that is not being
+//     extended (the pre-fix code ran the gate first, the job skipped the
+//     lease, and it stayed active past period_end forever);
+//   - a renewal decision (renew_auto / needs_confirmation) whose NEW period
+//     the calendar does not admit is a DENIAL: the lease moves to expiring
+//     with NO confirmation (never pending_confirmation) and the grace timer
+//     terminates it at period_end + GracePeriod, settling the hold.
+func TestInt_CalendarBlockedRenewalExpiringAndGraceTerminates(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+
+	// blockNode attaches an owned node with a self_use window over the
+	// lease's hypothetical NEW period [periodEnd, periodEnd+1d).
+	blockNode := func(leaseID, userID, suffix string, periodEnd, now time.Time) {
+		t.Helper()
+		nodeID := "nd_cal_" + suffix
+		seedOwnedCalendarNode(t, ctx, pool, nodeID, userID, periodEnd, periodEnd.AddDate(0, 0, 1).UTC(), now)
+		attachLeaseNode(t, ctx, pool, leaseID, nodeID)
+	}
+	terminateAfterGrace := func(t *testing.T, leaseID, walletID string, periodEnd time.Time, versionAfterEval int) {
+		t.Helper()
+		timerSvc := newRenewalService(t, pool, func() time.Time { return periodEnd.Add(lease.GracePeriod) })
+		trs, err := timerSvc.RunLeaseTimers(ctx)
+		if err != nil || len(trs) != 1 {
+			t.Fatalf("grace RunLeaseTimers = %+v err=%v, want 1 termination", trs, err)
+		}
+		if trs[0].From != lease.StateExpiring || trs[0].To != lease.StateTerminated {
+			t.Fatalf("grace termination = %+v, want expiring->terminated", trs[0])
+		}
+		assertRenewalLease(t, ctx, pool, leaseID, lease.StateTerminated, versionAfterEval+1, periodEnd, 1)
+		var held string
+		if err := pool.QueryRow(ctx, `SELECT held::text FROM wallets WHERE id = $1`, walletID).Scan(&held); err != nil {
+			t.Fatalf("query wallet held: %v", err)
+		}
+		if held != "0.000000" {
+			t.Fatalf("wallet held after grace termination = %s, want 0.000000 (the open hold must be settled)", held)
+		}
+	}
+
+	// --- (1) expire decision: the calendar gate must not run at all -------
+	t.Run("expire decision is never calendar gated", func(t *testing.T) {
+		suffix := fmt.Sprintf("calexp%d", time.Now().UnixNano())
+		pol := leaseTestPolicy()
+		pol.Renewal.Mode = "off"
+		f := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", pol, start, 1)
+		blockNode(f.leaseID, f.userID, suffix, f.periodEnd, start)
+
+		svc := newRenewalService(t, pool, func() time.Time { return f.periodStart })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 {
+			t.Fatalf("RunRenewalEvaluation = %+v err=%v, want 1 result (the calendar must not block the expiry)", results, err)
+		}
+		res := results[0]
+		if res.Action != "expiring" || res.ReasonCode != lease.ReasonRenewalOff {
+			t.Fatalf("expire result = %+v, want expiring/RENEWAL_OFF", res)
+		}
+		assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateExpiring, 4, f.periodEnd, 1)
+		if n := countRenewalConfirmations(t, ctx, pool, f.agentID); n != 0 {
+			t.Fatalf("confirmations after expire = %d, want 0", n)
+		}
+		assertRenewalHold(t, ctx, pool, f.holdID, "open", "69.000000", "0.000000")
+		terminateAfterGrace(t, f.leaseID, f.walletID, f.periodEnd, 4)
+	})
+
+	// --- (2) renew_auto: blocked -> expiring, no confirmation, no hold -----
+	t.Run("blocked renew_auto expires with no confirmation", func(t *testing.T) {
+		suffix := fmt.Sprintf("calauto%d", time.Now().UnixNano())
+		due := seedRenewalDueLease(t, ctx, pool, suffix, "1000.00", leaseTestPolicy(), start, "66.40")
+		seedSLASample(t, ctx, pool, due.leaseID, start.Add(12*time.Hour), true)
+		// The calendar blocks the NEW (third) period only.
+		seedOwnedCalendarNode(t, ctx, pool, "nd_cal_"+suffix, due.userID, due.periodEnd, due.periodEnd.AddDate(0, 0, 1).UTC(), due.periodStart)
+		attachLeaseNode(t, ctx, pool, due.leaseID, "nd_cal_"+suffix)
+
+		svc := newRenewalService(t, pool, func() time.Time { return due.currentPeriodStart })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 {
+			t.Fatalf("RunRenewalEvaluation = %+v err=%v, want 1 result", results, err)
+		}
+		res := results[0]
+		if res.Action != "expiring" || res.ReasonCode != lease.ReasonRenewalCalendarBlocked || res.Mode != "auto" {
+			t.Fatalf("blocked auto result = %+v, want expiring/RENEWAL_CALENDAR_BLOCKED/auto", res)
+		}
+		assertRenewalLease(t, ctx, pool, due.leaseID, lease.StateExpiring, 5, due.periodEnd, 1)
+		if n := countRenewalConfirmations(t, ctx, pool, due.agentID); n != 0 {
+			t.Fatalf("confirmations after blocked auto = %d, want 0 (never pending_confirmation)", n)
+		}
+		assertRenewalHold(t, ctx, pool, due.currentHoldID, "open", "69.000000", "0.000000")
+		terminateAfterGrace(t, due.leaseID, due.walletID, due.periodEnd, 5)
+	})
+
+	// --- (3) needs_confirmation: blocked -> expiring, NO confirmation ------
+	t.Run("blocked needs_confirmation expires with no confirmation", func(t *testing.T) {
+		suffix := fmt.Sprintf("calask%d", time.Now().UnixNano())
+		pol := leaseTestPolicy()
+		pol.Renewal.Mode = "ask"
+		f := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", pol, start, 1)
+		blockNode(f.leaseID, f.userID, suffix, f.periodEnd, start)
+
+		svc := newRenewalService(t, pool, func() time.Time { return f.periodStart })
+		results, err := svc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 {
+			t.Fatalf("RunRenewalEvaluation = %+v err=%v, want 1 result", results, err)
+		}
+		res := results[0]
+		if res.Action != "expiring" || res.ReasonCode != lease.ReasonRenewalCalendarBlocked || res.Mode != "ask" ||
+			res.ConfirmationID != "" {
+			t.Fatalf("blocked ask result = %+v, want expiring/RENEWAL_CALENDAR_BLOCKED/ask with no confirmation", res)
+		}
+		assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateExpiring, 4, f.periodEnd, 1)
+		if n := countRenewalConfirmations(t, ctx, pool, f.agentID); n != 0 {
+			t.Fatalf("confirmations after blocked ask = %d, want 0 (never pending_confirmation)", n)
+		}
+		assertRenewalHold(t, ctx, pool, f.holdID, "open", "69.000000", "0.000000")
+		terminateAfterGrace(t, f.leaseID, f.walletID, f.periodEnd, 4)
+	})
+
+	// --- (4) explicit Renew: calendar declared AFTER the confirmation -----
+	// Q2 hard 409: the renewal is refused, the confirmation is NOT consumed
+	// (the transaction rolls back) and survives for a later attempt once the
+	// window is gone.
+	t.Run("explicit renew stays a hard 409 and the confirmation survives", func(t *testing.T) {
+		suffix := fmt.Sprintf("calrenew%d", time.Now().UnixNano())
+		pol := leaseTestPolicy()
+		pol.Renewal.Mode = "ask"
+		f := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", pol, start, 1)
+		// The node has NO calendar yet: the evaluation may create the
+		// confirmation and move the lease to expiring.
+		seedOwnedCalendarNodeNoWindow(t, ctx, pool, "nd_cal_"+suffix, f.userID, start)
+		attachLeaseNode(t, ctx, pool, f.leaseID, "nd_cal_"+suffix)
+
+		evalSvc := newRenewalService(t, pool, func() time.Time { return f.periodStart })
+		results, err := evalSvc.RunRenewalEvaluation(ctx)
+		if err != nil || len(results) != 1 || results[0].Action != "pending_confirmation" {
+			t.Fatalf("RunRenewalEvaluation = %+v err=%v, want pending_confirmation (no calendar yet)", results, err)
+		}
+		confID := results[0].ConfirmationID
+		token := "qht_calrenew_" + suffix
+		approveRenewalConfirmation(t, ctx, pool, confID, f.userID, token, f.periodStart)
+
+		// The lessor declares a self_use window over the new period AFTER the
+		// confirmation was approved.
+		if _, err := pool.Exec(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, status, min_lead_hours, created_at, updated_at)
+			VALUES ($1, $2, $3, 'self_use', $4, $5, 'declared', 0, $6, $6)`,
+			"na_calrenew_"+suffix, "nd_cal_"+suffix, f.userID, f.periodEnd, f.periodEnd.AddDate(0, 0, 1).UTC(), f.periodStart); err != nil {
+			t.Fatalf("declare blocking self_use window: %v", err)
+		}
+
+		renewNow := f.periodStart.Add(2 * time.Hour)
+		renewSvc := newRenewalService(t, pool, func() time.Time { return renewNow })
+		_, err = renewSvc.Renew(ctx, lease.RenewInput{
+			LeaseID: f.leaseID, AgentID: f.agentID, ConfirmationID: confID, HumanToken: token,
+		})
+		if !errors.Is(err, lease.ErrRenewalCalendarBlocked) {
+			t.Fatalf("Renew err = %v, want ErrRenewalCalendarBlocked (HARD 409, never a silent pending)", err)
+		}
+		var confStatus string
+		if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, confID).Scan(&confStatus); err != nil {
+			t.Fatalf("query confirmation: %v", err)
+		}
+		if confStatus != "approved" {
+			t.Fatalf("confirmation status after blocked Renew = %q, want approved (un-consumed, survives for a later attempt)", confStatus)
+		}
+		assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateExpiring, 4, f.periodEnd, 1)
+		assertRenewalHold(t, ctx, pool, f.holdID, "open", "69.000000", "0.000000")
+
+		// The lessor cancels the window: the surviving confirmation completes
+		// the renewal on retry (same token, still unused — the failed attempt
+		// never reached token consumption).
+		if _, err := pool.Exec(ctx, `UPDATE node_availability SET status = 'cancelled' WHERE id = $1`, "na_calrenew_"+suffix); err != nil {
+			t.Fatalf("cancel self_use window: %v", err)
+		}
+		res, err := renewSvc.Renew(ctx, lease.RenewInput{
+			LeaseID: f.leaseID, AgentID: f.agentID, ConfirmationID: confID, HumanToken: token,
+		})
+		if err != nil || res.Action != "renewed" {
+			t.Fatalf("retry Renew = %+v err=%v, want renewed after the window is cancelled", res, err)
+		}
+		newPeriodEnd := f.periodEnd.AddDate(0, 0, 1)
+		assertRenewalLease(t, ctx, pool, f.leaseID, lease.StateActive, 5, newPeriodEnd, 1)
+		assertRenewalHold(t, ctx, pool, f.holdID, "released", "69.000000", "0.000000")
+	})
+}
+
+// seedOwnedCalendarNodeNoWindow seeds the owned node WITHOUT any calendar
+// window (the explicit-Renew fixture starts unblocked).
+func seedOwnedCalendarNodeNoWindow(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID, ownerID string, now time.Time) {
+	t.Helper()
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'available', $3)`,
+		nodeID, "certfp_"+nodeID, ownerID); err != nil {
+		t.Fatalf("seed node %s: %v", nodeID, err)
+	}
+}
