@@ -87,6 +87,20 @@ type fakeLessorStore struct {
 	disputes         []DisputeParams
 	disputeOK        bool
 	disputeErr       error
+
+	// Retirement (B3-07) fakes.
+	retireCalled     bool
+	retireParams     RetireParams
+	retirement       Retirement
+	retireErr        error
+	dueRetirements   []Retirement
+	dueErr           error
+	lastDueNow       time.Time
+	retiredNodes     []string
+	lastRetireNow    time.Time
+	retireNodeResult RetiredNodeResult
+	retireNodeOK     bool
+	retireNodeErr    error
 }
 
 func (f *fakeLessorStore) GetLessorActorContext(context.Context, string) (ActorContext, error) {
@@ -215,6 +229,32 @@ func (f *fakeLessorStore) RecomputeLessorReputation(_ context.Context, ownerID s
 func (f *fakeLessorStore) RecordDispute(_ context.Context, p DisputeParams) (bool, error) {
 	f.disputes = append(f.disputes, p)
 	return f.disputeOK, f.disputeErr
+}
+func (f *fakeLessorStore) RequestRetirement(_ context.Context, p RetireParams) (Retirement, error) {
+	f.retireCalled = true
+	f.retireParams = p
+	res := f.retirement
+	if res.NodeID == "" {
+		// The real store returns the stored row: echo the params when the
+		// test has not overridden the result.
+		res = Retirement{
+			NodeID: p.NodeID, OwnerID: p.OwnerID, RegionID: p.ExpectedRegion,
+			AnnouncedAt: p.Now, EffectiveAt: p.EffectiveAt,
+			Status: RetirementStatusNotice, CreatedAt: p.Now, UpdatedAt: p.Now,
+		}
+	}
+	return res, f.retireErr
+}
+func (f *fakeLessorStore) ListDueRetirements(_ context.Context, now time.Time) ([]Retirement, error) {
+	f.lastDueNow = now
+	return f.dueRetirements, f.dueErr
+}
+func (f *fakeLessorStore) RetireNode(_ context.Context, nodeID string, now time.Time) (RetiredNodeResult, bool, error) {
+	f.retiredNodes = append(f.retiredNodes, nodeID)
+	f.lastRetireNow = now
+	res := f.retireNodeResult
+	res.NodeID = nodeID
+	return res, f.retireNodeOK, f.retireNodeErr
 }
 
 // fakeLessorCatalog is an in-memory lessor.Catalog for unit tests.

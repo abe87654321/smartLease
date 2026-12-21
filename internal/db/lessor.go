@@ -2,8 +2,11 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base32"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1280,4 +1283,563 @@ func textOf(t pgtype.Text) string {
 		return t.String
 	}
 	return ""
+}
+
+// ---------------------------------------------------------------------------
+// Node retirement (B3-07, IMPLEMENTATION section 6.17).
+
+// RequestRetirement implements lessor.Store atomically: it locks the node
+// row, re-checks every predicate (every failed predicate is the same
+// no-oracle lessor.ErrRetirementNotFound — unknown node, cross-owner,
+// platform node, region mismatch and already-retired are indistinguishable
+// from an unknown one), refuses an existing notice/retiring row (409),
+// inserts the 'notice' row with the server-computed effective_at, writes
+// the node.retiring event + audit row and returns the stored row with the
+// node attributes.
+func (s *Store) RequestRetirement(ctx context.Context, params lessor.RetireParams) (lessor.Retirement, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return lessor.Retirement{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	node, err := q.GetNodeByIDForUpdate(ctx, params.NodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.Retirement{}, lessor.ErrRetirementNotFound
+		}
+		return lessor.Retirement{}, err
+	}
+	if !node.OwnerID.Valid || node.OwnerID.String != params.OwnerID || node.RegionID != params.ExpectedRegion {
+		return lessor.Retirement{}, lessor.ErrRetirementNotFound
+	}
+	// An existing row: notice/retiring is the typed 409; 'retired' is
+	// terminal and re-retire is refused with the SAME no-oracle 404 (no
+	// state oracle, and the owner cannot un-retire silently — there is no
+	// route back).
+	if ret, err := q.GetNodeRetirementByNode(ctx, params.NodeID); err == nil {
+		switch ret.Status {
+		case lessor.RetirementStatusNotice, lessor.RetirementStatusRetiring:
+			return lessor.Retirement{}, lessor.ErrAlreadyRetiring
+		default:
+			return lessor.Retirement{}, lessor.ErrRetirementNotFound
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return lessor.Retirement{}, err
+	}
+	if err := q.InsertNodeRetirement(ctx, InsertNodeRetirementParams{
+		NodeID: params.NodeID, AnnouncedAt: ts(params.Now), EffectiveAt: ts(params.EffectiveAt),
+	}); err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			// Defensive: the node row lock above serializes concurrent
+			// requests, so a racing insert is invisible; if one ever wins
+			// the PK, answer the typed 409, never a 500.
+			return lessor.Retirement{}, lessor.ErrAlreadyRetiring
+		}
+		return lessor.Retirement{}, err
+	}
+	// Server-built payload (no secrets: no cert fingerprint, no tunnel
+	// credentials — the registry keeps both private).
+	payload, err := json.Marshal(struct {
+		NodeID      string    `json:"node_id"`
+		OwnerID     string    `json:"owner_id"`
+		RegionID    string    `json:"region_id"`
+		NodeClass   string    `json:"node_class"`
+		Trust       string    `json:"trust"`
+		AnnouncedAt time.Time `json:"announced_at"`
+		EffectiveAt time.Time `json:"effective_at"`
+	}{
+		NodeID: params.NodeID, OwnerID: params.OwnerID,
+		RegionID: node.RegionID, NodeClass: node.NodeClass, Trust: node.Trust,
+		AnnouncedAt: params.Now, EffectiveAt: params.EffectiveAt,
+	})
+	if err != nil {
+		return lessor.Retirement{}, err
+	}
+	digest := sha256.Sum256(payload)
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  params.WalletID,
+		AgentID:   nullableText(params.AgentID),
+		Type:      "node.retiring",
+		Payload:   payload,
+		CreatedAt: ts(params.Now),
+	}); err != nil {
+		return lessor.Retirement{}, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(params.AgentID),
+		UserID:       nullableText(params.OwnerID),
+		Action:       "node.retiring",
+		ParamsDigest: digest[:],
+		Result:       nullableText("ok"),
+		CreatedAt:    ts(params.Now),
+	}); err != nil {
+		return lessor.Retirement{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return lessor.Retirement{}, err
+	}
+	return lessor.Retirement{
+		NodeID: params.NodeID, OwnerID: params.OwnerID,
+		RegionID:    node.RegionID,
+		NodeClass:   node.NodeClass,
+		Trust:       node.Trust,
+		NodeStatus:  node.Status,
+		AnnouncedAt: params.Now,
+		EffectiveAt: params.EffectiveAt,
+		Status:      lessor.RetirementStatusNotice,
+		CreatedAt:   params.Now,
+		UpdatedAt:   params.Now,
+	}, nil
+}
+
+// ListDueRetirements implements lessor.Store (deterministic tick scan).
+func (s *Store) ListDueRetirements(ctx context.Context, now time.Time) ([]lessor.Retirement, error) {
+	rows, err := s.q.ListDueRetirements(ctx, ts(now))
+	if err != nil {
+		return nil, err
+	}
+	out := make([]lessor.Retirement, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, lessor.Retirement{
+			NodeID:      r.NodeID,
+			AnnouncedAt: timeFrom(r.AnnouncedAt),
+			EffectiveAt: timeFrom(r.EffectiveAt),
+			Status:      r.Status,
+			CreatedAt:   timeFrom(r.CreatedAt),
+			UpdatedAt:   timeFrom(r.UpdatedAt),
+		})
+	}
+	return out, nil
+}
+
+// RetireNode implements lessor.Store: the effective-time fan-out for ONE
+// due node in ONE idempotent transaction (IMPLEMENTATION section 6.17):
+// claim the row notice -> retiring (one winner; an already-'retiring' row
+// is a crashed attempt and re-enters), same-region migration offers for the
+// node's active leases, node disabled, pool deployment disabled, endpoint
+// keys + live token sessions cascade-revoked, row closed retiring ->
+// retired, node.retired event + audit rows.
+//
+// Lock order: node_retirements -> nodes -> leases (id order) ->
+// pool_deployments -> endpoint_keys -> token_sessions. The renewal path
+// takes leases -> nodes (the inverse pair); a Postgres deadlock aborts one
+// side, which retries (this tick is idempotent) — the same exposure the
+// outage sweeper already has.
+func (s *Store) RetireNode(ctx context.Context, nodeID string, now time.Time) (lessor.RetiredNodeResult, bool, error) {
+	res := lessor.RetiredNodeResult{NodeID: nodeID}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return res, false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	// Claim: lock the retirement row. A missing row (defensive) or the
+	// terminal 'retired' state is the idempotent no-op.
+	row, err := q.GetNodeRetirementByNodeForUpdate(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.Commit(ctx); err != nil {
+				return res, false, err
+			}
+			return res, false, nil
+		}
+		return res, false, err
+	}
+	if row.Status == lessor.RetirementStatusRetired {
+		if err := tx.Commit(ctx); err != nil {
+			return res, false, err
+		}
+		return res, false, nil
+	}
+	if row.Status == lessor.RetirementStatusNotice {
+		claimed, err := q.MarkRetirementRetiring(ctx, MarkRetirementRetiringParams{
+			NodeID: nodeID, UpdatedAt: ts(now),
+		})
+		if err != nil {
+			return res, false, err
+		}
+		if claimed != 1 {
+			// A racing tick already claimed (or moved) the row: stand down.
+			if err := tx.Commit(ctx); err != nil {
+				return res, false, err
+			}
+			return res, false, nil
+		}
+	}
+	effectiveAt := timeFrom(row.EffectiveAt)
+
+	node, err := q.GetNodeByIDForUpdate(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			if err := tx.Commit(ctx); err != nil {
+				return res, false, err
+			}
+			return res, false, nil
+		}
+		return res, false, err
+	}
+
+	// 1. Same-region migration offers for the node's active leases (DESIGN
+	// section 10.1: active leases keep running through the notice and
+	// receive a same-region migration offer at effective — the A2-05
+	// lease.migration_offered mechanism, deduped per (lease, node,
+	// effective_at) in migration_offers). The offer is a platform guarantee
+	// at the owner's withdrawal, so it does NOT load/verify the lease
+	// contract: the replacement is matched on the node's own
+	// region/class/trust/location (hard rule 10: same region by
+	// construction).
+	leaseRows, err := q.ListActiveLeasesOnNode(ctx, nullableText(nodeID))
+	if err != nil {
+		return res, false, err
+	}
+	for _, leaseRow := range leaseRows {
+		offered, err := s.retirementOfferForLease(ctx, tx, q, node, leaseRow, effectiveAt, now)
+		if err != nil {
+			return res, false, err
+		}
+		if offered {
+			res.MigrationOffers++
+		}
+	}
+
+	// 2. Disable the node: the control channel (registry Authenticate +
+	// heartbeat) rejects disabled nodes — the platform-side revocation of
+	// the node's credentials (the per-node frpc credential broker is the M4
+	// launch gate, DECISIONS B3-07).
+	if node.Status != "disabled" {
+		rows, err := q.SetNodeStatus(ctx, SetNodeStatusParams{
+			ID: node.ID, Status: node.Status, Status_2: "disabled",
+		})
+		if err != nil {
+			return res, false, err
+		}
+		if rows != 1 {
+			return res, false, fmt.Errorf("db: disable retiring node %s: guarded update affected %d rows", nodeID, rows)
+		}
+	}
+
+	// 3. Disable the node's live pool deployment (the B1-06 healthcheck-fail
+	// disable pattern; the platform trust gate keeps owned nodes out of the
+	// pool, so this is normally a no-op — defense in depth).
+	if dep, err := q.GetPoolDeploymentByNode(ctx, nodeID); err == nil {
+		if dep.Status != "disabled" {
+			rows, err := q.SetPoolDeploymentStatus(ctx, SetPoolDeploymentStatusParams{
+				ID: dep.ID, Status: dep.Status, Status_2: "disabled", UpdatedAt: ts(now),
+			})
+			if err != nil {
+				return res, false, err
+			}
+			if rows != 1 {
+				return res, false, fmt.Errorf("db: disable pool deployment %s: guarded update affected %d rows", dep.ID, rows)
+			}
+			depPayload, err := json.Marshal(struct {
+				DeploymentID string `json:"deployment_id"`
+				NodeID       string `json:"node_id"`
+				RegionID     string `json:"region_id"`
+				RecipeID     string `json:"recipe_id"`
+				Model        string `json:"model"`
+				Reason       string `json:"reason"`
+			}{
+				DeploymentID: dep.ID, NodeID: nodeID, RegionID: dep.RegionID,
+				RecipeID: dep.RecipeID, Model: dep.Model,
+				Reason: lessor.RetirementReasonNodeRetirement,
+			})
+			if err != nil {
+				return res, false, err
+			}
+			// Platform-scoped event + audit (the writePoolDeploymentEvent
+			// pattern): empty wallet id, NULL agent.
+			if err := q.InsertEvent(ctx, InsertEventParams{
+				WalletID: "", AgentID: pgtype.Text{},
+				Type: "pool_deployment.failed", Payload: depPayload, CreatedAt: ts(now),
+			}); err != nil {
+				return res, false, err
+			}
+			if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+				AgentID: pgtype.Text{}, UserID: pgtype.Text{},
+				Action: "pool_deployment.failed", ParamsDigest: depPayload,
+				Result: nullableText("pool_deployment.failed"), CreatedAt: ts(now),
+			}); err != nil {
+				return res, false, err
+			}
+			res.PoolDeploymentDisabled++
+		}
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return res, false, err
+	}
+
+	// 4. Cascade-revoke the node's leases' endpoint keys (the B2-06
+	// plan-expiry pattern: non-revoked only; one endpoint.key_revoked event
+	// + audit row per key, reason node_retired).
+	keyRows, err := q.RevokeEndpointKeysForNode(ctx, RevokeEndpointKeysForNodeParams{
+		Now: ts(now), NodeID: nodeID,
+	})
+	if err != nil {
+		return res, false, err
+	}
+	for _, k := range keyRows {
+		keyPayload, err := json.Marshal(struct {
+			LeaseID   string    `json:"lease_id"`
+			KeyID     string    `json:"key_id"`
+			Last4     string    `json:"last4"`
+			Reason    string    `json:"reason"`
+			RevokedAt time.Time `json:"revoked_at"`
+		}{
+			LeaseID: textOf(k.LeaseID), KeyID: k.ID, Last4: k.Last4,
+			Reason: lessor.RetirementRevokeReason, RevokedAt: now,
+		})
+		if err != nil {
+			return res, false, err
+		}
+		if err := q.InsertEvent(ctx, InsertEventParams{
+			WalletID: k.WalletID, AgentID: nullableText(k.AgentID),
+			Type: "endpoint.key_revoked", Payload: keyPayload, CreatedAt: ts(now),
+		}); err != nil {
+			return res, false, err
+		}
+		if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+			AgentID: nullableText(k.AgentID), UserID: pgtype.Text{},
+			Action: "endpoint.key_revoked", Result: nullableText(k.ID), CreatedAt: ts(now),
+		}); err != nil {
+			return res, false, err
+		}
+		res.RevokedEndpointKeys++
+	}
+
+	// 5. Cascade-revoke the node's live pool-deployment token sessions
+	// (non-revoked, unexpired — the B1-01 cascade rule; one
+	// token_session.revoked event + audit row per session, wallet-scoped to
+	// the session's contract).
+	sessRows, err := q.RevokeTokenSessionsForNode(ctx, RevokeTokenSessionsForNodeParams{
+		Now: ts(now), NodeID: nodeID,
+	})
+	if err != nil {
+		return res, false, err
+	}
+	for _, sess := range sessRows {
+		sessPayload, err := json.Marshal(struct {
+			ContractID string `json:"contract_id"`
+			SessionID  string `json:"session_id"`
+			PoolKeyID  string `json:"pool_key_id"`
+			Reason     string `json:"reason"`
+		}{
+			ContractID: sess.ContractID, SessionID: sess.ID,
+			PoolKeyID: sess.PoolKeyID, Reason: lessor.RetirementRevokeReason,
+		})
+		if err != nil {
+			return res, false, err
+		}
+		if err := q.InsertEvent(ctx, InsertEventParams{
+			WalletID: sess.WalletID, AgentID: nullableText(sess.AgentID),
+			Type: "token_session.revoked", Payload: sessPayload, CreatedAt: ts(now),
+		}); err != nil {
+			return res, false, err
+		}
+		if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+			AgentID: nullableText(sess.AgentID), UserID: pgtype.Text{},
+			Action: "token_session.revoked", Result: nullableText(sess.ID), CreatedAt: ts(now),
+		}); err != nil {
+			return res, false, err
+		}
+		res.RevokedSessions++
+	}
+
+	// 6. Close the row: guarded retiring -> retired (one winner). Under the
+	// row lock this is deterministic; anything else is a bug the retry will
+	// surface (the transaction rolls back — nothing partial survives).
+	done, err := q.MarkRetirementRetired(ctx, MarkRetirementRetiredParams{
+		NodeID: nodeID, UpdatedAt: ts(now),
+	})
+	if err != nil {
+		return res, false, err
+	}
+	if done != 1 {
+		return res, false, fmt.Errorf("db: close retirement of node %s: guarded update affected %d rows", nodeID, done)
+	}
+
+	// 7. The completion event (platform-scoped, like the calendar drain:
+	// empty wallet id — invisible to every wallet stream — audit principal
+	// the node owner).
+	retPayload, err := json.Marshal(struct {
+		NodeID                 string    `json:"node_id"`
+		OwnerID                string    `json:"owner_id"`
+		RegionID               string    `json:"region_id"`
+		EffectiveAt            time.Time `json:"effective_at"`
+		MigrationOffers        int       `json:"migration_offers"`
+		RevokedEndpointKeys    int       `json:"revoked_endpoint_keys"`
+		RevokedSessions        int       `json:"revoked_sessions"`
+		PoolDeploymentDisabled int       `json:"pool_deployment_disabled"`
+	}{
+		NodeID: nodeID, OwnerID: textOf(node.OwnerID), RegionID: node.RegionID,
+		EffectiveAt:            effectiveAt,
+		MigrationOffers:        res.MigrationOffers,
+		RevokedEndpointKeys:    res.RevokedEndpointKeys,
+		RevokedSessions:        res.RevokedSessions,
+		PoolDeploymentDisabled: res.PoolDeploymentDisabled,
+	})
+	if err != nil {
+		return res, false, err
+	}
+	digest := sha256.Sum256(retPayload)
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID: "", AgentID: pgtype.Text{},
+		Type: "node.retired", Payload: retPayload, CreatedAt: ts(now),
+	}); err != nil {
+		return res, false, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID: pgtype.Text{}, UserID: nullableText(textOf(node.OwnerID)),
+		Action: "node.retired", ParamsDigest: digest[:],
+		Result: nullableText("ok"), CreatedAt: ts(now),
+	}); err != nil {
+		return res, false, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return res, false, err
+	}
+	return res, true, nil
+}
+
+// retirementOfferForLease runs ONE lease's retirement migration offer
+// inside the RetireNode transaction: lease row lock + state re-check, the
+// (lease, node, effective_at) dedupe check, the same-region replacement
+// lookup, the migration_offers row (ON CONFLICT DO NOTHING), the
+// active -> active lease.migration_offered transition (version-guarded),
+// the ledger anchor, the wallet-scoped event and the audit row. It returns
+// false (no error) when the lease moved, the offer already exists or the
+// insert lost a race — the idempotent rerun path.
+func (s *Store) retirementOfferForLease(
+	ctx context.Context,
+	tx pgx.Tx,
+	q *Queries,
+	node Node,
+	leaseRow ListActiveLeasesOnNodeRow,
+	effectiveAt, now time.Time,
+) (bool, error) {
+	locked, err := q.GetLeaseByIDForUpdate(ctx, leaseRow.ID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	if locked.State != "active" || !locked.NodeID.Valid || locked.NodeID.String != node.ID {
+		// The lease moved since the scan (terminated, migrated, reassigned):
+		// skip, never fail the retirement.
+		return false, nil
+	}
+	exists, err := q.HasMigrationOfferForOutage(ctx, HasMigrationOfferForOutageParams{
+		LeaseID: locked.ID, NodeID: node.ID, OutageStartedAt: ts(effectiveAt),
+	})
+	if err != nil {
+		return false, err
+	}
+	if exists {
+		return false, nil
+	}
+	// A same-region replacement with the same class/trust/location (price,
+	// SLA profile and data terms unchanged) when one is available; the offer
+	// is recorded whether or not capacity exists (the A2-05 mechanism).
+	targetID := ""
+	if target, err := q.FindReplacementNodeForOutage(ctx, FindReplacementNodeForOutageParams{
+		RegionID: node.RegionID, NodeClass: node.NodeClass, Trust: node.Trust,
+		LocationClass: node.LocationClass, SourceNodeID: node.ID, Now: ts(now),
+	}); err == nil {
+		targetID = target.ID
+	} else if !errors.Is(err, pgx.ErrNoRows) {
+		return false, err
+	}
+	offerID, err := newMigrationOfferID(now)
+	if err != nil {
+		return false, err
+	}
+	inserted, err := q.InsertMigrationOffer(ctx, InsertMigrationOfferParams{
+		ID: offerID, LeaseID: locked.ID, NodeID: node.ID,
+		OutageStartedAt: ts(effectiveAt), TargetNodeID: nullableText(targetID),
+		Reason: lessor.RetirementReasonNodeRetirement, OfferedAt: ts(now),
+	})
+	if err != nil {
+		return false, err
+	}
+	if inserted == 0 {
+		return false, nil
+	}
+	// active -> active (trigger migration_offered, event
+	// lease.migration_offered — the A2-05 state-machine row): the lease
+	// keeps RUNNING through the retirement (DESIGN section 10.1). The row
+	// is locked above, so the version guard is deterministic.
+	rows, err := q.TransitionLeaseState(ctx, TransitionLeaseStateParams{
+		ID: locked.ID, State: "active", State_2: locked.State, Version: locked.Version,
+	})
+	if err != nil {
+		return false, err
+	}
+	if rows != 1 {
+		return false, fmt.Errorf("db: lease %s moved under the retirement offer lock", locked.ID)
+	}
+	payload, err := json.Marshal(struct {
+		LeaseID             string    `json:"lease_id"`
+		From                string    `json:"from"`
+		To                  string    `json:"to"`
+		Trigger             string    `json:"trigger"`
+		Version             int       `json:"version"`
+		Reason              string    `json:"reason"`
+		OfferID             string    `json:"offer_id"`
+		SourceNodeID        string    `json:"source_node_id"`
+		TargetNodeID        string    `json:"target_node_id,omitempty"`
+		SameRegionOnly      bool      `json:"same_region_only"`
+		NoExtraCost         bool      `json:"no_extra_cost"`
+		RetirementEffective time.Time `json:"retirement_effective_at"`
+	}{
+		LeaseID: locked.ID, From: "active", To: "active",
+		Trigger: "migration_offered", Version: int(locked.Version) + 1,
+		Reason:  lessor.RetirementReasonNodeRetirement,
+		OfferID: offerID, SourceNodeID: node.ID, TargetNodeID: targetID,
+		SameRegionOnly: true, NoExtraCost: true, RetirementEffective: effectiveAt,
+	})
+	if err != nil {
+		return false, err
+	}
+	entry, err := AppendLedgerEntry(ctx, tx, LedgerAppendInput{
+		RegionID: locked.RegionID, Kind: "lease.migration_offered", RefID: locked.ID,
+		Body: payload, CreatedAt: now,
+	})
+	if err != nil {
+		return false, err
+	}
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID: locked.WalletID, AgentID: nullableText(locked.AgentID),
+		Type: "lease.migration_offered", Payload: payload, CreatedAt: ts(now),
+	}); err != nil {
+		return false, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID: nullableText(locked.AgentID), UserID: pgtype.Text{},
+		Action: "lease.migration_offered", ParamsDigest: entry.Hash[:],
+		Result:    nullableText("migration_offered"),
+		LedgerSeq: pgtype.Int8{Int64: entry.Seq, Valid: true},
+		CreatedAt: ts(now),
+	}); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// newMigrationOfferID generates an 'mo_…' migration offer id (the same
+// time + random scheme as the lease package's newID — 6 timestamp bytes +
+// 10 random bytes, standard base32, no padding).
+func newMigrationOfferID(now time.Time) (string, error) {
+	var raw [16]byte
+	var ms [8]byte
+	binary.BigEndian.PutUint64(ms[:], uint64(now.UnixMilli()))
+	copy(raw[:6], ms[2:])
+	if _, err := rand.Read(raw[6:]); err != nil {
+		return "", fmt.Errorf("db: generate migration offer id: %w", err)
+	}
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:])
+	return "mo_" + enc, nil
 }

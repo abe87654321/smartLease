@@ -2319,7 +2319,64 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/lessors/nodes/{node_id}/retire:
+    post:
+      tags: [lessor]
+      operationId: retireLessorNode
+      summary: Retire the acting lessor's own node (30-day notice)
+      description: |
+        DESIGN section 9.3 / 10.1: the acting lessor retires one of their
+        own nodes. The server computes effective_at = now + the configured
+        notice period (default 30 days; the request carries no body and the
+        owner never sets the effective time). Preconditions, all in one
+        transaction under the node row lock: the acting user is an active
+        lessor (non-active lessor -> the same 404 as an unknown node, no
+        oracle); the node is owned by the acting user (cross-owner,
+        platform node, region mismatch and already-retired are all the same
+        no-oracle 404); no retirement row exists (an existing notice/
+        retiring row -> 409 INVALID_STATE_TRANSITION). During the notice no
+        new admission is granted on the node (the shared section 6.15
+        predicate plus the pool deployment exclusions) while active leases
+        keep running. At the effective time the node.retire worker offers
+        same-region migration for the node's active leases, disables the
+        node and its pool deployment, cascade-revokes the node's lease
+        endpoint keys and the deployment's live token sessions, and closes
+        the row to 'retired' (idempotent). There is no route that cancels a
+        retirement (explicit cancellation is a separate audited admin
+        action, B3-09).
+      parameters:
+        - name: node_id
+          in: path
+          required: true
+          description: Node identifier to retire
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Retirement notice accepted
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LessorRetirementResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/lessors/me/revenue:
+
     get:
       tags: [lessor]
       operationId: getMyLessorRevenue
@@ -3201,6 +3258,33 @@ components:
         retiring:
           type: boolean
           description: True when a retirement notice/retiring row with effective_at > now exists (B3-07 predicate).
+    LessorRetirementResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, node_id, region_id, node_class, status, retiring, announced_at, effective_at]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        node_id:
+          type: string
+        region_id:
+          type: string
+        node_class:
+          type: string
+        status:
+          type: string
+          enum: [available, assigned, active, offline, disabled]
+          description: The node's operational status at announcement (retirement is status-agnostic; the worker forces 'disabled' at the effective time).
+        retiring:
+          type: boolean
+          description: 'Always true for this response: a notice row with effective_at > now now exists.'
+        announced_at:
+          type: string
+          format: date-time
+        effective_at:
+          type: string
+          format: date-time
+          description: Server-computed (announced_at + the configured notice period, default 30 days). The owner never sets it.
     LessorNodesResponse:
       type: object
       additionalProperties: false

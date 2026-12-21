@@ -212,6 +212,17 @@ func configFromEnv() (Config, error) {
 		}
 		cfg.MinSlotHours = hours
 	}
+	// NODE_RETIREMENT_NOTICE_DAYS (B3-07): the node retirement notice period
+	// in whole days (DESIGN §9.3 default 30). The server computes
+	// effective_at = now + notice; the owner never sets the effective time.
+	// normalizeConfig applies the default when left unset.
+	if raw := strings.TrimSpace(os.Getenv("NODE_RETIREMENT_NOTICE_DAYS")); raw != "" {
+		days, err := strconv.Atoi(raw)
+		if err != nil || days < 1 {
+			return Config{}, errors.New("NODE_RETIREMENT_NOTICE_DAYS must be a positive integer number of days")
+		}
+		cfg.RetirementNoticeDays = days
+	}
 	if nodeAddr := strings.TrimSpace(os.Getenv("NODE_CONTROL_ADDR")); nodeAddr != "" {
 		certFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_CERT_FILE"))
 		keyFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_KEY_FILE"))

@@ -155,14 +155,24 @@ WHERE id = $1
 -- Session router (B1-07): deterministic admission by region with optional
 -- recipe/model filters, first active deployment wins (ORDER BY id ASC). B4
 -- replaces this with the strategy router; decision D2 makes routing
--- session-sticky by construction.
+-- session-sticky by construction. B3-07: a deployment on a retiring node
+-- (notice/retiring with effective_at > now) is not admission — the B3-07
+-- retirement predicate, shared with the §6.15 admission paths (hard rule
+-- 10: the predicate is region-consistent by construction — deployments and
+-- nodes share the node's region).
 SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
-FROM pool_deployments
-WHERE status = 'active'
-  AND region_id = sqlc.arg(region_id)::text
-  AND (sqlc.narg(recipe_id)::text IS NULL OR recipe_id = sqlc.narg(recipe_id)::text)
-  AND (sqlc.narg(model)::text IS NULL OR model = sqlc.narg(model)::text)
-ORDER BY id ASC;
+FROM pool_deployments pd
+WHERE pd.status = 'active'
+  AND pd.region_id = sqlc.arg(region_id)::text
+  AND (sqlc.narg(recipe_id)::text IS NULL OR pd.recipe_id = sqlc.narg(recipe_id)::text)
+  AND (sqlc.narg(model)::text IS NULL OR pd.model = sqlc.narg(model)::text)
+  AND NOT EXISTS (
+      SELECT 1 FROM node_retirements r
+      WHERE r.node_id = pd.node_id
+        AND r.status IN ('notice', 'retiring')
+        AND r.effective_at > sqlc.arg(now)::timestamptz
+  )
+ORDER BY pd.id ASC;
 
 -- name: GetTokenSessionByID :one
 -- Usage-batch ownership check: a contract batch's session must exist.

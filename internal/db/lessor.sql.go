@@ -446,6 +446,37 @@ func (q *Queries) GetNodeRetirementByNode(ctx context.Context, nodeID string) (N
 	return i, err
 }
 
+const getNodeRetirementByNodeForUpdate = `-- name: GetNodeRetirementByNodeForUpdate :one
+
+SELECT node_id, announced_at, effective_at, status, created_at, updated_at
+FROM node_retirements
+WHERE node_id = $1
+FOR UPDATE
+`
+
+// ---------------------------------------------------------------------------
+// Node retirement (B3-07, section 6.17). 30-day notice with a
+// SERVER-COMPUTED effective_at (the client never sets it - DESIGN section
+// 9.3); every status move is a guarded UPDATE (one winner, reruns are
+// no-ops). The NodeIsRetiring predicate above is shared with the admission
+// paths: a notice/retiring row with effective_at > now blocks admission.
+// The retire request and the effective-time tick lock the row so the owner
+// predicate (request) and the status claim (tick) are re-checked under the
+// same lock.
+func (q *Queries) GetNodeRetirementByNodeForUpdate(ctx context.Context, nodeID string) (NodeRetirement, error) {
+	row := q.db.QueryRow(ctx, getNodeRetirementByNodeForUpdate, nodeID)
+	var i NodeRetirement
+	err := row.Scan(
+		&i.NodeID,
+		&i.AnnouncedAt,
+		&i.EffectiveAt,
+		&i.Status,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const grantLessorRole = `-- name: GrantLessorRole :exec
 INSERT INTO user_roles (user_id, role, granted_at, granted_by)
 VALUES ($1, 'lessor', $2, $3)
@@ -681,6 +712,28 @@ func (q *Queries) InsertLessorProfilePending(ctx context.Context, arg InsertLess
 	return err
 }
 
+const insertNodeRetirement = `-- name: InsertNodeRetirement :exec
+INSERT INTO node_retirements (
+    node_id, announced_at, effective_at, status, created_at, updated_at
+) VALUES (
+    $1, $2, $3, 'notice', $2, $2
+)
+`
+
+type InsertNodeRetirementParams struct {
+	NodeID      string
+	AnnouncedAt pgtype.Timestamptz
+	EffectiveAt pgtype.Timestamptz
+}
+
+// The new notice: the status is server-owned ('notice') and the effective
+// time server-computed (parameter $3) - no client field ever reaches this
+// table's status/effective_at columns.
+func (q *Queries) InsertNodeRetirement(ctx context.Context, arg InsertNodeRetirementParams) error {
+	_, err := q.db.Exec(ctx, insertNodeRetirement, arg.NodeID, arg.AnnouncedAt, arg.EffectiveAt)
+	return err
+}
+
 const insertReputationEvent = `-- name: InsertReputationEvent :exec
 INSERT INTO lessor_reputation_events (
     owner_id, node_id, kind, delta, ref_id, created_at
@@ -741,6 +794,54 @@ func (q *Queries) InsertUndeclaredSelfUseViolation(ctx context.Context, arg Inse
 	return err
 }
 
+const listActiveLeasesOnNode = `-- name: ListActiveLeasesOnNode :many
+SELECT id, wallet_id, agent_id, region_id, state, version
+FROM leases
+WHERE node_id = $1
+  AND state = 'active'
+ORDER BY id ASC
+`
+
+type ListActiveLeasesOnNodeRow struct {
+	ID       string
+	WalletID string
+	AgentID  string
+	RegionID string
+	State    string
+	Version  int32
+}
+
+// The effective-time fan-out targets: the node's active leases
+// (deterministic order). The lease state is re-checked under the lease row
+// lock inside the offer step (a lease that moved since the scan is skipped,
+// never failed).
+func (q *Queries) ListActiveLeasesOnNode(ctx context.Context, nodeID pgtype.Text) ([]ListActiveLeasesOnNodeRow, error) {
+	rows, err := q.db.Query(ctx, listActiveLeasesOnNode, nodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListActiveLeasesOnNodeRow{}
+	for rows.Next() {
+		var i ListActiveLeasesOnNodeRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.State,
+			&i.Version,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDueDrainWindows = `-- name: ListDueDrainWindows :many
 SELECT id, node_id, kind, status, starts_at, ends_at
 FROM node_availability
@@ -782,6 +883,45 @@ func (q *Queries) ListDueDrainWindows(ctx context.Context, arg ListDueDrainWindo
 			&i.Status,
 			&i.StartsAt,
 			&i.EndsAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDueRetirements = `-- name: ListDueRetirements :many
+SELECT node_id, announced_at, effective_at, status, created_at, updated_at
+FROM node_retirements
+WHERE status IN ('notice', 'retiring')
+  AND effective_at <= $1::timestamptz
+ORDER BY effective_at ASC, node_id ASC
+`
+
+// node.retire worker tick scan (deterministic order): notice rows whose
+// effective_at has arrived, plus 'retiring' rows - a 'retiring' row is a
+// crashed attempt and re-enters so the next tick completes it (every fan-
+// out step below is idempotent).
+func (q *Queries) ListDueRetirements(ctx context.Context, now pgtype.Timestamptz) ([]NodeRetirement, error) {
+	rows, err := q.db.Query(ctx, listDueRetirements, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []NodeRetirement{}
+	for rows.Next() {
+		var i NodeRetirement
+		if err := rows.Scan(
+			&i.NodeID,
+			&i.AnnouncedAt,
+			&i.EffectiveAt,
+			&i.Status,
+			&i.CreatedAt,
+			&i.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1514,6 +1654,52 @@ func (q *Queries) ListSelfUseStarting(ctx context.Context, now pgtype.Timestampt
 	return items, nil
 }
 
+const markRetirementRetired = `-- name: MarkRetirementRetired :execrows
+UPDATE node_retirements
+SET status = 'retired',
+    updated_at = $2
+WHERE node_id = $1
+  AND status = 'retiring'
+`
+
+type MarkRetirementRetiredParams struct {
+	NodeID    string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// node.retire tick completion: guarded retiring -> retired (one winner; the
+// terminal state - no route or worker can move it back).
+func (q *Queries) MarkRetirementRetired(ctx context.Context, arg MarkRetirementRetiredParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markRetirementRetired, arg.NodeID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markRetirementRetiring = `-- name: MarkRetirementRetiring :execrows
+UPDATE node_retirements
+SET status = 'retiring',
+    updated_at = $2
+WHERE node_id = $1
+  AND status = 'notice'
+`
+
+type MarkRetirementRetiringParams struct {
+	NodeID    string
+	UpdatedAt pgtype.Timestamptz
+}
+
+// node.retire tick claim: guarded notice -> retiring (one winner; a racing
+// tick or a row already moved past 'notice' gets 0 rows).
+func (q *Queries) MarkRetirementRetiring(ctx context.Context, arg MarkRetirementRetiringParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markRetirementRetiring, arg.NodeID, arg.UpdatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const markSelfUseActive = `-- name: MarkSelfUseActive :execrows
 UPDATE node_availability
 SET status = 'active',
@@ -1660,6 +1846,122 @@ func (q *Queries) ReportDrainCompleteWindow(ctx context.Context, arg ReportDrain
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const revokeEndpointKeysForNode = `-- name: RevokeEndpointKeysForNode :many
+UPDATE endpoint_keys k
+SET revoked_at = $1::timestamptz
+FROM leases l
+WHERE l.id = k.lease_id
+  AND l.node_id = $2::text
+  AND k.revoked_at IS NULL
+RETURNING k.id, k.lease_id, k.last4, l.wallet_id, l.agent_id, l.region_id
+`
+
+type RevokeEndpointKeysForNodeParams struct {
+	Now    pgtype.Timestamptz
+	NodeID string
+}
+
+type RevokeEndpointKeysForNodeRow struct {
+	ID       string
+	LeaseID  pgtype.Text
+	Last4    string
+	WalletID string
+	AgentID  string
+	RegionID string
+}
+
+// Effective-time cascade (B3-07, the B2-06 plan-expiry pattern): revoke
+// every NON-revoked endpoint key that belongs to a lease of the node inside
+// the retirement transaction. RETURNING supplies the (key, lease) pairs for
+// the per-key endpoint.key_revoked events (reason node_retired).
+// Already-revoked keys are left untouched and emit no event (the B1-01
+// cascade rule - no double event on a rerun).
+func (q *Queries) RevokeEndpointKeysForNode(ctx context.Context, arg RevokeEndpointKeysForNodeParams) ([]RevokeEndpointKeysForNodeRow, error) {
+	rows, err := q.db.Query(ctx, revokeEndpointKeysForNode, arg.Now, arg.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RevokeEndpointKeysForNodeRow{}
+	for rows.Next() {
+		var i RevokeEndpointKeysForNodeRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.LeaseID,
+			&i.Last4,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const revokeTokenSessionsForNode = `-- name: RevokeTokenSessionsForNode :many
+UPDATE token_sessions s
+SET revoked_at = $1::timestamptz
+FROM pool_deployments pd
+JOIN contracts c ON c.id = s.contract_id
+WHERE pd.id = s.deployment_id
+  AND pd.node_id = $2::text
+  AND s.revoked_at IS NULL
+  AND s.expires_at > $1::timestamptz
+RETURNING s.id, s.contract_id, s.pool_key_id, s.region_id, c.wallet_id, c.agent_id
+`
+
+type RevokeTokenSessionsForNodeParams struct {
+	Now    pgtype.Timestamptz
+	NodeID string
+}
+
+type RevokeTokenSessionsForNodeRow struct {
+	ID         string
+	ContractID string
+	PoolKeyID  string
+	RegionID   string
+	WalletID   string
+	AgentID    string
+}
+
+// Effective-time cascade (B3-07): revoke the node's pool-deployment live
+// (non-revoked, unexpired) sessions inside the retirement transaction.
+// Already-expired sessions are left untouched and emit no event (the B1-01
+// cascade rule). RETURNING supplies the (session, pool_key, contract)
+// pairs for the token_session.revoked events (reason node_retired); the
+// contract join scopes the events to the contract's wallet/agent.
+func (q *Queries) RevokeTokenSessionsForNode(ctx context.Context, arg RevokeTokenSessionsForNodeParams) ([]RevokeTokenSessionsForNodeRow, error) {
+	rows, err := q.db.Query(ctx, revokeTokenSessionsForNode, arg.Now, arg.NodeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RevokeTokenSessionsForNodeRow{}
+	for rows.Next() {
+		var i RevokeTokenSessionsForNodeRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.ContractID,
+			&i.PoolKeyID,
+			&i.RegionID,
+			&i.WalletID,
+			&i.AgentID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const sumOwnerReputationDelta = `-- name: SumOwnerReputationDelta :one

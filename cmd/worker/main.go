@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -76,6 +77,18 @@ const (
 	// node must be drained (CALENDAR_DRAIN_LEAD env override).
 	defaultCalendarDrainInterval = time.Minute
 	defaultCalendarDrainLead     = 15 * time.Minute
+	// nodeRetireJobLockKey guards the node.retire job (B3-07): effective-
+	// time retirement fan-out under one advisory lock (IMPLEMENTATION §6.17).
+	nodeRetireJobLockKey = "worker:node.retire"
+	// defaultNodeRetireInterval is the node.retire tick cadence
+	// (IMPLEMENTATION §6.17: 5 m, env NODE_RETIRE_INTERVAL).
+	defaultNodeRetireInterval = 5 * time.Minute
+	// defaultNodeRetirementNotice is the server-side retirement notice
+	// period (DESIGN §9.3: 30 days, env NODE_RETIREMENT_NOTICE_DAYS). The
+	// worker passes it through to the lessor service for parity with the API
+	// (the worker never requests a retirement, but both processes share the
+	// same effective-time semantics).
+	defaultNodeRetirementNotice = 30
 )
 
 // Config configures the worker process.
@@ -110,6 +123,10 @@ type Config struct {
 	// job cadence (IMPLEMENTATION §6.15, default 15 min, env
 	// LESSOR_REPUTATION_INTERVAL).
 	LessorReputationInterval time.Duration
+	// NodeRetireInterval is the node.retire (B3-07) effective-time fan-out
+	// job cadence (IMPLEMENTATION §6.17, default 5 min, env
+	// NODE_RETIRE_INTERVAL).
+	NodeRetireInterval time.Duration
 	// PlatformSigner is the platform signing key; the flow usage ingest
 	// branch verifies stored token contract lessor signatures with it
 	// (B1-08). Nil keeps the lease paths working; contract batches fail
@@ -117,6 +134,9 @@ type Config struct {
 	PlatformSigner contract.Signer
 	Now            func() time.Time
 	Logger         *slog.Logger
+	// RetirementNoticeDays is the node retirement notice period in whole
+	// days (DESIGN §9.3, default 30, env NODE_RETIREMENT_NOTICE_DAYS).
+	RetirementNoticeDays int
 }
 
 func main() {
@@ -231,6 +251,21 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	nodeRetireInterval, err := parsePositiveDuration("NODE_RETIRE_INTERVAL", os.Getenv("NODE_RETIRE_INTERVAL"), defaultNodeRetireInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	// NODE_RETIREMENT_NOTICE_DAYS (B3-07): the node retirement notice period
+	// in whole days (DESIGN §9.3 default 30). The server computes
+	// effective_at = now + notice; the owner never sets the effective time.
+	nodeRetirementNotice := defaultNodeRetirementNotice
+	if raw := strings.TrimSpace(os.Getenv("NODE_RETIREMENT_NOTICE_DAYS")); raw != "" {
+		days, err := strconv.Atoi(raw)
+		if err != nil || days < 1 {
+			return Config{}, errors.New("NODE_RETIREMENT_NOTICE_DAYS must be a positive integer number of days")
+		}
+		nodeRetirementNotice = days
+	}
 	return Config{
 		DatabaseURL:              dsn,
 		AppBaseURL:               appBase,
@@ -252,6 +287,8 @@ func configFromEnv() (Config, error) {
 		CalendarDrainInterval:    calendarDrainInterval,
 		CalendarDrainLead:        calendarDrainLead,
 		LessorReputationInterval: lessorReputationInterval,
+		NodeRetireInterval:       nodeRetireInterval,
+		RetirementNoticeDays:     nodeRetirementNotice,
 		Now:                      time.Now,
 		Logger:                   slog.Default(),
 	}, nil
@@ -315,6 +352,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if cfg.LessorReputationInterval <= 0 {
 		cfg.LessorReputationInterval = defaultLessorReputationInterval
 	}
+	if cfg.NodeRetireInterval <= 0 {
+		cfg.NodeRetireInterval = defaultNodeRetireInterval
+	}
+	if cfg.RetirementNoticeDays <= 0 {
+		cfg.RetirementNoticeDays = defaultNodeRetirementNotice
+	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
 		return fmt.Errorf("parse database config: %w", err)
@@ -347,10 +390,11 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	store := db.NewStore(pool)
 	lessorSvc, err := lessor.NewService(store, lessor.Config{
-		AppBaseURL: cfg.AppBaseURL,
-		Catalog:    workerLessorCatalog{cat: catalog},
-		Now:        cfg.Now,
-		DrainLead:  cfg.CalendarDrainLead,
+		AppBaseURL:       cfg.AppBaseURL,
+		Catalog:          workerLessorCatalog{cat: catalog},
+		Now:              cfg.Now,
+		DrainLead:        cfg.CalendarDrainLead,
+		RetirementNotice: time.Duration(cfg.RetirementNoticeDays) * 24 * time.Hour,
 	})
 	if err != nil {
 		return err
@@ -384,7 +428,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"plan_guarantee_interval", cfg.PlanGuaranteeInterval.String(),
 		"calendar_drain_interval", cfg.CalendarDrainInterval.String(),
 		"calendar_drain_lead", cfg.CalendarDrainLead.String(),
-		"lessor_reputation_interval", cfg.LessorReputationInterval.String())
+		"lessor_reputation_interval", cfg.LessorReputationInterval.String(),
+		"node_retire_interval", cfg.NodeRetireInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -431,6 +476,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		if err := runLessorReputationTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("lessor.reputation failed", "error", err)
 		}
+		if err := runNodeRetireTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("node.retire failed", "error", err)
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -463,6 +511,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer calendarDrainTicker.Stop()
 	lessorReputationTicker := time.NewTicker(cfg.LessorReputationInterval)
 	defer lessorReputationTicker.Stop()
+	nodeRetireTicker := time.NewTicker(cfg.NodeRetireInterval)
+	defer nodeRetireTicker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
@@ -526,6 +576,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-lessorReputationTicker.C:
 			if err := runLessorReputationTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("lessor.reputation failed", "error", err)
+			}
+		case <-nodeRetireTicker.C:
+			if err := runNodeRetireTick(ctx, pool, lessorSvc, cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("node.retire failed", "error", err)
 			}
 		}
 	}
@@ -863,6 +917,34 @@ func runLessorReputationTick(ctx context.Context, pool *pgxpool.Pool, svc *lesso
 			logger.Info("lessor.reputation tick",
 				"owners", res.Owners,
 				"updated", res.Updated)
+		}
+		return nil
+	})
+}
+
+// runNodeRetireTick runs the 'node.retire' worker (B3-07, IMPLEMENTATION
+// §6.17) under the worker:node.retire advisory lock: for every retirement
+// row whose effective_at has arrived, the effective-time fan-out runs in ONE
+// idempotent transaction — same-region migration offers for the node's
+// active leases, the node disabled, its pool deployment disabled, its lease
+// endpoint keys and the deployment's live token sessions cascade-revoked,
+// the row closed to 'retired' (node.retired event + audit). A rerun of an
+// already-retired node is a no-op; a row stuck at 'retiring' (a crashed
+// attempt) is completed by the retry. The tick logs one line only when a
+// node retired.
+func runNodeRetireTick(ctx context.Context, pool *pgxpool.Pool, svc *lessor.Service, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, nodeRetireJobLockKey, logger, func(ctx context.Context) error {
+		res, err := svc.RunNodeRetire(ctx)
+		if err != nil {
+			return err
+		}
+		if res.Retired > 0 {
+			logger.Info("node.retire tick",
+				"retired", res.Retired,
+				"migration_offers", res.MigrationOffers,
+				"revoked_endpoint_keys", res.RevokedEndpointKeys,
+				"revoked_sessions", res.RevokedSessions,
+				"pool_deployments_disabled", res.PoolDeploymentDisabled)
 		}
 		return nil
 	})

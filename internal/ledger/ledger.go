@@ -7,20 +7,15 @@ package ledger
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/subtle"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgtype"
 
-	"github.com/ql/compute-lease/internal/canonjson"
 	"github.com/ql/compute-lease/internal/db"
 )
 
@@ -74,51 +69,15 @@ type AppendInput struct {
 
 // ComputeHash computes the ledger entry hash defined by IMPLEMENTATION.md
 // §6.7. Body is canonicalized with RFC 8785 (JCS); timestamps are normalized
-// to UTC and truncated to PostgreSQL timestamptz microsecond precision.
+// to UTC and truncated to PostgreSQL timestamptz microsecond precision. The
+// formula itself lives once in db.ComputeLedgerHash (the db layer owns the
+// append mechanics; see internal/db/ledger_append.go).
 func ComputeHash(prevHash [32]byte, seq int64, kind, refID string, body json.RawMessage, createdAt time.Time) ([32]byte, error) {
-	if seq < 1 {
-		return [32]byte{}, fmt.Errorf("%w: seq must be >= 1", ErrInvalidInput)
-	}
-	if strings.TrimSpace(kind) == "" || strings.TrimSpace(refID) == "" {
-		return [32]byte{}, fmt.Errorf("%w: kind and ref_id are required", ErrInvalidInput)
-	}
-	if len(body) == 0 {
-		return [32]byte{}, fmt.Errorf("%w: body is required", ErrInvalidInput)
-	}
-	if createdAt.IsZero() {
-		return [32]byte{}, fmt.Errorf("%w: created_at is required", ErrInvalidInput)
-	}
-	canonicalBody, err := canonjson.Canonicalize(body)
+	h, err := db.ComputeLedgerHash(prevHash, seq, kind, refID, body, createdAt)
 	if err != nil {
-		return [32]byte{}, fmt.Errorf("%w: body: %v", ErrInvalidInput, err)
+		return [32]byte{}, ledgerizeDBError(err)
 	}
-	payload := struct {
-		Body      json.RawMessage `json:"body"`
-		CreatedAt time.Time       `json:"created_at"`
-		Kind      string          `json:"kind"`
-		RefID     string          `json:"ref_id"`
-	}{
-		Body:      json.RawMessage(canonicalBody),
-		CreatedAt: normalizeTime(createdAt),
-		Kind:      kind,
-		RefID:     refID,
-	}
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		return [32]byte{}, fmt.Errorf("ledger: marshal hash payload: %w", err)
-	}
-	canonical, err := canonjson.Canonicalize(raw)
-	if err != nil {
-		return [32]byte{}, fmt.Errorf("%w: payload: %v", ErrInvalidInput, err)
-	}
-
-	buf := make([]byte, 0, len(prevHash)+8+len(canonical))
-	buf = append(buf, prevHash[:]...)
-	var seqBytes [8]byte
-	binary.BigEndian.PutUint64(seqBytes[:], uint64(seq))
-	buf = append(buf, seqBytes[:]...)
-	buf = append(buf, canonical...)
-	return sha256.Sum256(buf), nil
+	return h, nil
 }
 
 // Append appends an entry to the region's ledger inside tx. It verifies the
@@ -147,69 +106,41 @@ func Append(ctx context.Context, tx pgx.Tx, in AppendInput) (Entry, error) {
 	if in.CreatedAt.IsZero() {
 		return Entry{}, fmt.Errorf("%w: created_at is required", ErrInvalidInput)
 	}
-	canonicalBody, err := canonjson.Canonicalize(in.Body)
-	if err != nil {
-		return Entry{}, fmt.Errorf("%w: body: %v", ErrInvalidInput, err)
-	}
-	createdAt := normalizeTime(in.CreatedAt)
-	q := db.New(tx)
-
-	exists, err := q.RegionExists(ctx, in.RegionID)
-	if err != nil {
-		return Entry{}, fmt.Errorf("ledger: check region: %w", err)
-	}
-	if !exists {
-		return Entry{}, fmt.Errorf("%w: %q", ErrUnknownRegion, in.RegionID)
-	}
-	if err := q.LockLedgerRegion(ctx, in.RegionID); err != nil {
-		return Entry{}, fmt.Errorf("ledger: lock region: %w", err)
-	}
-
-	var seq int64 = 1
-	var prevHash [32]byte
-	last, err := q.GetLastLedgerEntryForUpdate(ctx, in.RegionID)
-	switch {
-	case err == nil:
-		if last.Seq == math.MaxInt64 {
-			return Entry{}, &ChainError{RegionID: in.RegionID, Seq: last.Seq, Reason: "seq overflow"}
-		}
-		seq = last.Seq + 1
-		prevHash, err = hashFromBytes(last.Hash)
-		if err != nil {
-			return Entry{}, err
-		}
-	case errors.Is(err, pgx.ErrNoRows):
-		// Genesis entry.
-	default:
-		return Entry{}, fmt.Errorf("ledger: read tail: %w", err)
-	}
-
-	hash, err := ComputeHash(prevHash, seq, in.Kind, in.RefID, canonicalBody, createdAt)
-	if err != nil {
-		return Entry{}, err
-	}
-	if err := q.InsertLedgerEntry(ctx, db.InsertLedgerEntryParams{
+	res, err := db.AppendLedgerEntry(ctx, tx, db.LedgerAppendInput{
 		RegionID:  in.RegionID,
-		Seq:       seq,
 		Kind:      in.Kind,
 		RefID:     in.RefID,
-		PrevHash:  hashBytes(prevHash),
-		Hash:      hashBytes(hash),
-		CreatedAt: pgtype.Timestamptz{Time: createdAt, Valid: true},
-		Body:      string(canonicalBody),
-	}); err != nil {
-		return Entry{}, fmt.Errorf("ledger: insert entry: %w", err)
+		Body:      in.Body,
+		CreatedAt: in.CreatedAt,
+	})
+	if err != nil {
+		return Entry{}, ledgerizeDBError(err)
 	}
 	return Entry{
-		RegionID:  in.RegionID,
-		Seq:       seq,
-		Kind:      in.Kind,
-		RefID:     in.RefID,
-		Body:      append(json.RawMessage(nil), canonicalBody...),
-		PrevHash:  prevHash,
-		Hash:      hash,
-		CreatedAt: createdAt,
+		RegionID:  res.RegionID,
+		Seq:       res.Seq,
+		Kind:      res.Kind,
+		RefID:     res.RefID,
+		Body:      res.Body,
+		PrevHash:  res.PrevHash,
+		Hash:      res.Hash,
+		CreatedAt: res.CreatedAt,
 	}, nil
+}
+
+// ledgerizeDBError maps the db-layer append sentinels back onto the ledger
+// package's public errors so ledger's API contract is unchanged.
+func ledgerizeDBError(err error) error {
+	var overflow *db.LedgerSeqOverflowError
+	switch {
+	case errors.As(err, &overflow):
+		return &ChainError{RegionID: overflow.RegionID, Seq: overflow.Seq, Reason: "seq overflow"}
+	case errors.Is(err, db.ErrLedgerUnknownRegion):
+		return fmt.Errorf("%w: %s", ErrUnknownRegion, strings.TrimPrefix(err.Error(), "db: "))
+	case errors.Is(err, db.ErrLedgerInvalidInput):
+		return fmt.Errorf("%w: %s", ErrInvalidInput, strings.TrimPrefix(err.Error(), "db: "))
+	}
+	return err
 }
 
 // VerifyChain verifies a complete chain beginning at genesis (seq 1 with a
@@ -391,14 +322,4 @@ func hashFromBytes(b []byte) ([32]byte, error) {
 	}
 	copy(out[:], b)
 	return out, nil
-}
-
-func hashBytes(h [32]byte) []byte {
-	out := make([]byte, 32)
-	copy(out, h[:])
-	return out
-}
-
-func normalizeTime(t time.Time) time.Time {
-	return t.UTC().Truncate(time.Microsecond)
 }

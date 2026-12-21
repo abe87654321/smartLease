@@ -117,6 +117,15 @@ func (s *si36LessorStore) RecomputeLessorReputation(context.Context, string, tim
 func (s *si36LessorStore) RecordDispute(context.Context, lessor.DisputeParams) (bool, error) {
 	return false, nil
 }
+func (s *si36LessorStore) RequestRetirement(context.Context, lessor.RetireParams) (lessor.Retirement, error) {
+	return lessor.Retirement{}, nil
+}
+func (s *si36LessorStore) ListDueRetirements(context.Context, time.Time) ([]lessor.Retirement, error) {
+	return nil, nil
+}
+func (s *si36LessorStore) RetireNode(context.Context, string, time.Time) (lessor.RetiredNodeResult, bool, error) {
+	return lessor.RetiredNodeResult{}, false, nil
+}
 
 // si36EnumValues returns the string enum of one schema property, in order.
 func si36EnumValues(t *testing.T, schema *openapi3.Schema, prop string) []string {

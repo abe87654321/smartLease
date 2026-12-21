@@ -67,6 +67,11 @@ type Config struct {
 	// (DESIGN §9.3: default 4 h, env LEASE_MIN_SLOT_HOURS). <= 0 uses
 	// pricing.DefaultMinSlotHours.
 	MinSlotHours int
+	// RetirementNoticeDays is the node retirement notice period in whole
+	// days (DESIGN §9.3: default 30, env NODE_RETIREMENT_NOTICE_DAYS). The
+	// server computes effective_at = now + notice; the owner never sets it.
+	// <= 0 uses lessor.DefaultRetirementNotice.
+	RetirementNoticeDays int
 	// DevFakePayments enables the dev-only Fake payment rail for wallet
 	// top-ups. It must stay false outside development.
 	DevFakePayments bool
@@ -147,9 +152,10 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	norm.nodeRegistry = nodeSvc
 	store := db.NewStore(pool)
 	lessorSvc, err := lessor.NewService(store, lessor.Config{
-		Now:        norm.Now,
-		AppBaseURL: norm.AppBaseURL,
-		Catalog:    lessorCatalog{cat: catalog},
+		Now:              norm.Now,
+		AppBaseURL:       norm.AppBaseURL,
+		Catalog:          lessorCatalog{cat: catalog},
+		RetirementNotice: time.Duration(norm.RetirementNoticeDays) * 24 * time.Hour,
 	})
 	if err != nil {
 		return nil, err
@@ -235,6 +241,9 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if cfg.MinSlotHours <= 0 {
 		cfg.MinSlotHours = pricing.DefaultMinSlotHours
+	}
+	if cfg.RetirementNoticeDays <= 0 {
+		cfg.RetirementNoticeDays = int(lessor.DefaultRetirementNotice / (24 * time.Hour))
 	}
 	if cfg.RateLimitPerMinute <= 0 {
 		cfg.RateLimitPerMinute = 240

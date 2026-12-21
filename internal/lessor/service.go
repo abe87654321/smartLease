@@ -381,6 +381,29 @@ type Store interface {
 	// console route calls it; agent credentials never reach it — hard rule
 	// 3). ok=false when the ref was already recorded (idempotent rerun).
 	RecordDispute(ctx context.Context, params DisputeParams) (bool, error)
+	// RequestRetirement starts the 30-day retirement notice atomically: it
+	// locks the node row, re-checks the owner/region predicates (no-oracle
+	// 404 — unknown node, cross-owner, platform node, region mismatch and
+	// already-retired are all the same error), refuses when a
+	// notice/retiring row already exists (409), inserts the 'notice' row
+	// with the server-computed effective_at, writes the node.retiring event
+	// + audit row, and returns the stored row with the node attributes.
+	RequestRetirement(ctx context.Context, params RetireParams) (Retirement, error)
+	// ListDueRetirements lists retirement rows whose effective_at has
+	// arrived (status notice/retiring, effective_at <= now, deterministic
+	// order) — the node.retire worker tick scan (IMPLEMENTATION §6.17).
+	ListDueRetirements(ctx context.Context, now time.Time) ([]Retirement, error)
+	// RetireNode runs the effective-time fan-out for ONE due node in ONE
+	// idempotent transaction: it claims the row notice -> retiring (one
+	// winner; a row already 'retiring' is a crashed attempt and re-enters),
+	// offers same-region migration for the node's active leases (once per
+	// lease/node/effective_at — lease.migration_offered with ledger, event
+	// and audit), disables the node, disables its pool deployment,
+	// cascade-revokes its leases' endpoint keys and the deployment's live
+	// token sessions, closes the row retiring -> retired and writes the
+	// node.retired event + audit rows. ok=false when the node is already
+	// retired or the row vanished (idempotent rerun).
+	RetireNode(ctx context.Context, nodeID string, now time.Time) (RetiredNodeResult, bool, error)
 }
 
 // Config configures a Service.
@@ -400,17 +423,23 @@ type Config struct {
 	// configurable server-side via CALENDAR_DRAIN_LEAD). Defaults to
 	// DefaultDrainLead.
 	DrainLead time.Duration
+	// RetirementNotice is the retirement notice period: effective_at =
+	// now + RetirementNotice (DESIGN §9.3: 30 days default, configurable
+	// server-side via NODE_RETIREMENT_NOTICE_DAYS — the owner never sets
+	// the effective time). Defaults to DefaultRetirementNotice.
+	RetirementNotice time.Duration
 }
 
 // Service implements lessor onboarding, profiles, node ownership and the
 // sale calendar (B3-04).
 type Service struct {
-	store     Store
-	catalog   Catalog
-	now       func() time.Time
-	appBase   string
-	ttl       time.Duration
-	drainLead time.Duration
+	store            Store
+	catalog          Catalog
+	now              func() time.Time
+	appBase          string
+	ttl              time.Duration
+	drainLead        time.Duration
+	retirementNotice time.Duration
 }
 
 // NewService builds a lessor service.
@@ -432,13 +461,18 @@ func NewService(store Store, cfg Config) (*Service, error) {
 	if drainLead <= 0 {
 		drainLead = DefaultDrainLead
 	}
+	retirementNotice := cfg.RetirementNotice
+	if retirementNotice <= 0 {
+		retirementNotice = DefaultRetirementNotice
+	}
 	return &Service{
-		store:     store,
-		catalog:   cfg.Catalog,
-		now:       cfg.Now,
-		appBase:   strings.TrimRight(cfg.AppBaseURL, "/"),
-		ttl:       ttl,
-		drainLead: drainLead,
+		store:            store,
+		catalog:          cfg.Catalog,
+		now:              cfg.Now,
+		appBase:          strings.TrimRight(cfg.AppBaseURL, "/"),
+		ttl:              ttl,
+		drainLead:        drainLead,
+		retirementNotice: retirementNotice,
 	}, nil
 }
 

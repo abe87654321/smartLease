@@ -739,6 +739,15 @@ func (f *fakeReputationStore) RecordDispute(_ context.Context, p DisputeParams) 
 	f.disputes = append(f.disputes, p)
 	return f.disputeOK, nil
 }
+func (f *fakeReputationStore) RequestRetirement(context.Context, RetireParams) (Retirement, error) {
+	return Retirement{}, nil
+}
+func (f *fakeReputationStore) ListDueRetirements(context.Context, time.Time) ([]Retirement, error) {
+	return nil, nil
+}
+func (f *fakeReputationStore) RetireNode(context.Context, string, time.Time) (RetiredNodeResult, bool, error) {
+	return RetiredNodeResult{}, false, nil
+}
 
 // TestRunLessorReputationTicksEveryOwner pins the worker tick: every
 // profile is recomputed, an owner whose recompute fails is joined into the

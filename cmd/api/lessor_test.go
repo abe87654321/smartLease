@@ -98,6 +98,10 @@ type fakeLessorService struct {
 	calendar      []lessor.CalendarWindow
 	calendarErr   error
 	calendarCalls int
+
+	retireResult lessor.Retirement
+	retireErr    error
+	retireCalls  []string
 }
 
 func (f *fakeLessorService) Apply(_ context.Context, agentID, displayName, hardwareSummary string) (lessor.ApplicationResult, error) {
@@ -209,6 +213,16 @@ func (f *fakeLessorService) ListCalendarWindows(_ context.Context, _ string) ([]
 		return nil, f.calendarErr
 	}
 	return f.calendar, nil
+}
+
+func (f *fakeLessorService) RequestRetirement(_ context.Context, agentID, nodeID string) (lessor.Retirement, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.retireCalls = append(f.retireCalls, agentID+"|"+nodeID)
+	if f.retireErr != nil {
+		return lessor.Retirement{}, f.retireErr
+	}
+	return f.retireResult, nil
 }
 
 type lessorTestEnv struct {
@@ -354,6 +368,11 @@ func TestMapLessorError(t *testing.T) {
 		{lessor.ErrCalendarOverlap, http.StatusConflict, apierr.CodeNoCapacity},
 		{lessor.ErrCalendarLead, http.StatusConflict, apierr.CodeNoCapacity},
 		{lessor.ErrCalendarLocked, http.StatusConflict, apierr.CodeNoCapacity},
+		// Retirement (B3-07, SI-38): unknown node, cross-owner, platform
+		// node, region mismatch and already-retired are the SAME no-oracle
+		// 404; an in-flight retirement is the typed 409.
+		{lessor.ErrRetirementNotFound, http.StatusNotFound, apierr.CodeInternal},
+		{lessor.ErrAlreadyRetiring, http.StatusConflict, apierr.CodeInvalidStateTransition},
 		// Anything unexpected is a generic 500 (never a raw Go error).
 		{errors.New("unexpected store failure"), http.StatusInternalServerError, apierr.CodeInternal},
 	} {
@@ -833,6 +852,81 @@ func TestLessorClaimNodeHandler(t *testing.T) {
 	}
 }
 
+// TestLessorRetireNodeHandler pins POST /v1/lessors/nodes/{node_id}/retire
+// (B3-07, SI-38): the 201 wire shape with the server-computed effective_at,
+// no-store, principal-derived identity, the no-body contract, the
+// Idempotency-Key requirement, the no-oracle 404, and the typed 409 for an
+// in-flight retirement.
+func TestLessorRetireNodeHandler(t *testing.T) {
+	now := time.Date(2026, 12, 20, 12, 0, 0, 0, time.UTC)
+	fake := &fakeLessorService{
+		retireResult: lessor.Retirement{
+			NodeID: "nd_retire", OwnerID: "u_1", RegionID: "cn-gd",
+			NodeClass: "dgx-spark-128g", Trust: lessor.TrustCommunity,
+			NodeStatus: "available", Status: "notice",
+			AnnouncedAt: now, EffectiveAt: now.Add(30 * 24 * time.Hour),
+			CreatedAt: now, UpdatedAt: now,
+		},
+	}
+	e := newLessorTestEnv(t, fake, nil)
+
+	// The retirement request carries no body: the effective time is
+	// server-computed, so the write is identified by path + key.
+	status, hdr, body := e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_retire/retire", nil,
+		map[string]string{"Idempotency-Key": "ag_lessor:retire-1"})
+	if status != http.StatusCreated {
+		t.Fatalf("status=%d body=%s, want 201", status, body)
+	}
+	if hdr.Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", hdr.Get("Cache-Control"))
+	}
+	var resp api.LessorRetirementResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode: %v (%s)", err, body)
+	}
+	if resp.SpecVersion != api.N11 || resp.NodeId != "nd_retire" || resp.RegionId != "cn-gd" ||
+		resp.NodeClass != "dgx-spark-128g" || resp.Status != api.LessorRetirementResponseStatusAvailable ||
+		!resp.Retiring || resp.AnnouncedAt.IsZero() || resp.EffectiveAt.IsZero() {
+		t.Fatalf("response = %+v", resp)
+	}
+	// The notice window is server-computed: effective_at after
+	// announced_at (the owner never sets it).
+	if !resp.EffectiveAt.After(resp.AnnouncedAt) {
+		t.Fatalf("effective_at %s must be after announced_at %s", resp.EffectiveAt, resp.AnnouncedAt)
+	}
+	// Identity is principal-derived, exactly like the claim.
+	if len(fake.retireCalls) != 1 || fake.retireCalls[0] != "ag_lessor|nd_retire" {
+		t.Fatalf("retire calls = %+v (identity must be principal-derived)", fake.retireCalls)
+	}
+
+	// Missing Idempotency-Key: 400.
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_retire/retire", nil, nil)
+	if status != http.StatusBadRequest || errCodeOf(t, body) != apierr.CodeIdempotencyKeyRequired {
+		t.Fatalf("missing key: status=%d body=%s, want 400 IDEMPOTENCY_KEY_REQUIRED", status, body)
+	}
+
+	// No-oracle rejection: unknown / cross-owner / platform / region
+	// mismatch / already-retired are all the SAME 404, and the detail never
+	// names the node.
+	fake.retireErr = lessor.ErrRetirementNotFound
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_missing/retire", nil,
+		map[string]string{"Idempotency-Key": "ag_lessor:retire-404"})
+	if status != http.StatusNotFound || errCodeOf(t, body) != apierr.CodeInternal {
+		t.Fatalf("no-oracle retire: status=%d body=%s, want 404", status, body)
+	}
+	if strings.Contains(string(body), "nd_missing") {
+		t.Fatalf("no-oracle 404 leaked the node id: %s", body)
+	}
+
+	// An in-flight retirement is the typed 409.
+	fake.retireErr = lessor.ErrAlreadyRetiring
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_retire/retire", nil,
+		map[string]string{"Idempotency-Key": "ag_lessor:retire-409"})
+	if status != http.StatusConflict || errCodeOf(t, body) != apierr.CodeInvalidStateTransition {
+		t.Fatalf("already retiring: status=%d body=%s, want 409 INVALID_STATE_TRANSITION", status, body)
+	}
+}
+
 // TestLessorRevenueHandler pins GET /v1/lessors/me/revenue: exact decimal
 // strings (never floats), no-store, non-lessor 404.
 func TestLessorRevenueHandler(t *testing.T) {
@@ -899,6 +993,7 @@ func TestLessorRouteAuth(t *testing.T) {
 		{http.MethodPut, "/v1/lessors/me"},
 		{http.MethodGet, "/v1/lessors/nodes"},
 		{http.MethodPost, "/v1/lessors/nodes/n_1/claim"},
+		{http.MethodPost, "/v1/lessors/nodes/n_1/retire"},
 		{http.MethodGet, "/v1/lessors/me/revenue"},
 		{http.MethodGet, "/v1/lessors/calendar"},
 		{http.MethodPost, "/v1/lessors/calendar"},

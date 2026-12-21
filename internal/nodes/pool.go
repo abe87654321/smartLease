@@ -252,6 +252,19 @@ func (s *Service) CreatePoolDeployment(ctx context.Context, in CreatePoolDeploym
 	default:
 		return PoolDeployment{}, fmt.Errorf("%w: node %s is not free for a pool deployment (status %q)", ErrPoolConflict, node.ID, node.Status)
 	}
+	// B3-07: no pool deployment on a retiring node (notice/retiring with
+	// effective_at > now — the same predicate the §6.15 admission paths
+	// use). Owned nodes cannot reach this (the trust gate below), so this
+	// is defense in depth for the platform-node case.
+	retiring, err := q.NodeIsRetiring(ctx, db.NodeIsRetiringParams{
+		NodeID: node.ID, EffectiveAt: ts(now),
+	})
+	if err != nil {
+		return PoolDeployment{}, err
+	}
+	if retiring {
+		return PoolDeployment{}, fmt.Errorf("%w: node %s is retiring", ErrPoolConflict, node.ID)
+	}
 	if node.Trust != TrustPlatform {
 		return PoolDeployment{}, fmt.Errorf("%w: pool deployments require platform node trust (node is %q)", ErrPoolConflict, node.Trust)
 	}
@@ -335,6 +348,8 @@ func (s *Service) ListActivePoolDeployments(ctx context.Context, regionID, recip
 	defer func() { _ = tx.Rollback(ctx) }()
 	rows, err := db.New(tx).ListActivePoolDeployments(ctx, db.ListActivePoolDeploymentsParams{
 		RegionID: regionID, RecipeID: nullableText(recipeID), Model: nullableText(model),
+		// B3-07: the retirement predicate evaluates on the service clock.
+		Now: ts(s.now().UTC()),
 	})
 	if err != nil {
 		return nil, err

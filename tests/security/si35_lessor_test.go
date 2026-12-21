@@ -107,6 +107,15 @@ func (s *si35LessorStore) RecomputeLessorReputation(context.Context, string, tim
 func (s *si35LessorStore) RecordDispute(context.Context, lessor.DisputeParams) (bool, error) {
 	return false, nil
 }
+func (s *si35LessorStore) RequestRetirement(context.Context, lessor.RetireParams) (lessor.Retirement, error) {
+	return lessor.Retirement{}, nil
+}
+func (s *si35LessorStore) ListDueRetirements(context.Context, time.Time) ([]lessor.Retirement, error) {
+	return nil, nil
+}
+func (s *si35LessorStore) RetireNode(context.Context, string, time.Time) (lessor.RetiredNodeResult, bool, error) {
+	return lessor.RetiredNodeResult{}, false, nil
+}
 
 type si35LessorCatalog struct{}
 
@@ -260,8 +269,8 @@ func TestSec_SI35_ApproveOnboardingRequiresHumanToken(t *testing.T) {
 	// Every lessor write route validates the Idempotency-Key header
 	// (hard rule 9; the middleware enforces it, so the handler re-checks
 	// as belt-and-suspenders for handler-level tests).
-	if got := strings.Count(text, "Idempotency-Key header is required"); got != 6 {
-		t.Errorf("lessor write handlers with Idempotency-Key check = %d, want 6 (apply, approve, update, claim, calendar declare, calendar cancel)", got)
+	if got := strings.Count(text, "Idempotency-Key header is required"); got != 7 {
+		t.Errorf("lessor write handlers with Idempotency-Key check = %d, want 7 (apply, approve, update, claim, retire, calendar declare, calendar cancel)", got)
 	}
 
 	// Service level: a missing human token is rejected before the store.

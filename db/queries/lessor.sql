@@ -538,3 +538,101 @@ WHERE l.node_id IN (SELECT id FROM nodes WHERE owner_id = $1::text)
   AND s.at >= $2
   AND s.at < $3
 ORDER BY l.node_id ASC, s.lease_id ASC, s.at ASC;
+
+-- ---------------------------------------------------------------------------
+-- Node retirement (B3-07, section 6.17). 30-day notice with a
+-- SERVER-COMPUTED effective_at (the client never sets it - DESIGN section
+-- 9.3); every status move is a guarded UPDATE (one winner, reruns are
+-- no-ops). The NodeIsRetiring predicate above is shared with the admission
+-- paths: a notice/retiring row with effective_at > now blocks admission.
+
+-- name: GetNodeRetirementByNodeForUpdate :one
+-- The retire request and the effective-time tick lock the row so the owner
+-- predicate (request) and the status claim (tick) are re-checked under the
+-- same lock.
+SELECT node_id, announced_at, effective_at, status, created_at, updated_at
+FROM node_retirements
+WHERE node_id = $1
+FOR UPDATE;
+
+-- name: InsertNodeRetirement :exec
+-- The new notice: the status is server-owned ('notice') and the effective
+-- time server-computed (parameter $3) - no client field ever reaches this
+-- table's status/effective_at columns.
+INSERT INTO node_retirements (
+    node_id, announced_at, effective_at, status, created_at, updated_at
+) VALUES (
+    $1, $2, $3, 'notice', $2, $2
+);
+
+-- name: MarkRetirementRetiring :execrows
+-- node.retire tick claim: guarded notice -> retiring (one winner; a racing
+-- tick or a row already moved past 'notice' gets 0 rows).
+UPDATE node_retirements
+SET status = 'retiring',
+    updated_at = $2
+WHERE node_id = $1
+  AND status = 'notice';
+
+-- name: MarkRetirementRetired :execrows
+-- node.retire tick completion: guarded retiring -> retired (one winner; the
+-- terminal state - no route or worker can move it back).
+UPDATE node_retirements
+SET status = 'retired',
+    updated_at = $2
+WHERE node_id = $1
+  AND status = 'retiring';
+
+-- name: ListDueRetirements :many
+-- node.retire worker tick scan (deterministic order): notice rows whose
+-- effective_at has arrived, plus 'retiring' rows - a 'retiring' row is a
+-- crashed attempt and re-enters so the next tick completes it (every fan-
+-- out step below is idempotent).
+SELECT node_id, announced_at, effective_at, status, created_at, updated_at
+FROM node_retirements
+WHERE status IN ('notice', 'retiring')
+  AND effective_at <= sqlc.arg(now)::timestamptz
+ORDER BY effective_at ASC, node_id ASC;
+
+-- name: ListActiveLeasesOnNode :many
+-- The effective-time fan-out targets: the node's active leases
+-- (deterministic order). The lease state is re-checked under the lease row
+-- lock inside the offer step (a lease that moved since the scan is skipped,
+-- never failed).
+SELECT id, wallet_id, agent_id, region_id, state, version
+FROM leases
+WHERE node_id = $1
+  AND state = 'active'
+ORDER BY id ASC;
+
+-- name: RevokeEndpointKeysForNode :many
+-- Effective-time cascade (B3-07, the B2-06 plan-expiry pattern): revoke
+-- every NON-revoked endpoint key that belongs to a lease of the node inside
+-- the retirement transaction. RETURNING supplies the (key, lease) pairs for
+-- the per-key endpoint.key_revoked events (reason node_retired).
+-- Already-revoked keys are left untouched and emit no event (the B1-01
+-- cascade rule - no double event on a rerun).
+UPDATE endpoint_keys k
+SET revoked_at = sqlc.arg(now)::timestamptz
+FROM leases l
+WHERE l.id = k.lease_id
+  AND l.node_id = sqlc.arg(node_id)::text
+  AND k.revoked_at IS NULL
+RETURNING k.id, k.lease_id, k.last4, l.wallet_id, l.agent_id, l.region_id;
+
+-- name: RevokeTokenSessionsForNode :many
+-- Effective-time cascade (B3-07): revoke the node's pool-deployment live
+-- (non-revoked, unexpired) sessions inside the retirement transaction.
+-- Already-expired sessions are left untouched and emit no event (the B1-01
+-- cascade rule). RETURNING supplies the (session, pool_key, contract)
+-- pairs for the token_session.revoked events (reason node_retired); the
+-- contract join scopes the events to the contract's wallet/agent.
+UPDATE token_sessions s
+SET revoked_at = sqlc.arg(now)::timestamptz
+FROM pool_deployments pd
+JOIN contracts c ON c.id = s.contract_id
+WHERE pd.id = s.deployment_id
+  AND pd.node_id = sqlc.arg(node_id)::text
+  AND s.revoked_at IS NULL
+  AND s.expires_at > sqlc.arg(now)::timestamptz
+RETURNING s.id, s.contract_id, s.pool_key_id, s.region_id, c.wallet_id, c.agent_id;

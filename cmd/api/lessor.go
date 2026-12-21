@@ -27,6 +27,7 @@ type lessorService interface {
 	GetMyProfile(ctx context.Context, agentID string) (lessor.PublicProfile, error)
 	UpdateProfile(ctx context.Context, agentID, displayName, hardwareSummary string) (lessor.PublicProfile, error)
 	AssignNode(ctx context.Context, agentID, nodeID string) (lessor.OwnerNode, error)
+	RequestRetirement(ctx context.Context, agentID, nodeID string) (lessor.Retirement, error)
 	ListNodesForOwner(ctx context.Context, agentID string) ([]lessor.OwnerNode, error)
 	GetOwnerRevenue(ctx context.Context, agentID string) (lessor.OwnerRevenue, error)
 	DeclareCalendarWindow(ctx context.Context, agentID string, in lessor.DeclareParams) (lessor.CalendarWindow, error)
@@ -301,6 +302,31 @@ func (s *apiServer) ClaimLessorNode(w http.ResponseWriter, r *http.Request, node
 	writeJSON(w, http.StatusCreated, lessorNodeToAPI(node))
 }
 
+// RetireLessorNode implements POST /v1/lessors/nodes/{node_id}/retire. The
+// request carries no body: the server computes effective_at = now + the
+// configured notice period (DESIGN section 9.3 — the owner never sets the
+// effective time). The Idempotency-Key is re-checked (hard rule 9); the
+// no-oracle predicates and the already-retiring 409 run under the node row
+// lock in the store transaction (SI-38).
+func (s *apiServer) RetireLessorNode(w http.ResponseWriter, r *http.Request, nodeId string, params api.RetireLessorNodeParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if strings.TrimSpace(string(params.IdempotencyKey)) == "" {
+		apierr.WriteError(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
+		return
+	}
+	ret, err := s.lessors.RequestRetirement(r.Context(), p.AgentID, nodeId)
+	if err != nil {
+		apierr.Write(w, mapLessorError(err))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusCreated, lessorRetirementToAPI(ret))
+}
+
 // GetMyLessorRevenue implements GET /v1/lessors/me/revenue.
 func (s *apiServer) GetMyLessorRevenue(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFromContext(r.Context())
@@ -443,6 +469,7 @@ func mapLessorError(err error) apierr.Error {
 	case errors.Is(err, lessor.ErrOnboardingNotFound),
 		errors.Is(err, lessor.ErrProfileNotFound),
 		errors.Is(err, lessor.ErrNodeNotFound),
+		errors.Is(err, lessor.ErrRetirementNotFound),
 		errors.Is(err, lessor.ErrCalendarWindowNotFound),
 		errors.Is(err, lessor.ErrAgentNotFound):
 		e := apierr.New(apierr.CodeInternal, "not found")
@@ -459,6 +486,8 @@ func mapLessorError(err error) apierr.Error {
 		errors.Is(err, lessor.ErrOnboardingNotPending),
 		errors.Is(err, lessor.ErrProfileNotUpdatable):
 		return apierr.New(apierr.CodeInvalidStateTransition, "the application or profile is not in a state that allows this operation")
+	case errors.Is(err, lessor.ErrAlreadyRetiring):
+		return apierr.New(apierr.CodeInvalidStateTransition, "a retirement is already in progress for this node")
 	case errors.Is(err, lessor.ErrAgentNotActive):
 		return apierr.New(apierr.CodeAgentFrozen, "agent is not active")
 	case errors.Is(err, lessor.ErrNodeNotCommunityEligible):
@@ -562,6 +591,22 @@ func lessorNodeToAPI(n lessor.OwnerNode) api.LessorNode {
 		Trust:         api.LessorNodeTrust(n.Trust),
 		Status:        api.LessorNodeStatus(n.Status),
 		Retiring:      n.Retiring,
+	}
+}
+
+// lessorRetirementToAPI builds the wire retirement row: every field is
+// server-computed (the effective time in particular — the owner never sets
+// it), so there is no untrusted text (hard rule 7).
+func lessorRetirementToAPI(ret lessor.Retirement) api.LessorRetirementResponse {
+	return api.LessorRetirementResponse{
+		SpecVersion: api.N11,
+		NodeId:      ret.NodeID,
+		RegionId:    ret.RegionID,
+		NodeClass:   ret.NodeClass,
+		Status:      api.LessorRetirementResponseStatus(ret.NodeStatus),
+		Retiring:    true,
+		AnnouncedAt: ret.AnnouncedAt,
+		EffectiveAt: ret.EffectiveAt,
 	}
 }
 

@@ -581,26 +581,42 @@ func (q *Queries) ListActiveEndpointKeyHashesForLease(ctx context.Context, arg L
 
 const listActivePoolDeployments = `-- name: ListActivePoolDeployments :many
 SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
-FROM pool_deployments
-WHERE status = 'active'
-  AND region_id = $1::text
-  AND ($2::text IS NULL OR recipe_id = $2::text)
-  AND ($3::text IS NULL OR model = $3::text)
-ORDER BY id ASC
+FROM pool_deployments pd
+WHERE pd.status = 'active'
+  AND pd.region_id = $1::text
+  AND ($2::text IS NULL OR pd.recipe_id = $2::text)
+  AND ($3::text IS NULL OR pd.model = $3::text)
+  AND NOT EXISTS (
+      SELECT 1 FROM node_retirements r
+      WHERE r.node_id = pd.node_id
+        AND r.status IN ('notice', 'retiring')
+        AND r.effective_at > $4::timestamptz
+  )
+ORDER BY pd.id ASC
 `
 
 type ListActivePoolDeploymentsParams struct {
 	RegionID string
 	RecipeID pgtype.Text
 	Model    pgtype.Text
+	Now      pgtype.Timestamptz
 }
 
 // Session router (B1-07): deterministic admission by region with optional
 // recipe/model filters, first active deployment wins (ORDER BY id ASC). B4
 // replaces this with the strategy router; decision D2 makes routing
-// session-sticky by construction.
+// session-sticky by construction. B3-07: a deployment on a retiring node
+// (notice/retiring with effective_at > now) is not admission — the B3-07
+// retirement predicate, shared with the §6.15 admission paths (hard rule
+// 10: the predicate is region-consistent by construction — deployments and
+// nodes share the node's region).
 func (q *Queries) ListActivePoolDeployments(ctx context.Context, arg ListActivePoolDeploymentsParams) ([]PoolDeployment, error) {
-	rows, err := q.db.Query(ctx, listActivePoolDeployments, arg.RegionID, arg.RecipeID, arg.Model)
+	rows, err := q.db.Query(ctx, listActivePoolDeployments,
+		arg.RegionID,
+		arg.RecipeID,
+		arg.Model,
+		arg.Now,
+	)
 	if err != nil {
 		return nil, err
 	}
