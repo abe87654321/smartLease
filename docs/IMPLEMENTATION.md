@@ -432,6 +432,114 @@ CREATE TABLE plan_guarantee_credits (
 
 The 0023 down migration reverses cleanly (drop `plan_guarantee_credits` + `plan_quotas` + the two indexes, drop `usage_batches.duration_ms`/`ttft_ms`, restore the 0005 `charges_kind_check` after no `plan_purchase` rows exist — guarded `DO` block, same pattern as 0022). (0023) indexes: `plan_quotas(valid_until) WHERE refunded_at IS NULL`, `plan_quotas(throttled) WHERE refunded_at IS NULL`; `plan_guarantee_credits` is scanned through its PK.
 
+v1.2 Tier 3 (migration `0024_lessors.sql`, B3-02) — lessor supply: roles/profiles, node ownership, sale calendar, reputation, owner revenue account + ledger owner index, payout stub, retirement:
+
+```sql
+-- lessor role on the existing users table (decision L: not a new principal)
+CREATE TABLE user_roles (
+  user_id text NOT NULL REFERENCES users,
+  role text NOT NULL CHECK (role IN ('lessor','admin')),
+  granted_at timestamptz NOT NULL,
+  granted_by text,                                  -- user id of the approving admin
+  PRIMARY KEY (user_id, role)
+);
+
+-- public lessor profile (one per lessor user); display_name/hardware_summary
+-- are returned with untrusted: true in public output (hard rule 7)
+CREATE TABLE lessor_profiles (
+  user_id text PRIMARY KEY REFERENCES users,
+  display_name text NOT NULL,
+  region_id text NOT NULL REFERENCES regions,
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','active','suspended')),
+  hardware_summary text,
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL
+);
+
+-- node ownership: platform nodes keep owner_id NULL (today's behaviour)
+ALTER TABLE nodes ADD COLUMN owner_id text REFERENCES users;
+CREATE INDEX nodes_owner_region_idx ON nodes (owner_id, region_id);
+
+-- declared sale calendar (decision B): weekly recurring windows + ad-hoc
+-- self_use/sold windows; 1 h granularity; min lead time default 24 h
+CREATE TABLE node_availability (
+  id text PRIMARY KEY,                              -- 'na_…'
+  node_id text NOT NULL REFERENCES nodes,
+  owner_id text NOT NULL REFERENCES users,          -- must equal nodes.owner_id
+  kind text NOT NULL CHECK (kind IN ('weekly','self_use','sold')),
+  weekday smallint CHECK (weekday IS NULL OR weekday BETWEEN 0 AND 6),
+  start_local time,                                 -- weekly: node-local wall-clock
+  end_local time,
+  starts_at timestamptz,                            -- ad-hoc: exact UTC
+  ends_at timestamptz,
+  status text NOT NULL DEFAULT 'declared' CHECK (status IN ('declared','draining','drained','active','cancelled')),
+  min_lead_hours int NOT NULL DEFAULT 24,
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL,
+  CHECK ((kind = 'weekly' AND weekday IS NOT NULL AND start_local IS NOT NULL AND end_local IS NOT NULL)
+       OR (kind IN ('self_use','sold') AND starts_at IS NOT NULL AND ends_at IS NOT NULL AND ends_at > starts_at))
+);
+CREATE INDEX node_availability_node_window_idx ON node_availability (node_id, starts_at, ends_at);
+CREATE INDEX node_availability_owner_idx ON node_availability (owner_id, node_id);
+
+-- reputation events: objective supply inputs; the worker recomputes a
+-- rolling 30-day score (B3-06)
+CREATE TABLE lessor_reputation_events (
+  id bigserial PRIMARY KEY,
+  owner_id text NOT NULL REFERENCES users,
+  node_id text REFERENCES nodes,
+  kind text NOT NULL CHECK (kind IN ('lead_time','accuracy','no_show','violation')),
+  delta numeric NOT NULL,
+  ref_id text,                                      -- the event/window/charge id the input came from
+  created_at timestamptz NOT NULL
+);
+CREATE INDEX lessor_reputation_events_owner_idx ON lessor_reputation_events (owner_id, created_at);
+
+-- per-owner revenue account (decision C): append-only accruals + reversals.
+-- NO zero floor on balance: owner.revenue_reversal may drive it negative —
+-- a tracked owner liability, exact decimal (§6.16). The account is a
+-- balance-sheet line, not a wallet: never used to pay, never capped.
+CREATE TABLE lessor_accounts (
+  owner_id text NOT NULL REFERENCES users,
+  region_id text NOT NULL REFERENCES regions,
+  currency char(3) NOT NULL,
+  balance numeric(20,6) NOT NULL DEFAULT 0,
+  updated_at timestamptz NOT NULL,
+  PRIMARY KEY (owner_id, region_id, currency)
+);
+
+-- ledger: owner attribution index (append-only trigger unchanged; no
+-- backfill — existing rows keep owner_id NULL)
+ALTER TABLE ledger_entries ADD COLUMN owner_id text REFERENCES users;
+CREATE INDEX ledger_entries_owner_region_seq_idx ON ledger_entries (owner_id, region_id, seq);
+
+-- payout stub: records payout requests only — no rail, no real money (launch gate)
+CREATE TABLE payouts (
+  id text PRIMARY KEY,                              -- 'po_…'
+  owner_id text NOT NULL REFERENCES users,
+  region_id text NOT NULL REFERENCES regions,
+  currency char(3) NOT NULL,
+  amount numeric(20,6) NOT NULL CHECK (amount >= 0),
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','paid','failed')),
+  provider_ref text,
+  created_at timestamptz NOT NULL,
+  paid_at timestamptz
+);
+CREATE INDEX payouts_owner_idx ON payouts (owner_id, region_id, status);
+
+-- node retirement: 30-day notice, server-computed effective_at
+CREATE TABLE node_retirements (
+  node_id text PRIMARY KEY REFERENCES nodes,
+  announced_at timestamptz NOT NULL,
+  effective_at timestamptz NOT NULL,
+  status text NOT NULL DEFAULT 'notice' CHECK (status IN ('notice','retiring','retired')),
+  created_at timestamptz NOT NULL,
+  updated_at timestamptz NOT NULL
+);
+```
+
+The 0024 down migration reverses cleanly (drop `node_retirements`, `payouts`, the `ledger_entries.owner_id` index + column, `lessor_accounts`, `lessor_reputation_events`, `node_availability` + indexes, `nodes.owner_id` + index, `lessor_profiles`, `user_roles` — guarded `DO` blocks where a column is dropped, same pattern as 0022/0023; no money rows depend on the new columns: `ledger_entries.owner_id` is additive-nullable and `charges`/`holds`/wallets are untouched). (0024) indexes: `nodes(owner_id, region_id)`, `node_availability(node_id, starts_at, ends_at)` + `(owner_id, node_id)`, `lessor_reputation_events(owner_id, created_at)`, `ledger_entries(owner_id, region_id, seq)`, `payouts(owner_id, region_id, status)`.
+
 ---
 
 ## 6. Key algorithms
@@ -785,6 +893,171 @@ same show-once/hash/overlap/revoke rules as B1):
    Guarantee credits, like credits/refunds, never count against the agent's caps (charges kind 'credit').
   ```
 
+### 6.15 Sale calendar, admission and self-use drain (v1.2 Tier 3, B3)
+
+```
+Calendar model (node_availability; owner-managed, region-scoped):
+  kind 'weekly'    recurring sellable window: weekday 0..6 (0 = Sunday) +
+                   start_local/end_local (node-local wall-clock, 1 h granularity)
+  kind 'self_use'  ad-hoc self-use window: starts_at/ends_at (exact UTC, 1 h
+                   granularity) — blocks sale, triggers the drain
+  kind 'sold'      ad-hoc one-shot sale window: starts_at/ends_at (exact UTC,
+                   1 h granularity)
+  rules:
+    - windows are 1 h aligned; a self_use/sold window may not overlap another
+      self_use/sold window of the same node (reject); a weekly window may
+      underlap ad-hoc windows (the ad-hoc one wins at admission)
+    - minimum lead time (decision B: default 24 h, per-row min_lead_hours,
+      configurable): a window may only be created while >= its lead time is
+      left, and is LOCKED (no edit/cancel) once inside its lead boundary —
+      no silent change under a renter's feet
+    - owner-only writes (owner_id == acting lessor == nodes.owner_id;
+      cross-owner -> 404, no oracle); window region == node region (hard rule 10)
+    - a node with no declared calendar is not sellable in B3 (platform nodes
+      keep today's admission path)
+
+Admission (shared predicate — lease create/sign + renewal, token session
+creation, the B4 router):
+  AdmissionCheck(ctx, nodeID, windowStart, windowEnd) -> allowed | self_use |
+  drain | lead | no_capacity
+    1. node exists, not disabled, region match, NOT retiring (the B3-07
+       predicate: no node_retirements row with effective_at > now in
+       'notice'/'retiring')
+    2. any self_use window overlapping [windowStart, windowEnd) -> self_use
+    3. any window in 'draining'/'drained' overlapping -> drain
+    4. any window starting within its min_lead_hours of now that overlaps
+       -> lead
+    5. the window must fit a declared sellable window (weekly availability
+       covering it, or a 'sold' ad-hoc window) -> otherwise no_capacity
+  deterministic: the same input returns the same result for the same
+  calendar state; the B1 "first active deployment" order picks the first
+  node that returns allowed
+  lease create/sign: the full lease period (a short slot: the slot window)
+  must return allowed for the assigned node (caps + hold in the same tx —
+  hard rule 2); renewal: the renewal period must pass the same check (a
+  renewal colliding a self-use window is rejected / pending_confirmation per
+  the existing renewal rules)
+  token session creation: the session window (TTL from now) must pass for the
+  chosen deployment's node
+
+Drain handshake (worker 'calendar.drain', default 5 min, advisory lock
+worker:calendar.drain):
+  for each 'declared' self_use window with starts_at - drain_lead (default
+  15 min, configurable) <= now:
+    guarded UPDATE -> 'draining' (one winner; reruns are no-ops)
+    push the node's desired state: drain = true + drain deadline (the
+    existing push channel — no new SNI/TLS surface, hard rule 11 unchanged)
+    event node.drain_started
+  nodeagent: the gateway stops accepting new sessions/requests — 503
+  NODE_DRAINING before upstream; rejected requests are NOT metered (no usage
+  batch); in-flight requests finish (bounded by the remaining drain window)
+  the node reports drain_complete over the existing control endpoint:
+    window -> 'drained' + event node.drain_completed
+  at starts_at: window -> 'active' + event node.self_use_started
+  at ends_at: window -> 'cancelled' + event node.self_use_ended (node back
+  to sale)
+  undeclared self-use: the node reports runtime use (or a probe detects
+  activity) outside any declared window -> one reputation 'violation' event
+  per occurrence (deduped) + audit; the node is NOT drained on this path
+  (a violation is handled by reputation/admin, not by the calendar)
+  idempotent throughout: every transition is a guarded UPDATE, every event
+  deduped like cap events
+```
+
+### 6.16 Owner revenue split, per-owner accounting and reporting (v1.2 Tier 3, B3)
+
+```
+Revenue split (decision C: the platform sets the price, the owner gets a share):
+  config: OWNER_REVENUE_SHARE_BPS — server-side, exact decimal, 0..10000,
+  validated at config load (default 7000 = 70 %); never client-set
+  owner_amount    = round(charged × share_bps / 10000) to currency minor
+                    units (exact decimal, half-away-from-zero, shared helper)
+  platform_amount = charged − owner_amount
+  (the platform keeps the residual, so the two sum EXACTLY to the charged
+  amount — no independent rounding that could leak or lose a cent)
+  attribution: every billable charge on a node with nodes.owner_id set
+  carries the owner — rental_hour (the lease's node), flow/plan usage (the
+  session's deployment node / the lease's node); platform nodes
+  (owner_id NULL) accrue nothing (the platform keeps 100 % — today's
+  behaviour, byte-stable)
+  The split is written in the SAME transaction as the charge (adjacent to
+  hard rule 2 — no separate "reconcile later" step):
+    lease hourly settlement / cancel settlement, flow + plan overflow usage
+    charge (the B1-08/B2-05 money tx):
+      after the wallet debit + charge row + ledger append, in the SAME tx:
+        if owner_id != NULL:
+          ledger.Append(kind 'owner.revenue_accrual', ref = the charge,
+            owner_id, amount = owner_amount)
+          UPDATE lessor_accounts SET balance = balance + owner_amount
+          WHERE (owner_id, region_id, currency)   (row locked in the tx)
+    absorbed / unbilled amounts accrue NOTHING — only actually charged
+    amounts split (the <= 60 s absorbed tail, wallet-floored residual, never
+    charged): no owner entry, no double count
+    refunds / credits attributed to an owner charge (SLA credits, plan expiry
+    refunds, plan guarantee credits, usage refunds):
+      ledger.Append(kind 'owner.revenue_reversal', ref = the original accrual,
+        owner_id, amount = the owner share of the REVERSED amount — the same
+      rounding rule applied to the reversed amount)
+      UPDATE lessor_accounts SET balance = balance − reversal
+        the balance MAY go negative — a tracked owner liability, exact
+        decimal (no zero floor — 0024 deliberately has no CHECK
+        (balance >= 0)); the account is a balance-sheet line, not a wallet:
+        never used to pay, never capped, never debited from the renter wallet
+  the renter wallet is untouched by all of this (one wallet pays the renter;
+  owner revenue never mutates it — hard rule 10 isolation)
+  the ledger stays append-only (SI-11): owner entries carry owner_id
+  (index ledger_entries(owner_id, region_id, seq)); no UPDATE/DELETE, no
+  backfill — pre-B3 rows keep owner_id NULL
+
+Reporting (additive only — the A0 freeze):
+  renter reports: GET /v1/reports/usage?group_by=lessor and
+  GET /v1/reports/cost?group_by=lessor aggregate the wallet's owner-
+  attributed rows per lessor (exact Money, source_refs; the lessor display
+  name marked untrusted: true); WITHOUT the parameter, owner-attributed rows
+  gain an additive per-owner line (the charge's node owner) — lease/flow/
+  plan-only output is byte-identical when no owner-attributed rows exist
+  owner view (owner console + owner-scoped reads): the owner's own revenue —
+  accruals, reversals, balance per region/currency, by month; wallet/region/
+  owner isolation (hard rule 10)
+  payout stub: a PayoutRail interface with Stub — records a payout request
+  (payouts row, status 'pending') + event payout.requested; NO rail
+  integration, NO real money movement, NO automatic payout and NO API route
+  that moves money (real rails are a launch-gate / owner-approved task); the
+  stub never debits a lessor_accounts balance
+```
+
+### 6.17 Node retirement (v1.2 Tier 3, B3)
+
+```
+Request (owner, signed + Idempotency-Key):
+  effective_at = now + 30 days  (SERVER-computed — the owner never sets it;
+  an emergency admin shortening is a separate, individually audited admin
+  action)
+  node_retirements row (status 'notice') + event node.retiring + audit
+  un-retire: the owner CANNOT cancel silently — cancelling a 'notice' is an
+  explicit, audited owner action, and once the 'retiring' phase starts (no
+  new admission) it cannot be cancelled in B3
+
+During notice (worker 'node.retire', default 5 min, advisory lock
+worker:node.retire):
+  no new admission on the node — the §6.15 predicate (lease create/sign +
+  renewal, token session creation) and pool deployment admission/listing
+  exclude retiring nodes, so plans stop drawing on the node too
+  active leases keep running (serving continues until effective_at)
+
+At effective_at (the worker):
+  offer migration for every active lease of the node in the same region
+  (reuse the existing lease.migration_offered path)
+  revoke the node's frpc credentials + node cert (the tunnel no longer
+  routes it — hard rule 11 unchanged; TLS still terminates on the node
+  gateway as before)
+  node -> disabled; remove pool deployments on it; cascade-revoke its
+  endpoint keys + live sessions (the pool-key-revocation pattern)
+  node_retirements -> 'retired' + audit
+  idempotent: a rerun sees 'retired' and does nothing; a tick that fails
+  mid-retirement retries on the next tick (guarded transitions)
+```
+
 ---
 
 ## 7. Security invariants (tested in `tests/security`)
@@ -956,6 +1229,25 @@ B2 lifts the B1 rejection of `kind: "plan"` and ships the full plan lifecycle: s
 
 **B2 status (2026-12-20, B2-10):** B2-01…B2-10 done — DESIGN/IMPLEMENTATION synced to Tier 2b (decision A concrete form: benchmark floor + rolling measurement credits, owner-confirmed); migration 0023 in (plan schema + pricing measurement fields, down cycle pinned); `internal/tokencontract` lifts the B1 plan rejection with the signed `plan` term per DESIGN §4.1 (`BuildPlan` alongside the unchanged flow `Build`; plan terms inside the JCS body hash; SI-27 extended); plan contracts run end to end: server-priced draft create (no money), purchase at sign in ONE locked transaction (catalog price re-match, inline caps re-check, guarded debit, `plan_purchase` charge with window start=end, `billing.plan_purchase` ledger anchor, `plan_quotas` row, both events; concurrent sign one winner), `plan_purchase` in the monthly cap union, plan-aware pool keys (scope from the locked contract kind; expired/refunded plans accept no new keys or rotations — 409) and session admission (`max_concurrency` → 409 `NO_CAPACITY`, expired/refunded → 409, contract→plan_quotas→endpoint_keys→token_sessions lock order); SI-32 pins the B2-04 portion; plan usage now bills: the ingest dispatch routes by contract kind (unlocked pre-read; each branch re-verifies under its own locks — a kind flip fails closed), plan batches draw the quota buckets down per bucket in the same locked transaction as any charge/ledger (SI-31-pinned flow branch untouched, byte-stable), overflow `flow` charges `min(priced at the pinned ref, monthly headroom, wallet available)` with the shared `agent:<id>:month:<ym>` cap scope and `billing.usage` ledger anchor, overflow `hard_stop` is absorbed (no charge, no ledger, absorbed 0) and at zero total remaining flips `throttled` (guarded, once) with `plan.quota_exhausted` (once) + `plan.throttled` (deduped, `plan:<contract_id>` scope) — the billing branch keys on the SIGNED body's overflow policy, cross-checked against the `plan_quotas` row (drift fails closed, SI-32 pin); the desired-state session binding carries `throttled` (pushed on every poll, not sticky — the SI-30-pinned query fragment survives via a correlated subquery) and the gateway answers 429 `CAP_REACHED` to the plan's sessions before slot/upstream/metering (no usage batch for a throttled request); reports add present-conditional `month_to_date.plan_purchase` + per-contract `plan_purchase`/`credits`/`refunds` keys (net formulas unchanged; lease/flow shapes byte-identical); SI-32 extended (10)–(15); plans now settle at expiry: the `plan.expire` worker (default 5 min, advisory lock `worker:plan.expire`) scans lock-free and settles every unsettled plan past `valid_until` in a per-plan tx (contract → plan_quotas → wallet → agent → endpoint_keys → token_sessions) — the signed contract is re-verified and the stored price cross-checked before the one-shot guarded `refunded_at IS NULL` claim (tampered/drifted plans stay unsettled, racing workers settle once, no double refund); the exact pro-rata refund of the unused weighted quota (shared exact-decimal `RoundToMinorUnits` + `math/big` rational division, capped at the signed price) credits the wallet with a `refund` charge (plan-lifetime window) + `billing.plan_refund` ledger anchor + audit only when positive, and ALWAYS marks the plan settled (`throttled` reset) and revokes its pool keys + live sessions in the same tx, emitting `plan.expired` + `plan.refunded` for every settlement including a zero refund (DESIGN §6.3) — SI-33 pins it, and refunds stay out of the monthly cap union; B2-06 fix (security round): a late ≤ 60 s metering-tail batch for an already-settled plan is absorbed on ingest — no quota drawdown, no charge for either overflow policy (the `UpdatePlanQuotasDrawdown` guard `AND refunded_at IS NULL` is the DB backstop), so it can never double-refund, grant free in-quota tokens, or charge overflow on already-refunded quota (a batch ingested before the settle instead draws down and lowers the refund); the settle now also fails closed on plan-currency drift and quota-total/remaining drift vs the signed body; B2-06 fix round 2: the absorbed-tail branch COMMITS ITS OWN transaction before returning (the missing commit left the batch mark to the caller's deferred rollback — the batch would have stayed pending forever; SI-32 pins mark → commit → return), the settle drift guards are pinned (SI-33(10) static + int tamper tests; the `UpdatePlanQuotasDrawdown` `AND refunded_at IS NULL` guard pinned in SI-32 + a direct int test), a nil-signer ingest of a settled plan's late batch fails closed at verification (batch stays pending; a later healthy tick absorbs it), and the fail-closed settle/ingest tests clean up their sweep-visible rows (`cleanupPlanContractRows`) so a shared TEST_DATABASE_URL pool is not poisoned; B2-07 throughput measurement + guarantee credits: the node gateway measures per metered request duration_ms (start → completion: non-streaming fully reads the body, streaming reads the final chunk) and ttft_ms (streaming: first SSE data: content event — not [DONE], not the final usage chunk; non-streaming: completion, i.e. equal to the duration; clamped ≤ duration) on its own clock; the samples are additive usage_batches columns (0023 nullable: 0 = not measured → NULL; UsageBatch/UsageBatchInput fields additive — lease/flow paths omit them, unchanged) and node submissions fail closed on the UsageBatchInput.Validate bounds (≥ 0, ≤ batch window length, ttft ≤ duration); the worker plan.guarantee (PLAN_GUARANTEE_INTERVAL default 5 min, advisory lock worker:plan.guarantee) scans candidates lock-free (valid_until > now AND refunded_at IS NULL, both guarantee floors set), aggregates per plan at most the most recent 24 h of completed aligned windows (W = signed guarantee_window_minutes, default 60; INGESTED rows only — a stuck pending batch can neither create nor suppress a credit; a batch counts only in the aligned window it fits fully inside — a straddling batch counts in neither) and, only for windows with ≥ 100k tokens_out, computes the exact tiers (decode shortfall 1 − observed/min as big.Rat: any → 10, ≥ 10 % → 25, ≥ 20 % → 50; TTFT ratio STRICT > 1.1× / > 1.25× → 25/50 by exact cross-multiplication; p95 nearest-rank on sorted exact decimals) and credits each breached window in one transaction (contract → plan_quotas → wallet → agent; shared signed-contract re-verification; stored plan_quotas guarantee-field drift vs the signed body fails closed before any write; metrics re-derived under the lock; ledger anchor plan.guarantee_credit appended BEFORE the PK-deduped claim InsertPlanGuaranteeCredit — the one-shot idempotency AND concurrency detector; wallet credit + charges kind credit (contract-owned, NULL lease, window = the guarantee window; the kind stays out of the monthly cap union — AUDIT-M2) only when credit > 0; the plan.guarantee_credit event + audit are written even for a zero-amount credit — a breach tier that rounds to 0.00 still marks the window evaluated (claim row + anchor + event) but moves no money and opens no charge row, the plan_expiry zero-refund precedent); reruns and racing workers credit each window exactly once (the PK claim, not the 24 h catch-up bound, is what keeps long gaps safe); a per-plan/per-window failure reports an error without poisoning the healthy plans; SI-34 (8 static pins) + 7 CI-gated TestInt_PlanGuarantee* (50 % credit on the 28.00/30-day plan, exact-10 %-shortfall boundary, below-threshold + healthy no-credit, zero-rounding audit row, two windows, pending batch ignored, expired plan not a candidate, 4 racing workers one credit, floor drift fails closed) + gateway measure_test.go (streaming ttft < duration; non-streaming ttft == duration) + nodes usage_validate_test.go (measurement bounds fail closed); B2-08 plan state exposure + report figures: `plan_state.guarantee` completes the DESIGN §4.1 shape (`benchmark_id` + `credit_tiers` from the VERIFIED signed body — the numeric floors stay row-sourced; NO `price` field — DESIGN §10.1 field list; OpenAPI additive-only), cost report `totals.plan_purchase` is PRESENT-CONDITIONAL (net formula unchanged; lease/flow-only output byte-identical — existing goldens pass unchanged), the markdown plan rows/columns are present-conditional (`n/a` for absent cells), `TestInt_ReportsPlanContractInclusion` (CI) pins the wallet-scoped figures with EXACT `ledger:cn-gd:N` source_refs and the SLA credits section stays lease-only (a guarantee credit never appears there); the guarantee scan cross-checks the STORED `plan_quotas` floors against the verified signed body lock-free (a floor tampered DOWN can no longer silently suppress an owed credit — `TestInt_PlanGuaranteeDownwardFloorDriftFailsClosed`), `guaranteeWindowEvals` fails CLOSED on invariant-violating rows (a dropped row can change the tier), the gateway `ttft_ms` stamp moved to READ time (client backpressure cannot inflate the sample — `TestGatewayTTFTUnaffectedByClientBackpressure`), and the documented rollout order is control-plane-first (additive-and-optional measurement fields end to end — DECISIONS B2-08(8)); B2-09 CLI plan support: `butler token contract create --kind plan` + plan flags (local validation exit 2 before any request; the signed POST carries the plan term with NO price field — the price is server-computed and signed in), the sign hash recomputes over the RAW fetched `contract` bytes (the generated API view stores the guarantee floors as `float32` and cannot round-trip exact decimals — DECISIONS B2-09(1); the existing fail-closed messages/exit codes now cover plan bodies), md output is section-additive with a state-aware `## Plan term (draft|signed)` heading (the B2-10 heading fix — drafts are not signed yet) + `## Plan state`; flow CLI output byte-identical; B2-10 verification: all local gates green (the PROGRESS "v1.2 Tier 2b (B2) verification status" bullet carries the exact outputs + the full CI-gated test list), safe review-ledger lows fixed (plan-state `credit_tiers` non-null wire pin, `TestInt_GetSignedPlanWithoutQuotasFailsClosed` CI int test, `TestInt_ReportsPlanContractInclusion` shared-pool cleanup, `cleanupPlanContractRows` charges/`plan_guarantee_credits` FK hygiene, the `plan.quota_exhausted` hard_stop qualifier in the code comment + DESIGN §6.3, the draft md heading, DESIGN §0.2 intro / 24 h SLO wording, DECISIONS Get hash-only + CLI output wording, the §6.12 caps-union note), the ledger kind naming ruling + deferred items recorded (DECISIONS B2-10 row). **B2-01…B2-10 done — B2 complete.** The whole-B2 independent `security-reviewer` review is owed to the controller after B2-10 (no subagents this session; per-task self-reviews are recorded in the B2-04…B2-09 rows).
 
+### B3 — v1.2 Tier 3: lessor supply, sale calendar, drain, reputation, retirement, owner revenue (target 2 weeks; per `docs/superpowers/plans/2026-12-20-v1.2-b3-lessors.md`)
+
+B3 adds machine-owner (lessor) supply on top of B1/B2: decision L (owner-confirmed: lessor = existing `users` + a `lessor` role, not a new principal) and decision C (owner-confirmed: the platform sets the price, the owner gets a configurable share — default 70 %, exact decimal) take effect here. Owners onboard with a public profile (display name + hardware summary marked `untrusted: true`), own nodes (`nodes.owner_id`), declare a **sale calendar** (weekly + ad-hoc self-use windows; min lead time default 24 h configurable; 1 h granularity) that admission (lease create/sign, token session creation, the future B4 router) respects, with a platform-driven **drain handshake** before self-use (lead default 15 min; in-flight requests finish); declared sale windows **≥ 4 h** are sold as **short-slot whole-node rentals reusing the lease contract**; **reputation** is recomputed from objective supply events over a 30-day window; **retirement** is 30-day notice → `node.retiring` → migration offers + frpc/cert revocation at effective; every billable charge on an owner node splits owner/platform in the **SAME transaction** (exact decimal, append-only per-owner account + `ledger_entries.owner_id` index; reversals may drive the owner balance negative as a tracked liability); reports gain `?group_by=lessor`; **payouts stay a stub** (no rails, no real money). All changes are additive: lease/flow/plan money paths, gateway and the `/v1` shapes are unchanged for rows without an owner (`nodes.owner_id NULL` = platform node = today's behaviour). Every task touching `internal/lessor`, `internal/billing`, `internal/ledger`, `internal/nodes`, `internal/endpointkeys`, `nodeagent/gateway` or `api/openapi.yaml` gets a `security-reviewer` PASS before done.
+
+| ID | Task | Main files | Acceptance |
+|---|---|---|---|
+| B3-01 | Sync DESIGN/IMPLEMENTATION to v1.2 Tier 3 (lessor supply) + record decisions C/L/B concrete rules | `docs/DESIGN.md`, `docs/IMPLEMENTATION.md`, `docs/DECISIONS.md`, `docs/PROGRESS.md` | DESIGN carries the §0.3 Tier 3 table (lessor profile/ownership, sale calendar + min lead time, drain handshake, short-slot threshold, reputation, retirement, revenue split C, owner console, events, additive API/CLI); IMPLEMENTATION §5 (0024 DDL), §6.15/§6.16/§6.17 algorithms, §9 (this table), §10 (B3 suites) updated; DECISIONS B3-01 rows with the concrete C/L/B defaults/rulings (min lead 24 h configurable, granularity 1 h, short slot 4 h, owner share 70 % bps, reputation window 30 d, retirement 30 d, drain lead 15 m, payout stub, admin audit separate) |
+| B3-02 | Migration 0024 lessor/supply schema | `db/migrations/0024_lessors.sql`, `tests/migrations_test.go` | per §5: `user_roles` (PK (user_id, role), role IN ('lessor','admin')); `lessor_profiles` (PK user_id, display_name NOT NULL, region, status pending/active/suspended, hardware_summary, timestamps); `nodes.owner_id` nullable + index (owner_id, region_id) (platform nodes stay NULL); `node_availability` (kind weekly/self_use/sold, weekday 0..6, start_local/end_local time, starts_at/ends_at timestamptz, status declared/draining/drained/active/cancelled, min_lead_hours, window-validity CHECK) + node/time indexes; `lessor_reputation_events` (kind lead_time/accuracy/no_show/violation, delta numeric, ref_id); `lessor_accounts` (PK (owner_id, region_id, currency), balance numeric(20,6) DEFAULT 0 — **no zero floor**: reversals are tracked liabilities, §6.16); `ledger_entries.owner_id` nullable + index (owner_id, region_id, seq) (append-only trigger unchanged, no backfill); `payouts` stub (status pending/paid/failed, no rails); `node_retirements` (PK node_id, announced_at, effective_at, status notice/retiring/retired); constraint smoke (bad kind/status/weekday, window validity, account shape, ledger index); up/down/up/down clean (guarded down) |
+| B3-03 | Lessor identity, onboarding, profiles + owner-control authz | `internal/lessor/{service.go,profiles.go,…}`, `api/openapi.yaml` (+gen), `cmd/api` wiring, `tests/security/si35_*.go` | `Apply` (signed + Idempotency-Key; pending profile + `lessor.proposed`), `ApproveOnboarding` (human_token/passkey bound to the confirmation — agent credentials cannot approve, hard rule 3; role grant + profile `active` in one tx; audit/admin log; `lessor.onboarded`), `UpdateProfile` (display name/hardware summary — public output carries `untrusted: true`; `lessor.profile.updated`), `GetPublicProfile` (catalog-style public read), `AssignNode` (existing node registration claims owner_id only when the lessor role is active, node region == profile region, §9.3 community rules enforced at onboarding), `ListNodesForOwner`; additive API paths (§10.1); **SI-35**: agent cannot approve onboarding/role grant, untrusted marking present (SI-19 extended), cross-owner 404 no oracle, no secret/agent text on approval pages (SI-15 extended) |
+| B3-04 | Sale calendar, self-use declaration, drain admission | `internal/lessor/calendar.go` (or `internal/nodes` availability service), `db/queries/*.sql` (+gen), API paths, node control desired state (drain flag + deadline), lease/session admission hooks, tests, SI pins | calendar CRUD (owner-only; weekly + ad-hoc; 1 h granularity; min lead time enforced — windows lock at the lead boundary; no overlapping self_use/sold windows; cancel subject to lead time; cross-owner 404 no oracle); `AdmissionCheck(nodeID, windowStart, windowEnd)` → allowed/self_use/drain/lead/no_capacity per §6.15 (shared predicate); lease create/sign + renewal + token session creation check it; drain worker `calendar.drain` (advisory lock): window → `draining` at `starts_at − drain_lead` (default 15 min), desired state carries drain=true + deadline, nodeagent stops new sessions/requests (gateway 503 `NODE_DRAINING`, rejected requests not metered), in-flight finish, control `drain_complete` → `drained`; events `node.drain_started/completed`, `node.self_use_started/ended`; undeclared self-use → reputation `violation` once (deduped) + audit; idempotent; **SI-36**: calendar ownership/min-lead/admission pins, drain does not cut in-flight, undeclared violation once |
+| B3-05 | Short-slot whole-node rentals on the calendar | lease create/quote node selection, `internal/lease` calendar checks, tests | a declared sale window **≥ 4 h** (threshold ruling) on an owner node is sellable as a short-slot whole-node rental reusing the lease contract: the requested period must fit the declared window (node/region/class), proration at the existing min-billable-hour rule, hold at the pro-rated list rate (caps in the same tx — hard rule 2); renewal respects the calendar (a renewal colliding a self-use window fails the same way as a new create); reject if the window is occupied/self_use/drain/inside lead; platform nodes unchanged |
+| B3-06 | Lessor reputation events + recompute worker | `internal/lessor/reputation.go`, worker job `lessor.reputation` (interval env, advisory lock), `db/queries/*.sql`, API profile fields, tests | record reputation events from objective inputs: `lead_time` (self-use started/ended within the declared window), `accuracy` (drain/availability accuracy), `no_show` (failed drain/availability), `violation` (undeclared self-use; admin disputes); worker recomputes rolling score + uptime per owner/node over a **30-day** window (deterministic, idempotent, exact), exposed on the public profile (reputation + uptime on `GET /v1/lessors/{id}`); does not alter money history; a B4 ranking input only (no admission override in B3 beyond the existing calendar/admission); audit on admin disputes |
+| B3-07 | Node retirement workflow | `internal/lessor/retirement.go`, worker job `node.retire` (interval, advisory lock), node control/tunnel credential revocation, API `POST /v1/lessors/nodes/{id}/retire`, tests, SI pins | owner request (signed + Idempotency-Key): server computes `effective_at = now + 30 d` (emergency admin shortening = separate audited admin action), `node_retirements` row + `node.retiring` event + audit; during notice: no new admission (lease/session/plan — the §6.15 predicate + pool deployment exclusion), active leases keep running; at effective: migration offers for active leases in the same region (reuse `lease.migration_offered`), frpc credentials + node cert revoked, node disabled, pool deployments on it removed, its endpoint keys/sessions cascade-revoked, status `retired`; idempotent worker; owner cannot un-retire silently (notice-only cancellation, explicit + audited); **SI-37**: no admission on retiring node, revocation fan-out, idempotent |
+| B3-08 | Revenue accounting + per-owner billing/reports + payout stub | `internal/billing/revenue.go` (or `internal/lessor/revenue.go`), ledger owner-index queries, rental/usage billing hooks (lease/flow/plan), worker payout stub, reports `?group_by=lessor` + per-owner lines, tests, SI test | `owner_amount = round(charged × share_bps / 10000)` to currency minor units (exact decimal, `OWNER_REVENUE_SHARE_BPS` server config 0..10000, default 7000), `platform_amount = charged − owner_amount`; split in the SAME tx as the charge (hourly settlement + flow/plan overflow): ledger `owner.revenue_accrual` (owner_id set, ref = charge) + `lessor_accounts.balance += owner_amount` under row lock; refunds/credits reverse the owner share via `owner.revenue_reversal` (same rounding on the reversed amount; balance may go negative — tracked liability); absorbed/unbilled amounts accrue nothing (no double count); renter wallet untouched; platform nodes (owner_id NULL) accrue nothing; reports: `GET /v1/reports/usage?group_by=lessor` / `cost?group_by=lessor` + additive per-owner lines on owner-attributed rows (display name `untrusted: true`, exact Money, `source_refs`; byte-identical when no owner rows); owner-scoped revenue read (balance + accrual/reversal by month, region/currency isolated); `PayoutRail` interface + `Stub` (records `payouts` row `pending` + `payout.requested`; no rails, no real money, no automatic debit of the owner balance); **SI-38**: owner revenue tx atomicity/rounding, reversal math, cross-region/owner isolation, payout stub no real movement |
+| B3-09 | Owner console + audited admin actions + CLI | approval web / owner console routes (server-rendered, passkey session), admin audit separation, `internal/butler/lessor.go` + tests, docs §10.3, handler tests | owner console (passkey auth reusing the human-identity session; server-side data only — hard rule 8): profile, nodes, calendar/self-use, retirement, revenue, payout stub request; every admin/owner money action (approve/deny onboarding, suspend, dispute/reputation adjustment, payout stub request) logged to `audit_log` one by one with distinct action names, separate from usage logs; CSRF/CSP; no agent text on the pages; `butler lessor apply|profile|nodes|calendar|retire|revenue` (signed + Idempotency-Key writes; revenue = owner-scoped read); SI pins: approval separation (agent credentials cannot approve — hard rule 3), audit separation, `untrusted` flags |
+| B3-10 | Verification, security review, docs & handoff | `docs/PROGRESS.md`, `docs/DECISIONS.md`, `docs/IMPLEMENTATION.md` | `make gen` + lint + unit + `tests/security` + repo compile green locally; CI-gated int/migration list recorded (0024, onboarding/profile/ownership, calendar/admission/drain, short-slot rental, reputation, retirement, owner revenue split/reversal/reports, payout stub, owner console); `security-reviewer` PASS on the full B3 diff; B3 rulings + B4 handoff notes (strategy routing ranking consumes reputation; real payouts/tax/compliance; owner-set pricing) recorded |
+
+**B3 status (2026-12-20, B3-01):** docs synced to Tier 3 (this section's commit); B3-02…B3-10 execute per the plan. Decisions C (platform price + owner share) and L (`users` + `lessor` role) are owner-confirmed (DECISIONS B1-01 rows); the concrete B3 defaults/rulings (min lead 24 h configurable, 1 h granularity, short slot 4 h, owner share 70 % default configurable bps, reputation 30 d, retirement 30 d, drain lead 15 m, payout stub, admin audit separate) are recorded in the DECISIONS B3-01 row.
+
 ### Launch gate (humans, not the build agent)
 External security review + pen test; regional compliance checklist (DESIGN §9.4); production frps fleet; real payment rails.
 
@@ -965,12 +1257,13 @@ External security review + pen test; regional compliance checklist (DESIGN §9.4
 
 - **Unit**: pure logic (money, canonjson, caps math, renewal evaluator, TOU pricing) — fast, no I/O.
 - **Integration (`TestInt_*`)**: Postgres via testcontainers; every query and transaction path.
-- **Security (`TestSec_*`)**: SI-1…SI-34 (table in §7 is the authoritative inventory, one row per invariant with its test file); run in CI on every PR; failures block merge.
+- **Security (`TestSec_*`)**: SI-1…SI-34 (table in §7 is the authoritative inventory, one row per invariant with its test file; B3 adds SI-35…SI-38 — the rows land in §7 with the tasks that own them, per the §9 B3 table); run in CI on every PR; failures block merge.
 - **E2E (`tests/e2e`)**: docker-compose stack with fake node (and a real tiny CPU model behind gateway for A1-12/13); simulated clock (`internal/clock` interface — never call `time.Now()` directly outside it).
 - **Property tests**: caps and renewal (random policies, costs, concurrency).
 - **v1.2 Tier 1 (B0) suites**: TP-aware fit (multi-card / mixed / non-power-of-two classes fail closed when no power-of-two TP degree fits); downtime billing (down hour not charged, no-sample hour billed normally, reruns idempotent, SLA credit on charged rental only); `suspended` lifecycle (counts toward caps, no auto-renew, gateway 503 with no usage batch, retention-rate billing, auto-release settles hold + revokes keys + terminates exactly once, cancel-while-suspended, suspend/resume optimistic concurrency).
 - **v1.2 Tier 2 (B1) suites**: token contract JCS/signature tamper + no-rental/no-hold guard (`token-contract/1.0`, SI-12 style, 1.1/1.2 lease suites stay green); pool keys show-once/hashed/rotation/revoke (SI-9 style; `scope_kind`/`contract_id` in event payloads; lease keys unaffected; cross-agent 404 no oracle); session resolution (TTL default 1 h + 60..86400 bounds, deployment admission by region/recipe/model, `NO_CAPACITY`, idempotent replay redacts `session_key` and creates one session, unknown/revoked/expired/cross-agent pool key rejected without oracle); gateway pool mode (`qls_` session key accepted, `qlk_` pool key 401, expired session 401 gateway-side, SNI isolation, usage batch carries `contract_id`/`session_id`, no usage on 401, lease gateway unchanged); flow billing (exact decimals, no hold, wallet never negative, monthly cap includes lease + flow with credits/refunds excluded, overage absorbed, idempotent batch replay, fail-closed on tampered contract/price ref/region/model); migration 0022 up/down constraint smoke (exactly-one-owner CHECKs, bad `scope_kind`/`kind` rejected, `pool_deployments`/`token_sessions` shape). All B1 `TestInt_*` suites above are the CI gate (`make test-int` — testcontainers Postgres; not runnable locally without Docker): local unit/security/lint/compile gates are green as of B1-10 (PROGRESS "v1.2 Tier 2 (B1) verification status" bullet carries the full CI-gated test list).
 - **v1.2 Tier 2b (B2) suites**: plan contract JCS/signature tamper + plan-term validation (`token-contract/1.0` kind plan: exact `plan` term set, quota/price/overflow/guarantee rules, price = exact quota × per-1M sum; flow pins and cross-spec non-replay unchanged — SI-27 extension); plan purchase at sign (exact wallet debit + `plan_purchase` charge + `plan_quotas` row + ledger `billing.plan_purchase` + signatures in one tx; caps edges — over-cap/insufficient → zero writes, fail closed, no confirmation; concurrent sign one winner, no double purchase; no hold anywhere on the plan path); quota drawdown (no-overflow no-charge, overflow exact-decimal + absorbed bounded by monthly headroom + wallet, hard_stop throttle fail-closed + gateway 429 with no usage batch, no double charge, idempotent batch replay); expiry refund (partial/full/zero exact pro-rata, idempotent worker rerun, pool key/session revocation in the same tx, refund excluded from caps; settle-every-overdue — no 24 h lower bound, DESIGN's 24 h is an SLO bound superseded by DECISIONS B2-06(8), the one-shot `refunded_at` guard is the safety mechanism); throughput guarantee (gateway `duration_ms`/`ttft_ms` streaming/non-streaming measurement, exact p95 + tier math, ≥ 100k active-traffic gate, PK dedupe per contract/window, wallet + ledger + event atomic, no low-traffic/no-breach credit, idempotent rerun); migration 0023 up/down constraint smoke (`plan_quotas`/`plan_guarantee_credits` shape, bad `overflow_policy`/`kind`, `remaining ≤ total`). All B2 `TestInt_*` suites are the CI gate (`make test-int` — not runnable locally without Docker); local unit/security/lint/compile gates are recorded per task in PROGRESS, and the complete CI-gated B2 test list (added or updated by B2-02…B2-10) is recorded in the PROGRESS "v1.2 Tier 2b (B2) verification status" bullet (B2-10).
+- **v1.2 Tier 3 (B3) suites**: lessor onboarding/profiles (agent credentials cannot approve — hard rule 3; `untrusted: true` marking on public display name/hardware summary; cross-owner 404 no oracle; node ownership region match; approval pages server-rendered with no agent text); sale calendar (owner-only writes, 1 h granularity, min-lead creation + lock at the lead boundary, overlap rejection, cancel subject to lead time, cross-owner 404); admission (the shared §6.15 predicate on lease create/sign + renewal + token session creation — self_use/drain/lead/retiring rejections deterministic, no declared calendar = not sellable); drain handshake (draining at `starts_at − 15 m`, desired-state drain flag + deadline, gateway 503 `NODE_DRAINING` with no usage batch on rejected requests, in-flight finish, `drained` on control report, idempotent transitions, undeclared self-use violation once); short-slot rental (≥ 4 h window fits, proration + min billable hour, hold in the same tx as the caps, renewal respects the calendar, occupied/self-use/drain/lead rejections, platform nodes unchanged); reputation (30-day window recompute deterministic/idempotent, event kinds `lead_time`/`accuracy`/`no_show`/`violation`, no money-history change, public profile exposure); retirement (30-day notice server-computed, no admission during notice, active leases keep running then same-region migration offer, frpc/cert revocation + pool-deployment/key/session fan-out at effective, idempotent worker, no silent un-retire); owner revenue (exact split rounding to minor units — owner + platform sum exactly to the charged amount, same-tx atomicity with the charge, reversal math incl. negative-balance tracked liability, absorbed/unbilled accrue nothing, renter wallet untouched, platform nodes accrue nothing, cross-region/owner isolation, `?group_by=lessor` + per-owner line byte-identical when no owner rows); payout stub (records `pending` only — no rail, no real money, no automatic debit of the owner balance); owner console (passkey session, admin money actions individually audited and separate from usage logs); migration 0024 up/down constraint smoke (`user_roles`/`lessor_profiles`/`node_availability`/`lessor_reputation_events`/`lessor_accounts`/`payouts`/`node_retirements` shape, bad kind/status/weekday/window-validity, `ledger_entries.owner_id` additive-nullable + index, guarded down). All B3 `TestInt_*` suites are the CI gate (`make test-int` — testcontainers Postgres; not runnable locally without Docker).
 - **Golden files**: md reports, contract JSON, approval page HTML.
 
 ## 11. Definition of done (per task)
