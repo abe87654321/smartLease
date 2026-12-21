@@ -32,6 +32,7 @@ import (
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/router"
 	"github.com/ql/compute-lease/internal/tokencontract"
 	"github.com/ql/compute-lease/nodeagent/tunnel"
 )
@@ -85,6 +86,10 @@ type Config struct {
 	// (B1-07); satisfied by an adapter over *nodes.Service in the
 	// composition root. CreateSession fails closed when nil.
 	Deployments DeploymentLister
+	// Router is the B4-02 strategy router that selects the session's
+	// deployment (§6.18: admission first, then the pinned strategy over
+	// exact decimals). CreateSession fails closed when nil.
+	Router *router.Service
 	// EndpointDomain is the endpoint DNS suffix for session node URLs
 	// (defaults to the standard endpoint domain).
 	EndpointDomain string
@@ -98,6 +103,7 @@ type Service struct {
 	now            func() time.Time
 	poolKeys       PoolKeyLookup
 	deployments    DeploymentLister
+	router         *router.Service
 	endpointDomain string
 }
 
@@ -125,7 +131,7 @@ func NewService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 	}
 	return &Service{
 		db: beginner, catalog: catalog, signer: signer, now: cfg.Now,
-		poolKeys: cfg.PoolKeys, deployments: cfg.Deployments, endpointDomain: domain,
+		poolKeys: cfg.PoolKeys, deployments: cfg.Deployments, router: cfg.Router, endpointDomain: domain,
 	}, nil
 }
 

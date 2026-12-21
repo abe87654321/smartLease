@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +53,49 @@ func (s *Store) GetProfile(ctx context.Context, userID string) (lessor.Profile, 
 		return lessor.Profile{}, err
 	}
 	return lessorProfileFromRow(row), nil
+}
+
+// GetLessorProfileExact returns the raw profile row for the strategy router
+// (B4-02): reputation_score / uptime_pct come back as exact pgtype.Numeric
+// (hard rule 1: money and ranking decimals are never floats). A missing
+// profile is (nil, nil) — for the router that is a MISSING TERM (redistributed
+// weight), never an error and never an oracle (the router is not told who
+// has no profile; it only sees the terms it can score).
+func (s *Store) GetLessorProfileExact(ctx context.Context, userID string) (*LessorProfile, error) {
+	row, err := s.q.GetLessorProfileByUser(ctx, userID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &row, nil
+}
+
+// NumericDecimalString renders a pgtype.Numeric as an EXACT decimal string
+// (the stored value is Int × 10^Exp; hard rule 1: ranking and money decimals
+// never pass through a float). An invalid or NaN value yields ("", false) —
+// the caller treats it as missing data (a degraded term), never as zero.
+func NumericDecimalString(n pgtype.Numeric) (string, bool) {
+	if !n.Valid || n.NaN || n.Int == nil {
+		return "", false
+	}
+	if n.Int.Sign() == 0 {
+		return "0", true
+	}
+	digits := new(big.Int).Abs(n.Int).String()
+	sign := ""
+	if n.Int.Sign() < 0 {
+		sign = "-"
+	}
+	if n.Exp >= 0 {
+		return sign + digits + strings.Repeat("0", int(n.Exp)), true
+	}
+	shift := int(-n.Exp)
+	if shift >= len(digits) {
+		return sign + "0." + strings.Repeat("0", shift-len(digits)) + digits, true
+	}
+	return sign + digits[:len(digits)-shift] + "." + digits[len(digits)-shift:], true
 }
 
 // HasLessorRole implements lessor.Store.

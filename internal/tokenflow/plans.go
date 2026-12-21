@@ -55,10 +55,13 @@ var (
 	// client-retryable 409, unlike the 503 deployment NO_CAPACITY).
 	ErrPlanConcurrentLimitExceeded = errors.New("tokenflow: plan max_concurrency reached")
 	// ErrPlanNotServiceable is returned at session creation for an expired
-	// (valid_until <= now) or refunded plan (DESIGN.md §4.1: expired or
-	// refunded plans reject new sessions). Mapped to 409
-	// INVALID_STATE_TRANSITION.
-	ErrPlanNotServiceable = errors.New("tokenflow: plan is expired or refunded")
+	// (valid_until <= now), refunded OR THROTTLED plan (DESIGN.md §4.1:
+	// expired or refunded plans reject new sessions; the throttle rejection
+	// is the deliberate B4-02 change over B2 — a hard_stop-exhausted plan
+	// rejects new sessions at creation with 409 INVALID_STATE_TRANSITION,
+	// while B2's admit-and-429 stays for the plan's EXISTING sessions at
+	// the gateway). Mapped to 409 INVALID_STATE_TRANSITION.
+	ErrPlanNotServiceable = errors.New("tokenflow: plan is expired, refunded or throttled")
 )
 
 // PlanCreateInput is the input to Service.CreatePlan. The price is NOT an

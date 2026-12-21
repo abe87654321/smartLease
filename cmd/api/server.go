@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
@@ -40,6 +41,7 @@ import (
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/reports"
 	"github.com/ql/compute-lease/internal/requestid"
+	"github.com/ql/compute-lease/internal/router"
 	"github.com/ql/compute-lease/internal/sla"
 	"github.com/ql/compute-lease/internal/tokenflow"
 	"github.com/ql/compute-lease/internal/wallet"
@@ -72,6 +74,13 @@ type Config struct {
 	// server computes effective_at = now + notice; the owner never sets it.
 	// <= 0 uses lessor.DefaultRetirementNotice.
 	RetirementNoticeDays int
+	// RouterConfig configures the B4-02 strategy router (DESIGN §9.3):
+	// the best_value weights (exact decimals, must sum to 1 — env
+	// ROUTER_BEST_VALUE_WEIGHTS, comma-separated, defaults applied by
+	// normalizeConfig) and the benchmark freshness window (env
+	// BENCHMARK_FRESHNESS_DAYS, whole days >= 1). Zero/absent fields use
+	// the router package defaults (0.40/0.35/0.15/0.10, 90 days).
+	RouterConfig router.Config
 	// OwnerRevenueShareBPS is the owner share of the revenue on the
 	// owner's node, in basis points (B3-08, DESIGN §0.3 decision C; env
 	// OWNER_REVENUE_SHARE_BPS, default 7000 = 70 %). 0 is a legal value
@@ -180,10 +189,20 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	norm.endpointService = endpointSvc
 	// Pool keys (B1-05) are contract-scoped operations on the same service.
 	norm.poolKeyService = endpointSvc
+	// B4-02: the strategy router selects each session's deployment
+	// (admission before ranking, exact decimal — SI-41). Its ranking seam
+	// is the pricing catalog (usage prices, TOU, benchmarks) plus the
+	// database (lessor profiles); admission state comes from the session
+	// transaction's locked node rows, never from here.
+	routerSvc, err := router.New(&routerCatalogStore{catalog: catalog, store: store}, norm.RouterConfig)
+	if err != nil {
+		return nil, fmt.Errorf("strategy router: %w", err)
+	}
 	tokenSvc, err := tokenflow.NewService(pool, catalog, signer, tokenflow.Config{
 		Now:         norm.Now,
 		PoolKeys:    endpointSvc,
 		Deployments: nodeDeploymentLister{svc: nodeSvc},
+		Router:      routerSvc,
 	})
 	if err != nil {
 		return nil, err
@@ -253,6 +272,13 @@ func normalizeConfig(cfg Config) (Config, error) {
 	}
 	if cfg.MinSlotHours <= 0 {
 		cfg.MinSlotHours = pricing.DefaultMinSlotHours
+	}
+	// B4-02: the strategy router's defaults.
+	if cfg.RouterConfig.Weights == ([4]decimal.Decimal{}) {
+		cfg.RouterConfig.Weights = router.DefaultBestValueWeights
+	}
+	if cfg.RouterConfig.BenchmarkFreshness == 0 {
+		cfg.RouterConfig.BenchmarkFreshness = router.DefaultBenchmarkFreshness
 	}
 	if cfg.RetirementNoticeDays <= 0 {
 		cfg.RetirementNoticeDays = int(lessor.DefaultRetirementNotice / (24 * time.Hour))

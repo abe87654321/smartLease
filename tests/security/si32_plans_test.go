@@ -271,9 +271,12 @@ func TestSec_SI32_PlanQuotasSQLMoneyAsDecimal(t *testing.T) {
 
 // SI-32(7): plan session admission runs inside the session transaction with
 // the pinned lock order (contracts -> plan_quotas -> endpoint_keys ->
-// token_sessions), rejects expired/refunded plans, and rejects at/over the
+// token_sessions), rejects a NOT-serviceable plan, and rejects at/over the
 // signed max_concurrency. The kind gate admits flow AND plan both before
-// the transaction and under the lock.
+// the transaction and under the lock. B4-02: the serviceability predicate is
+// router.PlanState.Serviceable — expired OR refunded OR THROTTLED (the
+// deliberate B4 behaviour change: a throttled hard_stop plan rejects session
+// creation itself, where B2 admitted and 429'd per request at the gateway).
 func TestSec_SI32_PlanSessionAdmissionLockOrder(t *testing.T) {
 	src := readSource(t, "internal/tokenflow/sessions.go")
 	body := funcBody(t, src, "func (s *Service) CreateSession(")
@@ -287,7 +290,13 @@ func TestSec_SI32_PlanSessionAdmissionLockOrder(t *testing.T) {
 			contractLock, planLock, keyLock, insert)
 	}
 	for _, frag := range []string{
-		"pq.RefundedAt.Valid || !pq.ValidUntil.Time.After(now)",
+		// The B4-02 serviceability state is built from the locked row and
+		// rejected under the lock (B2's inline predicate, now router-owned).
+		"router.PlanState{",
+		"pq.ValidUntil.Time",
+		"pq.RefundedAt.Valid",
+		"pq.Throttled",
+		"planState.Serviceable(now)",
 		"ErrPlanNotServiceable",
 		"q.CountActiveTokenSessionsForContract(",
 		"active >= int64(pq.MaxConcurrency)",

@@ -5209,6 +5209,11 @@ components:
           maximum: 86400
           default: 3600
           description: Session lifetime in seconds. Default 3600 (1 hour); allowed 60..86400.
+        strategy:
+          type: string
+          enum: [cheapest, best_value, strongest]
+          default: cheapest
+          description: "Strategy that selects the session's pool deployment (additive, v1.2 Tier 4). The choice is session-sticky: it applies at creation only and the session's deployment never changes for its TTL. cheapest = lowest time-of-use-adjusted per-1k output price (default); strongest = benchmark decode throughput (lexicographic decode desc, ttft asc; no fresh benchmark degrades to the end of the ranking); best_value = weighted composite of price, decode throughput, lessor reputation and uptime (missing terms are re-weighted proportionally, never disqualifying)."
     TokenSessionResponse:
       type: object
       additionalProperties: false
@@ -5235,6 +5240,50 @@ components:
         session_ttl_seconds:
           type: integer
           description: Effective session lifetime applied to expires_at.
+        strategy:
+          type: string
+          enum: [cheapest, best_value, strongest]
+          description: "The strategy that selected the session's deployment (additive, v1.2 Tier 4). Always one of the three values: an omitted request strategy resolves to cheapest."
+        score_components:
+          type: array
+          description: The exact-decimal top-3 score snapshot of the selection, in rank order (additive, v1.2 Tier 4). No key material; exact decimal strings only.
+          items:
+            $ref: '#/components/schemas/RouterScoreComponent'
+        reasons:
+          type: array
+          description: Server-built notes on the selected deployment's ranking degradations (additive, v1.2 Tier 4). Human-readable text only (no instructions); empty when the selection is fully scored.
+          items:
+            $ref: '#/components/schemas/RouterReason'
+    RouterScoreComponent:
+      type: object
+      additionalProperties: false
+      required: [deployment_id, score]
+      properties:
+        deployment_id:
+          type: string
+          description: The pool deployment this score belongs to (pd_...).
+        score:
+          type: string
+          description: "The strategy's exact-decimal score for this deployment (cheapest: the TOU-adjusted per-1k output price, 6 places; strongest: the decode throughput; best_value: the weighted composite, 10 places). Empty when the score's basis is missing (degraded ranking)."
+        terms:
+          type: object
+          additionalProperties:
+            type: string
+          description: The raw present ranking terms, exact decimal strings (price, decode_tok_s, ttft_ms, reputation, uptime). Absent when the deployment has no ranking data.
+    RouterReason:
+      type: object
+      additionalProperties: false
+      required: [text]
+      properties:
+        text:
+          type: string
+          description: Server-built note on a ranking degradation of the selected deployment (template text only; no instructions, no agent text).
+        lessor_display_name:
+          type: string
+          description: "The node owner's lessor display name when a note refers to lessor profile data. Agent-supplied: always paired with untrusted=true."
+        untrusted:
+          type: boolean
+          description: True when lessor_display_name carries agent-supplied text (rendered escaped and labelled by clients).
     SlaProbeRequest:
       type: object
       additionalProperties: false

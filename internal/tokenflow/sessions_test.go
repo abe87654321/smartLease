@@ -25,7 +25,9 @@ import (
 
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/endpointkeys"
+	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/router"
 	"github.com/ql/compute-lease/internal/tokencontract"
 	"github.com/ql/compute-lease/internal/tokenflow"
 )
@@ -223,8 +225,9 @@ func planLockedKeyRow(id, contractID string) queuedRow {
 }
 
 // planQuotasRow is a GetPlanQuotasForUpdate row: the plan's quota counters,
-// lifetime and refund state (B2-04 session admission).
-func planQuotasRow(contractID string, validUntil pgtype.Timestamptz, maxConcurrency int32, refunded bool, now time.Time) queuedRow {
+// lifetime, refund and throttle state (B2-04 session admission; B4-02: the
+// throttled flag joins the serviceability check).
+func planQuotasRow(contractID string, validUntil pgtype.Timestamptz, maxConcurrency int32, refunded, throttled bool, now time.Time) queuedRow {
 	refundedAt := pgtype.Timestamptz{}
 	if refunded {
 		refundedAt = pgtype.Timestamptz{Time: now, Valid: true}
@@ -235,16 +238,29 @@ func planQuotasRow(contractID string, validUntil pgtype.Timestamptz, maxConcurre
 		int64(200_000_000), int64(10_000_000), int64(40_000_000), // remaining in/out/cache
 		validUntil, maxConcurrency, int32(300000), "flow",
 		"500.00", "CNY", pgtype.Timestamptz{Time: now, Valid: true},
-		false, refundedAt, "",
+		throttled, refundedAt, "",
 		int32(60), "52", "1500",
 	}}
 }
 
 // admissionContextRow is the GetNodeAdmissionContextForUpdate row the
-// calendar gate (B3-04) reads under the node row lock: a healthy platform
-// node (no owner, no retirement, a loadable region zone).
+// strategy router (B4-02, over the B3-04 calendar gate) reads under the node
+// row lock: a healthy platform node (no owner, not retiring, a loadable
+// region zone). B4-02: the row carries the node trust (the §9.3
+// confidential gate is admission) between the timezone and the retirement
+// predicate.
 func admissionContextRow(nodeID, regionID string) queuedRow {
-	return queuedRow{cols: []any{nodeID, regionID, "active", pgtype.Text{}, "Asia/Shanghai", false}}
+	return admissionContextRowFull(nodeID, regionID, "active", "", "platform", false)
+}
+
+// admissionContextRowFull is a GetNodeAdmissionContextForUpdate row with an
+// explicit status/owner/trust/retiring (the B4-02 admission variants).
+func admissionContextRowFull(nodeID, regionID, status, owner, trust string, retiring bool) queuedRow {
+	ownerCol := pgtype.Text{}
+	if owner != "" {
+		ownerCol = pgtype.Text{String: owner, Valid: true}
+	}
+	return queuedRow{cols: []any{nodeID, regionID, status, ownerCol, "Asia/Shanghai", trust, retiring}}
 }
 
 // emptyCalendarRows is a ListNodeCalendarWindows result with no windows (the
@@ -292,7 +308,65 @@ func (s *stubDeployments) ListActivePoolDeployments(_ context.Context, regionID,
 	return s.refs, nil
 }
 
-func newSessionUnitService(t *testing.T, begin tokenflow.TxBeginner, keys tokenflow.PoolKeyLookup, deps tokenflow.DeploymentLister, now time.Time) *tokenflow.Service {
+// unitRouterStore is an in-memory router.Store for the session unit tests:
+// the contract's pinned usage price resolves (so the cheapest / best_value
+// price term is scored), while TOU, benchmarks and lessor profiles are
+// absent (degraded terms — a missing term never fails an admitted session).
+type unitRouterStore struct {
+	usage    router.UsagePrice
+	usageErr error
+}
+
+func (s *unitRouterStore) UsagePrice(_ context.Context, _ string) (router.UsagePrice, error) {
+	if s.usageErr != nil {
+		return router.UsagePrice{}, s.usageErr
+	}
+	return s.usage, nil
+}
+func (s *unitRouterStore) TOUSchedule(context.Context, string, time.Time) (*router.TOUSchedule, error) {
+	return nil, nil // no TOU schedule: multiplier 1
+}
+func (s *unitRouterStore) Benchmarks(context.Context, string, string) ([]router.Benchmark, error) {
+	return nil, nil
+}
+func (s *unitRouterStore) LessorProfile(context.Context, string) (*router.LessorProfile, error) {
+	return nil, nil
+}
+
+func moneyCNY(t *testing.T, s string) money.Amount {
+	t.Helper()
+	a, err := money.Parse(s, "CNY")
+	if err != nil {
+		t.Fatalf("money.Parse(%q): %v", s, err)
+	}
+	return a
+}
+
+// newUnitRouter builds the B4-02 strategy router the session service needs
+// (tokenflow.Config.Router — CreateSession fails closed without it).
+func newUnitRouter(t *testing.T, store router.Store) *router.Service {
+	t.Helper()
+	svc, err := router.New(store, router.Config{
+		Weights:            router.DefaultBestValueWeights,
+		BenchmarkFreshness: router.DefaultBenchmarkFreshness,
+	})
+	if err != nil {
+		t.Fatalf("router.New: %v", err)
+	}
+	return svc
+}
+
+// defaultUnitRouter is the router of the default session unit environment:
+// the usage price ref resolves to 1000.000000 CNY per 1M out (per-1k price
+// 1.000000 with no TOU schedule) and every other ranking input degrades.
+func defaultUnitRouter(t *testing.T) *router.Service {
+	t.Helper()
+	return newUnitRouter(t, &unitRouterStore{
+		usage: router.UsagePrice{Per1MOut: moneyCNY(t, "1000.000000")},
+	})
+}
+
+func newSessionUnitService(t *testing.T, begin tokenflow.TxBeginner, keys tokenflow.PoolKeyLookup, deps tokenflow.DeploymentLister, rtr *router.Service, now time.Time) *tokenflow.Service {
 	t.Helper()
 	platform, err := contract.NewFileSignerFromKey(ed25519.NewKeyFromSeed(bytes.Repeat([]byte{3}, ed25519.SeedSize)))
 	if err != nil {
@@ -300,7 +374,7 @@ func newSessionUnitService(t *testing.T, begin tokenflow.TxBeginner, keys tokenf
 	}
 	svc, err := tokenflow.NewService(begin, pricing.DefaultCatalog(), platform, tokenflow.Config{
 		Now:      func() time.Time { return now },
-		PoolKeys: keys, Deployments: deps,
+		PoolKeys: keys, Deployments: deps, Router: rtr,
 	})
 	if err != nil {
 		t.Fatalf("tokenflow.NewService: %v", err)
@@ -323,6 +397,7 @@ func planSessionLookup(t *testing.T, keyID, contractID, agentID, walletID, regio
 			Region:      regionID,
 			Currency:    "CNY",
 			Workload:    tokencontract.Workload{Model: "DeepSeek-V4.1-Flash", RecipeID: "rc-12"},
+			Pricing:     tokencontract.Pricing{Usage: tokencontract.Usage{Enabled: true, PriceRef: "usage-1", Unit: "per_1M_tokens"}},
 		},
 	}
 }
@@ -339,6 +414,7 @@ func flowSessionLookup(t *testing.T, keyID, contractID, agentID, walletID, regio
 			Region:      regionID,
 			Currency:    "CNY",
 			Workload:    tokencontract.Workload{Model: "DeepSeek-V4.1-Flash", RecipeID: "rc-12"},
+			Pricing:     tokencontract.Pricing{Usage: tokencontract.Usage{Enabled: true, PriceRef: "usage-1", Unit: "per_1M_tokens"}},
 		},
 	}
 }
@@ -376,7 +452,7 @@ func TestGenerateSessionKey(t *testing.T) {
 func TestCreateSessionInputValidation(t *testing.T) {
 	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
 	ctx := context.Background()
-	svc := newSessionUnitService(t, stubTxBeginner{}, &stubPoolKeys{}, &stubDeployments{}, now)
+	svc := newSessionUnitService(t, stubTxBeginner{}, &stubPoolKeys{}, &stubDeployments{}, defaultUnitRouter(t), now)
 
 	for name, in := range map[string]tokenflow.SessionInput{
 		"missing agent":  {WalletID: "w_1", PoolKey: "qlk_cn-gd_abc"},
@@ -390,10 +466,35 @@ func TestCreateSessionInputValidation(t *testing.T) {
 		})
 	}
 
+	// B4-02: an unknown routing strategy is an INPUT error (400 at the
+	// route), never a capacity condition, and is rejected before any
+	// database access (the stub beginner fails Begin).
+	for name, in := range map[string]tokenflow.SessionInput{
+		"unknown strategy": {AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc", Strategy: "fastest"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := svc.CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrInvalidInput) {
+				t.Fatalf("err = %v, want ErrInvalidInput", err)
+			}
+		})
+	}
+	// The empty strategy (the default) and every legal one are accepted
+	// past the parse gate (the stub lookup then fails with the generic pool
+	// key error).
+	for _, strategy := range []string{"", "cheapest", "best_value", "strongest"} {
+		boundary := &stubPoolKeys{err: endpointkeys.ErrPoolKeyNotFound}
+		svc := newSessionUnitService(t, stubTxBeginner{}, boundary, &stubDeployments{}, defaultUnitRouter(t), now)
+		if _, err := svc.CreateSession(ctx, tokenflow.SessionInput{
+			AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc", Strategy: strategy,
+		}); !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
+			t.Fatalf("strategy %q err = %v, want ErrPoolKeyNotFound (parse gate passed)", strategy, err)
+		}
+	}
+
 	// A malformed pool key is indistinguishable from an unknown key (no
 	// oracle) and never reaches the lookup.
 	keys := &stubPoolKeys{}
-	svc = newSessionUnitService(t, stubTxBeginner{}, keys, &stubDeployments{}, now)
+	svc = newSessionUnitService(t, stubTxBeginner{}, keys, &stubDeployments{}, defaultUnitRouter(t), now)
 	if _, err := svc.CreateSession(ctx, tokenflow.SessionInput{
 		AgentID: "ag_1", WalletID: "w_1", PoolKey: "qla_cn-gd_notapoolkey",
 	}); !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
@@ -408,7 +509,7 @@ func TestCreateSessionInputValidation(t *testing.T) {
 	// with the generic pool key error).
 	ttl := func(secs int64) *time.Duration { d := time.Duration(secs) * time.Second; return &d }
 	for _, secs := range []int64{59, 86401} {
-		svc := newSessionUnitService(t, stubTxBeginner{}, &stubPoolKeys{}, &stubDeployments{}, now)
+		svc := newSessionUnitService(t, stubTxBeginner{}, &stubPoolKeys{}, &stubDeployments{}, defaultUnitRouter(t), now)
 		if _, err := svc.CreateSession(ctx, tokenflow.SessionInput{
 			AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc", TTL: ttl(secs),
 		}); !errors.Is(err, tokenflow.ErrInvalidInput) {
@@ -417,7 +518,7 @@ func TestCreateSessionInputValidation(t *testing.T) {
 	}
 	for _, secs := range []int64{60, 86400} {
 		boundary := &stubPoolKeys{err: endpointkeys.ErrPoolKeyNotFound}
-		svc := newSessionUnitService(t, stubTxBeginner{}, boundary, &stubDeployments{}, now)
+		svc := newSessionUnitService(t, stubTxBeginner{}, boundary, &stubDeployments{}, defaultUnitRouter(t), now)
 		if _, err := svc.CreateSession(ctx, tokenflow.SessionInput{
 			AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc", TTL: ttl(secs),
 		}); !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
@@ -434,7 +535,7 @@ func TestCreateSessionNoCapacityAndFailClosed(t *testing.T) {
 
 	// No active deployment -> ErrNoCapacity, nothing written, nothing committed.
 	tx := &recordingTx{}
-	svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup}, &stubDeployments{}, now)
+	svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup}, &stubDeployments{}, defaultUnitRouter(t), now)
 	if _, err := svc.CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrNoCapacity) {
 		t.Fatalf("no-capacity err = %v, want ErrNoCapacity", err)
 	}
@@ -449,7 +550,7 @@ func TestCreateSessionNoCapacityAndFailClosed(t *testing.T) {
 		{ID: "pd_x", RegionID: "us-east", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"},
 	}}
 	tx = &recordingTx{}
-	svc = newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup}, other, now)
+	svc = newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup}, other, defaultUnitRouter(t), now)
 	if _, err := svc.CreateSession(ctx, in); !errors.Is(err, endpointkeys.ErrPoolContractInvalid) {
 		t.Fatalf("cross-region deployment err = %v, want ErrPoolContractInvalid (500, not NO_CAPACITY)", err)
 	}
@@ -458,14 +559,21 @@ func TestCreateSessionNoCapacityAndFailClosed(t *testing.T) {
 	}
 
 	// A service without the lookup or the lister fails closed.
-	plain := newSessionUnitService(t, stubTxBeginner{}, nil, nil, now)
+	plain := newSessionUnitService(t, stubTxBeginner{}, nil, nil, nil, now)
 	if _, err := plain.CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrSessionNotConfigured) {
 		t.Fatalf("unconfigured err = %v, want ErrSessionNotConfigured", err)
+	}
+	// B4-02: a service without the strategy router fails closed too (every
+	// session must be routed — a missing router is misconfiguration, never
+	// an implicit first-deployment fallback).
+	noRouter := newSessionUnitService(t, stubTxBeginner{}, &stubPoolKeys{lookup: lookup}, &stubDeployments{}, nil, now)
+	if _, err := noRouter.CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrSessionNotConfigured) {
+		t.Fatalf("router-less err = %v, want ErrSessionNotConfigured", err)
 	}
 
 	// A foreign (cross-agent/cross-wallet) key is the generic not-found error.
 	foreign := &stubPoolKeys{lookup: flowSessionLookup(t, "ek_1", "ct_1", "ag_other", "w_other", "cn-gd")}
-	if _, err := newSessionUnitService(t, stubTxBeginner{}, foreign, &stubDeployments{}, now).CreateSession(ctx, in); !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
+	if _, err := newSessionUnitService(t, stubTxBeginner{}, foreign, &stubDeployments{}, defaultUnitRouter(t), now).CreateSession(ctx, in); !errors.Is(err, endpointkeys.ErrPoolKeyNotFound) {
 		t.Fatalf("foreign key err = %v, want ErrPoolKeyNotFound", err)
 	}
 
@@ -473,7 +581,7 @@ func TestCreateSessionNoCapacityAndFailClosed(t *testing.T) {
 	// empty stub deployment list it then fails with ErrNoCapacity.
 	plan := &stubPoolKeys{lookup: flowSessionLookup(t, "ek_1", "ct_1", "ag_1", "w_1", "cn-gd")}
 	plan.lookup.Kind = tokencontract.KindPlan
-	if _, err := newSessionUnitService(t, stubTxBeginner{}, plan, &stubDeployments{}, now).CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrNoCapacity) {
+	if _, err := newSessionUnitService(t, stubTxBeginner{}, plan, &stubDeployments{}, defaultUnitRouter(t), now).CreateSession(ctx, in); !errors.Is(err, tokenflow.ErrNoCapacity) {
 		t.Fatalf("plan kind err = %v, want ErrNoCapacity (plan admitted past the kind gate, B2-04)", err)
 	}
 }
@@ -494,7 +602,7 @@ func TestCreateSessionLockedRecheck(t *testing.T) {
 	newEnv := func(contract, key pgx.Row) (*recordingTx, *tokenflow.Service) {
 		tx := &recordingTx{rows: []pgx.Row{contract, key}}
 		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
-			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}, now)
+			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}, defaultUnitRouter(t), now)
 		return tx, svc
 	}
 	noInsert := func(t *testing.T, tx *recordingTx) {
@@ -593,7 +701,7 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 			admissionContextRow("nd_1", "cn-gd"),
 		}, queryRows: []pgx.Rows{emptyCalendarRows()}}
 		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
-			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}, now)
+			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{dep}}, defaultUnitRouter(t), now)
 		return tx, svc
 	}
 	noInsert := func(t *testing.T, tx *recordingTx) {
@@ -609,7 +717,7 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 	}
 
 	t.Run("expired plan rejects new sessions", func(t *testing.T) {
-		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now, Valid: true}, 2, false, now), 0)
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now, Valid: true}, 2, false, false, now), 0)
 		_, err := svc.CreateSession(ctx, in)
 		if !errors.Is(err, tokenflow.ErrPlanNotServiceable) {
 			t.Fatalf("err = %v, want ErrPlanNotServiceable", err)
@@ -621,7 +729,7 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 	})
 
 	t.Run("refunded plan rejects new sessions", func(t *testing.T) {
-		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, true, now), 0)
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, true, false, now), 0)
 		_, err := svc.CreateSession(ctx, in)
 		if !errors.Is(err, tokenflow.ErrPlanNotServiceable) {
 			t.Fatalf("err = %v, want ErrPlanNotServiceable", err)
@@ -629,8 +737,25 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 		noInsert(t, tx)
 	})
 
+	// B4-02 (deliberate behaviour change over B2): a THROTTLED plan (hard_stop
+	// exhausted) rejects new sessions at creation with the same
+	// INVALID_STATE_TRANSITION error — B2 admitted and 429'd per request
+	// instead. The rejection happens under the plan_quotas lock, before the
+	// endpoint_keys lock, so nothing else is read or written.
+	t.Run("throttled plan rejects new sessions (B4-02)", func(t *testing.T) {
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, false, true, now), 0)
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, tokenflow.ErrPlanNotServiceable) {
+			t.Fatalf("err = %v, want ErrPlanNotServiceable", err)
+		}
+		noInsert(t, tx)
+		if len(tx.sqls) != 2 || !strings.Contains(tx.sqls[1], "FROM plan_quotas") {
+			t.Fatalf("statements = %v, want the contract lock then the plan_quotas lock", tx.sqls)
+		}
+	})
+
 	t.Run("at max_concurrency rejects with ErrPlanConcurrentLimitExceeded", func(t *testing.T) {
-		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, false, now), 2)
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, false, false, now), 2)
 		_, err := svc.CreateSession(ctx, in)
 		if !errors.Is(err, tokenflow.ErrPlanConcurrentLimitExceeded) {
 			t.Fatalf("err = %v, want ErrPlanConcurrentLimitExceeded", err)
@@ -647,7 +772,7 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 	})
 
 	t.Run("under max_concurrency admits in plan lock order", func(t *testing.T) {
-		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, false, now), 1)
+		tx, svc := newEnv(planQuotasRow("ct_1", pgtype.Timestamptz{Time: now.AddDate(0, 0, 30), Valid: true}, 2, false, false, now), 1)
 		ttl := time.Hour
 		res, err := svc.CreateSession(ctx, tokenflow.SessionInput{
 			AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc", TTL: &ttl,
@@ -660,9 +785,10 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 		}
 		// One transaction: contracts lock -> plan_quotas lock -> active
 		// count -> endpoint_keys lock -> node admission (row lock + calendar
-		// read) -> session row -> event -> audit.
-		if len(tx.sqls) != 9 || len(tx.args) != 9 || !tx.commit {
-			t.Fatalf("transaction = %d statements committed=%v, want 9 committed", len(tx.sqls), tx.commit)
+		// read) -> session row (with the B4-02 routing snapshot) -> created
+		// event -> route.selected event -> audit.
+		if len(tx.sqls) != 10 || len(tx.args) != 10 || !tx.commit {
+			t.Fatalf("transaction = %d statements committed=%v, want 10 committed", len(tx.sqls), tx.commit)
 		}
 		if !strings.Contains(tx.sqls[0], "FROM contracts") || !strings.Contains(tx.sqls[0], "FOR UPDATE") {
 			t.Fatalf("statement 0 = %q, want the contracts row lock", tx.sqls[0])
@@ -676,8 +802,8 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 		if !strings.Contains(tx.sqls[3], "FROM endpoint_keys") || !strings.Contains(tx.sqls[3], "FOR UPDATE") {
 			t.Fatalf("statement 3 = %q, want the endpoint_keys row lock", tx.sqls[3])
 		}
-		// The calendar gate (B3-04, §6.15) locks the winning node's row and
-		// reads its calendar inside the session transaction.
+		// The calendar gate (B3-04, §6.15) locks the candidate node's row
+		// and reads its calendar inside the session transaction.
 		if !strings.Contains(tx.sqls[4], "FROM nodes n") || !strings.Contains(tx.sqls[4], "FOR UPDATE OF n") {
 			t.Fatalf("statement 4 = %q, want the node admission row lock", tx.sqls[4])
 		}
@@ -686,7 +812,8 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 		}
 		if !strings.Contains(tx.sqls[6], "INSERT INTO token_sessions") ||
 			!strings.Contains(tx.sqls[7], "INSERT INTO events") ||
-			!strings.Contains(tx.sqls[8], "INSERT INTO audit_log") {
+			!strings.Contains(tx.sqls[8], "INSERT INTO events") ||
+			!strings.Contains(tx.sqls[9], "INSERT INTO audit_log") {
 			t.Fatalf("statement order = %q", tx.sqls)
 		}
 		if tx.args[1][0] != "ct_1" {
@@ -694,6 +821,181 @@ func TestCreateSessionPlanAdmission(t *testing.T) {
 		}
 		if tx.args[4][1] != "nd_1" || tx.args[5][0] != "nd_1" {
 			t.Fatalf("admission targets = %v / %v, want nd_1 (the deployment's node)", tx.args[4], tx.args[5])
+		}
+		// The session row carries the routing snapshot (B4-02, migration
+		// 0029): the strategy and the exact-decimal score components
+		// (JSONB; no key material).
+		row := tx.args[6]
+		if row[9] != "cheapest" {
+			t.Fatalf("session row strategy = %v, want cheapest (the default)", row[9])
+		}
+		if sc, ok := row[10].([]byte); !ok || !strings.Contains(string(sc), `"deployment_id":"pd_1"`) {
+			t.Fatalf("session row score_components = %q, want the pd_1 snapshot", row[10])
+		}
+		// The second event is route.selected: deployment + strategy only,
+		// no key material.
+		routeEvent := tx.args[8]
+		if routeEvent[0] != "w_1" || routeEvent[1] != tokenflow.EventRouteSelected {
+			t.Fatalf("route.selected owner/type = %v / %v", routeEvent[0], routeEvent[1])
+		}
+		routePayload, ok := routeEvent[2].([]byte)
+		if !ok || strings.Contains(string(routePayload), res.SessionKey) {
+			t.Fatalf("route.selected payload leaked the session key: %s", routePayload)
+		}
+		for _, want := range []string{`"session_id":"` + res.SessionID + `"`, `"contract_id":"ct_1"`,
+			`"deployment_id":"pd_1"`, `"strategy":"cheapest"`} {
+			if !strings.Contains(string(routePayload), want) {
+				t.Fatalf("route.selected payload missing %s: %s", want, routePayload)
+			}
+		}
+	})
+}
+
+// selfUseWindowRows is a ListNodeCalendarWindows result with one declared
+// ad-hoc self_use window covering [start, end) (the §6.15 owner-use gate:
+// admission outcome self_use, never allowed).
+func selfUseWindowRows(nodeID string, start, end time.Time) *queuedRows {
+	return &queuedRows{rows: []queuedRow{{cols: []any{
+		"av_1", nodeID, "u_1", "self_use", "", "", "",
+		pgtype.Timestamptz{Time: start, Valid: true},
+		pgtype.Timestamptz{Time: end, Valid: true},
+		"declared", int32(0),
+		pgtype.Timestamptz{}, pgtype.Timestamptz{},
+	}}}}
+}
+
+// TestCreateSessionRouterAdmission pins the B4-02 router wiring inside the
+// session transaction: ALL candidate node rows are locked before selection
+// (deterministic deployment-id order), a calendar-rejected candidate is
+// simply not selected, none-admitted and all-vanished are
+// ErrCalendarNoCapacity (409) — never the 503 of the empty pool — and the
+// client strategy rides the session row and the route.selected event.
+func TestCreateSessionRouterAdmission(t *testing.T) {
+	now := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	ctx := context.Background()
+	lookup := flowSessionLookup(t, "ek_1", "ct_1", "ag_1", "w_1", "cn-gd")
+	in := tokenflow.SessionInput{AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc"}
+	noInsert := func(t *testing.T, tx *recordingTx) {
+		t.Helper()
+		for i, s := range tx.sqls {
+			if strings.Contains(s, "INSERT INTO token_sessions") {
+				t.Fatalf("statement %d wrote a session row: %q", i, s)
+			}
+		}
+		if tx.commit {
+			t.Fatal("transaction committed")
+		}
+	}
+
+	t.Run("calendar-rejected candidate is not selected, the other admits", func(t *testing.T) {
+		// pd_a's node is in owner use (a declared self_use window covering
+		// the session window); pd_b's platform node admits. BOTH node rows
+		// are locked before the selection (B4-02: lock all candidates).
+		tx := &recordingTx{rows: []pgx.Row{
+			lockedContractRow("ct_1", tokencontract.KindFlow, true),
+			lockedKeyRow("ek_1", "ct_1", false, false, now),
+			admissionContextRowFull("nd_a", "cn-gd", "active", "u_a", "community", false),
+			admissionContextRowFull("nd_b", "cn-gd", "active", "", "platform", false),
+		}, queryRows: []pgx.Rows{
+			selfUseWindowRows("nd_a", now.Add(-time.Minute), now.Add(30*time.Minute)),
+			emptyCalendarRows(),
+		}}
+		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
+			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{
+				{ID: "pd_b", NodeID: "nd_b", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"},
+				{ID: "pd_a", NodeID: "nd_a", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"},
+			}}, defaultUnitRouter(t), now)
+		res, err := svc.CreateSession(ctx, in)
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if res.DeploymentID != "pd_b" {
+			t.Fatalf("deployment = %q, want pd_b (pd_a's node is in owner use)", res.DeploymentID)
+		}
+		// Both candidate node rows were locked in deployment-id order
+		// (pd_a before pd_b) before the selection.
+		if len(tx.sqls) != 10 || !tx.commit {
+			t.Fatalf("transaction = %d statements committed=%v, want 10 committed", len(tx.sqls), tx.commit)
+		}
+		if tx.args[2][1] != "nd_a" || tx.args[3][0] != "nd_a" {
+			t.Fatalf("first candidate targets = %v / %v, want nd_a (deployment-id order)", tx.args[2][1], tx.args[3][0])
+		}
+		if tx.args[4][1] != "nd_b" || tx.args[5][0] != "nd_b" {
+			t.Fatalf("second candidate targets = %v / %v, want nd_b (locked too, though it wins)", tx.args[4][1], tx.args[5][0])
+		}
+		if tx.args[6][3] != "pd_b" {
+			t.Fatalf("session row deployment = %v, want pd_b", tx.args[6][3])
+		}
+	})
+
+	t.Run("none admitted -> ErrCalendarNoCapacity, nothing written", func(t *testing.T) {
+		tx := &recordingTx{rows: []pgx.Row{
+			lockedContractRow("ct_1", tokencontract.KindFlow, true),
+			lockedKeyRow("ek_1", "ct_1", false, false, now),
+			admissionContextRowFull("nd_a", "cn-gd", "active", "u_a", "community", false),
+		}, queryRows: []pgx.Rows{
+			selfUseWindowRows("nd_a", now.Add(-time.Minute), now.Add(30*time.Minute)),
+		}}
+		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
+			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{
+				{ID: "pd_a", NodeID: "nd_a", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"},
+			}}, defaultUnitRouter(t), now)
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, tokenflow.ErrCalendarNoCapacity) {
+			t.Fatalf("err = %v, want ErrCalendarNoCapacity (409, never the 503 of the empty pool)", err)
+		}
+		noInsert(t, tx)
+	})
+
+	t.Run("all node rows vanished under lock -> ErrCalendarNoCapacity", func(t *testing.T) {
+		// The lister saw a deployment pre-transaction; its node row vanished
+		// before the lock. A vanished candidate is simply not admitted —
+		// with none left, this is the 409 none-admitted case, not the 503
+		// empty-pool case (the deployment DID exist when listed).
+		tx := &recordingTx{rows: []pgx.Row{
+			lockedContractRow("ct_1", tokencontract.KindFlow, true),
+			lockedKeyRow("ek_1", "ct_1", false, false, now),
+			queuedRow{err: pgx.ErrNoRows},
+		}}
+		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
+			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{
+				{ID: "pd_a", NodeID: "nd_a", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"},
+			}}, defaultUnitRouter(t), now)
+		_, err := svc.CreateSession(ctx, in)
+		if !errors.Is(err, tokenflow.ErrCalendarNoCapacity) {
+			t.Fatalf("err = %v, want ErrCalendarNoCapacity", err)
+		}
+		noInsert(t, tx)
+		if len(tx.sqls) != 3 {
+			t.Fatalf("statements = %d, want contract, key, the vanished node lock", len(tx.sqls))
+		}
+	})
+
+	t.Run("client strategy rides the session row and the event", func(t *testing.T) {
+		tx := &recordingTx{rows: []pgx.Row{
+			lockedContractRow("ct_1", tokencontract.KindFlow, true),
+			lockedKeyRow("ek_1", "ct_1", false, false, now),
+			admissionContextRow("nd_1", "cn-gd"),
+		}, queryRows: []pgx.Rows{emptyCalendarRows()}}
+		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
+			&stubDeployments{refs: []tokenflow.PoolDeploymentRef{
+				{ID: "pd_1", NodeID: "nd_1", RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash"},
+			}}, defaultUnitRouter(t), now)
+		res, err := svc.CreateSession(ctx, tokenflow.SessionInput{
+			AgentID: "ag_1", WalletID: "w_1", PoolKey: "qlk_cn-gd_abc", Strategy: "strongest",
+		})
+		if err != nil {
+			t.Fatalf("CreateSession: %v", err)
+		}
+		if res.Strategy != "strongest" {
+			t.Fatalf("result strategy = %q, want strongest (the client choice)", res.Strategy)
+		}
+		if tx.args[4][9] != "strongest" {
+			t.Fatalf("session row strategy = %v, want strongest", tx.args[4][9])
+		}
+		routePayload, ok := tx.args[6][2].([]byte)
+		if !ok || !strings.Contains(string(routePayload), `"strategy":"strongest"`) {
+			t.Fatalf("route.selected payload = %q, want strategy strongest", tx.args[6][2])
 		}
 	})
 }
@@ -710,7 +1012,7 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 		lockedKeyRow("ek_1", "ct_1", false, false, now),
 		admissionContextRow("nd_1", "cn-gd"),
 	}, queryRows: []pgx.Rows{emptyCalendarRows()}}
-	svc := newSessionUnitService(t, recordingBeginner{tx}, keys, deps, now)
+	svc := newSessionUnitService(t, recordingBeginner{tx}, keys, deps, defaultUnitRouter(t), now)
 
 	ttl := 2 * time.Hour
 	res, err := svc.CreateSession(ctx, tokenflow.SessionInput{
@@ -744,6 +1046,23 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 	if !res.ExpiresAt.Equal(now.Add(2*time.Hour)) || res.TTLSeconds != 7200 {
 		t.Fatalf("expires = %v ttl = %d, want now+2h/7200", res.ExpiresAt, res.TTLSeconds)
 	}
+	// B4-02: the result carries the routing outcome. The default strategy
+	// resolves to "cheapest"; the single candidate is priced at the
+	// contract's pinned usage price (1000.000000 per 1M out, no TOU
+	// schedule -> per-1k 1.000000, rounded 6 places) with no degradation.
+	if res.Strategy != "cheapest" {
+		t.Fatalf("strategy = %q, want cheapest (the default)", res.Strategy)
+	}
+	if len(res.ScoreComponents) != 1 || res.ScoreComponents[0].DeploymentID != "pd_1" ||
+		res.ScoreComponents[0].Score != "1.000000" {
+		t.Fatalf("score components = %+v, want the priced pd_1 snapshot", res.ScoreComponents)
+	}
+	if len(res.ScoreComponents[0].Terms) != 0 {
+		t.Fatalf("cheapest terms = %v, want none (the score IS the per-1k price)", res.ScoreComponents[0].Terms)
+	}
+	if len(res.Reasons) != 0 {
+		t.Fatalf("reasons = %+v, want none (a fully-scored selection)", res.Reasons)
+	}
 
 	// The lookup ran with the SHA-256 of the presented pool key.
 	if len(keys.queries) != 1 {
@@ -761,12 +1080,13 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 	}
 
 	// One transaction: contract lock, key lock, node admission (row lock +
-	// calendar read — the B3-04 calendar gate), session row, event, audit —
-	// then commit (the FOR UPDATE reads serialize the insert against a
-	// concurrent RevokePoolKey, which takes the same locks in the same
-	// order).
-	if len(tx.sqls) != 7 || len(tx.args) != 7 || !tx.commit {
-		t.Fatalf("transaction = %d statements committed=%v, want 7 committed", len(tx.sqls), tx.commit)
+	// calendar read — the B3-04 calendar gate, B4-02: ALL candidates
+	// locked), session row (with the routing snapshot), created event,
+	// route.selected event, audit — then commit (the FOR UPDATE reads
+	// serialize the insert against a concurrent RevokePoolKey, which takes
+	// the same locks in the same order).
+	if len(tx.sqls) != 8 || len(tx.args) != 8 || !tx.commit {
+		t.Fatalf("transaction = %d statements committed=%v, want 8 committed", len(tx.sqls), tx.commit)
 	}
 	if !strings.Contains(tx.sqls[0], "FROM contracts") || !strings.Contains(tx.sqls[0], "FOR UPDATE") {
 		t.Fatalf("first statement = %q, want the contracts row lock", tx.sqls[0])
@@ -784,7 +1104,8 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 	}
 	if !strings.Contains(tx.sqls[4], "INSERT INTO token_sessions") ||
 		!strings.Contains(tx.sqls[5], "INSERT INTO events") ||
-		!strings.Contains(tx.sqls[6], "INSERT INTO audit_log") {
+		!strings.Contains(tx.sqls[6], "INSERT INTO events") ||
+		!strings.Contains(tx.sqls[7], "INSERT INTO audit_log") {
 		t.Fatalf("statement order = %q", tx.sqls)
 	}
 	if tx.args[2][1] != "nd_1" {
@@ -811,8 +1132,25 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 	if row[5] != res.Last4 || row[6] != "cn-gd" {
 		t.Fatalf("session row last4/region = %v / %v", row[5], row[6])
 	}
+	// The B4-02 routing snapshot (migration 0029): the resolved strategy and
+	// the exact-decimal top-3 score snapshot + reasons as JSONB.
+	if row[9] != "cheapest" {
+		t.Fatalf("session row strategy = %v, want cheapest (the default)", row[9])
+	}
+	scoreSnapshot, ok := row[10].([]byte)
+	if !ok {
+		t.Fatalf("session row score_components type = %T, want []byte (JSONB)", row[10])
+	}
+	if !strings.Contains(string(scoreSnapshot), `"deployment_id":"pd_1"`) ||
+		!strings.Contains(string(scoreSnapshot), `"score":"1.000000"`) {
+		t.Fatalf("session row score_components = %s, want the pd_1 snapshot with the per-1k price", scoreSnapshot)
+	}
+	reasonsSnapshot, ok := row[11].([]byte)
+	if !ok || string(reasonsSnapshot) != "[]" {
+		t.Fatalf("session row reasons = %q, want [] (a fully-scored selection)", row[11])
+	}
 
-	// The event: documented payload fields, no key material.
+	// The created event: documented payload fields, no key material.
 	// (InsertEvent Exec args: wallet, type, payload, created_at, agent.)
 	event := tx.args[5]
 	if event[0] != "w_1" || event[1] != tokenflow.EventSessionCreated {
@@ -833,9 +1171,26 @@ func TestCreateSessionHappyPathUnit(t *testing.T) {
 		}
 	}
 
+	// The route.selected event (B4-02): the routing evidence, wallet-scoped,
+	// no key material.
+	routeEvent := tx.args[6]
+	if routeEvent[0] != "w_1" || routeEvent[1] != tokenflow.EventRouteSelected {
+		t.Fatalf("route.selected owner/type = %v / %v", routeEvent[0], routeEvent[1])
+	}
+	routePayload, ok := routeEvent[2].([]byte)
+	if !ok || strings.Contains(string(routePayload), res.SessionKey) {
+		t.Fatalf("route.selected payload leaked the session key: %s", routePayload)
+	}
+	for _, want := range []string{`"session_id":"` + res.SessionID + `"`, `"contract_id":"ct_1"`,
+		`"deployment_id":"pd_1"`, `"strategy":"cheapest"`} {
+		if !strings.Contains(string(routePayload), want) {
+			t.Fatalf("route.selected payload missing %s: %s", want, routePayload)
+		}
+	}
+
 	// The audit: action + hash digest, never the plaintext.
 	// (InsertAuditLog Exec args: agent, user, action, digest, result, ledger_seq, created_at.)
-	audit := tx.args[6]
+	audit := tx.args[7]
 	agentCol, ok := audit[0].(pgtype.Text)
 	if !ok || !agentCol.Valid || agentCol.String != "ag_1" {
 		t.Fatalf("audit agent = %v, want ag_1", audit[0])

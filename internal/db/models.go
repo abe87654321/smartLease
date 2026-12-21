@@ -449,16 +449,19 @@ type SlaSample struct {
 }
 
 type TokenSession struct {
-	ID             string
-	ContractID     string
-	PoolKeyID      string
-	DeploymentID   string
-	SessionKeyHash []byte
-	Last4          string
-	RegionID       string
-	CreatedAt      pgtype.Timestamptz
-	ExpiresAt      pgtype.Timestamptz
-	RevokedAt      pgtype.Timestamptz
+	ID              string
+	ContractID      string
+	PoolKeyID       string
+	DeploymentID    string
+	SessionKeyHash  []byte
+	Last4           string
+	RegionID        string
+	CreatedAt       pgtype.Timestamptz
+	ExpiresAt       pgtype.Timestamptz
+	RevokedAt       pgtype.Timestamptz
+	Strategy        string
+	ScoreComponents []byte
+	Reasons         []byte
 }
 
 type UsageBatch struct {

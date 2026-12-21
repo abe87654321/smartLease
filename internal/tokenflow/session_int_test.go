@@ -22,11 +22,14 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 
 	"github.com/ql/compute-lease/internal/contract"
+	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/router"
 	"github.com/ql/compute-lease/internal/tokenflow"
 )
 
@@ -44,10 +47,77 @@ func (n sessNodeDeploymentLister) ListActivePoolDeployments(ctx context.Context,
 	out := make([]tokenflow.PoolDeploymentRef, 0, len(deps))
 	for _, d := range deps {
 		out = append(out, tokenflow.PoolDeploymentRef{
-			ID: d.ID, RegionID: d.RegionID, RecipeID: d.RecipeID, Model: d.Model,
+			ID: d.ID, NodeID: d.NodeID, RegionID: d.RegionID, RecipeID: d.RecipeID, Model: d.Model,
+			NodeClass: d.NodeClass,
 		})
 	}
 	return out, nil
+}
+
+// intRouterStore adapts the pricing catalog (the pinned usage prices, the
+// region TOU schedules and the measured benchmarks) and the database (the
+// lessor profiles) to router.Store — the integration-test equivalent of the
+// composition root's router store (cmd/api). Ranking reads never fail a
+// session: a missing record is a degraded term.
+type intRouterStore struct {
+	cat   *pricing.Catalog
+	store *db.Store
+}
+
+func (s *intRouterStore) UsagePrice(_ context.Context, refID string) (router.UsagePrice, error) {
+	up, err := s.cat.UsagePriceByID(refID)
+	if err != nil {
+		return router.UsagePrice{}, err
+	}
+	return router.UsagePrice{Per1MOut: up.Per1MOut}, nil
+}
+
+func (s *intRouterStore) TOUSchedule(_ context.Context, regionID string, at time.Time) (*router.TOUSchedule, error) {
+	tou, err := s.cat.TOUSchedule(regionID, at)
+	if err != nil {
+		if errors.Is(err, pricing.ErrInvalidQuote) {
+			return nil, nil // no schedule for the region: TOU disabled, multiplier 1
+		}
+		return nil, err
+	}
+	return &router.TOUSchedule{Hours: tou.Hours}, nil
+}
+
+func (s *intRouterStore) Benchmarks(_ context.Context, nodeClass, recipeID string) ([]router.Benchmark, error) {
+	out := []router.Benchmark{}
+	for _, b := range s.cat.Benchmarks() {
+		if b.NodeClass == nodeClass && b.RecipeID == recipeID {
+			out = append(out, router.Benchmark{
+				ID: b.ID, CtxIn: b.CtxIn,
+				DecodeTokS: b.DecodeTokS, TtftMs: b.TtftMs, MeasuredAt: b.MeasuredAt,
+			})
+		}
+	}
+	return out, nil
+}
+
+func (s *intRouterStore) LessorProfile(ctx context.Context, ownerID string) (*router.LessorProfile, error) {
+	if ownerID == "" {
+		return nil, nil // platform node: no profile, never a store call
+	}
+	row, err := s.store.GetLessorProfileExact(ctx, ownerID)
+	if err != nil || row == nil {
+		return nil, err // a missing profile is a degraded term, not an error
+	}
+	p := &router.LessorProfile{DisplayName: row.DisplayName}
+	// Exact decimal strings (never a float — hard rule 1); a missing or
+	// unrenderable value is a degraded term, not zero.
+	if s, ok := db.NumericDecimalString(row.ReputationScore); ok {
+		if r, err := decimal.NewFromString(s); err == nil {
+			p.Reputation = &r
+		}
+	}
+	if s, ok := db.NumericDecimalString(row.UptimePct); ok {
+		if u, err := decimal.NewFromString(s); err == nil {
+			p.Uptime = &u
+		}
+	}
+	return p, nil
 }
 
 func newFlowSessionService(t *testing.T, pool *pgxpool.Pool, now func() time.Time) (*tokenflow.Service, *endpointkeys.Service, *nodes.Service) {
@@ -64,8 +134,20 @@ func newFlowSessionService(t *testing.T, pool *pgxpool.Pool, now func() time.Tim
 	if err != nil {
 		t.Fatalf("nodes.NewService: %v", err)
 	}
-	svc, err := tokenflow.NewService(pool, pricing.DefaultCatalog(), platform, tokenflow.Config{
+	// B4-02: the session's deployment is selected by the strategy router
+	// (catalog + database behind the Store seam; the composition root wires
+	// the same shapes).
+	catalog := pricing.DefaultCatalog()
+	rtr, err := router.New(&intRouterStore{cat: catalog, store: db.NewStore(pool)}, router.Config{
+		Weights:            router.DefaultBestValueWeights,
+		BenchmarkFreshness: router.DefaultBenchmarkFreshness,
+	})
+	if err != nil {
+		t.Fatalf("router.New: %v", err)
+	}
+	svc, err := tokenflow.NewService(pool, catalog, platform, tokenflow.Config{
 		Now: now, PoolKeys: keys, Deployments: sessNodeDeploymentLister{svc: nodeSvc},
+		Router: rtr,
 	})
 	if err != nil {
 		t.Fatalf("tokenflow.NewService: %v", err)

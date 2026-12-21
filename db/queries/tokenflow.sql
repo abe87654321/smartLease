@@ -83,11 +83,15 @@ WHERE contract_id = $1
 -- Session resolution (B1-07): the row stores the SHA-256 hash of the
 -- `qls_` session key plus last4 only (session_key_hash UNIQUE, 0022). The
 -- plaintext key exists in exactly one API response; this column set has no
--- field that could hold it.
+-- field that could hold it. B4-02: the row also records HOW it was routed —
+-- the strategy and the exact-decimal top-3 score snapshot / server-built
+-- reasons from the strategy router (migration 0029, JSONB; no key material,
+-- hard rule 6).
 INSERT INTO token_sessions (
-    id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at
+    id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at,
+    strategy, score_components, reasons
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
 );
 
 -- name: InsertPlanQuotas :exec

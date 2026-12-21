@@ -48,6 +48,9 @@ func (n nodeDeploymentLister) ListActivePoolDeployments(ctx context.Context, reg
 	for _, d := range deps {
 		out = append(out, tokenflow.PoolDeploymentRef{
 			ID: d.ID, NodeID: d.NodeID, RegionID: d.RegionID, RecipeID: d.RecipeID, Model: d.Model,
+			// B4-02: the node class feeds the router's benchmark term
+			// (strongest / best_value ranking).
+			NodeClass: d.NodeClass,
 		})
 	}
 	return out, nil

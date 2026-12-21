@@ -288,16 +288,51 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 		d := time.Duration(secs) * time.Second
 		ttl = &d
 	}
+	// B4-02: the client's routing strategy (absent = the server default,
+	// resolved to "cheapest" by the router's parse gate — an unknown value
+	// is a 400 INVALID_INPUT, never a capacity condition).
+	var strategy string
+	if req.Strategy != nil {
+		strategy = string(*req.Strategy)
+	}
 	res, err := s.tokenflow.CreateSession(r.Context(), tokenflow.SessionInput{
 		AgentID:  p.AgentID,
 		WalletID: p.WalletID,
 		PoolKey:  poolKey,
+		Strategy: strategy,
 		TTL:      ttl,
 	})
 	if err != nil {
 		writeTokenFlowSessionError(w, err)
 		return
 	}
+	// B4-02: the routing outcome. The router never returns nil slices for a
+	// successful selection, so the response mirrors the session-row JSON
+	// invariant: [] rather than null. No key material in any of it.
+	scoreComponents := make([]api.RouterScoreComponent, 0, len(res.ScoreComponents))
+	for _, c := range res.ScoreComponents {
+		ac := api.RouterScoreComponent{DeploymentId: c.DeploymentID, Score: c.Score}
+		if len(c.Terms) > 0 {
+			terms := make(map[string]string, len(c.Terms))
+			for k, v := range c.Terms {
+				terms[k] = v
+			}
+			ac.Terms = &terms
+		}
+		scoreComponents = append(scoreComponents, ac)
+	}
+	reasons := make([]api.RouterReason, 0, len(res.Reasons))
+	for _, rs := range res.Reasons {
+		ar := api.RouterReason{Text: rs.Text}
+		if rs.LessorName != "" {
+			name := rs.LessorName
+			untrusted := rs.Untrusted // hard rule 7: agent-supplied, always labelled
+			ar.LessorDisplayName = &name
+			ar.Untrusted = &untrusted
+		}
+		reasons = append(reasons, ar)
+	}
+	respStrategy := api.TokenSessionResponseStrategy(res.Strategy)
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, api.TokenSessionResponse{
 		SpecVersion:       api.N11,
@@ -308,6 +343,9 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 		Model:             res.Model,
 		ExpiresAt:         res.ExpiresAt,
 		SessionTtlSeconds: int(res.TTLSeconds),
+		Strategy:          &respStrategy,
+		ScoreComponents:   &scoreComponents,
+		Reasons:           &reasons,
 	})
 }
 
@@ -334,7 +372,10 @@ func writeTokenFlowSessionError(w http.ResponseWriter, err error) {
 		e.HTTP = http.StatusConflict
 		apierr.Write(w, e)
 	case errors.Is(err, tokenflow.ErrPlanNotServiceable):
-		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "plan is expired or refunded; no new sessions"))
+		// B4-02: the throttle rejection joins expired/refunded at creation
+		// (409 INVALID_STATE_TRANSITION); existing sessions of a throttled
+		// plan keep B2's per-request gateway 429 CAP_REACHED.
+		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "plan is expired, refunded or throttled; no new sessions"))
 	case errors.Is(err, tokenflow.ErrCalendarNoCapacity):
 		// B3-04 (§6.15, Q2): deployments exist but no node admits the
 		// session window under the sale-calendar gate — a HARD 409, never a

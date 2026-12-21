@@ -1,10 +1,15 @@
-// Session resolution (v1.2 Tier 2, B1-07; IMPLEMENTATION.md §6.11, DESIGN.md
-// §3.5/§4.1/§4.2): a signed flow or plan token contract's pool key (qlk_…)
-// resolves to a short-lived session key (qls_…) plus the per-session node
-// URL of an active pool deployment in the contract's region. Plan contracts
-// add plan admission under the plan_quotas row lock (B2-04): lifetime
-// (expired/refunded reject) and max_concurrency. The platform only ever picks the
-// node — traffic is SNI-passthrough to the node gateway (hard rule 11
+// Session resolution (v1.2 Tier 2, B1-07; IMPLEMENTATION.md §6.11/§6.18,
+// DESIGN.md §3.5/§4.1/§4.2/§0.4): a signed flow or plan token contract's
+// pool key (qlk_…) resolves to a short-lived session key (qls_…) plus the
+// per-session node URL of an active pool deployment in the contract's
+// region. The deployment is selected by the strategy router (B4-02, §6.18:
+// ADMISSION FIRST — region/recipe/model, not retiring, the §6.15 calendar
+// gate, the §9.3 confidential gate, plan serviceability — then the pinned
+// strategy over exact decimals; the choice is session-sticky for the TTL,
+// decision D2). Plan contracts add plan admission under the plan_quotas row
+// lock (B2-04): lifetime (expired/refunded/throttled reject — the
+// deliberate B4-02 change) and max_concurrency. The platform only ever picks
+// the node — traffic is SNI-passthrough to the node gateway (hard rule 11
 // unchanged). The plaintext session key exists in exactly one API response:
 // the database stores the SHA-256 hash + last4, node desired state carries
 // hashes only, and persisted idempotency responses redact session_key
@@ -22,6 +27,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -30,8 +36,8 @@ import (
 
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
-	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/router"
 	"github.com/ql/compute-lease/internal/tokencontract"
 )
 
@@ -52,6 +58,12 @@ const (
 	// TTL expiry is NOT an event (DESIGN.md §6.3): sessions die naturally and
 	// the gateway enforces expires_at/revoked_at.
 	EventSessionCreated = "token_session.created"
+	// EventRouteSelected is the outbox event emitted on session resolution
+	// (B4-02): the routing evidence (which deployment, under which
+	// strategy). The payload carries no key material (DESIGN.md §6.3) and
+	// the session's score snapshot lives on the token_sessions row
+	// (migration 0029), not in the event.
+	EventRouteSelected = "route.selected"
 
 	sessionKeyEntropyBytes = 32
 )
@@ -62,11 +74,12 @@ var (
 	// created; the API maps it to 503 NO_CAPACITY.
 	ErrNoCapacity = errors.New("tokenflow: no active pool deployment for the contract workload")
 	// ErrCalendarNoCapacity is returned when deployments exist but NONE of
-	// their nodes admit the session window under the §6.15 sale-calendar
-	// admission (B3-04): every candidate node is self_use/drain/lead/
-	// no_capacity for [now, expires). No session is created; the API maps
-	// it to 409 NO_CAPACITY (a calendar rejection is never a 503 capacity
-	// retry — DECISIONS B3-01 fix round 1, Q2).
+	// their nodes admits the session window (B3-04, B4-02): every candidate
+	// node is self_use/drain/lead/no_capacity under the §6.15 sale-calendar
+	// gate, is retiring/disabled, or (B4-02) the candidate node rows
+	// vanished under the session transaction's locks. No session is created;
+	// the API maps it to 409 NO_CAPACITY (a calendar rejection is never a
+	// 503 capacity retry — DECISIONS B3-01 fix round 1, Q2).
 	ErrCalendarNoCapacity = errors.New("tokenflow: no admitted node for the session window")
 	// ErrSessionContractKind is returned for token contract kinds that do not
 	// support token sessions (lease-kind ids only; flow and plan qualify).
@@ -86,23 +99,26 @@ type PoolKeyLookup interface {
 }
 
 // PoolDeploymentRef is one active pool deployment admitted for session
-// resolution. RecipeID/Model let the caller verify the workload match; the
-// adapter over *nodes.Service fills them from the deployment row. NodeID is
-// the §6.15 calendar admission input (B3-04): the session gate locks the
+// resolution. RecipeID/Model let the router re-verify the workload match;
+// the adapter over *nodes.Service fills them from the deployment row. NodeID
+// is the §6.15 calendar admission input (B3-04): the session gate locks the
 // node row and evaluates the node's sale calendar before the session is
-// created.
+// created. NodeClass (B4-02) keys the router's benchmark lookup.
 type PoolDeploymentRef struct {
-	ID       string
-	NodeID   string
-	RegionID string
-	RecipeID string
-	Model    string
+	ID        string
+	NodeID    string
+	RegionID  string
+	RecipeID  string
+	Model     string
+	NodeClass string
 }
 
 // DeploymentLister lists the active pool deployments of a region in
-// deterministic order (ORDER BY id ASC) for the B1 admission query. Satisfied
-// by an adapter over *nodes.Service in the composition root; the B4 strategy
-// router replaces the selection, not this query (decision D2).
+// deterministic order (ORDER BY id ASC). B4-02: the list is the strategy
+// router's candidate SET — the router re-sorts by deployment id, locks all
+// candidate node rows in that order and selects among the admitted ones
+// (§6.18, decision D2). Satisfied by an adapter over *nodes.Service in the
+// composition root.
 type DeploymentLister interface {
 	ListActivePoolDeployments(ctx context.Context, regionID, recipeID, model string) ([]PoolDeploymentRef, error)
 }
@@ -149,6 +165,11 @@ type SessionInput struct {
 	AgentID  string
 	WalletID string
 	PoolKey  string
+	// Strategy is the client's routing strategy (B4-02, §6.18):
+	// "cheapest" (default), "best_value" or "strongest". Empty selects the
+	// default; an unknown value is an input error (400), never a capacity
+	// condition.
+	Strategy string
 	// TTL is optional; nil uses DefaultSessionTTL. Bounded MinSessionTTL..
 	// MaxSessionTTL (60..86400 s).
 	TTL *time.Duration
@@ -169,6 +190,18 @@ type SessionResult struct {
 	CreatedAt    time.Time
 	ExpiresAt    time.Time
 	TTLSeconds   int64
+	// Strategy is the strategy that selected DeploymentID (B4-02): one of
+	// cheapest / best_value / strongest — never empty (the default is
+	// resolved to "cheapest" at parse time).
+	Strategy string
+	// ScoreComponents is the exact-decimal top-3 score snapshot of the
+	// selection (rank order; migration 0029 stores it on the session row
+	// for the B4-03 comparison reports).
+	ScoreComponents []router.ScoreComponent
+	// Reasons are the server-built notes on the winner's degradations
+	// (hard rule 7: templates only; an agent-supplied lessor name carries
+	// Untrusted).
+	Reasons []router.Reason
 }
 
 // LogValue keeps slog from printing the plaintext session key.
@@ -185,16 +218,22 @@ func (r SessionResult) LogValue() slog.Value {
 // active pool deployment. The pool key is hashed (SHA-256) and looked up
 // through the endpoint key service; unknown, revoked, expired and foreign
 // (cross-agent/cross-wallet) keys all fail with the generic
-// ErrPoolKeyNotFound — no existence oracle. The deployment is admitted by the
-// contract's region + recipe + model, deterministic ORDER BY id ASC LIMIT 1
-// (B1; the B4 strategy router replaces this, decision D2). The session row,
-// the token_session.created event and the audit row commit in one
-// transaction; the event payload carries no key material. Inside that
-// transaction the contract and the pool key row are re-verified under row
-// locks (contracts before endpoint_keys, matching the revocation path's lock
-// order), closing the lookup-to-insert TOCTOU: a key revoked or expired by a
-// concurrent RevokePoolKey/rotation is seen under the lock and the session is
-// rejected with the same generic error.
+// ErrPoolKeyNotFound — no existence oracle. The candidate pool deployments
+// (region + recipe + model, B1's lister query) are the strategy router's
+// input (B4-02, §6.18, decision D2): the session transaction locks ALL
+// candidate node rows in deployment-id order, the router admits (region /
+// recipe / model, not retiring, node status, §9.3 confidential gate, §6.15
+// calendar) and then ranks the admitted set with the client's strategy
+// (default cheapest) over exact decimals, and the winner's deployment is
+// session-sticky for the TTL. The session row (with the routing snapshot,
+// migration 0029), the token_session.created + route.selected events and the
+// audit row commit in one transaction; no event payload carries key
+// material. Inside that transaction the contract, the plan quotas row (plan
+// kind) and the pool key row are re-verified under row locks (contracts ->
+// plan_quotas -> endpoint_keys -> node rows -> token_sessions, matching the
+// revocation path's lock order), closing the lookup-to-insert TOCTOU: a key
+// revoked or expired by a concurrent RevokePoolKey/rotation is seen under
+// the lock and the session is rejected with the same generic error.
 func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionResult, error) {
 	in.AgentID = strings.TrimSpace(in.AgentID)
 	in.WalletID = strings.TrimSpace(in.WalletID)
@@ -207,6 +246,13 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	if !strings.HasPrefix(in.PoolKey, endpointkeys.KeyPrefix) {
 		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
 	}
+	// B4-02: the routing strategy is a client choice (default cheapest). It
+	// is an INPUT error (400), never a capacity condition, so it is parsed
+	// before any database access.
+	strategy, err := router.ParseStrategy(in.Strategy)
+	if err != nil {
+		return SessionResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
 	ttl := DefaultSessionTTL
 	if in.TTL != nil {
 		ttl = *in.TTL
@@ -214,7 +260,7 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	if ttl < MinSessionTTL || ttl > MaxSessionTTL {
 		return SessionResult{}, fmt.Errorf("%w: ttl_seconds must be between %d and %d", ErrInvalidInput, int64(MinSessionTTL/time.Second), int64(MaxSessionTTL/time.Second))
 	}
-	if s.poolKeys == nil || s.deployments == nil {
+	if s.poolKeys == nil || s.deployments == nil || s.router == nil {
 		return SessionResult{}, ErrSessionNotConfigured
 	}
 	now := s.now().UTC().Truncate(time.Microsecond)
@@ -264,6 +310,19 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		}
 	}
 
+	// B4-02: the router's TOU price term needs the contract region's IANA
+	// zone (the same local-hour source the billing multiplier uses). An
+	// unknown zone is a server configuration failure (500), never a
+	// capacity condition.
+	reg, err := region.DefaultRegistry().Get(lookup.RegionID)
+	if err != nil {
+		return SessionResult{}, fmt.Errorf("tokenflow: session region: %v", err)
+	}
+	regLoc, err := time.LoadLocation(reg.Timezone)
+	if err != nil {
+		return SessionResult{}, fmt.Errorf("tokenflow: region timezone %q: %v", reg.Timezone, err)
+	}
+
 	gen, err := GenerateSessionKey(lookup.RegionID)
 	if err != nil {
 		return SessionResult{}, err
@@ -307,11 +366,16 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	// Plan admission (B2-04, DESIGN.md §4.1): for plan contracts the
 	// plan_quotas row is locked FOR UPDATE BETWEEN the contracts row lock
 	// and the endpoint_keys row lock (lock order contracts -> plan_quotas
-	// -> endpoint_keys -> token_sessions) so concurrent admissions of the
-	// same plan serialize on it, and the plan's own limits apply: an
-	// expired (valid_until <= now) or refunded plan rejects new sessions,
-	// and at/over the signed max_concurrency the session is rejected with
-	// NO_CAPACITY (409 on this endpoint).
+	// -> endpoint_keys -> node rows -> token_sessions) so concurrent
+	// admissions of the same plan serialize on it, and the plan's own
+	// limits apply: an expired (valid_until <= now), refunded OR THROTTLED
+	// plan rejects new sessions — the throttle rejection is the deliberate
+	// B4-02 behaviour change over B2 (a hard_stop-exhausted plan no longer
+	// admits sessions and 429's them per request; it rejects creation with
+	// 409 INVALID_STATE_TRANSITION. B2's gateway 429 CAP_REACHED stays for
+	// the sessions created BEFORE the plan throttled). At/over the signed
+	// max_concurrency the session is rejected with NO_CAPACITY (409).
+	var planState router.PlanState
 	if ctr.Kind == tokencontract.KindPlan {
 		pq, err := q.GetPlanQuotasForUpdate(ctx, lookup.ContractID)
 		if err != nil {
@@ -322,7 +386,12 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 			}
 			return SessionResult{}, err
 		}
-		if pq.RefundedAt.Valid || !pq.ValidUntil.Time.After(now) {
+		planState = router.PlanState{
+			ExpiresAt: pq.ValidUntil.Time,
+			Refunded:  pq.RefundedAt.Valid,
+			Throttled: pq.Throttled,
+		}
+		if !planState.Serviceable(now) {
 			return SessionResult{}, ErrPlanNotServiceable
 		}
 		active, err := q.CountActiveTokenSessionsForContract(ctx, db.CountActiveTokenSessionsForContractParams{
@@ -356,17 +425,19 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
 	}
 
-	// B3-04 (§6.15): the calendar admission gate. Candidates are visited in
-	// the lister's deterministic order (ORDER BY id ASC) and each candidate
-	// node is locked FOR UPDATE before its calendar is read, so a concurrent
-	// calendar declare (which holds the same node lock while inserting) is
-	// observed before the decision — the gate is authoritative at commit
-	// time. The first admitted node wins; a rejected node is simply not
-	// used. If NO candidate admits [now, expires) the session is rejected
-	// with ErrCalendarNoCapacity (409) — distinct from ErrNoCapacity (503:
-	// no deployment at all, unchanged behaviour).
-	var deployment PoolDeploymentRef
-	admitted := false
+	// B4-02 (§6.18, over the B3-04 calendar gate): the strategy router.
+	// EVERY candidate node row is locked FOR UPDATE before any selection
+	// (deterministic deployment-id order, the same order the router's
+	// tie-break uses), so the admission state — node status, retirement,
+	// owner, trust and the §6.15 sale calendar — is authoritative at commit
+	// time for the WHOLE candidate set: a concurrent calendar declare (which
+	// holds the same node lock while inserting) is observed before the
+	// routing decision. A candidate whose node row vanished under the lock
+	// is dropped; if ALL vanished the session is rejected with
+	// ErrCalendarNoCapacity (409) — like the none-admitted case below, and
+	// distinct from ErrNoCapacity (503: no deployment at all).
+	sort.Slice(deployments, func(i, j int) bool { return deployments[i].ID < deployments[j].ID })
+	cands := make([]router.Candidate, 0, len(deployments))
 	for i := range deployments {
 		cand := &deployments[i]
 		row, err := q.GetNodeAdmissionContextForUpdate(ctx, db.GetNodeAdmissionContextForUpdateParams{
@@ -374,7 +445,7 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
-				continue // the node row vanished: not a candidate
+				continue // the node row vanished under the lock: not a candidate
 			}
 			return SessionResult{}, err
 		}
@@ -386,32 +457,100 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		if row.OwnerID.Valid {
 			owner = row.OwnerID.String
 		}
-		in := lessor.AdmissionInputFromNodeRow(true, row.Status, owner, row.Timezone, row.Retiring, db.CalendarWindowsFromNodeRows(windows))
-		if lessor.EvaluateAdmission(in, now, expiresAt, now) != lessor.AdmissionAllowed {
-			continue
-		}
-		deployment = *cand
-		admitted = true
-		break
+		cands = append(cands, router.Candidate{
+			DeploymentID: cand.ID,
+			NodeID:       cand.NodeID,
+			NodeClass:    cand.NodeClass,
+			RegionID:     cand.RegionID,
+			RecipeID:     cand.RecipeID,
+			Model:        cand.Model,
+			Trust:        row.Trust,
+			NodeStatus:   row.Status,
+			Retiring:     row.Retiring,
+			OwnerID:      owner,
+			Timezone:     row.Timezone,
+			Windows:      db.CalendarWindowsFromNodeRows(windows),
+		})
 	}
-	if !admitted {
+	if len(cands) == 0 {
 		return SessionResult{}, ErrCalendarNoCapacity
+	}
+	selection, err := s.router.Select(ctx, router.SelectInput{
+		Region:   lookup.RegionID,
+		RecipeID: contract.Workload.RecipeID,
+		Model:    contract.Workload.Model,
+		Strategy: strategy,
+		// The contract kind drives the plan serviceability mirror; the
+		// locked plan_quotas row above is authoritative, this is the
+		// router's defensive copy of the same predicate.
+		ContractKind: ctr.Kind,
+		PlanState:    planState,
+		// Today's token contracts carry no data class term; the §9.3
+		// confidential gate stays live and pinned (an empty class never
+		// triggers it — SI-41).
+		DataClass:      "",
+		CtxIn:          contract.Workload.CtxIn,
+		UsagePriceRef:  contract.Pricing.Usage.PriceRef,
+		Now:            now,
+		WindowEnd:      expiresAt,
+		RegionLocation: regLoc,
+		Candidates:     cands,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, router.ErrPlanNotServiceable):
+			// The locked-row check above is authoritative; this is the
+			// router's defensive mirror.
+			return SessionResult{}, ErrPlanNotServiceable
+		case errors.Is(err, router.ErrNoCapacity):
+			// Candidates existed before the transaction but none passed
+			// admission (or all node rows vanished): a HARD 409, never the
+			// 503 NO_CAPACITY of the empty pool.
+			return SessionResult{}, ErrCalendarNoCapacity
+		default:
+			return SessionResult{}, err
+		}
+	}
+	// The router selected by deployment id; recover the candidate's ref
+	// (all candidates share the contract's region — the lister invariant
+	// was enforced pre-transaction).
+	var deployment PoolDeploymentRef
+	for i := range deployments {
+		if deployments[i].ID == selection.DeploymentID {
+			deployment = deployments[i]
+			break
+		}
 	}
 	nodeURL, err := endpointkeys.EndpointURL(deployment.ID, deployment.RegionID, s.endpointDomain)
 	if err != nil {
 		return SessionResult{}, fmt.Errorf("tokenflow: node url: %v", err)
 	}
 
+	// The routing snapshot (migration 0029): exact decimal strings and
+	// server-built notes only — no key material (hard rule 6). JSONB is
+	// always valid JSON: "[]" when the router returns no components / no
+	// reasons, never null.
+	scoreComponents, err := json.Marshal(selection.ScoreComponents)
+	if err != nil {
+		return SessionResult{}, err
+	}
+	reasons, err := json.Marshal(selection.Reasons)
+	if err != nil {
+		return SessionResult{}, err
+	}
 	if err := q.InsertTokenSession(ctx, db.InsertTokenSessionParams{
-		ID:             sessionID,
-		ContractID:     lookup.ContractID,
-		PoolKeyID:      lookup.KeyID,
-		DeploymentID:   deployment.ID,
-		SessionKeyHash: gen.Hash,
-		Last4:          gen.Last4,
-		RegionID:       lookup.RegionID,
-		CreatedAt:      ts(now),
-		ExpiresAt:      ts(expiresAt),
+		ID:              sessionID,
+		ContractID:      lookup.ContractID,
+		PoolKeyID:       lookup.KeyID,
+		DeploymentID:    deployment.ID,
+		SessionKeyHash:  gen.Hash,
+		Last4:           gen.Last4,
+		RegionID:        lookup.RegionID,
+		CreatedAt:       ts(now),
+		ExpiresAt:       ts(expiresAt),
+		Strategy:        string(selection.Strategy),
+		ScoreComponents: scoreComponents,
+		Reasons:         reasons,
 	}); err != nil {
 		return SessionResult{}, err
 	}
@@ -439,6 +578,32 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	}); err != nil {
 		return SessionResult{}, err
 	}
+	// route.selected (B4-02): the routing evidence as a wallet-scoped
+	// outbox event — deployment + strategy only, no key material
+	// (DESIGN.md §6.3); the score snapshot lives on the session row.
+	routePayload, err := json.Marshal(struct {
+		SessionID    string `json:"session_id"`
+		ContractID   string `json:"contract_id"`
+		DeploymentID string `json:"deployment_id"`
+		Strategy     string `json:"strategy"`
+	}{
+		SessionID:    sessionID,
+		ContractID:   lookup.ContractID,
+		DeploymentID: selection.DeploymentID,
+		Strategy:     string(selection.Strategy),
+	})
+	if err != nil {
+		return SessionResult{}, err
+	}
+	if err := q.InsertEvent(ctx, db.InsertEventParams{
+		WalletID:  lookup.WalletID,
+		AgentID:   nullableText(lookup.AgentID),
+		Type:      EventRouteSelected,
+		Payload:   routePayload,
+		CreatedAt: ts(now),
+	}); err != nil {
+		return SessionResult{}, err
+	}
 	if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
 		AgentID:      nullableText(lookup.AgentID),
 		UserID:       pgtype.Text{},
@@ -453,18 +618,21 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		return SessionResult{}, err
 	}
 	return SessionResult{
-		SessionID:    sessionID,
-		ContractID:   lookup.ContractID,
-		PoolKeyID:    lookup.KeyID,
-		DeploymentID: deployment.ID,
-		NodeURL:      nodeURL,
-		SessionKey:   gen.Plaintext,
-		Last4:        gen.Last4,
-		Model:        contract.Workload.Model,
-		Region:       lookup.RegionID,
-		CreatedAt:    now,
-		ExpiresAt:    expiresAt,
-		TTLSeconds:   int64(ttl / time.Second),
+		SessionID:       sessionID,
+		ContractID:      lookup.ContractID,
+		PoolKeyID:       lookup.KeyID,
+		DeploymentID:    deployment.ID,
+		NodeURL:         nodeURL,
+		SessionKey:      gen.Plaintext,
+		Last4:           gen.Last4,
+		Model:           contract.Workload.Model,
+		Region:          lookup.RegionID,
+		CreatedAt:       now,
+		ExpiresAt:       expiresAt,
+		TTLSeconds:      int64(ttl / time.Second),
+		Strategy:        string(strategy),
+		ScoreComponents: selection.ScoreComponents,
+		Reasons:         selection.Reasons,
 	}, nil
 }
 

@@ -26,6 +26,7 @@ import (
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/router"
 	"github.com/ql/compute-lease/internal/tokencontract"
 	"github.com/ql/compute-lease/internal/tokenflow"
 )
@@ -663,8 +664,9 @@ func planStateFromBody(t *testing.T, body []byte) map[string]any {
 }
 
 // TestCreateTokenSessionEndpoint pins the B1-07 session route: the 201 body is
-// exactly the DESIGN §3.5 field set, the service sees the authenticated
-// principal's agent/wallet, and the show-once response is marked no-store.
+// exactly the DESIGN §3.5 field set (plus the additive B4-02 routing fields),
+// the service sees the authenticated principal's agent/wallet, and the
+// show-once response is marked no-store.
 func TestCreateTokenSessionEndpoint(t *testing.T) {
 	env := newTokenFlowTestEnv(t)
 	key := "qls_cn-gd_" + strings.Repeat("A", 43)
@@ -673,6 +675,15 @@ func TestCreateTokenSessionEndpoint(t *testing.T) {
 		NodeURL: "https://pd-1.cn-gd.ep.ql.example", SessionKey: key,
 		Last4: key[len(key)-4:], Model: "DeepSeek-V4.1-Flash", Region: "cn-gd",
 		CreatedAt: env.now, ExpiresAt: env.now.Add(time.Hour), TTLSeconds: 3600,
+		// B4-02: the routing outcome (exact-decimal snapshot; the agent-
+		// supplied lessor name in the reason is always labelled untrusted).
+		Strategy: "cheapest",
+		ScoreComponents: []router.ScoreComponent{
+			{DeploymentID: "pd_1", Score: "0.500000", Terms: map[string]string{"price": "0.500000"}},
+		},
+		Reasons: []router.Reason{
+			{Text: "no fresh benchmark for this node class; strongest ranking degraded", LessorName: "Acme GPU", Untrusted: true},
+		},
 	}
 	raw, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_s3cr3t"})
 	rec := env.doRec(t, http.MethodPost, "/v1/token/sessions", raw, map[string]string{"Idempotency-Key": "ag_tokenflow:session-1"})
@@ -686,8 +697,10 @@ func TestCreateTokenSessionEndpoint(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode response: %v body=%s", err, rec.Body.String())
 	}
-	// The response is exactly the DESIGN §3.5 field set (plus spec_version).
-	want := []string{"spec_version", "session_id", "contract_id", "node_url", "session_key", "model", "expires_at", "session_ttl_seconds"}
+	// The response is exactly the DESIGN §3.5 field set plus the additive
+	// B4-02 routing fields (plus spec_version).
+	want := []string{"spec_version", "session_id", "contract_id", "node_url", "session_key", "model", "expires_at", "session_ttl_seconds",
+		"strategy", "score_components", "reasons"}
 	for _, k := range want {
 		if _, ok := resp[k]; !ok {
 			t.Fatalf("response missing %s: %v", k, resp)
@@ -700,6 +713,30 @@ func TestCreateTokenSessionEndpoint(t *testing.T) {
 		resp["node_url"] != "https://pd-1.cn-gd.ep.ql.example" || resp["session_key"] != key ||
 		resp["model"] != "DeepSeek-V4.1-Flash" || resp["session_ttl_seconds"] != float64(3600) {
 		t.Fatalf("response = %v", resp)
+	}
+	// B4-02: the routing fields. No key material in any of them.
+	if resp["strategy"] != "cheapest" {
+		t.Fatalf("strategy = %v, want cheapest", resp["strategy"])
+	}
+	scs, _ := resp["score_components"].([]any)
+	if len(scs) != 1 {
+		t.Fatalf("score_components = %v, want the pd_1 snapshot", scs)
+	}
+	sc0, _ := scs[0].(map[string]any)
+	if sc0["deployment_id"] != "pd_1" || sc0["score"] != "0.500000" {
+		t.Fatalf("score component = %v, want pd_1 @ 0.500000", sc0)
+	}
+	terms, _ := sc0["terms"].(map[string]any)
+	if terms["price"] != "0.500000" {
+		t.Fatalf("terms = %v, want price 0.500000", terms)
+	}
+	reasons, _ := resp["reasons"].([]any)
+	if len(reasons) != 1 {
+		t.Fatalf("reasons = %v, want one degradation note", reasons)
+	}
+	r0, _ := reasons[0].(map[string]any)
+	if r0["lessor_display_name"] != "Acme GPU" || r0["untrusted"] != true {
+		t.Fatalf("reason = %v, want the agent-supplied lessor name labelled untrusted", r0)
 	}
 	if len(env.svc.sessionInputs) != 1 {
 		t.Fatalf("session calls = %d, want 1", len(env.svc.sessionInputs))

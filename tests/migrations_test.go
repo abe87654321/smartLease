@@ -802,11 +802,57 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		VALUES ('u_27r', 'Rejected Lessor', 'cn-gd', 'rejected', now(), now())`); err == nil {
 		t.Fatal("'rejected' profile accepted after the three-value CHECK restore, want CHECK violation")
 	}
+	// 0029: strategy router session routing (B4-02). token_sessions
+	// records HOW each session was routed: strategy (NOT NULL, default
+	// 'cheapest', three-value CHECK pinning the §6.18 vocabulary) plus the
+	// exact-decimal top-3 score snapshot and the server-built degradation
+	// reasons (nullable jsonb — pre-0029 rows keep NULL, no back-fill of
+	// how old sessions were routed). The snapshot carries no key material
+	// (hard rule 6): deployment ids, exact decimal strings, server
+	// templates only.
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to 29: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 29)
+	assertSessionRoutingColumns(t, ctx, db, true)
+	// An explicitly routed session stores the strategy and the JSONB
+	// snapshot; the pre-0029 row ts_1 keeps the 'cheapest' default and
+	// NULL snapshots (the migration is additive on live data).
+	mustExec(t, ctx, db, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at, strategy, score_components, reasons)
+		VALUES ('ts_29', 'ct_flow', 'ek_flow', 'pd_1', '\x29', 'wxyz', 'cn-gd', now(), now() + interval '1 hour',
+			'best_value',
+			'[{"deployment_id":"pd_1","score":"1.0000000000","terms":{"price":"1.000000"}}]',
+			'[]')`)
+	var strat string
+	if err := db.QueryRowContext(ctx, `SELECT strategy FROM token_sessions WHERE id = 'ts_29'`).Scan(&strat); err != nil || strat != "best_value" {
+		t.Fatalf("ts_29 strategy = %q err=%v, want best_value", strat, err)
+	}
+	var defaultStrat string
+	if err := db.QueryRowContext(ctx, `SELECT strategy FROM token_sessions WHERE id = 'ts_1'`).Scan(&defaultStrat); err != nil || defaultStrat != "cheapest" {
+		t.Fatalf("pre-0029 ts_1 strategy = %q err=%v, want the 'cheapest' default", defaultStrat, err)
+	}
+	// The CHECK pins the §6.18 vocabulary: an unknown strategy is rejected.
+	if _, err := db.ExecContext(ctx, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at, strategy)
+		VALUES ('ts_29x', 'ct_flow', 'ek_flow', 'pd_1', '\x58', 'wxyz', 'cn-gd', now(), now() + interval '1 hour', 'bogus')`); err == nil {
+		t.Fatal("token session with strategy 'bogus' accepted, want CHECK violation")
+	}
+	// 0029 down: the routing columns are dropped; the session rows (and
+	// their deployment binding — the snapshot is report evidence only)
+	// survive.
+	if err := goose.DownToContext(ctx, db, dir, 28); err != nil {
+		t.Fatalf("goose down to 28: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 28)
+	assertSessionRoutingColumns(t, ctx, db, false)
+	var sessionCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM token_sessions`).Scan(&sessionCount); err != nil || sessionCount < 2 {
+		t.Fatalf("token_sessions after 0029 down = %d err=%v, want the rows to survive the column drop", sessionCount, err)
+	}
 	// Back to head so the full rollback below exercises the whole chain.
 	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head (27): %v", err)
+		t.Fatalf("goose up to head (29): %v", err)
 	}
-	assertGooseVersion(t, ctx, db, 27)
+	assertGooseVersion(t, ctx, db, 29)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
@@ -1003,5 +1049,46 @@ func assertLessorConsoleSchema(t *testing.T, ctx context.Context, db *sql.DB, wa
 	}
 	if hasRejected := strings.Contains(def, "'rejected'"); hasRejected != wantRejected {
 		t.Fatalf("lessor_profiles_status_check 'rejected' = %v, want %v: %s", hasRejected, wantRejected, def)
+	}
+}
+
+// assertSessionRoutingColumns pins the 0029 shape (B4-02 session routing):
+// token_sessions.strategy (NOT NULL, default 'cheapest', the three-value
+// §6.18 CHECK) plus the nullable jsonb snapshot columns score_components
+// and reasons. Present after up, all gone after the 0029 down.
+func assertSessionRoutingColumns(t *testing.T, ctx context.Context, db *sql.DB, want bool) {
+	t.Helper()
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'token_sessions'
+		AND column_name IN ('strategy','score_components','reasons')`).Scan(&n); err != nil {
+		t.Fatalf("count token_sessions routing columns: %v", err)
+	}
+	if want && n != 3 {
+		t.Fatalf("token_sessions routing columns present = %d, want 3", n)
+	}
+	if !want && n != 0 {
+		t.Fatalf("token_sessions routing columns still present after down = %d, want 0", n)
+	}
+	if !want {
+		return
+	}
+	var def string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint
+		WHERE conrelid = 'public.token_sessions'::regclass AND conname = 'token_sessions_strategy_check'`).Scan(&def); err != nil {
+		t.Fatalf("token_sessions_strategy_check missing: %v", err)
+	}
+	for _, s := range []string{"'cheapest'", "'best_value'", "'strongest'"} {
+		if !strings.Contains(def, s) {
+			t.Fatalf("token_sessions_strategy_check missing %s: %s", s, def)
+		}
+	}
+	var dflt sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT column_default FROM information_schema.columns
+		WHERE table_schema = 'public' AND table_name = 'token_sessions' AND column_name = 'strategy'`).Scan(&dflt); err != nil {
+		t.Fatalf("query token_sessions.strategy default: %v", err)
+	}
+	if !dflt.Valid || !strings.Contains(dflt.String, "'cheapest'") {
+		t.Fatalf("token_sessions.strategy default = %q, want 'cheapest'", dflt.String)
 	}
 }

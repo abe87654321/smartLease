@@ -322,9 +322,10 @@ WHERE id = $1
 
 -- name: GetNodeAdmissionContext :one
 -- Shared §6.15 admission state for one node: the node row (existence, status,
--- owner), the region IANA timezone (weekly wall-clock expansion) and the
--- B3-07 retirement predicate. Lock-free read.
-SELECT n.id AS node_id, n.region_id, n.status, n.owner_id, r.timezone,
+-- owner, trust — the §9.3 confidential gate is admission, B4-02), the region
+-- IANA timezone (weekly wall-clock expansion) and the B3-07 retirement
+-- predicate. Lock-free read.
+SELECT n.id AS node_id, n.region_id, n.status, n.owner_id, r.timezone, n.trust,
        CASE WHEN EXISTS (
            SELECT 1 FROM node_retirements rt
            WHERE rt.node_id = n.id
@@ -339,8 +340,11 @@ WHERE n.id = sqlc.arg(node_id)::text;
 -- Same as GetNodeAdmissionContext but locking the node row: the session
 -- transaction uses it as its final calendar gate (a concurrent calendar
 -- declare holds this lock while inserting its window, so the session sees
--- the calendar state under lock).
-SELECT n.id AS node_id, n.region_id, n.status, n.owner_id, r.timezone,
+-- the calendar state under lock). B4-02: the session transaction locks ALL
+-- its candidate node rows (deterministic deployment-id order) before the
+-- strategy router selects, so this is the admission state the router ranks
+-- on.
+SELECT n.id AS node_id, n.region_id, n.status, n.owner_id, r.timezone, n.trust,
        CASE WHEN EXISTS (
            SELECT 1 FROM node_retirements rt
            WHERE rt.node_id = n.id

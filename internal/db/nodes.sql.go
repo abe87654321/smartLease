@@ -464,10 +464,23 @@ FROM token_sessions
 WHERE id = $1
 `
 
+type GetTokenSessionByIDRow struct {
+	ID             string
+	ContractID     string
+	PoolKeyID      string
+	DeploymentID   string
+	SessionKeyHash []byte
+	Last4          string
+	RegionID       string
+	CreatedAt      pgtype.Timestamptz
+	ExpiresAt      pgtype.Timestamptz
+	RevokedAt      pgtype.Timestamptz
+}
+
 // Usage-batch ownership check: a contract batch's session must exist.
-func (q *Queries) GetTokenSessionByID(ctx context.Context, id string) (TokenSession, error) {
+func (q *Queries) GetTokenSessionByID(ctx context.Context, id string) (GetTokenSessionByIDRow, error) {
 	row := q.db.QueryRow(ctx, getTokenSessionByID, id)
-	var i TokenSession
+	var i GetTokenSessionByIDRow
 	err := row.Scan(
 		&i.ID,
 		&i.ContractID,

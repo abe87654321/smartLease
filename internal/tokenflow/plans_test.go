@@ -65,7 +65,7 @@ func TestCreatePlanInputValidation(t *testing.T) {
 			m(&in)
 			// The stub beginner fails Begin, so a non-ErrInvalidInput result
 			// proves validation did not run before the transaction.
-			svc := newSessionUnitService(t, stubTxBeginner{}, nil, nil, now)
+			svc := newSessionUnitService(t, stubTxBeginner{}, nil, nil, nil, now)
 			if _, err := svc.CreatePlan(ctx, in); !errors.Is(err, tokenflow.ErrInvalidInput) {
 				t.Fatalf("err = %v, want ErrInvalidInput", err)
 			}
@@ -201,7 +201,7 @@ func newPlanSignFixture(t *testing.T, perLease, monthly, walletBalance, monthlyC
 		queuedRow{cols: []any{true}},                               // RegionExists
 		queuedRow{err: pgx.ErrNoRows},                              // GetLastLedgerEntryForUpdate (genesis)
 	}}
-	svc := newSessionUnitService(t, recordingBeginner{tx}, nil, nil, now)
+	svc := newSessionUnitService(t, recordingBeginner{tx}, nil, nil, nil, now)
 	return &planSignFixture{svc: svc, tx: tx, c: c, price: price, lesseeSig: lesseeSig, agentPriv: agentPriv, now: now}
 }
 

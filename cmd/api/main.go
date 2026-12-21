@@ -18,6 +18,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/shopspring/decimal"
 
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/billing"
@@ -223,6 +224,43 @@ func configFromEnv() (Config, error) {
 			return Config{}, errors.New("NODE_RETIREMENT_NOTICE_DAYS must be a positive integer number of days")
 		}
 		cfg.RetirementNoticeDays = days
+	}
+	// ROUTER_BEST_VALUE_WEIGHTS (B4-02, DESIGN §9.3): the four best_value
+	// term weights (price, decode, reputation, uptime) as exact decimals,
+	// comma-separated, non-negative and summing to EXACTLY 1 (hard rule 1:
+	// never float math). normalizeConfig applies the 0.40/0.35/0.15/0.10
+	// defaults when left unset.
+	if raw := strings.TrimSpace(os.Getenv("ROUTER_BEST_VALUE_WEIGHTS")); raw != "" {
+		parts := strings.Split(raw, ",")
+		if len(parts) != 4 {
+			return Config{}, errors.New("ROUTER_BEST_VALUE_WEIGHTS must be exactly 4 comma-separated decimals (price,decode,reputation,uptime)")
+		}
+		var w [4]decimal.Decimal
+		var sum decimal.Decimal
+		for i, p := range parts {
+			v, err := decimal.NewFromString(strings.TrimSpace(p))
+			if err != nil {
+				return Config{}, fmt.Errorf("ROUTER_BEST_VALUE_WEIGHTS entry %d must be a decimal", i)
+			}
+			if v.IsNegative() {
+				return Config{}, fmt.Errorf("ROUTER_BEST_VALUE_WEIGHTS entry %d must be non-negative", i)
+			}
+			w[i] = v
+			sum = sum.Add(v)
+		}
+		if !sum.Equal(decimal.NewFromInt(1)) {
+			return Config{}, fmt.Errorf("ROUTER_BEST_VALUE_WEIGHTS must sum to exactly 1 (got %s)", sum)
+		}
+		cfg.RouterConfig.Weights = w
+	}
+	// BENCHMARK_FRESHNESS_DAYS (B4-02, DESIGN §9.3): benchmark staleness
+	// bound in whole days (default 90, applied by normalizeConfig).
+	if raw := strings.TrimSpace(os.Getenv("BENCHMARK_FRESHNESS_DAYS")); raw != "" {
+		days, err := strconv.Atoi(raw)
+		if err != nil || days < 1 {
+			return Config{}, errors.New("BENCHMARK_FRESHNESS_DAYS must be a positive integer number of days")
+		}
+		cfg.RouterConfig.BenchmarkFreshness = time.Duration(days) * 24 * time.Hour
 	}
 	// OWNER_REVENUE_SHARE_BPS (B3-08): the owner share of the revenue on
 	// the owner's node (DESIGN §0.3 decision C), in basis points, 0..10000
