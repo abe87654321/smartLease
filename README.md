@@ -63,7 +63,7 @@ flowchart LR
   Agent --> CLI
   CLI -->|signed REST /v1| Auth
   Agent -->|signed REST /v1| Auth
-  Phone -->|passkey /link + /confirm/{id}| Confirm
+  Phone -->|"passkey /link + /confirm/{id}"| Confirm
   API --> PG
   Worker --> PG
   Node -->|mTLS control channel| API
