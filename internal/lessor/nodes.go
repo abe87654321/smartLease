@@ -22,7 +22,10 @@ func (s *Service) ListNodesForOwner(ctx context.Context, agentID string) ([]Owne
 }
 
 // AssignNode claims a platform node for the acting lessor (DESIGN §9.3):
-// the node becomes a community node owned by the user. Preconditions:
+// the node becomes a community node owned by the user. claimCode is the
+// one-time code the node obtained over its mTLS control channel: it proves
+// that the caller controls the machine, a node id alone proves nothing.
+// Preconditions:
 //   - the acting user is an ACTIVE lessor (lessor role + active profile);
 //     a non-lessor or pending lessor gets the no-oracle ErrNodeNotFound (404);
 //   - the node exists, is unowned, and is in 'available' status — a cross-
@@ -34,20 +37,24 @@ func (s *Service) ListNodesForOwner(ctx context.Context, agentID string) ([]Owne
 //   - the node's region equals the profile region (hard rule 10);
 //   - the node is not retiring (no node_retirements row in notice/retiring
 //     with effective_at > now — the B3-07 predicate);
+//   - claimCode is the node's current, unexpired claim code; a missing, wrong,
+//     expired or used code is the same 404 as an unknown node;
 //   - the node's class is offered for its region (the §9.3 community-node
-//     eligibility rule, read from the pricing catalog).
+//     eligibility rule, read from the pricing catalog). This typed 409 is
+//     only reported to a caller with a valid code.
 //
 // The claim itself is a guarded UPDATE (owner_id IS NULL AND status =
 // 'available') inside the store transaction, which additionally re-verifies
 // no active lease or pool deployment row exists under the node row lock
 // (fix F4 defense in depth): a concurrent claim or a state flip gets 0 rows
 // and rolls back — one winner, no oracle.
-func (s *Service) AssignNode(ctx context.Context, agentID, nodeID string) (OwnerNode, error) {
+func (s *Service) AssignNode(ctx context.Context, agentID, nodeID, claimCode string) (OwnerNode, error) {
 	actor, err := s.actor(ctx, agentID)
 	if err != nil {
 		return OwnerNode{}, err
 	}
-	if strings.TrimSpace(nodeID) == "" {
+	claimCode = strings.TrimSpace(claimCode)
+	if strings.TrimSpace(nodeID) == "" || claimCode == "" {
 		return OwnerNode{}, ErrNodeNotFound
 	}
 	profile, err := s.store.GetProfile(ctx, actor.UserID)
@@ -88,15 +95,14 @@ func (s *Service) AssignNode(ctx context.Context, agentID, nodeID string) (Owner
 	if node.RegionID != profile.RegionID {
 		return OwnerNode{}, ErrNodeNotFound
 	}
-	if !s.catalogOffersClass(node.RegionID, node.NodeClass) {
-		return OwnerNode{}, ErrNodeNotCommunityEligible
-	}
 	return s.store.AssignNode(ctx, AssignNodeParams{
 		NodeID:         nodeID,
 		OwnerID:        actor.UserID,
 		WalletID:       actor.WalletID,
 		AgentID:        actor.AgentID,
 		ExpectedRegion: profile.RegionID,
+		ClaimCodeHash:  HashClaimCode(claimCode),
+		ClassOffered:   s.catalogOffersClass(node.RegionID, node.NodeClass),
 		Now:            s.now().UTC(),
 	})
 }

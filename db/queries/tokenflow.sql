@@ -122,13 +122,15 @@ INSERT INTO plan_quotas (
 -- quota counters, lifetime and guarantee fields. No row is a data-integrity
 -- failure for a SIGNED plan (the sign tx creates the row atomically); the
 -- caller treats it as such. Money/decimal columns come back as exact decimal
--- text (SI-1: no float conversions).
+-- text (SI-1: no float conversions). The nullable ones (no refund yet, no
+-- throughput guarantee) come back as empty text, which planStateFromRow reads as
+-- "absent": a bare ::text cast yields NULL and fails the row scan.
 SELECT contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
        tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
        valid_until, max_concurrency, max_context, overflow_policy, price::text AS price, currency,
-       purchased_at, throttled, refunded_at, refund_amount::text AS refund_amount,
-       guarantee_window_minutes, guarantee_min_decode_tok_s::text AS guarantee_min_decode_tok_s,
-       guarantee_max_ttft_ms::text AS guarantee_max_ttft_ms
+       purchased_at, throttled, refunded_at, COALESCE(refund_amount::text, '')::text AS refund_amount,
+       guarantee_window_minutes, COALESCE(guarantee_min_decode_tok_s::text, '')::text AS guarantee_min_decode_tok_s,
+       COALESCE(guarantee_max_ttft_ms::text, '')::text AS guarantee_max_ttft_ms
 FROM plan_quotas
 WHERE contract_id = $1;
 
@@ -137,13 +139,14 @@ WHERE contract_id = $1;
 -- plan_quotas row is locked FOR UPDATE between the contracts row lock and the
 -- endpoint_keys row lock (lock order contracts -> plan_quotas ->
 -- endpoint_keys -> token_sessions) so concurrent session admissions of the
--- same plan serialize on this row. Decimal columns come back as exact text.
+-- same plan serialize on this row. Decimal columns come back as exact text,
+-- nullable ones as empty text when unset (same rule as GetPlanQuotas).
 SELECT contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
        tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
        valid_until, max_concurrency, max_context, overflow_policy, price::text AS price, currency,
-       purchased_at, throttled, refunded_at, refund_amount::text AS refund_amount,
-       guarantee_window_minutes, guarantee_min_decode_tok_s::text AS guarantee_min_decode_tok_s,
-       guarantee_max_ttft_ms::text AS guarantee_max_ttft_ms
+       purchased_at, throttled, refunded_at, COALESCE(refund_amount::text, '')::text AS refund_amount,
+       guarantee_window_minutes, COALESCE(guarantee_min_decode_tok_s::text, '')::text AS guarantee_min_decode_tok_s,
+       COALESCE(guarantee_max_ttft_ms::text, '')::text AS guarantee_max_ttft_ms
 FROM plan_quotas
 WHERE contract_id = $1
 FOR UPDATE;

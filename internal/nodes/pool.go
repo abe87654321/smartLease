@@ -276,7 +276,7 @@ func (s *Service) CreatePoolDeployment(ctx context.Context, in CreatePoolDeploym
 	}
 	if _, err := q.GetAssignmentForNode(ctx, nullableText(node.ID)); err == nil {
 		return PoolDeployment{}, fmt.Errorf("%w: node %s has a current lease assignment", ErrPoolConflict, node.ID)
-	} else if !errors.Is(err, ErrAssignmentNotFound) {
+	} else if !errors.Is(err, pgx.ErrNoRows) {
 		return PoolDeployment{}, err
 	}
 	if _, err := q.GetAnyPoolDeploymentByNode(ctx, node.ID); err == nil {

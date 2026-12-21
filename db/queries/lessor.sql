@@ -117,6 +117,28 @@ WHERE id = $1
   AND owner_id IS NULL
   AND status = 'available';
 
+-- name: UpsertNodeClaimCode :exec
+-- One live claim code per node: a new code replaces the previous one, used or
+-- not. Only the SHA-256 of the code is stored.
+INSERT INTO node_claim_codes (node_id, code_hash, created_at, expires_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (node_id) DO UPDATE
+SET code_hash = EXCLUDED.code_hash,
+    created_at = EXCLUDED.created_at,
+    expires_at = EXCLUDED.expires_at;
+
+-- name: GetNodeClaimCode :one
+-- Read by the claim transaction under the node row lock, which also guards
+-- issuing, so no lock on this row is needed.
+SELECT node_id, code_hash, created_at, expires_at
+FROM node_claim_codes
+WHERE node_id = $1;
+
+-- name: DeleteNodeClaimCode :execrows
+-- Consumes the code in the claim transaction (single use).
+DELETE FROM node_claim_codes
+WHERE node_id = $1;
+
 -- name: NodeHasActiveLease :one
 -- Claim guard (fix F4): the platform's active-assignment predicate — the
 -- same lease state set as GetAssignmentForNode. A node under any of these
@@ -647,9 +669,9 @@ RETURNING k.id, k.lease_id, k.last4, l.wallet_id, l.agent_id, l.region_id;
 -- contract join scopes the events to the contract's wallet/agent.
 UPDATE token_sessions s
 SET revoked_at = sqlc.arg(now)::timestamptz
-FROM pool_deployments pd
-JOIN contracts c ON c.id = s.contract_id
+FROM pool_deployments pd, contracts c
 WHERE pd.id = s.deployment_id
+  AND c.id = s.contract_id
   AND pd.node_id = sqlc.arg(node_id)::text
   AND s.revoked_at IS NULL
   AND s.expires_at > sqlc.arg(now)::timestamptz

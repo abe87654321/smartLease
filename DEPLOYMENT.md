@@ -494,6 +494,16 @@ EOF
 - `NODE_TUNNEL_CONFIG`、`NODE_TUNNEL_TOKEN_FILE`（绝对路径）、`NODE_TUNNEL_SERVER_ADDR`、`NODE_TUNNEL_SERVER_PORT`（默认 7000）、`NODE_TUNNEL_CA_FILE` 或 `NODE_TUNNEL_USE_SYSTEM_CA=true`、可选 `NODE_TUNNEL_SERVER_NAME`、`NODE_FRPC_BIN`（默认 `frpc`）、`NODE_ENDPOINT_DOMAIN`（默认 `ep.ql.example`）、`NODE_GATEWAY_ADDR`（默认 `127.0.0.1:0`）。
 - frps 服务：仓库的 `deploy/dev/frps/frps.toml` + `docker-compose.yml` 只有 **dev-only 单租户共享 token** 配置（审计 M4）。生产需要每节点独立凭据、frps 插件校验 `customDomains` 归属、每区域 ≥2 实例，当前尚未实现。
 
+### 8.5 认领节点（出租方）
+
+节点所有者认领节点时，必须证明自己控制这台机器：在节点上用同一份环境变量运行 `nodeagent claim-code`，得到一次性认领码（15 分钟有效，只能用一次，重新申请会使旧码失效）：
+
+```bash
+sudo sh -c 'set -a; . /etc/compute-lease/nodeagent.env; exec /opt/compute-lease/bin/nodeagent claim-code'
+```
+
+然后由所有者的 agent 调用 `POST /v1/lessors/nodes/{node_id}/claim`，请求体为 `{"claim_code":"qnc_..."}`。认领码等同于密码，不要写入日志或工单。
+
 ## 9. 验证清单
 
 ```bash
@@ -1057,6 +1067,16 @@ For the real data plane (`NODE_MODE=real`) you additionally need:
 - `NODE_LEASE_CERT_DIR=<absolute path>` containing per-lease TLS files named `<lease-label>.crt` / `<lease-label>.key` (`ls_ab12` → `ls-ab12`), for domains `<lease>.<region>.<endpoint-domain>`. **Automated platform-issued lease certificates are not implemented yet (§12.1)**; place them manually on a test host.
 - `NODE_TUNNEL_CONFIG`, `NODE_TUNNEL_TOKEN_FILE` (absolute paths), `NODE_TUNNEL_SERVER_ADDR`, `NODE_TUNNEL_SERVER_PORT` (default 7000), `NODE_TUNNEL_CA_FILE` or `NODE_TUNNEL_USE_SYSTEM_CA=true`, optional `NODE_TUNNEL_SERVER_NAME`, `NODE_FRPC_BIN` (default `frpc`), `NODE_ENDPOINT_DOMAIN` (default `ep.ql.example`), `NODE_GATEWAY_ADDR` (default `127.0.0.1:0`).
 - An frps server: the repository's `deploy/dev/frps/frps.toml` + `docker-compose.yml` is a **dev-only single-tenant shared-token** setup (audit M4). Production needs per-node credentials, an frps plugin authorizing `customDomains` per node, ≥2 instances per region, and a stable CA certificate — none of which exist yet.
+
+### 8.5 Claim a node (lessors)
+
+To claim a node, its owner must prove control of the machine: run `nodeagent claim-code` on the node with the same environment to get a one-time code (valid for 15 minutes, single use; asking again invalidates the previous code):
+
+```bash
+sudo sh -c 'set -a; . /etc/compute-lease/nodeagent.env; exec /opt/compute-lease/bin/nodeagent claim-code'
+```
+
+The owner's agent then calls `POST /v1/lessors/nodes/{node_id}/claim` with the body `{"claim_code":"qnc_..."}`. Treat the code like a password: keep it out of logs and tickets.
 
 ## 9. Verification checklist
 

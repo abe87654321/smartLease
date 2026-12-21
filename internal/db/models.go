@@ -314,6 +314,13 @@ type NodeAvailability struct {
 	UpdatedAt    pgtype.Timestamptz
 }
 
+type NodeClaimCode struct {
+	NodeID    string
+	CodeHash  []byte
+	CreatedAt pgtype.Timestamptz
+	ExpiresAt pgtype.Timestamptz
+}
+
 type NodeRetirement struct {
 	NodeID      string
 	AnnouncedAt pgtype.Timestamptz

@@ -1,6 +1,7 @@
 package lessor_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -214,7 +215,7 @@ func seedLessorFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 			owner = *ownerID
 		}
 		if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
-			VALUES ($1, $2, $3, 'same_city', 'platform', 'cert-fp-'+$1, $4, $5)`,
+			VALUES ($1, $2, $3, 'same_city', 'platform', 'cert-fp-'||$1, $4, $5)`,
 			id, regionID, nodeClass, status, owner); err != nil {
 			t.Fatalf("seed node %s: %v", id, err)
 		}
@@ -228,7 +229,7 @@ func seedLessorFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 		t.Fatalf("seed retirement: %v", err)
 	}
 	seedNode("nd_other_region_"+suffix, "us-east", "dgx-spark-128g", "available", nil)
-	seedNode("nd_unoffered_"+suffix, "cn-gd", "l40s-48g", "available", nil)
+	seedNode("nd_unoffered_"+suffix, "cn-gd", "class-not-in-catalog", "available", nil)
 	// F4: contract nodes must never be claimable (trust must not flip under
 	// an active contract). nd_leased holds an active lease and nd_pooled a
 	// live pool deployment; both are 'active' in the node state machine.
@@ -245,6 +246,21 @@ func seedLessorFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 		t.Fatalf("seed pool deployment: %v", err)
 	}
 	return f
+}
+
+// issueClaimCode has the node itself obtain a claim code, as its agent does
+// over the control channel.
+func issueClaimCode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID string, now time.Time) string {
+	t.Helper()
+	svc, err := nodes.NewService(pool, nil, nodes.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.IssueClaimCode(ctx, nodeID)
+	if err != nil {
+		t.Fatalf("issue claim code for %s: %v", nodeID, err)
+	}
+	return res.ClaimCode
 }
 
 // onboard runs the full onboarding ceremony for the fixture's agent and
@@ -742,6 +758,99 @@ func TestInt_LessorProfileUpdateAndPublicRead(t *testing.T) {
 	}
 }
 
+// TestInt_LessorNodeClaimNeedsNodeCode pins the proof of control on a claim:
+// knowing a node id is not enough. Only the current, unexpired, unused code
+// that this very node obtained works, and every other code is the no-oracle
+// 404 that leaves the node untouched.
+func TestInt_LessorNodeClaimNeedsNodeCode(t *testing.T) {
+	ctx := context.Background()
+	pool := openLessorTestPool(t)
+	suffix := fmt.Sprintf("code_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 21, 4, 0, 0, 0, time.UTC)
+	f := seedLessorFixture(t, ctx, pool, suffix, now)
+	clock := now
+	svc, err := lessor.NewService(db.NewStore(pool), lessor.Config{
+		Now:        func() time.Time { return clock },
+		AppBaseURL: "https://app.ql.example",
+		Catalog:    lessorTestCatalog{cat: pricing.DefaultCatalog()},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	onboard(t, ctx, pool, svc, f, now, "Code farm", "hw")
+	nodeID, unoffered := "nd_claim_"+suffix, "nd_unoffered_"+suffix
+	refused := func(what, id, code string) {
+		t.Helper()
+		if _, err := svc.AssignNode(ctx, f.agentID, id, code); !errors.Is(err, lessor.ErrNodeNotFound) {
+			t.Fatalf("claim with %s err = %v, want ErrNodeNotFound", what, err)
+		}
+		var owned bool
+		if err := pool.QueryRow(ctx, `SELECT owner_id IS NOT NULL OR trust <> 'platform' FROM nodes WHERE id = $1`, id).Scan(&owned); err != nil || owned {
+			t.Fatalf("node after claim with %s: changed=%v err=%v", what, owned, err)
+		}
+	}
+
+	refused("no issued code", nodeID, "qnc_guess")
+	refused("no issued code on an unoffered class", unoffered, "qnc_guess")
+	otherCode := issueClaimCode(t, ctx, pool, unoffered, now)
+	refused("another node's code", nodeID, otherCode)
+	replaced := issueClaimCode(t, ctx, pool, nodeID, now)
+	code := issueClaimCode(t, ctx, pool, nodeID, now)
+	refused("a replaced code", nodeID, replaced)
+	refused("a wrong code", nodeID, code+"x")
+	clock = now.Add(lessor.ClaimCodeTTL)
+	refused("an expired code", nodeID, code)
+
+	// Only the hash is stored.
+	var stored []byte
+	if err := pool.QueryRow(ctx, `SELECT code_hash FROM node_claim_codes WHERE node_id = $1`, nodeID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(stored, lessor.HashClaimCode(code)) {
+		t.Fatal("stored value is not the hash of the issued code")
+	}
+
+	// Refused attempts did not burn the code; racing claims have one winner.
+	clock = now.Add(lessor.ClaimCodeTTL - time.Second)
+	errs := make(chan error, 4)
+	for range cap(errs) {
+		go func() {
+			_, err := svc.AssignNode(ctx, f.agentID, nodeID, code)
+			errs <- err
+		}()
+	}
+	won := 0
+	for range cap(errs) {
+		if err := <-errs; err == nil {
+			won++
+		} else if !errors.Is(err, lessor.ErrNodeNotFound) {
+			t.Fatalf("racing claim err = %v, want ErrNodeNotFound", err)
+		}
+	}
+	if won != 1 {
+		t.Fatalf("racing claims won = %d, want 1", won)
+	}
+
+	// The code is consumed, and an owned node gets no new one.
+	var left int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM node_claim_codes WHERE node_id = $1`, nodeID).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("claim codes left = %d err=%v, want 0", left, err)
+	}
+	nodesSvc, err := nodes.NewService(pool, nil, nodes.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]error{
+		nodeID:                  nodes.ErrNodeOwned,
+		"nd_disabled_" + suffix: nodes.ErrNodeDisabled,
+		"nd_missing_" + suffix:  nodes.ErrNodeNotFound,
+	} {
+		if _, err := nodesSvc.IssueClaimCode(ctx, id); !errors.Is(err, want) {
+			t.Fatalf("IssueClaimCode(%s) err = %v, want %v", id, err, want)
+		}
+	}
+}
+
 // TestInt_LessorNodeClaimAndList pins the §9.3 community-node claim: guarded
 // one-winner UPDATE, every failed predicate is the same no-oracle 404, the
 // eligibility gap is a typed 409, and the claimed node feeds the derived
@@ -762,16 +871,17 @@ func TestInt_LessorNodeClaimAndList(t *testing.T) {
 	}
 
 	// A non-active lessor (no profile at all) cannot claim: no-oracle 404.
-	if _, err := svc.AssignNode(ctx, f.otherAgent, "nd_claim_"+suffix); !errors.Is(err, lessor.ErrNodeNotFound) {
+	if _, err := svc.AssignNode(ctx, f.otherAgent, "nd_claim_"+suffix, issueClaimCode(t, ctx, pool, "nd_claim_"+suffix, now)); !errors.Is(err, lessor.ErrNodeNotFound) {
 		t.Fatalf("claim by non-lessor err = %v, want ErrNodeNotFound", err)
 	}
 	onboard(t, ctx, pool, svc, f, now, "Claim farm", "hw")
 
-	claim := func(nodeID string) error {
-		_, err := svc.AssignNode(ctx, f.agentID, nodeID)
+	claim := func(nodeID, code string) error {
+		_, err := svc.AssignNode(ctx, f.agentID, nodeID, code)
 		return err
 	}
-	// Every ineligible node is the same no-oracle 404 (no steal, no oracle).
+	// Every ineligible node is the same no-oracle 404 (no steal, no oracle),
+	// also with a code the node really issued.
 	for _, nodeID := range []string{
 		"nd_owned_" + suffix,        // owned by someone else
 		"nd_disabled_" + suffix,     // disabled
@@ -781,7 +891,13 @@ func TestInt_LessorNodeClaimAndList(t *testing.T) {
 		"nd_leased_" + suffix,       // F4: active lease — trust must not flip under a contract
 		"nd_pooled_" + suffix,       // F4: live pool deployment — trust must not flip under a contract
 	} {
-		if err := claim(nodeID); !errors.Is(err, lessor.ErrNodeNotFound) {
+		code := "qnc_unknown"
+		switch nodeID {
+		case "nd_owned_" + suffix, "nd_disabled_" + suffix, "nd_missing_" + suffix: // these get no code
+		default:
+			code = issueClaimCode(t, ctx, pool, nodeID, now)
+		}
+		if err := claim(nodeID, code); !errors.Is(err, lessor.ErrNodeNotFound) {
 			t.Fatalf("claim %s err = %v, want ErrNodeNotFound", nodeID, err)
 		}
 	}
@@ -797,13 +913,13 @@ func TestInt_LessorNodeClaimAndList(t *testing.T) {
 		}
 	}
 	// The eligibility gap is typed (409 NO_CAPACITY at the API layer): the
-	// class l40s-48g is not offered for cn-gd in the catalog.
-	if err := claim("nd_unoffered_" + suffix); !errors.Is(err, lessor.ErrNodeNotCommunityEligible) {
+	// node's class is not in the catalog.
+	if err := claim("nd_unoffered_"+suffix, issueClaimCode(t, ctx, pool, "nd_unoffered_"+suffix, now)); !errors.Is(err, lessor.ErrNodeNotCommunityEligible) {
 		t.Fatalf("claim unoffered class err = %v, want ErrNodeNotCommunityEligible", err)
 	}
 
 	// The eligible claim succeeds: one guarded winner.
-	node, err := svc.AssignNode(ctx, f.agentID, "nd_claim_"+suffix)
+	node, err := svc.AssignNode(ctx, f.agentID, "nd_claim_"+suffix, issueClaimCode(t, ctx, pool, "nd_claim_"+suffix, now))
 	if err != nil {
 		t.Fatalf("claim: %v", err)
 	}
@@ -826,7 +942,7 @@ func TestInt_LessorNodeClaimAndList(t *testing.T) {
 	}
 
 	// Re-claiming the now-owned node is the same 404 (no steal).
-	if err := claim("nd_claim_" + suffix); !errors.Is(err, lessor.ErrNodeNotFound) {
+	if err := claim("nd_claim_"+suffix, "qnc_unknown"); !errors.Is(err, lessor.ErrNodeNotFound) {
 		t.Fatalf("re-claim owned node err = %v, want ErrNodeNotFound", err)
 	}
 
@@ -1033,7 +1149,7 @@ func TestInt_CalendarLifecycle(t *testing.T) {
 	}
 
 	// --- declare + admission against the stored windows ------------------
-	node, err := svc.AssignNode(ctx, f.agentID, "nd_claim_"+suffix)
+	node, err := svc.AssignNode(ctx, f.agentID, "nd_claim_"+suffix, issueClaimCode(t, ctx, pool, "nd_claim_"+suffix, now))
 	if err != nil {
 		t.Fatalf("claim node: %v", err)
 	}
@@ -1319,7 +1435,7 @@ func TestInt_ReputationEventsRecomputeAndIdempotentRerun(t *testing.T) {
 	// not exposed, so seed it directly with the same shape).
 	nodeID := "nd_rep_" + suffix
 	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
-		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'+$1, 'available', $2)`,
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'||$1, 'available', $2)`,
 		nodeID, f.userID); err != nil {
 		t.Fatalf("seed owned node: %v", err)
 	}

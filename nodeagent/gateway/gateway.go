@@ -161,22 +161,34 @@ type poolBinding struct {
 	sessionID  string
 	expiresAt  time.Time
 	throttled  bool
+	// meteringFailed is sticky fail-closed metering (audit H2 symmetry): a
+	// metered response without valid non-zero usage 429s this session key for
+	// as long as it stays bound.
+	meteringFailed bool
 }
 
 // poolState is the per-deployment gateway state for one pool deployment:
 // the shared loopback upstream, the SNI domain and the active session-key
 // bindings. Unlike lease state there is no control-plane throttling or
-// suspension concept for pool; meteringFailed is the only sticky fail-closed
-// flag (a metered response without valid non-zero usage 429s the deployment
-// until RemovePoolDeployment or a rebind).
+// suspension concept for pool; the sticky fail-closed metering flag is kept
+// per session binding, because the deployment is shared between customers.
 type poolState struct {
 	upstream *url.URL
 	domain   string
 	bindings []*poolBinding
-	// meteringFailed is sticky fail-closed metering (audit H2 symmetry).
-	meteringFailed bool
 	// inflight counts concurrent upstream requests for this deployment.
 	inflight int
+}
+
+// bindingFor returns the binding of a session key hash, or nil. Caller must
+// hold the gateway mutex.
+func (s *poolState) bindingFor(hash []byte) *poolBinding {
+	for _, b := range s.bindings {
+		if subtle.ConstantTimeCompare(hash, b.hash) == 1 {
+			return b
+		}
+	}
+	return nil
 }
 
 // Gateway is the node-local TLS inference gateway.
@@ -577,8 +589,9 @@ func (g *Gateway) RemoveLease(leaseID string) {
 
 // SetPoolDeployment binds deploymentID to its loopback upstream, SNI domain
 // and session-key hash set (v1.2 Tier 2 pool mode). Rebinding an existing
-// deployment resets its bindings and metering-failed flag but preserves the
-// in-flight count of live requests.
+// deployment replaces its bindings but preserves the in-flight count of live
+// requests and the metering-failed flag of every session key that is still
+// bound.
 func (g *Gateway) SetPoolDeployment(deploymentID, upstreamURL, domain string, bindings []PoolBinding) error {
 	if strings.TrimSpace(deploymentID) == "" {
 		return errors.New("gateway: deployment_id is required")
@@ -595,7 +608,7 @@ func (g *Gateway) SetPoolDeployment(deploymentID, upstreamURL, domain string, bi
 		}
 	}
 	copied := make([]*poolBinding, 0, len(bindings))
-	seen := make(map[string]struct{}, len(bindings))
+	seen := make(map[string]*poolBinding, len(bindings))
 	for _, b := range bindings {
 		if len(b.KeyHash) != sha256.Size {
 			return fmt.Errorf("gateway: session key hash for deployment %q must be %d bytes", deploymentID, sha256.Size)
@@ -604,14 +617,15 @@ func (g *Gateway) SetPoolDeployment(deploymentID, upstreamURL, domain string, bi
 		if _, dup := seen[key]; dup {
 			return fmt.Errorf("gateway: duplicate session key hash for deployment %q", deploymentID)
 		}
-		seen[key] = struct{}{}
-		copied = append(copied, &poolBinding{
+		binding := &poolBinding{
 			hash:       append([]byte(nil), b.KeyHash...),
 			contractID: b.ContractID,
 			sessionID:  b.SessionID,
 			expiresAt:  b.ExpiresAt,
 			throttled:  b.Throttled,
-		})
+		}
+		seen[key] = binding
+		copied = append(copied, binding)
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -622,8 +636,15 @@ func (g *Gateway) SetPoolDeployment(deploymentID, upstreamURL, domain string, bi
 	}
 	state.upstream = upstream
 	state.domain = normalized
+	// The node agent rebinds on every desired-state refresh, so a session that
+	// failed metering must stay blocked across rebinds: its flag is carried
+	// over by key hash. A new session key starts clean.
+	for _, prev := range state.bindings {
+		if b, bound := seen[hex.EncodeToString(prev.hash)]; bound && prev.meteringFailed {
+			b.meteringFailed = true
+		}
+	}
 	state.bindings = copied
-	state.meteringFailed = false
 	return nil
 }
 
@@ -672,6 +693,7 @@ type authScope struct {
 	suspended bool
 	// Pool scope.
 	meteringFailed bool
+	keyHash        []byte
 	contractID     string
 	sessionID      string
 }
@@ -740,7 +762,8 @@ func (g *Gateway) authorize(token string) (authScope, bool) {
 		kind:           "pool",
 		deployment:     matchedDep,
 		upstream:       matchedState.upstream,
-		meteringFailed: matchedState.meteringFailed,
+		meteringFailed: matchedBinding.meteringFailed,
+		keyHash:        matchedBinding.hash,
 		// B2-05: the plan hard-stop quota-exhaustion flag rides the binding.
 		throttled:  matchedBinding.throttled,
 		contractID: matchedBinding.contractID,
@@ -834,13 +857,15 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if auth.kind == "pool" {
 		// Pool mode: no control-plane suspension (lease concept), and no
 		// lease-style cap throttle — but the sticky fail-closed metering
-		// flag still applies (no unmetered tokens flow until the deployment
-		// is re-bound or removed), and B2-05 adds the plan hard-stop
+		// flag of this session still applies (no unmetered tokens flow on
+		// this session key again; the customer opens a new session), and
+		// B2-05 adds the plan hard-stop
 		// quota-exhaustion flag: a throttled plan session answers 429
 		// CAP_REACHED before slot/upstream/metering — no usage batch is
 		// emitted for it (DESIGN.md §5.5).
 		if auth.meteringFailed {
-			writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage metering failed for this pool deployment"))
+			writeGatewayError(w, apierr.New(apierr.CodeCapReached, "usage metering failed for this session",
+				"open a new token session"))
 			return
 		}
 		if auth.throttled {
@@ -903,7 +928,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	upstreamBody, streamingRequested, err := prepareUpstreamBody(reqBody)
 	if err != nil {
-		writeBadGateway(w, "upstream inference request failed")
+		e := apierr.New(apierr.CodeInternal, err.Error())
+		e.HTTP = http.StatusBadRequest
+		writeGatewayError(w, e)
 		return
 	}
 
@@ -983,7 +1010,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // proxyStream passes an SSE inference response through incrementally,
 // flushing every chunk, and meters tokens from the final usage chunk. When a
 // stream ends without a usage chunk (or the size cap is exceeded) the scope
-// (lease or pool deployment) is flagged fail-closed so unmetered tokens
+// (lease or pool session) is flagged fail-closed so unmetered tokens
 // cannot continue.
 func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http.Response, auth authScope, start time.Time) {
 	copyResponseHeaders(w.Header(), resp.Header, -1)
@@ -1060,8 +1087,7 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 	}
 	// A 2xx streamed response with no usage chunk (or an all-zero usage
 	// claim) means the upstream did not honour stream_options.include_usage.
-	// Fail closed with a sticky flag: only removal/rebinding of the scope
-	// clears it.
+	// Fail closed with a sticky flag: only removal of the scope clears it.
 	g.flagMeteringFailure(auth)
 }
 
@@ -1069,8 +1095,12 @@ func (g *Gateway) flagMeteringFailure(auth authScope) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if auth.kind == "pool" {
+		// Only the offending session is blocked: other customers share the
+		// deployment and must not lose service because of it.
 		if state, ok := g.pools[auth.deployment]; ok {
-			state.meteringFailed = true
+			if b := state.bindingFor(auth.keyHash); b != nil {
+				b.meteringFailed = true
+			}
 		}
 		return
 	}
@@ -1131,42 +1161,54 @@ func readLimitedBody(rc io.Reader, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-// prepareUpstreamBody forces stream_options.include_usage=true for streaming
+var (
+	errBodyNotJSONObject = errors.New("request body must be a valid JSON object")
+	errStreamNotBoolean  = errors.New("stream must be true or false")
+)
+
+// prepareUpstreamBody parses a client request body and returns the body to
+// send upstream, forcing stream_options.include_usage=true for streaming
 // inference requests so vLLM emits the final usage chunk (audit H2).
+//
+// Metering depends on the gateway and the upstream agreeing on whether the
+// request streams, and the upstream parser is more lenient than this one: it
+// also reads NaN as a number and 1 or "true" as a boolean. So a body this
+// parser cannot fully interpret is refused (the returned error is safe to show
+// to the client), and what is forwarded is always the re-encoded form of what
+// was parsed here, never the client's original bytes (duplicate keys collapse).
 func prepareUpstreamBody(body []byte) (out []byte, streaming bool, err error) {
 	if len(bytes.TrimSpace(body)) == 0 {
 		return body, false, nil
 	}
 	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		// Non-JSON bodies are passed through unchanged; they cannot request a
-		// streaming chat completion.
-		return body, false, nil
+	if err := json.Unmarshal(body, &fields); err != nil || fields == nil {
+		return nil, false, errBodyNotJSONObject
 	}
-	rawStream, ok := fields["stream"]
-	if !ok {
-		return body, false, nil
-	}
-	if err := json.Unmarshal(rawStream, &streaming); err != nil || !streaming {
-		return body, false, nil
-	}
-	options := map[string]json.RawMessage{}
-	if rawOpts, ok := fields["stream_options"]; ok && len(rawOpts) > 0 && string(rawOpts) != "null" {
-		if err := json.Unmarshal(rawOpts, &options); err != nil {
-			options = map[string]json.RawMessage{}
+	// An explicit null leaves streaming false, like an absent field.
+	if rawStream, ok := fields["stream"]; ok {
+		if err := json.Unmarshal(rawStream, &streaming); err != nil {
+			return nil, false, errStreamNotBoolean
 		}
 	}
-	options["include_usage"] = json.RawMessage("true")
-	encodedOpts, err := json.Marshal(options)
-	if err != nil {
-		return nil, false, err
+	if streaming {
+		options := map[string]json.RawMessage{}
+		if rawOpts, ok := fields["stream_options"]; ok {
+			if err := json.Unmarshal(rawOpts, &options); err != nil || options == nil {
+				options = map[string]json.RawMessage{}
+			}
+		}
+		options["include_usage"] = json.RawMessage("true")
+		encodedOpts, err := json.Marshal(options)
+		if err != nil {
+			return nil, false, errBodyNotJSONObject
+		}
+		fields["stream_options"] = encodedOpts
 	}
-	fields["stream_options"] = encodedOpts
 	encoded, err := json.Marshal(fields)
 	if err != nil {
-		return nil, false, err
+		return nil, false, errBodyNotJSONObject
 	}
-	return encoded, true, nil
+	return encoded, streaming, nil
 }
 
 func isEventStream(resp *http.Response) bool {

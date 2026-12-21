@@ -26,7 +26,7 @@ type lessorService interface {
 	GetPublicProfile(ctx context.Context, lessorID string) (lessor.PublicProfile, error)
 	GetMyProfile(ctx context.Context, agentID string) (lessor.PublicProfile, error)
 	UpdateProfile(ctx context.Context, agentID, displayName, hardwareSummary string) (lessor.PublicProfile, error)
-	AssignNode(ctx context.Context, agentID, nodeID string) (lessor.OwnerNode, error)
+	AssignNode(ctx context.Context, agentID, nodeID, claimCode string) (lessor.OwnerNode, error)
 	RequestRetirement(ctx context.Context, agentID, nodeID string) (lessor.Retirement, error)
 	ListNodesForOwner(ctx context.Context, agentID string) ([]lessor.OwnerNode, error)
 	GetOwnerRevenue(ctx context.Context, agentID string) (lessor.OwnerRevenue, error)
@@ -305,7 +305,9 @@ func (s *apiServer) ListMyLessorNodes(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, api.LessorNodesResponse{SpecVersion: api.N11, Nodes: items})
 }
 
-// ClaimLessorNode implements POST /v1/lessors/nodes/{node_id}/claim.
+// ClaimLessorNode implements POST /v1/lessors/nodes/{node_id}/claim. The body
+// carries the one-time claim code the node obtained over its mTLS control
+// channel; a wrong code is the same 404 as an unknown node.
 func (s *apiServer) ClaimLessorNode(w http.ResponseWriter, r *http.Request, nodeId string, params api.ClaimLessorNodeParams) {
 	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
@@ -316,7 +318,17 @@ func (s *apiServer) ClaimLessorNode(w http.ResponseWriter, r *http.Request, node
 		apierr.WriteError(w, apierr.New(apierr.CodeIdempotencyKeyRequired, "Idempotency-Key header is required"))
 		return
 	}
-	node, err := s.lessors.AssignNode(r.Context(), p.AgentID, nodeId)
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	var req api.LessorNodeClaimRequest
+	if err := decodeJSON(r, &req); err != nil {
+		apierr.WriteError(w, badRequest("invalid JSON request body"))
+		return
+	}
+	if strings.TrimSpace(req.ClaimCode) == "" {
+		apierr.WriteError(w, badRequest("claim_code is required: run `nodeagent claim-code` on the node to get one"))
+		return
+	}
+	node, err := s.lessors.AssignNode(r.Context(), p.AgentID, nodeId, req.ClaimCode)
 	if err != nil {
 		apierr.Write(w, mapLessorError(err))
 		return

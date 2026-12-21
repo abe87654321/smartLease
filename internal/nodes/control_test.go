@@ -101,15 +101,17 @@ type fakeControlBackend struct {
 	poolHealth   func(context.Context, string, string, bool) (nodes.PoolHealthcheckResult, error)
 	deployStage  func(context.Context, string, string, string) (nodes.DeployStageResult, error)
 
-	lastNodeID  string
-	lastWait    time.Duration
-	lastLease   string
-	lastStage   string
-	lastPassed  bool
-	healthCalls int
-	usageBatch  func(nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error)
-	drain       func(context.Context, string) (nodes.DrainCompleteResult, error)
-	drainCalls  int
+	lastNodeID     string
+	lastWait       time.Duration
+	lastLease      string
+	lastStage      string
+	lastPassed     bool
+	healthCalls    int
+	usageBatch     func(nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error)
+	drain          func(context.Context, string) (nodes.DrainCompleteResult, error)
+	drainCalls     int
+	claimCode      func(ctx context.Context, nodeID string) (nodes.ClaimCodeResult, error)
+	claimCodeCalls int
 }
 
 func (f *fakeControlBackend) Authenticate(ctx context.Context, certFp string) (nodes.Node, error) {
@@ -184,6 +186,15 @@ func (f *fakeControlBackend) ReportDrainComplete(ctx context.Context, nodeID str
 		return f.drain(ctx, nodeID)
 	}
 	return nodes.DrainCompleteResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, Status: nodes.DrainCompleteStatusNoActiveDrain}, nil
+}
+
+func (f *fakeControlBackend) IssueClaimCode(ctx context.Context, nodeID string) (nodes.ClaimCodeResult, error) {
+	f.lastNodeID = nodeID
+	f.claimCodeCalls++
+	if f.claimCode != nil {
+		return f.claimCode(ctx, nodeID)
+	}
+	return nodes.ClaimCodeResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, ClaimCode: "qnc_test"}, nil
 }
 
 type testCA struct {
@@ -902,5 +913,65 @@ func TestControlDrainCompleteUsesCertIdentity(t *testing.T) {
 	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/drain-complete", nil, known, true))
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("drain-complete sentinel status=%d body=%s, want 401", rec.Code, rec.Body.String())
+	}
+}
+
+// TestControlClaimCodeUsesCertIdentity: a node can only get a code for
+// itself. The identity is the client certificate, any body field is refused,
+// and a node with an owner gets no code.
+func TestControlClaimCodeUsesCertIdentity(t *testing.T) {
+	ca := newTestCA(t)
+	known := ca.issue(t, "known-node", true)
+	unknown := ca.issue(t, "unknown-node", true)
+	var issueErr error
+	backend := &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp != nodes.CertFingerprint(known) {
+				return nodes.Node{}, nodes.ErrNodeNotFound
+			}
+			return nodes.Node{ID: "nd_known", CertFp: fp, Status: nodes.NodeStatusAvailable}, nil
+		},
+		claimCode: func(_ context.Context, nodeID string) (nodes.ClaimCodeResult, error) {
+			return nodes.ClaimCodeResult{NodeID: nodeID, ClaimCode: "qnc_secret"}, issueErr
+		},
+	}
+	h, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	post := func(body []byte, cert *x509.Certificate, verified bool) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/claim-code", body, cert, verified))
+		return rec
+	}
+
+	for name, rec := range map[string]*httptest.ResponseRecorder{
+		"unverified": post(nil, known, false),
+		"unknown":    post(nil, unknown, true),
+	} {
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("%s certificate: status=%d body=%s, want 401", name, rec.Code, rec.Body.String())
+		}
+	}
+	if rec := post([]byte(`{"node_id":"nd_other"}`), known, true); rec.Code != http.StatusBadRequest {
+		t.Fatalf("body node_id: status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	if backend.claimCodeCalls != 0 {
+		t.Fatalf("refused requests reached the backend %d times", backend.claimCodeCalls)
+	}
+
+	rec := post(nil, known, true)
+	var res nodes.ClaimCodeResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode claim-code response: %v (%s)", err, rec.Body.String())
+	}
+	if rec.Code != http.StatusCreated || rec.Header().Get("Cache-Control") != "no-store" ||
+		res.NodeID != "nd_known" || res.ClaimCode != "qnc_secret" || res.SpecVersion != nodes.SpecVersion {
+		t.Fatalf("claim-code: status=%d headers=%v body=%+v", rec.Code, rec.Header(), res)
+	}
+
+	issueErr = nodes.ErrNodeOwned
+	if rec := post(nil, known, true); rec.Code != http.StatusConflict || strings.Contains(rec.Body.String(), "qnc_") {
+		t.Fatalf("owned node: status=%d body=%s, want 409 without a code", rec.Code, rec.Body.String())
 	}
 }

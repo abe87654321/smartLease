@@ -26,6 +26,7 @@ type ControlBackend interface {
 	ReportPoolHealthcheck(ctx context.Context, nodeID, deploymentID string, passed bool) (PoolHealthcheckResult, error)
 	ReportUsageBatch(ctx context.Context, nodeID string, batch UsageBatchInput) (UsageBatchResult, error)
 	ReportDrainComplete(ctx context.Context, nodeID string) (DrainCompleteResult, error)
+	IssueClaimCode(ctx context.Context, nodeID string) (ClaimCodeResult, error)
 }
 
 type nodeContextKey struct{}
@@ -252,6 +253,35 @@ func NewControlHandler(backend ControlBackend) (http.Handler, error) {
 		w.Header().Set("Cache-Control", "no-store")
 		writeControlJSON(w, http.StatusOK, res)
 	})
+	mux.HandleFunc("POST /node/v1/claim-code", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeControlError(w, badControlRequest("invalid request body"))
+			return
+		}
+		// Like drain-complete: the body carries no fields, so a node can never
+		// ask for a code for another node.
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := decodeControlJSON(raw, &struct{}{}); err != nil {
+				writeControlError(w, badControlRequest("claim-code takes no body fields"))
+				return
+			}
+		}
+		res, err := backend.IssueClaimCode(r.Context(), node.ID)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		res.SpecVersion = SpecVersion
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusCreated, res)
+	})
 	return requireNodeCert(backend, mux), nil
 }
 
@@ -311,6 +341,8 @@ func mapControlError(err error) apierr.Error {
 		return e
 	case errors.Is(err, ErrInvalidStateTransition):
 		return apierr.New(apierr.CodeInvalidStateTransition, "lease is not in the required state")
+	case errors.Is(err, ErrNodeOwned):
+		return apierr.New(apierr.CodeInvalidStateTransition, "node already has an owner")
 	case errors.Is(err, region.ErrRegionMismatch):
 		return apierr.New(apierr.CodeRegionMismatch, "node and lease regions do not match")
 	case errors.Is(err, ErrInvalidNode), errors.Is(err, ErrNodeConflict):

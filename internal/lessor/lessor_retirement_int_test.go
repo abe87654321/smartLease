@@ -34,14 +34,14 @@ func seedRetirementNode(t *testing.T, ctx context.Context, pool *pgxpool.Pool, f
 	t.Helper()
 	nodeID := "nd_ret_" + suffix
 	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id, last_heartbeat)
-		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'+$1, 'available', $2, $3)`,
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'||$1, 'available', $2, $3)`,
 		nodeID, f.userID, now); err != nil {
 		t.Fatalf("seed retirement node: %v", err)
 	}
 	// Same-region, same-class replacement with a fresh heartbeat: the
 	// offer's target (FindReplacementNodeForOutage).
 	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id, last_heartbeat)
-		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'+$1, 'available', $2, $3)`,
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'||$1, 'available', $2, $3)`,
 		"nd_repl_"+suffix, f.userID, now); err != nil {
 		t.Fatalf("seed replacement node: %v", err)
 	}
@@ -173,7 +173,7 @@ func TestInt_RetirementNotice(t *testing.T) {
 	// Hard rule 10: an owned node in another region is invisible to the
 	// actor's region.
 	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
-		VALUES ($1, 'us-east', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'+$1, 'available', $2)`,
+		VALUES ($1, 'us-east', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'||$1, 'available', $2)`,
 		"nd_crossregion_"+suffix, f.userID); err != nil {
 		t.Fatalf("seed cross-region node: %v", err)
 	}
@@ -259,7 +259,7 @@ func TestInt_RetirementNotice(t *testing.T) {
 		t.Fatalf("admission on retiring node = %s err=%v, want no_capacity", out, err)
 	}
 	// ...and the node cannot be claimed by another lessor.
-	if _, err := svc.AssignNode(ctx, f.agentID, nodeID); !errors.Is(err, lessor.ErrNodeNotFound) {
+	if _, err := svc.AssignNode(ctx, f.agentID, nodeID, "qnc_unknown"); !errors.Is(err, lessor.ErrNodeNotFound) {
 		t.Fatalf("claim on retiring node err = %v, want ErrNodeNotFound", err)
 	}
 
@@ -333,6 +333,32 @@ func TestInt_RetirementEffective(t *testing.T) {
 	}
 	effective := now.Add(lessor.DefaultRetirementNotice)
 
+	// The shared fixture's own retiring node falls due at the same time: keep
+	// it out of this test's counts.
+	if _, err := pool.Exec(ctx, `DELETE FROM node_retirements WHERE node_id = $1`, "nd_retiring_"+suffix); err != nil {
+		t.Fatal(err)
+	}
+	// The seeded session is live at the effective time. Two more must stay
+	// untouched: one on this node that has expired by then, and a live one on
+	// another node's deployment.
+	if _, err := pool.Exec(ctx, `UPDATE token_sessions SET expires_at = $2 WHERE id = $1`, "ts_ret_"+suffix, effective.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	for i, s := range []struct {
+		id, deployment string
+		expires        time.Time
+	}{
+		{"ts_expired_" + suffix, "pd_ret_" + suffix, effective.Add(-time.Hour)},
+		{"ts_other_" + suffix, "pd_pooled_" + suffix, effective.Add(time.Hour)},
+	} {
+		hash := sha256.Sum256([]byte{byte(i)})
+		if _, err := pool.Exec(ctx, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at)
+			VALUES ($1, $2, $3, $4, $5, 'cd34', 'cn-gd', $6, $7)`,
+			s.id, "ct_ret_"+suffix, "pk_ret_"+suffix, s.deployment, hash[:], now, s.expires); err != nil {
+			t.Fatalf("seed session %s: %v", s.id, err)
+		}
+	}
+
 	// Before the effective time: nothing is due.
 	res, err := newRetirementSvc(t, pool, effective.Add(-time.Minute), lessor.Config{}).RunNodeRetire(ctx)
 	if err != nil {
@@ -347,6 +373,11 @@ func TestInt_RetirementEffective(t *testing.T) {
 
 	// At the effective time the tick runs the full fan-out.
 	at := effective.Add(time.Minute)
+	// The replacement node is still online then: only a node with a fresh
+	// heartbeat can be an offer's target.
+	if _, err := pool.Exec(ctx, `UPDATE nodes SET last_heartbeat = $2 WHERE id = $1`, "nd_repl_"+suffix, at); err != nil {
+		t.Fatal(err)
+	}
 	res, err = newRetirementSvc(t, pool, at, lessor.Config{}).RunNodeRetire(ctx)
 	if err != nil {
 		t.Fatalf("effective tick: %v", err)
@@ -451,8 +482,8 @@ func TestInt_RetirementEffective(t *testing.T) {
 		t.Fatalf("node.retired audit = %d, want 1", n)
 	}
 	var auditSeq *int64
-	if err := pool.QueryRow(ctx, `SELECT ledger_seq FROM audit_log WHERE user_id = $1 AND action = 'lease.migration_offered'`,
-		f.userID).Scan(&auditSeq); err != nil || auditSeq == nil {
+	if err := pool.QueryRow(ctx, `SELECT ledger_seq FROM audit_log WHERE agent_id = $1 AND action = 'lease.migration_offered'`,
+		f.agentID).Scan(&auditSeq); err != nil || auditSeq == nil {
 		t.Fatalf("lease.migration_offered audit ledger_seq = %v err=%v, want set", auditSeq, err)
 	}
 
@@ -469,6 +500,11 @@ func TestInt_RetirementEffective(t *testing.T) {
 	}
 	if sessRevoked == nil {
 		t.Fatal("token session not revoked")
+	}
+	var wronglyRevoked int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM token_sessions WHERE id = ANY($1) AND revoked_at IS NOT NULL`,
+		[]string{"ts_expired_" + suffix, "ts_other_" + suffix}).Scan(&wronglyRevoked); err != nil || wronglyRevoked != 0 {
+		t.Fatalf("expired or other-node sessions revoked = %d err=%v, want 0", wronglyRevoked, err)
 	}
 	var depStatus string
 	if err := pool.QueryRow(ctx, `SELECT status FROM pool_deployments WHERE id = $1`, "pd_ret_"+suffix).Scan(&depStatus); err != nil {
@@ -511,7 +547,7 @@ func TestInt_RetirementEffective(t *testing.T) {
 	// next tick.
 	node2 := "nd_ret2_" + suffix
 	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
-		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'+$1, 'available', $2)`,
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-fp-'||$1, 'available', $2)`,
 		node2, f.userID); err != nil {
 		t.Fatal(err)
 	}

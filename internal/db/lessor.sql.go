@@ -86,6 +86,20 @@ func (q *Queries) ClaimNodeForOwner(ctx context.Context, arg ClaimNodeForOwnerPa
 	return result.RowsAffected(), nil
 }
 
+const deleteNodeClaimCode = `-- name: DeleteNodeClaimCode :execrows
+DELETE FROM node_claim_codes
+WHERE node_id = $1
+`
+
+// Consumes the code in the claim transaction (single use).
+func (q *Queries) DeleteNodeClaimCode(ctx context.Context, nodeID string) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteNodeClaimCode, nodeID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const denyOnboardingConfirmation = `-- name: DenyOnboardingConfirmation :execrows
 UPDATE confirmations
 SET status = 'denied'
@@ -396,6 +410,26 @@ func (q *Queries) GetNodeAdmissionContextForUpdate(ctx context.Context, arg GetN
 		&i.Timezone,
 		&i.Trust,
 		&i.Retiring,
+	)
+	return i, err
+}
+
+const getNodeClaimCode = `-- name: GetNodeClaimCode :one
+SELECT node_id, code_hash, created_at, expires_at
+FROM node_claim_codes
+WHERE node_id = $1
+`
+
+// Read by the claim transaction under the node row lock, which also guards
+// issuing, so no lock on this row is needed.
+func (q *Queries) GetNodeClaimCode(ctx context.Context, nodeID string) (NodeClaimCode, error) {
+	row := q.db.QueryRow(ctx, getNodeClaimCode, nodeID)
+	var i NodeClaimCode
+	err := row.Scan(
+		&i.NodeID,
+		&i.CodeHash,
+		&i.CreatedAt,
+		&i.ExpiresAt,
 	)
 	return i, err
 }
@@ -2294,9 +2328,9 @@ func (q *Queries) RevokeEndpointKeysForNode(ctx context.Context, arg RevokeEndpo
 const revokeTokenSessionsForNode = `-- name: RevokeTokenSessionsForNode :many
 UPDATE token_sessions s
 SET revoked_at = $1::timestamptz
-FROM pool_deployments pd
-JOIN contracts c ON c.id = s.contract_id
+FROM pool_deployments pd, contracts c
 WHERE pd.id = s.deployment_id
+  AND c.id = s.contract_id
   AND pd.node_id = $2::text
   AND s.revoked_at IS NULL
   AND s.expires_at > $1::timestamptz
@@ -2518,6 +2552,34 @@ func (q *Queries) UpsertLessorAccountBalance(ctx context.Context, arg UpsertLess
 		arg.Currency,
 		arg.UpdatedAt,
 		arg.Delta,
+	)
+	return err
+}
+
+const upsertNodeClaimCode = `-- name: UpsertNodeClaimCode :exec
+INSERT INTO node_claim_codes (node_id, code_hash, created_at, expires_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (node_id) DO UPDATE
+SET code_hash = EXCLUDED.code_hash,
+    created_at = EXCLUDED.created_at,
+    expires_at = EXCLUDED.expires_at
+`
+
+type UpsertNodeClaimCodeParams struct {
+	NodeID    string
+	CodeHash  []byte
+	CreatedAt pgtype.Timestamptz
+	ExpiresAt pgtype.Timestamptz
+}
+
+// One live claim code per node: a new code replaces the previous one, used or
+// not. Only the SHA-256 of the code is stored.
+func (q *Queries) UpsertNodeClaimCode(ctx context.Context, arg UpsertNodeClaimCodeParams) error {
+	_, err := q.db.Exec(ctx, upsertNodeClaimCode,
+		arg.NodeID,
+		arg.CodeHash,
+		arg.CreatedAt,
+		arg.ExpiresAt,
 	)
 	return err
 }

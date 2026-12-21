@@ -85,6 +85,12 @@ func (b *secNodeBackend) ReportDrainComplete(_ context.Context, nodeID string) (
 	return nodes.DrainCompleteResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, Status: nodes.DrainCompleteStatusNoActiveDrain}, nil
 }
 
+func (b *secNodeBackend) IssueClaimCode(_ context.Context, nodeID string) (nodes.ClaimCodeResult, error) {
+	b.calls++
+	b.lastNode = nodeID
+	return nodes.ClaimCodeResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, ClaimCode: "qnc_si21"}, nil
+}
+
 func secTestCert(t *testing.T, commonName string) *x509.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

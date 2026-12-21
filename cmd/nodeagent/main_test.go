@@ -1,8 +1,17 @@
 package main
 
 import (
+	"bytes"
+	"encoding/json"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/ql/compute-lease/internal/nodes"
+	"github.com/ql/compute-lease/internal/redact"
 )
 
 func TestConfigFromEnv(t *testing.T) {
@@ -73,5 +82,50 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("NODE_API_URL", "http://127.0.0.1:9443")
 	if _, err := configFromEnv(); err == nil {
 		t.Fatal("configFromEnv accepted non-HTTPS NODE_API_URL")
+	}
+}
+
+// TestRunClaimCode: `nodeagent claim-code` gets the code over mTLS, prints it
+// for the operator and exits without heartbeating; the code never reaches the
+// log.
+func TestRunClaimCode(t *testing.T) {
+	pki := newRealTestPKI(t, t.TempDir())
+	var paths []string
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(nodes.ClaimCodeResult{
+			SpecVersion: nodes.SpecVersion, NodeID: "nd_1", ClaimCode: "qnc_printed",
+			ExpiresAt: time.Date(2026, 12, 21, 4, 15, 0, 0, time.UTC),
+		})
+	}))
+	srv.TLS = pki.serverTLS
+	srv.StartTLS()
+	defer srv.Close()
+	t.Setenv("NODE_API_URL", srv.URL)
+	t.Setenv("NODE_CERT_FILE", pki.clientCertFile)
+	t.Setenv("NODE_KEY_FILE", pki.clientKeyFile)
+	t.Setenv("NODE_CA_FILE", pki.caFile)
+	t.Setenv("NODE_SERVER_NAME", "localhost")
+
+	var logs, out bytes.Buffer
+	logger := redact.NewLogger(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})
+	if err := run(logger, []string{"claim-code"}, &out); err != nil {
+		t.Fatalf("run claim-code: %v", err)
+	}
+	if len(paths) != 1 || paths[0] != "POST /node/v1/claim-code" {
+		t.Fatalf("control-channel requests = %v, want the claim-code request only", paths)
+	}
+	for _, want := range []string{"nd_1", "qnc_printed", "2026-12-21T04:15:00Z"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("output %q is missing %q", out.String(), want)
+		}
+	}
+	if strings.Contains(logs.String(), "qnc_") {
+		t.Fatalf("claim code reached the log: %s", logs.String())
+	}
+
+	if err := run(logger, []string{"bogus"}, &out); err == nil {
+		t.Fatal("run accepted an unknown command")
 	}
 }

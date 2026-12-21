@@ -217,7 +217,13 @@ type AssignNodeParams struct {
 	WalletID       string
 	AgentID        string
 	ExpectedRegion string
-	Now            time.Time
+	// ClaimCodeHash is HashClaimCode of the code the caller presented.
+	ClaimCodeHash []byte
+	// ClassOffered is whether the catalog offers the node's class in its
+	// region. The store reports the gap only after the claim code matched, so
+	// that a caller without a code learns nothing about the node.
+	ClassOffered bool
+	Now          time.Time
 }
 
 // OwnerNode is one node owned by the acting lessor (no secrets: cert
@@ -343,7 +349,8 @@ type Store interface {
 	// AssignNode claims the node for the owner in ONE transaction: it locks
 	// the node row, re-checks every claim predicate (unowned, status
 	// 'available', no active lease, no active pool deployment, region match,
-	// not retiring), runs the guarded claim UPDATE (one winner), writes the
+	// not retiring, unexpired claim code matches), consumes the claim code,
+	// runs the guarded claim UPDATE (one winner), writes the
 	// lessor.node_assigned event + audit, and returns the claimed node view.
 	AssignNode(ctx context.Context, params AssignNodeParams) (OwnerNode, error)
 	ListOwnerNodes(ctx context.Context, ownerID string, now time.Time) ([]OwnerNode, error)

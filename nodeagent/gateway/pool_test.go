@@ -264,8 +264,9 @@ func TestGatewayPoolInflightCap(t *testing.T) {
 }
 
 // TestGatewayPoolMeteringFailClosed: a 2xx pool inference response without
-// valid non-zero usage flags the deployment fail-closed (502 on the
-// offending request); the deployment then answers 429 until rebound.
+// valid non-zero usage flags the session fail-closed (502 on the offending
+// request); the session then answers 429, also after the periodic
+// desired-state rebind.
 func TestGatewayPoolMeteringFailClosed(t *testing.T) {
 	var calls int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -319,7 +320,7 @@ func TestGatewayPoolMeteringFailClosed(t *testing.T) {
 		return resp, raw
 	}
 
-	// First request: upstream 2xx without usage -> 502, deployment flagged.
+	// First request: upstream 2xx without usage -> 502, session flagged.
 	resp, raw := call()
 	if resp.StatusCode != http.StatusBadGateway {
 		t.Fatalf("first status = %d body=%s, want 502", resp.StatusCode, raw)
@@ -335,10 +336,67 @@ func TestGatewayPoolMeteringFailClosed(t *testing.T) {
 	if n := len(sink.snapshot()); n != 0 {
 		t.Fatalf("usage batches = %d, want 0", n)
 	}
-	// Rebinding clears the sticky flag.
+	// The node agent rebinds the same sessions on every poll: the flag stays.
 	if err := gw.SetPoolDeployment("pd_METER", upstream.URL, "",
 		[]gateway.PoolBinding{{KeyHash: keyHash(poolKey), ContractID: "ct_m", SessionID: "ss_m", ExpiresAt: time.Now().Add(time.Hour)}}); err != nil {
 		t.Fatal(err)
+	}
+	resp, raw = call()
+	if resp.StatusCode != http.StatusTooManyRequests || decodeErrorCode(t, raw) != apierr.CodeCapReached {
+		t.Fatalf("status after rebind=%d body=%s, want 429 CAP_REACHED", resp.StatusCode, raw)
+	}
+	if got := atomic.LoadInt64(&calls); got != 1 {
+		t.Fatalf("upstream calls after rebind = %d, want 1", got)
+	}
+}
+
+// TestGatewayPoolMeteringFailureIsolatesSession: one customer's metering
+// failure must not take the shared deployment away from other customers,
+// neither at once nor after a rebind, and a new session starts clean.
+func TestGatewayPoolMeteringFailureIsolatesSession(t *testing.T) {
+	now := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
+	e := newGatewayEnv(t, func() time.Time { return now })
+	noUsage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"delta\":{\"content\":\"free\"}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer noUsage.Close()
+	const freshKey = "qls_ffeeddccbbaa99887766554433221100"
+	binding := func(key, id string) gateway.PoolBinding {
+		return gateway.PoolBinding{KeyHash: keyHash(key), ContractID: "ct_" + id, SessionID: "ss_" + id, ExpiresAt: now.Add(time.Hour)}
+	}
+	bind := func(upstream string, bindings ...gateway.PoolBinding) {
+		t.Helper()
+		if err := e.gw.SetPoolDeployment("pd_SHARED", upstream, "", bindings); err != nil {
+			t.Fatal(err)
+		}
+	}
+	status := func(key string) int {
+		t.Helper()
+		resp, _ := e.request(t, http.MethodPost, "/v1/chat/completions", key, `{"model":"m","messages":[],"stream":false}`)
+		return resp.StatusCode
+	}
+
+	// Session a streams without usage and is flagged.
+	bind(noUsage.URL, binding(poolKey, "a"), binding(poolKeyAlt, "b"))
+	if got := status(poolKey); got != http.StatusOK {
+		t.Fatalf("unmetered stream status = %d, want 200", got)
+	}
+	if got := status(poolKey); got != http.StatusTooManyRequests {
+		t.Fatalf("session a after metering failure = %d, want 429", got)
+	}
+	// Session b flags itself on the same broken upstream, so move the pool to
+	// the healthy upstream first: b must work there and a must stay blocked.
+	bind(e.upstream.URL, binding(poolKey, "a"), binding(poolKeyAlt, "b"))
+	if got := status(poolKeyAlt); got != http.StatusOK {
+		t.Fatalf("session b = %d, want 200", got)
+	}
+	if got := status(poolKey); got != http.StatusTooManyRequests {
+		t.Fatalf("session a after rebind = %d, want 429", got)
+	}
+	bind(e.upstream.URL, binding(freshKey, "a2"), binding(poolKeyAlt, "b"))
+	if got := status(freshKey); got != http.StatusOK {
+		t.Fatalf("new session = %d, want 200", got)
 	}
 }
 

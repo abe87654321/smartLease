@@ -95,6 +95,16 @@ func (f *FakeNode) ReportDrainComplete(ctx context.Context) (DrainCompleteResult
 	return res, nil
 }
 
+// RequestClaimCode asks the control channel for a one-time code that lets a
+// lessor claim this node. The identity is the client certificate.
+func (f *FakeNode) RequestClaimCode(ctx context.Context) (ClaimCodeResult, error) {
+	var res ClaimCodeResult
+	if err := f.doJSON(ctx, http.MethodPost, "/node/v1/claim-code", map[string]any{}, &res); err != nil {
+		return ClaimCodeResult{}, err
+	}
+	return res, nil
+}
+
 // FakeNodeStep is the result of one fake node poll/healthcheck cycle.
 type FakeNodeStep struct {
 	State                   NodeState

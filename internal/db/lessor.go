@@ -496,9 +496,9 @@ func (s *Store) GetNode(ctx context.Context, nodeID string, now time.Time) (less
 
 // AssignNode implements lessor.Store atomically: it locks the node row,
 // re-checks every claim predicate (unowned, status 'available', no active
-// lease, no active pool deployment, region match, not retiring), runs the
-// guarded claim UPDATE (one winner), emits lessor.node_assigned and returns
-// the claimed node view.
+// lease, no active pool deployment, region match, not retiring, unexpired
+// claim code matches), consumes the claim code, runs the guarded claim UPDATE
+// (one winner), emits lessor.node_assigned and returns the claimed node view.
 func (s *Store) AssignNode(ctx context.Context, params lessor.AssignNodeParams) (lessor.OwnerNode, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -543,6 +543,30 @@ func (s *Store) AssignNode(ctx context.Context, params lessor.AssignNodeParams) 
 		return lessor.OwnerNode{}, err
 	}
 	if hasLease || hasPool {
+		return lessor.OwnerNode{}, lessor.ErrNodeNotFound
+	}
+	// Proof of control: the node's current claim code, issued to the node over
+	// mTLS. No code, a wrong one and an expired one are the same 404. A
+	// rejected claim rolls back and leaves the code usable: with 256 random
+	// bits it cannot be guessed, and burning it would let anyone who knows the
+	// node id block its real owner.
+	stored, err := q.GetNodeClaimCode(ctx, params.NodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return lessor.OwnerNode{}, lessor.ErrNodeNotFound
+		}
+		return lessor.OwnerNode{}, err
+	}
+	if subtle.ConstantTimeCompare(stored.CodeHash, params.ClaimCodeHash) != 1 ||
+		!params.Now.Before(stored.ExpiresAt.Time) {
+		return lessor.OwnerNode{}, lessor.ErrNodeNotFound
+	}
+	if !params.ClassOffered {
+		return lessor.OwnerNode{}, lessor.ErrNodeNotCommunityEligible
+	}
+	if used, err := q.DeleteNodeClaimCode(ctx, params.NodeID); err != nil {
+		return lessor.OwnerNode{}, err
+	} else if used != 1 {
 		return lessor.OwnerNode{}, lessor.ErrNodeNotFound
 	}
 	rows, err := q.ClaimNodeForOwner(ctx, ClaimNodeForOwnerParams{

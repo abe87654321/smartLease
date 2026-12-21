@@ -165,6 +165,9 @@ func (f *fakeLessorStore) AssignNode(_ context.Context, p AssignNodeParams) (Own
 	if f.assignErr != nil {
 		return OwnerNode{}, f.assignErr
 	}
+	if !p.ClassOffered {
+		return OwnerNode{}, ErrNodeNotCommunityEligible
+	}
 	// Emulate the store: the claim UPDATE flips ownership and trust.
 	claimed := f.node
 	claimed.OwnerID = p.OwnerID
@@ -1132,26 +1135,11 @@ func TestAssignNode(t *testing.T) {
 			nodeID:  "nd_9",
 			wantErr: ErrNodeNotFound,
 		},
-		{
-			name: "class not offered in region is a typed 409",
-			store: func() *fakeLessorStore {
-				s := activeLessor()
-				s.node = claimableNode
-				return s
-			}(),
-			nodeID:  "nd_9",
-			wantErr: ErrNodeNotCommunityEligible,
-		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			// Default catalog offers the class; the "class not offered" case
-			// uses an empty offer map.
 			cat := &fakeLessorCatalog{offers: map[string]bool{classKey("cn-gd", "dgx-spark-128g"): true}}
-			if tc.name == "class not offered in region is a typed 409" {
-				cat = &fakeLessorCatalog{}
-			}
 			svc := newTestService(t, tc.store, cat)
-			_, err := svc.AssignNode(context.Background(), "ag_1", tc.nodeID)
+			_, err := svc.AssignNode(context.Background(), "ag_1", tc.nodeID, "qnc_code")
 			if !errors.Is(err, tc.wantErr) {
 				t.Fatalf("AssignNode err = %v, want %v", err, tc.wantErr)
 			}
@@ -1161,12 +1149,40 @@ func TestAssignNode(t *testing.T) {
 		})
 	}
 
+	t.Run("missing claim code is the same 404 without a node read", func(t *testing.T) {
+		for _, code := range []string{"", "  "} {
+			store := activeLessor()
+			store.node = claimableNode
+			svc := newTestService(t, store, &fakeLessorCatalog{})
+			if _, err := svc.AssignNode(context.Background(), "ag_1", "nd_9", code); !errors.Is(err, ErrNodeNotFound) {
+				t.Fatalf("AssignNode(code=%q) err = %v, want ErrNodeNotFound", code, err)
+			}
+			if store.getNodeCalled || store.assignCalled {
+				t.Fatalf("AssignNode(code=%q) reached the store", code)
+			}
+		}
+	})
+
+	// The store decides this one, after it checked the claim code: a caller
+	// without a valid code must not learn that the node exists.
+	t.Run("class not offered in region is a typed 409 from the store", func(t *testing.T) {
+		store := activeLessor()
+		store.node = claimableNode
+		svc := newTestService(t, store, &fakeLessorCatalog{})
+		if _, err := svc.AssignNode(context.Background(), "ag_1", "nd_9", "qnc_code"); !errors.Is(err, ErrNodeNotCommunityEligible) {
+			t.Fatalf("AssignNode err = %v, want ErrNodeNotCommunityEligible", err)
+		}
+		if !store.assignCalled || store.assignParams.ClassOffered {
+			t.Fatalf("store called = %v, params = %+v, want ClassOffered false", store.assignCalled, store.assignParams)
+		}
+	})
+
 	t.Run("successful claim", func(t *testing.T) {
 		store := activeLessor()
 		store.node = claimableNode // pre-read: unowned, available, same region
 		cat := &fakeLessorCatalog{offers: map[string]bool{classKey("cn-gd", "dgx-spark-128g"): true}}
 		svc := newTestService(t, store, cat)
-		node, err := svc.AssignNode(context.Background(), "ag_1", "nd_9")
+		node, err := svc.AssignNode(context.Background(), "ag_1", "nd_9", " qnc_code\n")
 		if err != nil {
 			t.Fatalf("AssignNode: %v", err)
 		}
@@ -1176,6 +1192,9 @@ func TestAssignNode(t *testing.T) {
 		p := store.assignParams
 		if p.NodeID != "nd_9" || p.OwnerID != "u_1" || p.WalletID != "w_1" || p.AgentID != "ag_1" || p.ExpectedRegion != "cn-gd" {
 			t.Fatalf("assign params = %+v", p)
+		}
+		if !bytes.Equal(p.ClaimCodeHash, HashClaimCode("qnc_code")) || !p.ClassOffered {
+			t.Fatalf("assign params = %+v, want the hash of the trimmed code", p)
 		}
 		if node.OwnerID != "u_1" || node.Trust != TrustCommunity {
 			t.Fatalf("claimed node = %+v", node)

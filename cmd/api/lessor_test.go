@@ -154,10 +154,10 @@ func (f *fakeLessorService) UpdateProfile(_ context.Context, agentID, _, _ strin
 	return f.updateResult, nil
 }
 
-func (f *fakeLessorService) AssignNode(_ context.Context, agentID, nodeID string) (lessor.OwnerNode, error) {
+func (f *fakeLessorService) AssignNode(_ context.Context, agentID, nodeID, claimCode string) (lessor.OwnerNode, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.assignCalls = append(f.assignCalls, agentID+"|"+nodeID)
+	f.assignCalls = append(f.assignCalls, agentID+"|"+nodeID+"|"+claimCode)
 	if f.nodeErr != nil {
 		return lessor.OwnerNode{}, f.nodeErr
 	}
@@ -875,7 +875,7 @@ func TestLessorListNodesHandler(t *testing.T) {
 
 // TestLessorClaimNodeHandler pins POST /v1/lessors/nodes/{node_id}/claim:
 // 201 node shape, no-oracle 404, the typed 409 NO_CAPACITY eligibility gap,
-// Idempotency-Key, no request body.
+// Idempotency-Key, the required claim_code.
 func TestLessorClaimNodeHandler(t *testing.T) {
 	fake := &fakeLessorService{
 		node: lessor.OwnerNode{
@@ -886,8 +886,9 @@ func TestLessorClaimNodeHandler(t *testing.T) {
 	}
 	e := newLessorTestEnv(t, fake, nil)
 
-	// The claim has no body: the write is identified by the path.
-	status, hdr, body := e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_claim/claim", nil,
+	// The one-time claim code from the node travels in the body.
+	claim := []byte(`{"claim_code":"qnc_test"}`)
+	status, hdr, body := e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_claim/claim", claim,
 		map[string]string{"Idempotency-Key": "ag_lessor:claim-1"})
 	if status != http.StatusCreated {
 		t.Fatalf("status=%d body=%s, want 201", status, body)
@@ -902,12 +903,24 @@ func TestLessorClaimNodeHandler(t *testing.T) {
 	if node.NodeId != "nd_claim" || node.Trust != api.LessorNodeTrustCommunity || node.Status != api.LessorNodeStatusAvailable {
 		t.Fatalf("claimed node = %+v", node)
 	}
-	if len(fake.assignCalls) != 1 || fake.assignCalls[0] != "ag_lessor|nd_claim" {
+	if len(fake.assignCalls) != 1 || fake.assignCalls[0] != "ag_lessor|nd_claim|qnc_test" {
 		t.Fatalf("assign calls = %+v (identity must be principal-derived)", fake.assignCalls)
 	}
 
+	// A claim without a code never reaches the service: 400.
+	for i, bad := range []string{``, `{}`, `{"claim_code":"  "}`, `{"claim_code":"qnc_test","owner_id":"u_2"}`} {
+		status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_claim/claim", []byte(bad),
+			map[string]string{"Idempotency-Key": fmt.Sprintf("ag_lessor:claim-bad-%d", i)})
+		if status != http.StatusBadRequest {
+			t.Fatalf("claim body %q: status=%d body=%s, want 400", bad, status, body)
+		}
+	}
+	if len(fake.assignCalls) != 1 {
+		t.Fatalf("assign calls after bad bodies = %+v, want 1", fake.assignCalls)
+	}
+
 	// Missing Idempotency-Key: 400.
-	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_claim/claim", nil, nil)
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_claim/claim", claim, nil)
 	if status != http.StatusBadRequest || errCodeOf(t, body) != apierr.CodeIdempotencyKeyRequired {
 		t.Fatalf("missing key: status=%d body=%s, want 400 IDEMPOTENCY_KEY_REQUIRED", status, body)
 	}
@@ -916,7 +929,7 @@ func TestLessorClaimNodeHandler(t *testing.T) {
 	// leased or pool-deployed, F4) / disabled / retiring / region mismatch
 	// are all the SAME 404.
 	fake.nodeErr = lessor.ErrNodeNotFound
-	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_other/claim", nil,
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_other/claim", claim,
 		map[string]string{"Idempotency-Key": "ag_lessor:claim-404"})
 	if status != http.StatusNotFound || errCodeOf(t, body) != apierr.CodeInternal {
 		t.Fatalf("no-oracle claim: status=%d body=%s, want 404", status, body)
@@ -927,7 +940,7 @@ func TestLessorClaimNodeHandler(t *testing.T) {
 
 	// The eligibility gap is typed: 409 NO_CAPACITY.
 	fake.nodeErr = lessor.ErrNodeNotCommunityEligible
-	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_unoffered/claim", nil,
+	status, _, body = e.do(t, http.MethodPost, "/v1/lessors/nodes/nd_unoffered/claim", claim,
 		map[string]string{"Idempotency-Key": "ag_lessor:claim-409"})
 	if status != http.StatusConflict || errCodeOf(t, body) != apierr.CodeNoCapacity {
 		t.Fatalf("ineligible class: status=%d body=%s, want 409 NO_CAPACITY", status, body)

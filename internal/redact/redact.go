@@ -29,9 +29,9 @@ var (
 	// IsSensitiveKey so prefixed/camelCase names are covered.
 	kvRe = regexp.MustCompile(`(?i)("?)([A-Za-z_][A-Za-z0-9_.-]*)("?\s*[:=]\s*)("[^"]*"|'[^']*'|[^\s,;}&]+)`)
 	// Secret prefixes used by the platform: access/refresh/endpoint keys,
-	// pool session keys, single-use human approval tokens and webhook
-	// signing secrets.
-	tokenPrefixRe = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qls_|qht_|whsec_)[A-Za-z0-9_-]+`)
+	// pool session keys, single-use human approval tokens, node claim codes and
+	// webhook signing secrets.
+	tokenPrefixRe = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qls_|qht_|qnc_|whsec_)[A-Za-z0-9_-]+`)
 )
 
 // sensitiveSegments are key-name words that indicate a secret/credential.
@@ -154,7 +154,7 @@ func Redact(s string) string {
 	s = bearerRe.ReplaceAllString(s, "${1} "+replacement)
 	s = kvRe.ReplaceAllStringFunc(s, replaceKV)
 	s = tokenPrefixRe.ReplaceAllStringFunc(s, func(match string) string {
-		for _, prefix := range []string{"whsec_", "qla_", "qlr_", "qlk_", "qls_", "qht_"} {
+		for _, prefix := range []string{"whsec_", "qla_", "qlr_", "qlk_", "qls_", "qht_", "qnc_"} {
 			if strings.HasPrefix(match, prefix) {
 				return prefix + replacement
 			}

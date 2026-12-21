@@ -2427,7 +2427,11 @@ paths:
         DESIGN section 9.3: the acting lessor claims an unowned platform node
         for the user; the node becomes a community node (node_trust
         community, retention_enforcement owner_agreement, never
-        confidential). Preconditions, all in one transaction under the node
+        confidential). The caller proves control of the machine with the
+        one-time claim_code that the node obtains over its own mTLS control
+        channel (`nodeagent claim-code`; valid for 15 minutes); a wrong,
+        expired or used code is the same 404 as an unknown node.
+        Preconditions, all in one transaction under the node
         row lock: the acting user is an active lessor (non-active lessor ->
         the same 404 as an unknown node, no oracle); the node is unowned (a
         cross-owner claim cannot steal), not disabled, not retiring, and in
@@ -2444,6 +2448,12 @@ paths:
             minLength: 1
             maxLength: 128
         - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LessorNodeClaimRequest'
       responses:
         '201':
           description: Node claimed as an owned community node
@@ -3574,6 +3584,16 @@ components:
         updated_at:
           type: string
           format: date-time
+    LessorNodeClaimRequest:
+      type: object
+      additionalProperties: false
+      required: [claim_code]
+      properties:
+        claim_code:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: One-time code issued to the node over its mTLS control channel.
     LessorCalendarDeclareRequest:
       type: object
       additionalProperties: false

@@ -478,7 +478,7 @@ func TestSec_SI35_LessorWriteRouteSecurityStack(t *testing.T) {
 		{http.MethodPost, "/v1/lessors/applications", []byte(`{"display_name":"Farm","hardware_summary":"hw"}`)},
 		{http.MethodPost, "/v1/lessors/applications/lo_1/approve", []byte(`{"human_token":"qht_si35"}`)},
 		{http.MethodPut, "/v1/lessors/me", []byte(`{"display_name":"Farm 2"}`)},
-		{http.MethodPost, "/v1/lessors/nodes/n_1/claim", nil},
+		{http.MethodPost, "/v1/lessors/nodes/n_1/claim", []byte(`{"claim_code":"qnc_si35"}`)},
 	}
 	for _, wt := range writes {
 		t.Run(wt.method+" "+wt.path, func(t *testing.T) {
@@ -525,15 +525,7 @@ func TestSec_SI35_LessorWriteRouteSecurityStack(t *testing.T) {
 
 			// Key reuse with a different request: 409, no re-execution. The
 			// request hash binds method + path + canonical body.
-			var reuseReq *http.Request
-			if wt.body != nil {
-				reuseReq = f.signedRequest(f.priv, f.agent, wt.method, wt.path, []byte(`{"different":true}`), now.Unix())
-			} else {
-				// The claim write carries no body: reuse the key on a
-				// different path (a different method+path is also a
-				// different request).
-				reuseReq = f.signedRequest(f.priv, f.agent, http.MethodPut, "/v1/lessors/me", []byte(`{"display_name":"x"}`), now.Unix())
-			}
+			reuseReq := f.signedRequest(f.priv, f.agent, wt.method, wt.path, []byte(`{"different":true}`), now.Unix())
 			reuseReq.Header.Set("Idempotency-Key", key)
 			rec = httptest.NewRecorder()
 			h.ServeHTTP(rec, reuseReq)

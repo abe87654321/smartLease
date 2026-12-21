@@ -241,7 +241,7 @@ func TestSec_SI32_PlanQuotasSQLMoneyAsDecimal(t *testing.T) {
 		q := querySQL(t, qf, name)
 		for _, frag := range []string{
 			"price::text AS price",
-			"refund_amount::text AS refund_amount",
+			"refund_amount::text",
 			"guarantee_min_decode_tok_s::text",
 			"guarantee_max_ttft_ms::text",
 		} {

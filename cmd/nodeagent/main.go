@@ -4,11 +4,17 @@
 // additionally assembles the real data plane: HTTP runtime supervisor, per-lease
 // TLS gateway with key hashes/throttle/usage sink back to the control channel,
 // and the frpc tunnel supervisor/config process.
+//
+// `nodeagent claim-code` runs none of that: it asks the control plane for a
+// one-time code with this node's certificate, prints it and exits. The node's
+// owner passes the code to POST /v1/lessors/nodes/{node_id}/claim.
 package main
 
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -34,6 +40,7 @@ const (
 	defaultGatewayUpstream   = "http://127.0.0.1:9"
 	defaultNodeID            = "nodeagent"
 	defaultTunnelPort        = 7000
+	claimCodeTimeout         = 30 * time.Second
 )
 
 // Config configures the node agent process.
@@ -79,13 +86,17 @@ type Config struct {
 
 func main() {
 	logger := redact.NewLogger(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})
-	if err := run(logger); err != nil {
+	if err := run(logger, os.Args[1:], os.Stdout); err != nil {
 		logger.Error("nodeagent exited", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger) error {
+func run(logger *slog.Logger, args []string, stdout io.Writer) error {
+	claimCode := len(args) == 1 && args[0] == "claim-code"
+	if len(args) > 0 && !claimCode {
+		return errors.New("usage: nodeagent [claim-code]")
+	}
 	cfg, err := configFromEnv()
 	if err != nil {
 		return err
@@ -93,7 +104,39 @@ func run(logger *slog.Logger) error {
 	cfg.Logger = logger
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if claimCode {
+		return printClaimCode(ctx, cfg, stdout)
+	}
 	return runNode(ctx, cfg)
+}
+
+// printClaimCode requests this node's one-time claim code and prints it for
+// the operator. It goes to stdout only, never through the logger.
+func printClaimCode(ctx context.Context, cfg Config, stdout io.Writer) error {
+	control, err := newControlClient(cfg)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, claimCodeTimeout)
+	defer cancel()
+	res, err := control.RequestClaimCode(ctx)
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "node_id:    %s\nclaim_code: %s\nexpires_at: %s\n",
+		res.NodeID, res.ClaimCode, res.ExpiresAt.Format(time.RFC3339))
+	return err
+}
+
+// newControlClient builds the mTLS control-channel client from the node
+// certificate settings.
+func newControlClient(cfg Config) (*nodes.FakeNode, error) {
+	tlsCfg, err := nodes.LoadClientTLSConfig(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName)
+	if err != nil {
+		return nil, err
+	}
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
+	return nodes.NewFakeNode(nodes.FakeNodeConfig{BaseURL: cfg.APIURL, Client: client})
 }
 
 func configFromEnv() (Config, error) {
@@ -269,12 +312,7 @@ func runNode(ctx context.Context, cfg Config) error {
 	if cfg.FRPCBinary == "" {
 		cfg.FRPCBinary = tunnel.DefaultFRPCBinary
 	}
-	tlsCfg, err := nodes.LoadClientTLSConfig(cfg.CertFile, cfg.KeyFile, cfg.CAFile, cfg.ServerName)
-	if err != nil {
-		return err
-	}
-	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
-	fake, err := nodes.NewFakeNode(nodes.FakeNodeConfig{BaseURL: cfg.APIURL, Client: client})
+	fake, err := newControlClient(cfg)
 	if err != nil {
 		return err
 	}
