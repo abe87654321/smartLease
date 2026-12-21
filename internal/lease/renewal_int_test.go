@@ -1365,38 +1365,50 @@ func TestInt_CalendarBlockedRenewalExpiringAndGraceTerminates(t *testing.T) {
 		terminateAfterGrace(t, f.leaseID, f.walletID, f.periodEnd, 4)
 	})
 
-	// --- (4) explicit Renew: calendar declared AFTER the confirmation -----
-	// Q2 hard 409: the renewal is refused, the confirmation is NOT consumed
-	// (the transaction rolls back) and survives for a later attempt once the
-	// window is gone.
+	// --- (4) explicit Renew: self_use declared AFTER the confirmation -----
+	// Q2 hard 409: the renewal is refused (the later self_use window outranks
+	// the sold coverage — admission step 2 beats step 5), the confirmation
+	// is NOT consumed (the transaction rolls back) and survives for a later
+	// attempt once the window is cancelled — the sold coverage then admits
+	// the retry.
 	t.Run("explicit renew stays a hard 409 and the confirmation survives", func(t *testing.T) {
 		suffix := fmt.Sprintf("calrenew%d", time.Now().UnixNano())
 		pol := leaseTestPolicy()
 		pol.Renewal.Mode = "ask"
 		f := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", pol, start, 1)
-		// The node has NO calendar yet: the evaluation may create the
-		// confirmation and move the lease to expiring.
+		// The node is sellable: one sold window covers the NEW period. An
+		// owned node with NO window is not sellable at all (admission step 5
+		// -> no_capacity) and the gate would deny the renewal up front — the
+		// fixture needs coverage to reach the confirmation path.
 		seedOwnedCalendarNodeNoWindow(t, ctx, pool, "nd_cal_"+suffix, f.userID, start)
+		if _, err := pool.Exec(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, status, min_lead_hours, created_at, updated_at)
+			VALUES ($1, $2, $3, 'sold', $4, $5, 'declared', 0, $6, $6)`,
+			"na_calrenew_sold_"+suffix, "nd_cal_"+suffix, f.userID, f.periodEnd, f.periodEnd.AddDate(0, 0, 1).UTC(), start); err != nil {
+			t.Fatalf("declare sold window: %v", err)
+		}
 		attachLeaseNode(t, ctx, pool, f.leaseID, "nd_cal_"+suffix)
 
 		evalSvc := newRenewalService(t, pool, func() time.Time { return f.periodStart })
 		results, err := evalSvc.RunRenewalEvaluation(ctx)
 		if err != nil || len(results) != 1 || results[0].Action != "pending_confirmation" {
-			t.Fatalf("RunRenewalEvaluation = %+v err=%v, want pending_confirmation (no calendar yet)", results, err)
+			t.Fatalf("RunRenewalEvaluation = %+v err=%v, want pending_confirmation (only sold coverage, no self_use yet)", results, err)
 		}
 		confID := results[0].ConfirmationID
-		token := "qht_calrenew_" + suffix
-		approveRenewalConfirmation(t, ctx, pool, confID, f.userID, token, f.periodStart)
 
-		// The lessor declares a self_use window over the new period AFTER the
-		// confirmation was approved.
+		// The lessor declares a self_use window over the new period: step 2
+		// (self_use) outranks the sold coverage (step 5), so the calendar now
+		// blocks the period.
 		if _, err := pool.Exec(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, starts_at, ends_at, status, min_lead_hours, created_at, updated_at)
 			VALUES ($1, $2, $3, 'self_use', $4, $5, 'declared', 0, $6, $6)`,
 			"na_calrenew_"+suffix, "nd_cal_"+suffix, f.userID, f.periodEnd, f.periodEnd.AddDate(0, 0, 1).UTC(), f.periodStart); err != nil {
 			t.Fatalf("declare blocking self_use window: %v", err)
 		}
 
+		// The human approves at the renewal instant so the 15-min human token
+		// is still valid when Renew runs.
 		renewNow := f.periodStart.Add(2 * time.Hour)
+		token := "qht_calrenew_" + suffix
+		approveRenewalConfirmation(t, ctx, pool, confID, f.userID, token, renewNow)
 		renewSvc := newRenewalService(t, pool, func() time.Time { return renewNow })
 		_, err = renewSvc.Renew(ctx, lease.RenewInput{
 			LeaseID: f.leaseID, AgentID: f.agentID, ConfirmationID: confID, HumanToken: token,
@@ -1433,7 +1445,9 @@ func TestInt_CalendarBlockedRenewalExpiringAndGraceTerminates(t *testing.T) {
 }
 
 // seedOwnedCalendarNodeNoWindow seeds the owned node WITHOUT any calendar
-// window (the explicit-Renew fixture starts unblocked).
+// window. An owned node with no window is NOT sellable (admission step 5 ->
+// no_capacity), so the explicit-Renew fixture declares its own sellable
+// coverage (a sold window) after this.
 func seedOwnedCalendarNodeNoWindow(t *testing.T, ctx context.Context, pool *pgxpool.Pool, nodeID, ownerID string, now time.Time) {
 	t.Helper()
 	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)

@@ -410,10 +410,13 @@ func TestInt_PendingBatchFailClosedWithoutPlatformSigner(t *testing.T) {
 // undeclared-self-use recording (DECISIONS B3-04(7)): runtime use on an OWNED
 // node outside ANY declared window is exactly one deduped reputation
 // 'violation' per usage batch (ref_id = batch_id, one event, no drain); a
-// batch covered by a declared window records nothing; a replayed batch never
-// double-counts; a platform (unowned) node never records; and an unknown
-// region zone fails OPEN for the record — an uncheckable calendar must never
-// mint a false violation (the admission gate stays the fail-closed authority).
+// batch covered by a declared window records nothing; use AFTER the covering
+// window is cancelled records (no tenant-use exemption — a cancelled window
+// withdraws the coverage); a replayed batch never double-counts (its response
+// is Accepted:false/Duplicate:true); a platform (unowned) node never
+// records; and an unknown region zone fails OPEN for the record — an
+// uncheckable calendar must never mint a false violation (the admission gate
+// stays the fail-closed authority).
 func TestInt_UndeclaredSelfUseViolationDedupeAndFailOpen(t *testing.T) {
 	ctx := context.Background()
 	pool := openNodesTestPool(t)
@@ -491,8 +494,18 @@ func TestInt_UndeclaredSelfUseViolationDedupeAndFailOpen(t *testing.T) {
 		t.Fatalf("drain windows = %d err=%v, want 0 (a violation is never drained)", drainCount, err)
 	}
 
-	// (2) Replay of the SAME batch: accepted as duplicate, never double-counted.
-	report(nodeID, "ub_uncov_"+suffix, now, now.Add(time.Second))
+	// (2) Replay of the SAME batch: the idempotent insert is a no-op
+	// (ON CONFLICT DO NOTHING) -> Accepted:false, Duplicate:true. The
+	// undeclared-self-use record runs only for a NEW row (rows == 1), so a
+	// replay never double-counts.
+	replay, err := nodesSvc.ReportUsageBatch(ctx, nodeID, nodes.UsageBatchInput{
+		BatchID: "ub_uncov_" + suffix, LeaseID: leaseID,
+		TokensIn: 1_000_000, TokensOut: 0, TokensCache: 0,
+		WindowStart: now, WindowEnd: now.Add(time.Second),
+	})
+	if err != nil || replay.Accepted || !replay.Duplicate {
+		t.Fatalf("replay = %+v err=%v, want Accepted:false Duplicate:true", replay, err)
+	}
 	if n, _ := violations(); n != 1 {
 		t.Fatalf("violations after replay = %d, want 1 (deduped by batch id)", n)
 	}
@@ -511,7 +524,25 @@ func TestInt_UndeclaredSelfUseViolationDedupeAndFailOpen(t *testing.T) {
 		t.Fatalf("violations after covered batch = %d, want 1 (covered use is not undeclared)", n)
 	}
 
-	// (4) Platform node (no owner): never records, even for uncovered use.
+	// (4) The owner CANCELS the covering window: later use on the still-
+	// assigned tenant lease is uncovered -> exactly ONE more violation.
+	// There is no "a tenant lease exists" exemption — a cancelled window
+	// withdraws the coverage, so use after it is undeclared by definition
+	// (DECISIONS B3-04 fix round 2). The admission gate stays the
+	// fail-closed authority for NEW assignments; the record is a reputation
+	// signal, never a drain.
+	if _, err := pool.Exec(ctx, `UPDATE node_availability SET status = 'cancelled' WHERE id = $1`, "na_undself_"+suffix); err != nil {
+		t.Fatalf("cancel self_use window: %v", err)
+	}
+	report(nodeID, "ub_cancel_"+suffix, now.Add(4*time.Minute+30*time.Second), now.Add(4*time.Minute+30*time.Second+time.Second))
+	if n, _ := violations(); n != 2 {
+		t.Fatalf("violations after covered-window cancel = %d, want 2 (no tenant-use exemption after coverage cancel)", n)
+	}
+	if n := useEvents(nodeID); n != 2 {
+		t.Fatalf("events after cancel batch = %d, want 2", n)
+	}
+
+	// (5) Platform node (no owner): never records, even for uncovered use.
 	platformNode := "nd_undself_plat_" + suffix
 	if _, err := nodesSvc.Register(ctx, nodes.RegisterInput{
 		ID: platformNode, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
@@ -524,11 +555,11 @@ func TestInt_UndeclaredSelfUseViolationDedupeAndFailOpen(t *testing.T) {
 		t.Fatalf("attach platform node: %v", err)
 	}
 	report(platformNode, "ub_plat_"+suffix, now.Add(time.Minute), now.Add(time.Minute+time.Second))
-	if n, _ := violations(); n != 1 {
-		t.Fatalf("violations after platform batch = %d, want 1 (platform nodes are never recorded)", n)
+	if n, _ := violations(); n != 2 {
+		t.Fatalf("violations after platform batch = %d, want 2 (platform nodes are never recorded — the two are the earlier owned-node batches)", n)
 	}
 
-	// (5) Unknown region zone: fail OPEN for the reputation record — the
+	// (6) Unknown region zone: fail OPEN for the reputation record — the
 	// batch is accepted and NO violation is minted (an uncheckable calendar
 	// must never produce a false positive).
 	badRegion := "zz-bad_" + suffix
@@ -546,7 +577,7 @@ func TestInt_UndeclaredSelfUseViolationDedupeAndFailOpen(t *testing.T) {
 		t.Fatalf("move lease to bad-zone region: %v", err)
 	}
 	report(badNode, "ub_badtz_"+suffix, now.Add(90*time.Second), now.Add(90*time.Second+time.Second))
-	if n, _ := violations(); n != 1 {
-		t.Fatalf("violations after unknown-zone batch = %d, want 1 (unknown zone fails open for the record)", n)
+	if n, _ := violations(); n != 2 {
+		t.Fatalf("violations after unknown-zone batch = %d, want 2 (unknown zone fails open for the record)", n)
 	}
 }

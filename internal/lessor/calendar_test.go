@@ -761,3 +761,28 @@ func TestAdmissionCheck(t *testing.T) {
 		}
 	})
 }
+
+// TestWeeklyOccurrencesRejectsUnnormalizedDriverForm (B3-04 fix round 2):
+// the Postgres driver returns weekly wall clocks as 'HH24:MI:SS' and the db
+// layer (normalizeWallClock) strips the seconds BEFORE the predicate sees
+// them. If an un-normalized form ever reaches weeklyOccurrences or
+// nextWeeklyOccurrence (the windowLocked / lead path), parseWallClock
+// rejects it and the window expands to ZERO occurrences: a fail-closed miss
+// (no_capacity), never a silently wrong window.
+func TestWeeklyOccurrencesRejectsUnnormalizedDriverForm(t *testing.T) {
+	weekday := 5
+	startLocal := "22:00:00" // the driver's un-normalized form
+	endLocal := "23:00:00"
+	w := CalendarWindow{
+		Kind: CalendarKindWeekly, Status: CalendarStatusDeclared,
+		Weekday: &weekday, StartLocal: &startLocal, EndLocal: &endLocal,
+	}
+	spanStart := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+	spanEnd := spanStart.Add(48 * time.Hour)
+	if ivs := weeklyOccurrences(w, time.UTC, spanStart, spanEnd); len(ivs) != 0 {
+		t.Fatalf("un-normalized driver form expanded to %d occurrences, want 0 (parseWallClock rejects seconds)", len(ivs))
+	}
+	if s := nextWeeklyOccurrence(w, time.UTC, spanStart); !s.IsZero() {
+		t.Fatalf("nextWeeklyOccurrence (windowLocked/lead path) = %v, want zero (rejected)", s)
+	}
+}
