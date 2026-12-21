@@ -722,6 +722,12 @@ func (s *Store) DeclareCalendarWindow(ctx context.Context, params lessor.Calenda
 	if !node.OwnerID.Valid || node.OwnerID.String != params.OwnerID || node.RegionID != params.ProfileRegion {
 		return lessor.CalendarWindow{}, lessor.ErrNodeNotFound
 	}
+	// A retiring node is the same no-oracle 404 as an unknown one (B3-07:
+	// no new supply on a withdrawing node) — the GetNodeForCalendarUpdate
+	// retirement predicate, re-checked under the node row lock.
+	if node.Retiring {
+		return lessor.CalendarWindow{}, lessor.ErrNodeNotFound
+	}
 	// The region IANA zone is the authoritative input for weekly
 	// wall-clock expansion (fetched under the node lock, never supplied by
 	// the client). An unloadable zone is a server misconfiguration: fail

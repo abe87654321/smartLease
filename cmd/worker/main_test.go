@@ -3,6 +3,8 @@ package main
 import (
 	"testing"
 	"time"
+
+	"github.com/ql/compute-lease/internal/billing"
 )
 
 func TestConfigFromEnv(t *testing.T) {
@@ -30,6 +32,9 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("CALENDAR_DRAIN_INTERVAL", "")
 	t.Setenv("CALENDAR_DRAIN_LEAD", "")
 	t.Setenv("LESSOR_REPUTATION_INTERVAL", "")
+	t.Setenv("NODE_RETIRE_INTERVAL", "")
+	t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
+	t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
 	cfg, err := configFromEnv()
 	if err != nil {
 		t.Fatalf("configFromEnv defaults: %v", err)
@@ -49,6 +54,9 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.CalendarDrainInterval != defaultCalendarDrainInterval ||
 		cfg.CalendarDrainLead != defaultCalendarDrainLead ||
 		cfg.LessorReputationInterval != defaultLessorReputationInterval ||
+		cfg.NodeRetireInterval != defaultNodeRetireInterval ||
+		cfg.RetirementNoticeDays != defaultNodeRetirementNotice ||
+		cfg.OwnerRevenueShareBPS != billing.DefaultOwnerRevenueShareBPS ||
 		cfg.AppBaseURL != "https://app.ql.example" ||
 		cfg.DatabaseURL == "" || cfg.Now == nil {
 		t.Fatalf("config defaults = %+v", cfg)
@@ -71,6 +79,9 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("CALENDAR_DRAIN_INTERVAL", "2m")
 	t.Setenv("CALENDAR_DRAIN_LEAD", "20m")
 	t.Setenv("LESSOR_REPUTATION_INTERVAL", "30m")
+	t.Setenv("NODE_RETIRE_INTERVAL", "1m")
+	t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "7")
+	t.Setenv("OWNER_REVENUE_SHARE_BPS", "6000")
 	t.Setenv("APP_BASE_URL", "https://app.example.test")
 	cfg, err = configFromEnv()
 	if err != nil {
@@ -88,12 +99,15 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.CalendarDrainInterval != 2*time.Minute ||
 		cfg.CalendarDrainLead != 20*time.Minute ||
 		cfg.LessorReputationInterval != 30*time.Minute ||
+		cfg.NodeRetireInterval != 1*time.Minute ||
+		cfg.RetirementNoticeDays != 7 ||
+		cfg.OwnerRevenueShareBPS != 6000 ||
 		cfg.EndpointDomain != "ep.example.test" ||
 		cfg.AppBaseURL != "https://app.example.test" {
 		t.Fatalf("custom config = %+v", cfg)
 	}
 
-	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL"} {
+	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL"} {
 		for _, bad := range []string{"garbage", "0s", "-5s"} {
 			t.Setenv("BILLING_INTERVAL", "")
 			t.Setenv("USAGE_INTERVAL", "")
@@ -111,6 +125,28 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("CALENDAR_DRAIN_INTERVAL", "")
 			t.Setenv("CALENDAR_DRAIN_LEAD", "")
 			t.Setenv("LESSOR_REPUTATION_INTERVAL", "")
+			t.Setenv("NODE_RETIRE_INTERVAL", "")
+			t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
+			t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
+			t.Setenv(env, bad)
+			if _, err := configFromEnv(); err == nil {
+				t.Errorf("configFromEnv accepted %s=%q", env, bad)
+			}
+		}
+	}
+
+	// Whole-number B3 envs: NODE_RETIREMENT_NOTICE_DAYS is a positive
+	// integer (0 is invalid — a zero notice period is not a notice),
+	// OWNER_REVENUE_SHARE_BPS is an integer in 0..10000 (both endpoints
+	// legal — 0 turns the split off, it is NOT an unset sentinel).
+	for env, bads := range map[string][]string{
+		"NODE_RETIREMENT_NOTICE_DAYS": {"0", "-3", "garbage", "2.5"},
+		"OWNER_REVENUE_SHARE_BPS":     {"-1", "10001", "garbage"},
+	} {
+		for _, bad := range bads {
+			t.Setenv("NODE_RETIRE_INTERVAL", "")
+			t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
+			t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
 			t.Setenv(env, bad)
 			if _, err := configFromEnv(); err == nil {
 				t.Errorf("configFromEnv accepted %s=%q", env, bad)

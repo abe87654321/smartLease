@@ -205,3 +205,62 @@ func TestConfigFromEnvDevFakePayments(t *testing.T) {
 		})
 	}
 }
+
+// TestConfigFromEnvLessorSupplyEnv pins the B3-07/B3-08 server-owned money
+// and lifecycle envs: NODE_RETIREMENT_NOTICE_DAYS (whole days, positive —
+// the default 30 is applied by normalizeConfig, NOT here) and
+// OWNER_REVENUE_SHARE_BPS (0..10000, both endpoints legal — the default
+// 7000 IS applied here when unset, and an explicit 0 is never re-defaulted).
+func TestConfigFromEnvLessorSupplyEnv(t *testing.T) {
+	t.Setenv("APP_BASE_URL", "https://app.ql.example")
+	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
+	t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
+
+	cfg, err := configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv defaults: %v", err)
+	}
+	if cfg.RetirementNoticeDays != 0 {
+		t.Errorf("unset NODE_RETIREMENT_NOTICE_DAYS = %d, want 0 (normalizeConfig applies the default)", cfg.RetirementNoticeDays)
+	}
+	if cfg.OwnerRevenueShareBPS != 7000 {
+		t.Errorf("unset OWNER_REVENUE_SHARE_BPS = %d, want 7000", cfg.OwnerRevenueShareBPS)
+	}
+
+	// Valid values.
+	t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "7")
+	t.Setenv("OWNER_REVENUE_SHARE_BPS", "0")
+	cfg, err = configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv valid: %v", err)
+	}
+	if cfg.RetirementNoticeDays != 7 || cfg.OwnerRevenueShareBPS != 0 {
+		t.Errorf("valid = (%d, %d), want (7, 0)", cfg.RetirementNoticeDays, cfg.OwnerRevenueShareBPS)
+	}
+
+	t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "30")
+	t.Setenv("OWNER_REVENUE_SHARE_BPS", "10000")
+	cfg, err = configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv endpoints: %v", err)
+	}
+	if cfg.RetirementNoticeDays != 30 || cfg.OwnerRevenueShareBPS != 10000 {
+		t.Errorf("endpoints = (%d, %d), want (30, 10000)", cfg.RetirementNoticeDays, cfg.OwnerRevenueShareBPS)
+	}
+
+	// Invalid values fail closed.
+	for env, bads := range map[string][]string{
+		"NODE_RETIREMENT_NOTICE_DAYS": {"0", "-3", "garbage", "2.5"},
+		"OWNER_REVENUE_SHARE_BPS":     {"-1", "10001", "garbage"},
+	} {
+		for _, bad := range bads {
+			t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
+			t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
+			t.Setenv(env, bad)
+			if _, err := configFromEnv(); err == nil {
+				t.Errorf("configFromEnv accepted %s=%q", env, bad)
+			}
+		}
+	}
+}

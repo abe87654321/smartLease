@@ -370,10 +370,11 @@ func TestSec_SI36_CalendarNoOracleAndMapping(t *testing.T) {
 		"!node.OwnerID.Valid",
 		"node.OwnerID.String != params.OwnerID",
 		"node.RegionID != params.ProfileRegion",
+		"node.Retiring",
 		"lessor.ErrNodeNotFound",
 	} {
 		if !strings.Contains(dbDeclare, want) {
-			t.Errorf("Store.DeclareCalendarWindow missing owner/region pin %q", want)
+			t.Errorf("Store.DeclareCalendarWindow missing owner/region/retiring pin %q", want)
 		}
 	}
 	// The cancel transaction re-checks the owner of the locked window row;

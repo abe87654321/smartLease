@@ -148,7 +148,7 @@ func (w CalendarWindow) Locked(now time.Time, loc *time.Location) bool {
 	return w.windowLocked(now, loc)
 }
 
-// WeekdayText renders the weekday for the database ('' when unset).
+// WeekdayText renders the weekday for the database (the empty string when unset).
 func (w CalendarWindow) WeekdayText() string {
 	if w.Weekday == nil {
 		return ""
@@ -157,7 +157,7 @@ func (w CalendarWindow) WeekdayText() string {
 }
 
 // StartLocalText / EndLocalText render the weekly wall-clock fields for the
-// database ('' when unset — ad-hoc windows).
+// database (the empty string when unset; ad-hoc windows carry none).
 func (w CalendarWindow) StartLocalText() string {
 	if w.StartLocal == nil {
 		return ""
