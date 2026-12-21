@@ -24,6 +24,17 @@ FROM nodes
 WHERE id = $1
 FOR UPDATE;
 
+-- name: GetNodeOwner :one
+-- B3-08: the owner-attribution lookup for owner revenue. A lock-free plain
+-- SELECT taken inside the money transaction (the owner cannot change while
+-- the node serves a contract — the claim guard requires no active lease or
+-- deployment — so no row lock is needed and no new lock-order edge is
+-- introduced on the money paths). A missing node is an error (data drift:
+-- the money event references a node that must exist) — it fails closed.
+SELECT owner_id, region_id
+FROM nodes
+WHERE id = $1;
+
 -- name: UpdateNodeHeartbeat :execrows
 UPDATE nodes
 SET last_heartbeat = $2

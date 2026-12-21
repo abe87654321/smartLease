@@ -410,6 +410,24 @@ func (s *Service) ingestPlanUsageBatch(ctx context.Context, tx pgx.Tx, q *db.Que
 				}); err != nil {
 					return nil, err
 				}
+				// B3-08 (§6.16): the batch's node owns the plan OVERFLOW
+				// revenue share, in the SAME transaction (only the charged
+				// overflow accrues; the quota portion is prepaid and never
+				// attributed — DECISIONS B3-08). Runs after the renter-side
+				// ledger append (advisory lock already held).
+				if _, _, err := AppendOwnerRevenue(ctx, tx, OwnerRevenueWrite{
+					NodeID:     batch.NodeID,
+					RegionID:   contractRow.RegionID,
+					Currency:   walletRow.Currency,
+					Amount:     charged,
+					Kind:       LedgerOwnerRevenueAccrual,
+					RefID:      chargeID,
+					SourceKind: "usage",
+					ShareBPS:   s.ownerShareBPS,
+					CreatedAt:  now,
+				}); err != nil {
+					return nil, err
+				}
 				if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
 					AgentID:      billingNullableText(contractRow.AgentID),
 					UserID:       billingNullableText(walletRow.UserID),

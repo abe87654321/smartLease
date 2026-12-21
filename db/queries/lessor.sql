@@ -158,6 +158,20 @@ FROM lessor_accounts
 WHERE owner_id = $1
 ORDER BY region_id ASC, currency ASC;
 
+-- name: UpsertLessorAccountBalance :exec
+-- B3-08: the owner revenue account update, run in the SAME transaction as
+-- the charge/refund it mirrors (§6.16). The balance has NO zero floor:
+-- a reversal may drive it negative — a tracked owner liability, exact
+-- decimal (0024 deliberately has no CHECK (balance >= 0)). Delta is an
+-- exact decimal string (never a float — SI-1); the ON CONFLICT row is
+-- locked by the upsert for the transaction, so concurrent accruals for the
+-- same (owner, region, currency) serialize.
+INSERT INTO lessor_accounts (owner_id, region_id, currency, balance, updated_at)
+VALUES ($1, $2, $3, sqlc.arg(delta)::text::numeric, $4)
+ON CONFLICT (owner_id, region_id, currency) DO UPDATE
+SET balance = lessor_accounts.balance + EXCLUDED.balance,
+    updated_at = $4;
+
 -- name: ListOwnerRevenueByMonth :many
 -- Owner-scoped revenue read (§6.16): the ledger is the source of the
 -- accrual/reversal amounts. The ledger has no amount column — amounts are
@@ -636,3 +650,15 @@ WHERE pd.id = s.deployment_id
   AND s.revoked_at IS NULL
   AND s.expires_at > sqlc.arg(now)::timestamptz
 RETURNING s.id, s.contract_id, s.pool_key_id, s.region_id, c.wallet_id, c.agent_id;
+
+-- name: InsertPayout :one
+-- B3-08 payout stub (IMPLEMENTATION §6.16, SI-39): records the request
+-- ONLY — a 'pending' row, no rail, no real money. The status moves to
+-- paid/failed out-of-band when a real rail lands (launch gate); nothing in
+-- B3 transitions it, and no statement in this repository debits
+-- lessor_accounts or a wallet from the payouts path. Amount is an exact
+-- decimal string (never a float — SI-1); the 0024 CHECK (amount >= 0) is
+-- the backstop.
+INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
+VALUES ($1, $2, $3, $4, sqlc.arg(amount)::text::numeric, 'pending', $5)
+RETURNING id, owner_id, region_id, currency, amount::text AS amount, status, created_at;

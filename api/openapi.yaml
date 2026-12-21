@@ -1902,11 +1902,17 @@ paths:
       tags: [reports]
       operationId: getReportUsage
       summary: Token usage report
-      description: Token usage (in/out/cache-read, time-of-use split) for the requested window.
+      description: >-
+        Token usage (in/out/cache-read, time-of-use split) for the requested
+        window. Additive v1.2 Tier 3 (B3): `?group_by=lessor` aggregates the
+        wallet's owner-attributed rows per lessor, and owner-attributed rows
+        gain an additive per-owner line (display name untrusted); output is
+        byte-identical when no owner-attributed rows exist.
       parameters:
         - $ref: '#/components/parameters/FromQuery'
         - $ref: '#/components/parameters/ToQuery'
         - $ref: '#/components/parameters/FormatQuery'
+        - $ref: '#/components/parameters/GroupByQuery'
       responses:
         '200':
           $ref: '#/components/responses/Report'
@@ -1932,11 +1938,17 @@ paths:
       tags: [reports]
       operationId: getReportCost
       summary: Cost report
-      description: Rental, usage, credits, refunds and baseline comparison with cited source/date.
+      description: >-
+        Rental, usage, credits, refunds and baseline comparison with cited
+        source/date. Additive v1.2 Tier 3 (B3): `?group_by=lessor` aggregates
+        the wallet's owner-attributed rows per lessor, and owner-attributed
+        rows gain an additive per-owner line (display name untrusted);
+        output is byte-identical when no owner-attributed rows exist.
       parameters:
         - $ref: '#/components/parameters/FromQuery'
         - $ref: '#/components/parameters/ToQuery'
         - $ref: '#/components/parameters/FormatQuery'
+        - $ref: '#/components/parameters/GroupByQuery'
       responses:
         '200':
           $ref: '#/components/responses/Report'
@@ -2601,6 +2613,21 @@ components:
         type: string
         enum: [json, md]
         default: json
+    GroupByQuery:
+      name: group_by
+      in: query
+      required: false
+      description: >-
+        v1.2 Tier 3 (B3): additive grouping. `lessor` (supported by the
+        `usage` and `cost` reports only) aggregates the wallet's
+        owner-attributed rows (rental/usage/credit on nodes with a node
+        owner) per lessor — exact Money, source_refs, the lessor display
+        name marked untrusted. Without the parameter the output is
+        unchanged apart from additive per-owner lines on owner-attributed
+        rows.
+      schema:
+        type: string
+        enum: [lessor]
     EventAfterQuery:
       name: after
       in: query

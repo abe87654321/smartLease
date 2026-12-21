@@ -51,12 +51,20 @@ func (t Type) Valid() bool {
 	}
 }
 
+// GroupBy selects an additive report grouping (v1.2 Tier 3, B3-08, DESIGN
+// §6.1). Only the usage and cost reports support a value; empty means no
+// grouping (today's output plus the additive per-owner lines on
+// owner-attributed rows).
+const GroupByLessor = "lessor"
+
 // Query selects the report to generate for one wallet.
 type Query struct {
 	WalletID string
 	Type     Type
 	From     string
 	To       string
+	// GroupBy is an optional additive grouping (GroupByLessor); "" = none.
+	GroupBy string
 }
 
 // Report is the generated report content rendered as JSON or Markdown. Data and

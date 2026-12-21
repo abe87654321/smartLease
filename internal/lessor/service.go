@@ -96,6 +96,9 @@ var (
 	// ErrNodeNotCommunityEligible is returned when the node's class is not
 	// offered for the node's region, so it cannot be a community node (§9.3).
 	ErrNodeNotCommunityEligible = errors.New("lessor: node is not community-eligible in its region")
+	// ErrPayoutInvalid is returned for a malformed payout request (missing
+	// owner/region/wallet, invalid or negative amount).
+	ErrPayoutInvalid = errors.New("lessor: payout request invalid")
 )
 
 // ActorContext is the acting agent's owner (user) + wallet context.
@@ -428,6 +431,10 @@ type Config struct {
 	// server-side via NODE_RETIREMENT_NOTICE_DAYS — the owner never sets
 	// the effective time). Defaults to DefaultRetirementNotice.
 	RetirementNotice time.Duration
+	// PayoutRail records payout requests (B3-08: the Stub — a recorded
+	// 'pending' request + event + audit, no money movement). Nil leaves
+	// Service.RequestPayout failing closed with ErrPayoutUnavailable.
+	PayoutRail PayoutRail
 }
 
 // Service implements lessor onboarding, profiles, node ownership and the
@@ -440,6 +447,7 @@ type Service struct {
 	ttl              time.Duration
 	drainLead        time.Duration
 	retirementNotice time.Duration
+	payout           PayoutRail
 }
 
 // NewService builds a lessor service.
@@ -473,7 +481,35 @@ func NewService(store Store, cfg Config) (*Service, error) {
 		ttl:              ttl,
 		drainLead:        drainLead,
 		retirementNotice: retirementNotice,
+		payout:           cfg.PayoutRail,
 	}, nil
+}
+
+// RequestPayout validates one owner payout request and hands it to the
+// configured PayoutRail. B3-08 ships the Stub only: a recorded 'pending'
+// request + payout.requested event + audit row, NO money movement
+// (§6.16). Without a configured rail it fails closed — a payout request
+// is a write and must never silently no-op.
+func (s *Service) RequestPayout(ctx context.Context, in PayoutRequest) (PayoutRecord, error) {
+	if s.payout == nil {
+		return PayoutRecord{}, ErrPayoutUnavailable
+	}
+	if strings.TrimSpace(in.OwnerID) == "" || strings.TrimSpace(in.RegionID) == "" {
+		return PayoutRecord{}, fmt.Errorf("%w: owner_id and region_id are required", ErrPayoutInvalid)
+	}
+	if strings.TrimSpace(in.WalletID) == "" {
+		return PayoutRecord{}, fmt.Errorf("%w: wallet_id is required", ErrPayoutInvalid)
+	}
+	if !in.Amount.Valid() || in.Amount.IsNegative() {
+		return PayoutRecord{}, fmt.Errorf("%w: amount must be a valid non-negative amount", ErrPayoutInvalid)
+	}
+	if err := in.Amount.CheckCurrency(money.Currency(in.Currency)); err != nil {
+		return PayoutRecord{}, fmt.Errorf("%w: %v", ErrPayoutInvalid, err)
+	}
+	if in.Now.IsZero() {
+		in.Now = s.now()
+	}
+	return s.payout.RequestPayout(ctx, in)
 }
 
 // BuildOnboardingSubject builds the server-built confirmation subject and

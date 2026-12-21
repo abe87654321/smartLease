@@ -45,8 +45,10 @@ func etagMatches(ifNoneMatch, etag string) bool {
 }
 
 // serveReport renders one wallet-scoped report as JSON (default) or Markdown,
-// sets a content ETag and honours If-None-Match with 304.
-func (s *apiServer) serveReport(w http.ResponseWriter, r *http.Request, reportType, from, to, format string) {
+// sets a content ETag and honours If-None-Match with 304. groupBy is "" for
+// every report but usage/cost (B3-08: ?group_by=lessor); the service
+// validates the combination (unknown values and non-usage/cost types are 400).
+func (s *apiServer) serveReport(w http.ResponseWriter, r *http.Request, reportType, from, to, format, groupBy string) {
 	p, ok := auth.PrincipalFromContext(r.Context())
 	if !ok {
 		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
@@ -67,7 +69,7 @@ func (s *apiServer) serveReport(w http.ResponseWriter, r *http.Request, reportTy
 		return
 	}
 	report, err := s.reports.Generate(r.Context(), reports.Query{
-		WalletID: p.WalletID, Type: typ, From: from, To: to,
+		WalletID: p.WalletID, Type: typ, From: from, To: to, GroupBy: groupBy,
 	})
 	if err != nil {
 		switch {
@@ -123,32 +125,32 @@ func (s *apiServer) GetReportSummary(w http.ResponseWriter, r *http.Request, par
 	if params.Format != nil {
 		format = string(*params.Format)
 	}
-	s.serveReport(w, r, string(reports.TypeSummary), "", "", format)
+	s.serveReport(w, r, string(reports.TypeSummary), "", "", format, "")
 }
 
 // GetReportUsage implements GET /v1/reports/usage.
 func (s *apiServer) GetReportUsage(w http.ResponseWriter, r *http.Request, params api.GetReportUsageParams) {
-	s.serveReport(w, r, string(reports.TypeUsage), derefString(params.From), derefString(params.To), derefFormat(params.Format))
+	s.serveReport(w, r, string(reports.TypeUsage), derefString(params.From), derefString(params.To), derefFormat(params.Format), derefFormat(params.GroupBy))
 }
 
 // GetReportCost implements GET /v1/reports/cost.
 func (s *apiServer) GetReportCost(w http.ResponseWriter, r *http.Request, params api.GetReportCostParams) {
-	s.serveReport(w, r, string(reports.TypeCost), derefString(params.From), derefString(params.To), derefFormat(params.Format))
+	s.serveReport(w, r, string(reports.TypeCost), derefString(params.From), derefString(params.To), derefFormat(params.Format), derefFormat(params.GroupBy))
 }
 
 // GetReportPerformance implements GET /v1/reports/performance.
 func (s *apiServer) GetReportPerformance(w http.ResponseWriter, r *http.Request, params api.GetReportPerformanceParams) {
-	s.serveReport(w, r, string(reports.TypePerformance), derefString(params.From), derefString(params.To), derefFormat(params.Format))
+	s.serveReport(w, r, string(reports.TypePerformance), derefString(params.From), derefString(params.To), derefFormat(params.Format), "")
 }
 
 // GetReportSLA implements GET /v1/reports/sla.
 func (s *apiServer) GetReportSLA(w http.ResponseWriter, r *http.Request, params api.GetReportSLAParams) {
-	s.serveReport(w, r, string(reports.TypeSLA), derefString(params.From), derefString(params.To), derefFormat(params.Format))
+	s.serveReport(w, r, string(reports.TypeSLA), derefString(params.From), derefString(params.To), derefFormat(params.Format), "")
 }
 
 // GetReportAnomalies implements GET /v1/reports/anomalies.
 func (s *apiServer) GetReportAnomalies(w http.ResponseWriter, r *http.Request, params api.GetReportAnomaliesParams) {
-	s.serveReport(w, r, string(reports.TypeAnomalies), derefString(params.From), derefString(params.To), derefFormat(params.Format))
+	s.serveReport(w, r, string(reports.TypeAnomalies), derefString(params.From), derefString(params.To), derefFormat(params.Format), "")
 }
 
 func derefString(s *string) string {

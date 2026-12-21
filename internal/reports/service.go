@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -59,6 +60,19 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 	if !q.Type.Valid() {
 		return Report{}, fmt.Errorf("%w: %q", ErrUnsupportedType, q.Type)
 	}
+	// B3-08: additive grouping. Only the usage and cost reports support
+	// ?group_by=lessor; any other combination is a 400, and an unknown
+	// group_by value is a 400 (never silently ignored).
+	q.GroupBy = strings.TrimSpace(q.GroupBy)
+	switch q.GroupBy {
+	case "":
+	case GroupByLessor:
+		if q.Type != TypeUsage && q.Type != TypeCost {
+			return Report{}, fmt.Errorf("%w: group_by=%s is supported by the usage and cost reports only", ErrInvalidInput, q.GroupBy)
+		}
+	default:
+		return Report{}, fmt.Errorf("%w: unknown group_by %q", ErrInvalidInput, q.GroupBy)
+	}
 	now := s.now().UTC()
 	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
@@ -86,13 +100,17 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 	if err != nil {
 		return Report{}, err
 	}
-	data, err := loadReportData(ctx, qdb, wallet.ID, wallet.Currency, tz, w)
+	// B3-08: owner-attributed report rows are loaded for the usage and cost
+	// reports (the additive per-owner lines are present with or without
+	// ?group_by=lessor); all other report types keep loading nothing new.
+	lessorData := q.Type == TypeUsage || q.Type == TypeCost
+	data, err := loadReportData(ctx, qdb, wallet.ID, wallet.Currency, tz, w, lessorData)
 	if err != nil {
 		return Report{}, err
 	}
 	meta := buildMeta{
 		Region: wallet.RegionID, Currency: wallet.Currency, Timezone: tz,
-		Window: w, Now: now,
+		Window: w, Now: now, GroupByLessor: q.GroupBy == GroupByLessor,
 	}
 	var report Report
 	switch q.Type {
@@ -120,7 +138,7 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 	return report, nil
 }
 
-func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, timezone string, w window) (reportData, error) {
+func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, timezone string, w window, lessorData bool) (reportData, error) {
 	var out reportData
 
 	leaseRows, err := q.ListReportLeasesForWallet(ctx, walletID)
@@ -369,6 +387,148 @@ func loadReportData(ctx context.Context, q *db.Queries, walletID, currency, time
 			ek.RevokedAt = &t
 		}
 		out.endpointKeys = append(out.endpointKeys, ek)
+	}
+
+	// Owner-attributed rows (B3-08, DESIGN §6.1): loaded only for the usage
+	// and cost reports, and only for nodes with a node owner — every query
+	// filters n.owner_id IS NOT NULL, so a wallet whose rows are all on
+	// platform nodes (or pre-B3 rows) gets no rows and the output stays
+	// byte-identical.
+	if lessorData {
+		lessorCharges, err := q.SumWalletLessorLeaseCharges(ctx, db.SumWalletLessorLeaseChargesParams{
+			WalletID: walletID, Currency: currency,
+			WindowStart: reportTS(w.From), WindowStart_2: reportTS(w.To),
+		})
+		if err != nil {
+			return reportData{}, fmt.Errorf("reports: sum lessor lease charges: %w", err)
+		}
+		for _, row := range lessorCharges {
+			if !row.OwnerID.Valid || strings.TrimSpace(row.OwnerID.String) == "" {
+				continue
+			}
+			amt, err := parseDecimal(row.Amount)
+			if err != nil {
+				return reportData{}, err
+			}
+			out.lessorChargesByOwner = append(out.lessorChargesByOwner, lessorChargeAgg{
+				OwnerID: row.OwnerID.String, Kind: row.Kind, Amount: amt, Count: row.ChargeCount,
+				MinSeq: row.MinSeq, MaxSeq: row.MaxSeq,
+			})
+		}
+
+		lessorContractCharges, err := q.SumWalletLessorContractCharges(ctx, db.SumWalletLessorContractChargesParams{
+			WalletID: walletID, Currency: currency,
+			WindowStart: reportTS(w.From), WindowStart_2: reportTS(w.To),
+		})
+		if err != nil {
+			return reportData{}, fmt.Errorf("reports: sum lessor contract charges: %w", err)
+		}
+		for _, row := range lessorContractCharges {
+			if !row.OwnerID.Valid || strings.TrimSpace(row.OwnerID.String) == "" {
+				continue
+			}
+			amt, err := parseDecimal(row.Amount)
+			if err != nil {
+				return reportData{}, err
+			}
+			out.lessorChargesByOwner = append(out.lessorChargesByOwner, lessorChargeAgg{
+				OwnerID: row.OwnerID.String, Kind: row.Kind, Amount: amt, Count: row.ChargeCount,
+				MinSeq: row.MinSeq, MaxSeq: row.MaxSeq,
+			})
+		}
+
+		lessorLeaseTokens, err := q.SumWalletLessorLeaseTokens(ctx, db.SumWalletLessorLeaseTokensParams{
+			WalletID: walletID, WindowStart: reportTS(w.From), WindowStart_2: reportTS(w.To),
+		})
+		if err != nil {
+			return reportData{}, fmt.Errorf("reports: sum lessor lease tokens: %w", err)
+		}
+		for _, row := range lessorLeaseTokens {
+			if !row.OwnerID.Valid || strings.TrimSpace(row.OwnerID.String) == "" {
+				continue
+			}
+			out.lessorTokensByOwner = append(out.lessorTokensByOwner, lessorTokenAgg{
+				OwnerID:  row.OwnerID.String,
+				TokensIn: row.TokensIn, TokensOut: row.TokensOut, TokensCache: row.TokensCache,
+				Batches: row.Batches, PendingBatches: row.PendingBatches,
+			})
+		}
+
+		lessorContractTokens, err := q.SumWalletLessorContractTokens(ctx, db.SumWalletLessorContractTokensParams{
+			WalletID: walletID, WindowStart: reportTS(w.From), WindowStart_2: reportTS(w.To),
+		})
+		if err != nil {
+			return reportData{}, fmt.Errorf("reports: sum lessor contract tokens: %w", err)
+		}
+		for _, row := range lessorContractTokens {
+			if !row.OwnerID.Valid || strings.TrimSpace(row.OwnerID.String) == "" {
+				continue
+			}
+			out.lessorTokensByOwner = append(out.lessorTokensByOwner, lessorTokenAgg{
+				OwnerID:  row.OwnerID.String,
+				TokensIn: row.TokensIn, TokensOut: row.TokensOut, TokensCache: row.TokensCache,
+				Batches: row.Batches, PendingBatches: row.PendingBatches,
+			})
+		}
+
+		leaseOwners, err := q.ListWalletLeaseNodeOwners(ctx, walletID)
+		if err != nil {
+			return reportData{}, fmt.Errorf("reports: list lease node owners: %w", err)
+		}
+		for _, row := range leaseOwners {
+			if !row.OwnerID.Valid || strings.TrimSpace(row.OwnerID.String) == "" {
+				continue
+			}
+			out.lessorLeaseOwners = append(out.lessorLeaseOwners, lessorLeaseOwner{
+				LeaseID: row.LeaseID, OwnerID: row.OwnerID.String,
+			})
+		}
+
+		contractOwners, err := q.ListWalletContractBatchOwners(ctx, db.ListWalletContractBatchOwnersParams{
+			WalletID: walletID, WindowStart: reportTS(w.From), WindowStart_2: reportTS(w.To),
+		})
+		if err != nil {
+			return reportData{}, fmt.Errorf("reports: list contract batch owners: %w", err)
+		}
+		for _, row := range contractOwners {
+			if !row.OwnerID.Valid || strings.TrimSpace(row.OwnerID.String) == "" {
+				continue
+			}
+			out.lessorContractOwners = append(out.lessorContractOwners, lessorContractOwner{
+				ContractID: row.ContractID, OwnerID: row.OwnerID.String,
+			})
+		}
+
+		// Display names (hard rule 7: untrusted in the builder). Owners are
+		// the union of every owner id seen above.
+		ownerIDs := make(map[string]bool)
+		for _, row := range out.lessorChargesByOwner {
+			ownerIDs[row.OwnerID] = true
+		}
+		for _, row := range out.lessorTokensByOwner {
+			ownerIDs[row.OwnerID] = true
+		}
+		for _, row := range out.lessorLeaseOwners {
+			ownerIDs[row.OwnerID] = true
+		}
+		for _, row := range out.lessorContractOwners {
+			ownerIDs[row.OwnerID] = true
+		}
+		if len(ownerIDs) > 0 {
+			ids := make([]string, 0, len(ownerIDs))
+			for id := range ownerIDs {
+				ids = append(ids, id)
+			}
+			sort.Strings(ids)
+			names, err := q.ListLessorDisplayNames(ctx, ids)
+			if err != nil {
+				return reportData{}, fmt.Errorf("reports: list lessor display names: %w", err)
+			}
+			out.lessorDisplayNames = make(map[string]string, len(names))
+			for _, row := range names {
+				out.lessorDisplayNames[row.UserID] = row.DisplayName
+			}
+		}
 	}
 	return out, nil
 }

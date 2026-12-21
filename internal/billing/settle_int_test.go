@@ -948,7 +948,7 @@ func TestInt_SettleReleaseStateGuards(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			_, err = billing.SettleReleaseInTx(ctx, tx, cat, f.leaseID, clockNow)
+			_, err = billing.SettleReleaseInTx(ctx, tx, cat, f.leaseID, clockNow, 0)
 			_ = tx.Rollback(ctx)
 			if !errors.Is(err, billing.ErrLeaseNotActive) {
 				t.Fatalf("SettleReleaseInTx %s lease err = %v, want ErrLeaseNotActive", st, err)
@@ -971,7 +971,7 @@ func TestInt_SettleReleaseStateGuards(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = billing.SettleReleaseInTx(ctx, tx, cat, f.leaseID, clockNow)
+		_, err = billing.SettleReleaseInTx(ctx, tx, cat, f.leaseID, clockNow, 0)
 		_ = tx.Rollback(ctx)
 		if !errors.Is(err, billing.ErrNoOpenHold) {
 			t.Fatalf("SettleReleaseInTx suspended lease without open hold err = %v, want ErrNoOpenHold", err)

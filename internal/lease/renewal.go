@@ -1643,7 +1643,7 @@ func (s *Service) failSignedExpiredSlot(ctx context.Context, leaseID string, now
 		return TransitionResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := billing.SettleSchedulingFailInTx(ctx, tx, s.catalog, leaseID, now); err != nil &&
+	if _, err := billing.SettleSchedulingFailInTx(ctx, tx, s.catalog, leaseID, now, s.ownerShareBPS); err != nil &&
 		!errors.Is(err, billing.ErrNoOpenHold) {
 		return TransitionResult{}, err
 	}
@@ -1677,7 +1677,7 @@ func (s *Service) terminateExpiredLease(ctx context.Context, leaseID string, now
 		return TransitionResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := billing.SettleLeaseInTx(ctx, tx, s.catalog, leaseID, now); err != nil &&
+	if _, err := billing.SettleLeaseInTx(ctx, tx, s.catalog, leaseID, now, s.ownerShareBPS); err != nil &&
 		!errors.Is(err, billing.ErrNoOpenHold) {
 		return TransitionResult{}, err
 	}
@@ -1718,7 +1718,7 @@ func (s *Service) releaseSuspendedLease(ctx context.Context, leaseID string, now
 		return TransitionResult{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := billing.SettleReleaseInTx(ctx, tx, s.catalog, leaseID, now); err != nil &&
+	if _, err := billing.SettleReleaseInTx(ctx, tx, s.catalog, leaseID, now, s.ownerShareBPS); err != nil &&
 		!errors.Is(err, billing.ErrNoOpenHold) {
 		return TransitionResult{}, err
 	}

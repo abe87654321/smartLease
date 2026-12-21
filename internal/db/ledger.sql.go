@@ -81,9 +81,9 @@ func (q *Queries) GetLedgerTailSeq(ctx context.Context, regionID string) (int64,
 
 const insertLedgerEntry = `-- name: InsertLedgerEntry :exec
 INSERT INTO ledger_entries (
-    region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+    region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id
 ) VALUES (
-    $1, $2, $3, $4, $8::text::jsonb, $5, $6, $7
+    $1, $2, $3, $4, $8::text::jsonb, $5, $6, $7, $9
 )
 `
 
@@ -96,8 +96,12 @@ type InsertLedgerEntryParams struct {
 	Hash      []byte
 	CreatedAt pgtype.Timestamptz
 	Body      string
+	OwnerID   pgtype.Text
 }
 
+// B3-08: owner_id (0024) is additive-nullable and set only by the owner
+// revenue entries (owner.revenue_accrual / owner.revenue_reversal); it is
+// NOT part of the entry hash (the chain formula stays §6.7).
 func (q *Queries) InsertLedgerEntry(ctx context.Context, arg InsertLedgerEntryParams) error {
 	_, err := q.db.Exec(ctx, insertLedgerEntry,
 		arg.RegionID,
@@ -108,6 +112,7 @@ func (q *Queries) InsertLedgerEntry(ctx context.Context, arg InsertLedgerEntryPa
 		arg.Hash,
 		arg.CreatedAt,
 		arg.Body,
+		arg.OwnerID,
 	)
 	return err
 }

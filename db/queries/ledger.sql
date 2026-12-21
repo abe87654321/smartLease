@@ -37,8 +37,11 @@ WHERE region_id = $1 AND seq >= $2 AND seq <= $3
 ORDER BY seq ASC;
 
 -- name: InsertLedgerEntry :exec
+-- B3-08: owner_id (0024) is additive-nullable and set only by the owner
+-- revenue entries (owner.revenue_accrual / owner.revenue_reversal); it is
+-- NOT part of the entry hash (the chain formula stays §6.7).
 INSERT INTO ledger_entries (
-    region_id, seq, kind, ref_id, body, prev_hash, hash, created_at
+    region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id
 ) VALUES (
-    $1, $2, $3, $4, sqlc.arg(body)::text::jsonb, $5, $6, $7
+    $1, $2, $3, $4, sqlc.arg(body)::text::jsonb, $5, $6, $7, sqlc.narg(owner_id)
 );

@@ -137,6 +137,11 @@ type Config struct {
 	// RetirementNoticeDays is the node retirement notice period in whole
 	// days (DESIGN §9.3, default 30, env NODE_RETIREMENT_NOTICE_DAYS).
 	RetirementNoticeDays int
+	// OwnerRevenueShareBPS is the owner share of the revenue on the
+	// owner's node, in basis points (B3-08, DESIGN §0.3 decision C; env
+	// OWNER_REVENUE_SHARE_BPS, default 7000 = 70 %). 0 is a legal value
+	// (the platform keeps 100 %); the range is 0..10000.
+	OwnerRevenueShareBPS int
 }
 
 func main() {
@@ -266,6 +271,18 @@ func configFromEnv() (Config, error) {
 		}
 		nodeRetirementNotice = days
 	}
+	// OWNER_REVENUE_SHARE_BPS (B3-08): the owner share of the revenue on
+	// the owner's node (DESIGN §0.3 decision C), in basis points, 0..10000
+	// (default 7000 = 70 %). 0 is a legal value — the platform keeps 100
+	// % — so an unset variable (default) is distinct from an explicit 0.
+	ownerRevenueShareBPS := billing.DefaultOwnerRevenueShareBPS
+	if raw := strings.TrimSpace(os.Getenv("OWNER_REVENUE_SHARE_BPS")); raw != "" {
+		bps, err := strconv.Atoi(raw)
+		if err != nil || bps < 0 || bps > 10000 {
+			return Config{}, errors.New("OWNER_REVENUE_SHARE_BPS must be an integer in 0..10000")
+		}
+		ownerRevenueShareBPS = bps
+	}
 	return Config{
 		DatabaseURL:              dsn,
 		AppBaseURL:               appBase,
@@ -289,6 +306,7 @@ func configFromEnv() (Config, error) {
 		LessorReputationInterval: lessorReputationInterval,
 		NodeRetireInterval:       nodeRetireInterval,
 		RetirementNoticeDays:     nodeRetirementNotice,
+		OwnerRevenueShareBPS:     ownerRevenueShareBPS,
 		Now:                      time.Now,
 		Logger:                   slog.Default(),
 	}, nil
@@ -377,13 +395,19 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return fmt.Errorf("catalog seed: %w", err)
 	}
-	billingSvc, err := billing.NewService(pool, catalog, billing.Config{Now: cfg.Now, PlatformSigner: cfg.PlatformSigner})
+	billingSvc, err := billing.NewService(pool, catalog, billing.Config{
+		Now: cfg.Now, PlatformSigner: cfg.PlatformSigner,
+		OwnerRevenueShareBPS: cfg.OwnerRevenueShareBPS,
+	})
 	if err != nil {
 		return err
 	}
 	leaseSvc, err := lease.NewRenewalService(pool, catalog, lease.Config{
 		AppBaseURL: cfg.AppBaseURL,
 		Now:        cfg.Now,
+		// B3-08: renewal-tick / suspended-release / scheduling-fail
+		// settlements attribute owner revenue in the same transaction.
+		OwnerRevenueShareBPS: cfg.OwnerRevenueShareBPS,
 	})
 	if err != nil {
 		return err
@@ -395,6 +419,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		Now:              cfg.Now,
 		DrainLead:        cfg.CalendarDrainLead,
 		RetirementNotice: time.Duration(cfg.RetirementNoticeDays) * 24 * time.Hour,
+		// B3-08: the payout stub records requests only (no rail, no real
+		// money — IMPLEMENTATION §6.16).
+		PayoutRail: db.NewPayoutStub(store),
 	})
 	if err != nil {
 		return err
@@ -407,7 +434,7 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	slaSvc, err := sla.NewService(pool, sla.Config{Now: cfg.Now, EndpointDomain: cfg.EndpointDomain})
+	slaSvc, err := sla.NewService(pool, sla.Config{Now: cfg.Now, EndpointDomain: cfg.EndpointDomain, OwnerRevenueShareBPS: cfg.OwnerRevenueShareBPS})
 	if err != nil {
 		return err
 	}

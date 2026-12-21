@@ -297,6 +297,23 @@ func (s *Service) ingestUsageBatch(ctx context.Context, nodeID, batchID string, 
 		}); err != nil {
 			return nil, err
 		}
+		// B3-08 (§6.16): the batch's node owns the usage revenue share, in
+		// the SAME transaction. Only the CHARGED part accrues — the
+		// absorbed part was never money. Runs after the renter-side ledger
+		// append (advisory lock already held; lessor_accounts last).
+		if _, _, err := AppendOwnerRevenue(ctx, tx, OwnerRevenueWrite{
+			NodeID:     nodeID,
+			RegionID:   leaseRow.RegionID,
+			Currency:   walletRow.Currency,
+			Amount:     charged,
+			Kind:       LedgerOwnerRevenueAccrual,
+			RefID:      chargeID,
+			SourceKind: "usage",
+			ShareBPS:   s.ownerShareBPS,
+			CreatedAt:  now,
+		}); err != nil {
+			return nil, err
+		}
 		if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
 			AgentID:      billingNullableText(leaseRow.AgentID),
 			UserID:       billingNullableText(walletRow.UserID),
@@ -552,6 +569,23 @@ func (s *Service) ingestFlowUsageBatch(ctx context.Context, tx pgx.Tx, q *db.Que
 			ID: chargeID, LeaseID: pgtype.Text{}, ContractID: billingNullableText(contractRow.ID), Kind: "usage",
 			Currency: walletRow.Currency, WindowStart: ts(windowStart), WindowEnd: ts(windowEnd),
 			LedgerSeq: entry.Seq, Amount: charged.ValueString(),
+		}); err != nil {
+			return nil, err
+		}
+		// B3-08 (§6.16): the batch's node owns the flow usage revenue share,
+		// in the SAME transaction (only the charged part accrues; absorbed
+		// was never money). Runs after the renter-side ledger append
+		// (advisory lock already held; lessor_accounts last).
+		if _, _, err := AppendOwnerRevenue(ctx, tx, OwnerRevenueWrite{
+			NodeID:     batch.NodeID,
+			RegionID:   contractRow.RegionID,
+			Currency:   walletRow.Currency,
+			Amount:     charged,
+			Kind:       LedgerOwnerRevenueAccrual,
+			RefID:      chargeID,
+			SourceKind: "usage",
+			ShareBPS:   s.ownerShareBPS,
+			CreatedAt:  now,
 		}); err != nil {
 			return nil, err
 		}

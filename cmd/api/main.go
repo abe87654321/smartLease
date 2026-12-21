@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/pricing"
@@ -222,6 +223,19 @@ func configFromEnv() (Config, error) {
 			return Config{}, errors.New("NODE_RETIREMENT_NOTICE_DAYS must be a positive integer number of days")
 		}
 		cfg.RetirementNoticeDays = days
+	}
+	// OWNER_REVENUE_SHARE_BPS (B3-08): the owner share of the revenue on
+	// the owner's node (DESIGN §0.3 decision C), in basis points, 0..10000
+	// (default 7000 = 70 %). 0 is a legal value (the platform keeps 100 %),
+	// so the default is applied HERE when the variable is unset —
+	// normalizeConfig must never re-default from an explicit zero.
+	cfg.OwnerRevenueShareBPS = billing.DefaultOwnerRevenueShareBPS
+	if raw := strings.TrimSpace(os.Getenv("OWNER_REVENUE_SHARE_BPS")); raw != "" {
+		bps, err := strconv.Atoi(raw)
+		if err != nil || bps < 0 || bps > 10000 {
+			return Config{}, errors.New("OWNER_REVENUE_SHARE_BPS must be an integer in 0..10000")
+		}
+		cfg.OwnerRevenueShareBPS = bps
 	}
 	if nodeAddr := strings.TrimSpace(os.Getenv("NODE_CONTROL_ADDR")); nodeAddr != "" {
 		certFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_CERT_FILE"))

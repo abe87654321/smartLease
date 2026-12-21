@@ -63,6 +63,10 @@ type LedgerAppendInput struct {
 	RefID     string
 	Body      json.RawMessage
 	CreatedAt time.Time
+	// OwnerID is set only by the B3-08 owner revenue entries
+	// (owner.revenue_accrual / owner.revenue_reversal); empty stores NULL.
+	// It is not part of the entry hash (the chain formula stays §6.7).
+	OwnerID string
 }
 
 // LedgerAppendResult is the newly appended entry.
@@ -197,6 +201,12 @@ func AppendLedgerEntry(ctx context.Context, tx DBTX, in LedgerAppendInput) (Ledg
 	if err != nil {
 		return LedgerAppendResult{}, err
 	}
+	// owner_id is stored as NULL for every non-owner entry (pre-B3 rows and
+	// all renter-side money entries); an FK to users makes '' fail closed.
+	var ownerID pgtype.Text
+	if strings.TrimSpace(in.OwnerID) != "" {
+		ownerID = pgtype.Text{String: in.OwnerID, Valid: true}
+	}
 	if err := q.InsertLedgerEntry(ctx, InsertLedgerEntryParams{
 		RegionID:  in.RegionID,
 		Seq:       seq,
@@ -206,6 +216,7 @@ func AppendLedgerEntry(ctx context.Context, tx DBTX, in LedgerAppendInput) (Ledg
 		Hash:      ledgerHashBytes(hash),
 		CreatedAt: pgtype.Timestamptz{Time: createdAt, Valid: true},
 		Body:      string(canonicalBody),
+		OwnerID:   ownerID,
 	}); err != nil {
 		return LedgerAppendResult{}, fmt.Errorf("db: ledger insert entry: %w", err)
 	}

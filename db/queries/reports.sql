@@ -205,3 +205,124 @@ FROM endpoint_keys ek
 JOIN leases l ON l.id = ek.lease_id
 WHERE l.wallet_id = $1
 ORDER BY ek.lease_id, ek.created_at, ek.id;
+
+-- Lessor supply (B3-08, DESIGN.md §6.1): owner-attributed report rows.
+-- Every query is wallet-scoped (hard rule 10) and returns rows only for
+-- nodes with a node owner (n.owner_id IS NOT NULL) — a wallet whose rows
+-- are all on platform nodes gets NO rows back, so the report output stays
+-- byte-identical. Only NODE-ATTRIBUTED money kinds count: rental/usage
+-- charges and SLA credits (the lease's node); the plan purchase, plan
+-- expiry refunds and plan guarantee credits are prepaid-price money, never
+-- attributed to a node (DECISIONS B3-08).
+
+-- name: SumWalletLessorLeaseCharges :many
+SELECT n.owner_id,
+       c.kind,
+       SUM(c.amount)::text AS amount,
+       COUNT(*)::bigint AS charge_count,
+       MIN(c.ledger_seq)::bigint AS min_seq,
+       MAX(c.ledger_seq)::bigint AS max_seq
+FROM charges c
+JOIN leases l ON l.id = c.lease_id
+JOIN nodes n ON n.id = l.node_id
+WHERE l.wallet_id = $1
+  AND c.currency = $2
+  AND c.kind IN ('rental_hour', 'usage', 'credit')
+  AND c.window_start >= $3
+  AND c.window_start < $4
+  AND n.owner_id IS NOT NULL
+GROUP BY n.owner_id, c.kind
+ORDER BY n.owner_id, c.kind;
+
+-- name: SumWalletLessorContractCharges :many
+-- Flow/plan OVERFLOW usage charges on owned nodes (the charge row carries
+-- the usage batch's node through usage_batches.charge_id; the wallet joins
+-- through the token contract exactly like the other contract report reads).
+SELECT n.owner_id,
+       c.kind,
+       SUM(c.amount)::text AS amount,
+       COUNT(*)::bigint AS charge_count,
+       MIN(c.ledger_seq)::bigint AS min_seq,
+       MAX(c.ledger_seq)::bigint AS max_seq
+FROM charges c
+JOIN usage_batches ub ON ub.charge_id = c.id
+JOIN contracts ct ON ct.id = c.contract_id
+JOIN nodes n ON n.id = ub.node_id
+WHERE ct.wallet_id = $1
+  AND c.currency = $2
+  AND c.kind = 'usage'
+  AND c.window_start >= $3
+  AND c.window_start < $4
+  AND n.owner_id IS NOT NULL
+GROUP BY n.owner_id, c.kind
+ORDER BY n.owner_id, c.kind;
+
+-- name: SumWalletLessorLeaseTokens :many
+SELECT n.owner_id,
+       COALESCE(SUM(ub.tokens_in), 0)::bigint AS tokens_in,
+       COALESCE(SUM(ub.tokens_out), 0)::bigint AS tokens_out,
+       COALESCE(SUM(ub.tokens_cache), 0)::bigint AS tokens_cache,
+       COUNT(*)::bigint AS batches,
+       COUNT(*) FILTER (WHERE ub.ingested_at IS NULL)::bigint AS pending_batches
+FROM usage_batches ub
+JOIN leases l ON l.id = ub.lease_id
+JOIN nodes n ON n.id = ub.node_id
+WHERE l.wallet_id = $1
+  AND ub.window_start >= $2
+  AND ub.window_start < $3
+  AND n.owner_id IS NOT NULL
+GROUP BY n.owner_id
+ORDER BY n.owner_id;
+
+-- name: SumWalletLessorContractTokens :many
+SELECT n.owner_id,
+       COALESCE(SUM(ub.tokens_in), 0)::bigint AS tokens_in,
+       COALESCE(SUM(ub.tokens_out), 0)::bigint AS tokens_out,
+       COALESCE(SUM(ub.tokens_cache), 0)::bigint AS tokens_cache,
+       COUNT(*)::bigint AS batches,
+       COUNT(*) FILTER (WHERE ub.ingested_at IS NULL)::bigint AS pending_batches
+FROM usage_batches ub
+JOIN contracts ct ON ct.id = ub.contract_id
+JOIN nodes n ON n.id = ub.node_id
+WHERE ct.wallet_id = $1
+  AND ub.window_start >= $2
+  AND ub.window_start < $3
+  AND n.owner_id IS NOT NULL
+GROUP BY n.owner_id
+ORDER BY n.owner_id;
+
+-- name: ListWalletLeaseNodeOwners :many
+-- The per-lease owner line: the node owner of each wallet lease (a lease
+-- whose node is platform or unassigned has no row — no owner line).
+SELECT l.id AS lease_id,
+       n.owner_id
+FROM leases l
+JOIN nodes n ON n.id = l.node_id
+WHERE l.wallet_id = $1
+  AND n.owner_id IS NOT NULL
+ORDER BY l.id;
+
+-- name: ListWalletContractBatchOwners :many
+-- The per-contract owner lines: the DISTINCT node owners of the contract's
+-- usage batches IN THE WINDOW (a contract whose in-window batches are all
+-- on platform nodes has no row; batches outside the window never count).
+SELECT DISTINCT ct.id AS contract_id,
+       n.owner_id
+FROM usage_batches ub
+JOIN contracts ct ON ct.id = ub.contract_id
+JOIN nodes n ON n.id = ub.node_id
+WHERE ct.wallet_id = $1
+  AND ub.window_start >= $2
+  AND ub.window_start < $3
+  AND n.owner_id IS NOT NULL
+ORDER BY ct.id, n.owner_id;
+
+-- name: ListLessorDisplayNames :many
+-- The report display names (hard rule 7: third-party text — the builder
+-- marks them untrusted: true). Owners without a profile row simply have no
+-- row (the builder omits the display name, keeps the owner id).
+SELECT user_id,
+       display_name
+FROM lessor_profiles
+WHERE user_id = ANY(sqlc.arg(ids)::text[])
+ORDER BY user_id;

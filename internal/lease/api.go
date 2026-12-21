@@ -534,7 +534,7 @@ func (s *Service) Cancel(ctx context.Context, in CancelInput) (CancelResult, err
 		return CancelResult{}, ErrInvalidStateTransition
 	}
 
-	settlement, err := billing.SettleCancelInTx(ctx, tx, s.catalog, row.ID, now)
+	settlement, err := billing.SettleCancelInTx(ctx, tx, s.catalog, row.ID, now, s.ownerShareBPS)
 	if err != nil && !errors.Is(err, billing.ErrNoOpenHold) {
 		return CancelResult{}, err
 	}

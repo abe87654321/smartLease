@@ -65,6 +65,10 @@ type AppendInput struct {
 	RefID     string
 	Body      json.RawMessage
 	CreatedAt time.Time
+	// OwnerID is set only by the B3-08 owner revenue entries
+	// (owner.revenue_accrual / owner.revenue_reversal); empty stores NULL.
+	// It is not part of the entry hash (the chain formula stays §6.7).
+	OwnerID string
 }
 
 // ComputeHash computes the ledger entry hash defined by IMPLEMENTATION.md
@@ -112,6 +116,7 @@ func Append(ctx context.Context, tx pgx.Tx, in AppendInput) (Entry, error) {
 		RefID:     in.RefID,
 		Body:      in.Body,
 		CreatedAt: in.CreatedAt,
+		OwnerID:   in.OwnerID,
 	})
 	if err != nil {
 		return Entry{}, ledgerizeDBError(err)

@@ -109,6 +109,11 @@ type Config struct {
 	// (DESIGN §9.3: default 4 h, server-configurable via LEASE_MIN_SLOT_HOURS).
 	// <= 0 uses pricing.DefaultMinSlotHours.
 	MinSlotHours int
+	// OwnerRevenueShareBPS is the server-configured owner share (B3-08,
+	// DESIGN §0.3 decision C, default 7000 via OWNER_REVENUE_SHARE_BPS)
+	// forwarded to the in-transaction settlements the lease service runs
+	// (cancel, renewal ticks, suspended release, scheduling-fail).
+	OwnerRevenueShareBPS int
 }
 
 // RenewalOverride optionally overrides the policy renewal snapshot for a lease.
@@ -181,6 +186,7 @@ type Service struct {
 	now             func() time.Time
 	confirmationTTL time.Duration
 	minSlotHours    int
+	ownerShareBPS   int
 }
 
 // NewService validates dependencies and builds the lease service.
@@ -217,6 +223,9 @@ func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 	if cfg.MinSlotHours <= 0 {
 		cfg.MinSlotHours = pricing.DefaultMinSlotHours
 	}
+	if err := billing.ValidateOwnerRevenueShareBPS(cfg.OwnerRevenueShareBPS); err != nil {
+		return nil, err
+	}
 	return &Service{
 		db:              beginner,
 		catalog:         catalog,
@@ -225,6 +234,7 @@ func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 		now:             cfg.Now,
 		confirmationTTL: cfg.ConfirmationTTL,
 		minSlotHours:    cfg.MinSlotHours,
+		ownerShareBPS:   cfg.OwnerRevenueShareBPS,
 	}, nil
 }
 

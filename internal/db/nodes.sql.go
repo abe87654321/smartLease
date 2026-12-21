@@ -361,6 +361,30 @@ func (q *Queries) GetNodeByIDForUpdate(ctx context.Context, id string) (Node, er
 	return i, err
 }
 
+const getNodeOwner = `-- name: GetNodeOwner :one
+SELECT owner_id, region_id
+FROM nodes
+WHERE id = $1
+`
+
+type GetNodeOwnerRow struct {
+	OwnerID  pgtype.Text
+	RegionID string
+}
+
+// B3-08: the owner-attribution lookup for owner revenue. A lock-free plain
+// SELECT taken inside the money transaction (the owner cannot change while
+// the node serves a contract — the claim guard requires no active lease or
+// deployment — so no row lock is needed and no new lock-order edge is
+// introduced on the money paths). A missing node is an error (data drift:
+// the money event references a node that must exist) — it fails closed.
+func (q *Queries) GetNodeOwner(ctx context.Context, id string) (GetNodeOwnerRow, error) {
+	row := q.db.QueryRow(ctx, getNodeOwner, id)
+	var i GetNodeOwnerRow
+	err := row.Scan(&i.OwnerID, &i.RegionID)
+	return i, err
+}
+
 const getPoolDeploymentByID = `-- name: GetPoolDeploymentByID :one
 SELECT id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at
 FROM pool_deployments

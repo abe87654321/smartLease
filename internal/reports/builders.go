@@ -18,6 +18,11 @@ type buildMeta struct {
 	Timezone string
 	Window   window
 	Now      time.Time
+	// GroupByLessor is true when the query requested ?group_by=lessor
+	// (B3-08): the usage/cost builders add the by_lessor section. The
+	// additive per-owner lines on owner-attributed rows are present
+	// regardless of this flag.
+	GroupByLessor bool
 }
 
 type leaseInfo struct {
@@ -97,6 +102,38 @@ type usageContractAgg struct {
 	PendingBatches int64
 }
 
+// Owner-attributed (lessor) rows (B3-08, DESIGN §6.1): loaded only for the
+// usage and cost reports, and only for nodes with a node owner. Empty for
+// wallets whose rows are all on platform nodes, so those reports stay
+// byte-identical.
+type lessorChargeAgg struct {
+	OwnerID string
+	Kind    string
+	Amount  decimal.Decimal
+	Count   int64
+	MinSeq  int64
+	MaxSeq  int64
+}
+
+type lessorTokenAgg struct {
+	OwnerID        string
+	TokensIn       int64
+	TokensOut      int64
+	TokensCache    int64
+	Batches        int64
+	PendingBatches int64
+}
+
+type lessorLeaseOwner struct {
+	LeaseID string
+	OwnerID string
+}
+
+type lessorContractOwner struct {
+	ContractID string
+	OwnerID    string
+}
+
 type slaSampleRow struct {
 	LeaseID string
 	At      time.Time
@@ -140,10 +177,18 @@ type reportData struct {
 	contractChargesByKind     []contractChargeAgg
 	contractChargesByContract []contractChargeAgg
 	usageByContract           []usageContractAgg
-	slaSamples                []slaSampleRow
-	duplicates                []duplicateChargeRow
-	failedConfirmations       []failedConfirmationRow
-	endpointKeys              []endpointKeyRow
+	// Owner-attributed rows (B3-08); nil for every report but usage/cost.
+	lessorChargesByOwner []lessorChargeAgg
+	lessorTokensByOwner  []lessorTokenAgg
+	lessorLeaseOwners    []lessorLeaseOwner
+	lessorContractOwners []lessorContractOwner
+	// owner_id -> public profile display name (owners without a profile row
+	// have no entry; the builder then omits the display name, keeps the id).
+	lessorDisplayNames  map[string]string
+	slaSamples          []slaSampleRow
+	duplicates          []duplicateChargeRow
+	failedConfirmations []failedConfirmationRow
+	endpointKeys        []endpointKeyRow
 }
 
 // figureRecorder records a source_ref for every figure added to report data.
@@ -210,6 +255,52 @@ func metricLeaseRef(kind, leaseID string, from, to time.Time) string {
 // source_ref per (metric, contract_id, window).
 func metricContractRef(kind, contractID string, from, to time.Time) string {
 	return fmt.Sprintf("metric:%s:%s:%s:%s", kind, contractID, from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+}
+
+// metricLessorRef is the B3-08 per-owner analogue of metricLeaseRef: one
+// source_ref per (metric, owner_id, window).
+func metricLessorRef(kind, ownerID string, from, to time.Time) string {
+	return fmt.Sprintf("metric:%s:%s:%s:%s", kind, ownerID, from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339))
+}
+
+// lessorDisplayNameNote renders an owner's agent-supplied public display
+// name in the Note shape (hard rule 7: third-party text carries
+// untrusted: true — the same shape as the lessor public profile, B3-03).
+// An owner without a public profile row gets nil: the builder omits the
+// display name and keeps the owner id.
+func lessorDisplayNameNote(d reportData, ownerID string) map[string]any {
+	name, ok := d.lessorDisplayNames[ownerID]
+	if !ok {
+		return nil
+	}
+	return map[string]any{"text": name, "untrusted": true}
+}
+
+// lessorOwnerLine is the additive per-owner line on an owner-attributed
+// report row (DESIGN §6.1, B3-08): always the owner id, plus the untrusted
+// display name when a public profile exists.
+func lessorOwnerLine(d reportData, ownerID string) map[string]any {
+	line := map[string]any{"id": ownerID}
+	if note := lessorDisplayNameNote(d, ownerID); note != nil {
+		line["display_name"] = note
+	}
+	return line
+}
+
+// lessorOwnersOf returns the sorted distinct node owners of one contract's
+// in-window usage batches (B3-08 additive per-contract line).
+func lessorOwnersOf(rows []lessorContractOwner, contractID string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, row := range rows {
+		if row.ContractID != contractID || seen[row.OwnerID] {
+			continue
+		}
+		seen[row.OwnerID] = true
+		out = append(out, row.OwnerID)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // chargeKindRows merges the wallet's lease charge rows and flow contract
@@ -725,6 +816,14 @@ func BuildUsage(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, err
 			"source_ref":      ref,
 		}
 	}
+	// B3-08 (DESIGN §6.1): additive per-owner line on owner-attributed rows
+	// — the node owner of the lease. Present only for leases whose node has
+	// an owner, so wallets without owner nodes stay byte-identical.
+	for _, o := range d.lessorLeaseOwners {
+		if row, ok := byLease[o.LeaseID].(map[string]any); ok {
+			row["lessor"] = lessorOwnerLine(d, o.OwnerID)
+		}
+	}
 
 	type touTotals struct {
 		in, out, cache int64
@@ -779,7 +878,7 @@ func BuildUsage(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, err
 		for _, id := range contractIDs {
 			row := usageByContractID[id]
 			ref := metricContractRef("usage", id, w.From, w.To)
-			byContract[id] = map[string]any{
+			entry := map[string]any{
 				"model":           row.Model,
 				"tokens_in":       f.num("by_contract/"+id+"/tokens_in", row.TokensIn, ref),
 				"tokens_out":      f.num("by_contract/"+id+"/tokens_out", row.TokensOut, ref),
@@ -788,8 +887,49 @@ func BuildUsage(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, err
 				"pending_batches": f.num("by_contract/"+id+"/pending_batches", row.PendingBatches, ref),
 				"source_ref":      ref,
 			}
+			// B3-08 (DESIGN §6.1): additive per-owner lines — the distinct
+			// node owners of this contract's in-window batches.
+			if owners := lessorOwnersOf(d.lessorContractOwners, id); len(owners) > 0 {
+				lines := make([]any, 0, len(owners))
+				for _, ownerID := range owners {
+					lines = append(lines, lessorOwnerLine(d, ownerID))
+				}
+				entry["lessors"] = lines
+			}
+			byContract[id] = entry
 		}
 		data["by_contract"] = byContract
+	}
+	// B3-08: ?group_by=lessor aggregates the wallet's owner-attributed
+	// usage rows per lessor. Present only when grouping is requested AND at
+	// least one owner row exists (no-owner output stays byte-identical).
+	if meta.GroupByLessor && len(d.lessorTokensByOwner) > 0 {
+		tokenByOwner := make(map[string]lessorTokenAgg, len(d.lessorTokensByOwner))
+		ownerIDs := make([]string, 0, len(d.lessorTokensByOwner))
+		for _, row := range d.lessorTokensByOwner {
+			tokenByOwner[row.OwnerID] = row
+			ownerIDs = append(ownerIDs, row.OwnerID)
+		}
+		sort.Strings(ownerIDs)
+		byLessor := map[string]any{}
+		for _, id := range ownerIDs {
+			row := tokenByOwner[id]
+			ref := metricLessorRef("usage", id, w.From, w.To)
+			entry := map[string]any{
+				"id":              id,
+				"tokens_in":       f.num("by_lessor/"+id+"/tokens_in", row.TokensIn, ref),
+				"tokens_out":      f.num("by_lessor/"+id+"/tokens_out", row.TokensOut, ref),
+				"tokens_cache":    f.num("by_lessor/"+id+"/tokens_cache", row.TokensCache, ref),
+				"batches":         f.num("by_lessor/"+id+"/batches", row.Batches, ref),
+				"pending_batches": f.num("by_lessor/"+id+"/pending_batches", row.PendingBatches, ref),
+				"source_ref":      ref,
+			}
+			if note := lessorDisplayNameNote(d, id); note != nil {
+				entry["display_name"] = note
+			}
+			byLessor[id] = entry
+		}
+		data["by_lessor"] = byLessor
 	}
 	return Report{
 		Type: TypeUsage, Region: meta.Region, Currency: meta.Currency, Timezone: meta.Timezone,
@@ -930,6 +1070,14 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 			"source_ref": lNetRef,
 		}
 	}
+	// B3-08 (DESIGN §6.1): additive per-owner line on owner-attributed rows
+	// — the node owner of the lease. Present only for leases whose node has
+	// an owner, so wallets without owner nodes stay byte-identical.
+	for _, o := range d.lessorLeaseOwners {
+		if row, ok := byLease[o.LeaseID].(map[string]any); ok {
+			row["lessor"] = lessorOwnerLine(d, o.OwnerID)
+		}
+	}
 
 	// B1-08: flow contract charges, keyed by contract_id (no lease id; a flow
 	// contract has no rental, so net == usage). The key is present only when
@@ -1019,6 +1167,17 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 					return Report{}, err
 				}
 				entry[key] = f.money(base+key, amt, refFor(kind))
+			}
+			// B3-08 (DESIGN §6.1): additive per-owner lines — the distinct
+			// node owners of this contract's in-window batches (only
+			// OVERFLOW usage is attributed; plan purchase/refund/guarantee
+			// are prepaid-price money, never attributed — DECISIONS B3-08).
+			if owners := lessorOwnersOf(d.lessorContractOwners, id); len(owners) > 0 {
+				lines := make([]any, 0, len(owners))
+				for _, ownerID := range owners {
+					lines = append(lines, lessorOwnerLine(d, ownerID))
+				}
+				entry["lessors"] = lines
 			}
 			byContract[id] = entry
 		}
@@ -1161,6 +1320,86 @@ func BuildCost(meta buildMeta, d reportData, cat *pricing.Catalog) (Report, erro
 	// wallet has contract charges in the window (lease-only shape unchanged).
 	if byContract != nil {
 		data["by_contract"] = byContract
+	}
+	// B3-08: ?group_by=lessor aggregates the wallet's owner-attributed
+	// charge rows per lessor (exact Money, source_refs; the display name is
+	// untrusted). Present only when grouping is requested AND at least one
+	// owner row exists. The per-owner net is rental + usage − credits: the
+	// attributed kinds are node money only (plan purchase/refund/guarantee
+	// are never attributed — DECISIONS B3-08).
+	if meta.GroupByLessor && len(d.lessorChargesByOwner) > 0 {
+		perOwner := map[string]map[string]lessorChargeAgg{}
+		ownerIDs := make([]string, 0, len(d.lessorChargesByOwner))
+		for _, row := range d.lessorChargesByOwner {
+			if perOwner[row.OwnerID] == nil {
+				perOwner[row.OwnerID] = map[string]lessorChargeAgg{}
+				ownerIDs = append(ownerIDs, row.OwnerID)
+			}
+			perOwner[row.OwnerID][row.Kind] = row
+		}
+		sort.Strings(ownerIDs)
+		byLessor := map[string]any{}
+		for _, id := range ownerIDs {
+			kinds := perOwner[id]
+			get := func(kind string) decimal.Decimal {
+				if row, ok := kinds[kind]; ok {
+					return row.Amount
+				}
+				return decimal.Zero
+			}
+			refFor := func(kind string) string {
+				if row, ok := kinds[kind]; ok && row.MinSeq > 0 {
+					return ledgerRef(meta.Region, row.MinSeq, row.MaxSeq)
+				}
+				return metricLessorRef("charges."+kind, id, w.From, w.To)
+			}
+			lRental, err := amountOf(meta.Currency, get("rental_hour"))
+			if err != nil {
+				return Report{}, err
+			}
+			lUsage, err := amountOf(meta.Currency, get("usage"))
+			if err != nil {
+				return Report{}, err
+			}
+			lCredits, err := amountOf(meta.Currency, get("credit"))
+			if err != nil {
+				return Report{}, err
+			}
+			lNet := get("rental_hour").Add(get("usage")).Sub(get("credit"))
+			lNetAmt, err := amountOf(meta.Currency, lNet)
+			if err != nil {
+				return Report{}, err
+			}
+			lNetRef := metricLessorRef("charges.net", id, w.From, w.To)
+			var minMax [2]int64
+			for _, row := range kinds {
+				if row.MinSeq > 0 {
+					if minMax[0] == 0 || row.MinSeq < minMax[0] {
+						minMax[0] = row.MinSeq
+					}
+					if row.MaxSeq > minMax[1] {
+						minMax[1] = row.MaxSeq
+					}
+				}
+			}
+			if minMax[0] > 0 {
+				lNetRef = ledgerRef(meta.Region, minMax[0], minMax[1])
+			}
+			base := "by_lessor/" + id + "/"
+			entry := map[string]any{
+				"id":         id,
+				"rental":     f.money(base+"rental", lRental, refFor("rental_hour")),
+				"usage":      f.money(base+"usage", lUsage, refFor("usage")),
+				"credits":    f.money(base+"credits", lCredits, refFor("credit")),
+				"net":        f.money(base+"net", lNetAmt, lNetRef),
+				"source_ref": lNetRef,
+			}
+			if note := lessorDisplayNameNote(d, id); note != nil {
+				entry["display_name"] = note
+			}
+			byLessor[id] = entry
+		}
+		data["by_lessor"] = byLessor
 	}
 	return Report{
 		Type: TypeCost, Region: meta.Region, Currency: meta.Currency, Timezone: meta.Timezone,

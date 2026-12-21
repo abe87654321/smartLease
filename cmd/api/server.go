@@ -72,6 +72,12 @@ type Config struct {
 	// server computes effective_at = now + notice; the owner never sets it.
 	// <= 0 uses lessor.DefaultRetirementNotice.
 	RetirementNoticeDays int
+	// OwnerRevenueShareBPS is the owner share of the revenue on the
+	// owner's node, in basis points (B3-08, DESIGN §0.3 decision C; env
+	// OWNER_REVENUE_SHARE_BPS, default 7000 = 70 %). 0 is a legal value
+	// (the platform keeps 100 %); the range is 0..10000, validated at
+	// service construction (never re-defaulted from zero).
+	OwnerRevenueShareBPS int
 	// DevFakePayments enables the dev-only Fake payment rail for wallet
 	// top-ups. It must stay false outside development.
 	DevFakePayments bool
@@ -138,6 +144,9 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		AppBaseURL:   norm.AppBaseURL,
 		Now:          norm.Now,
 		MinSlotHours: norm.MinSlotHours,
+		// B3-08: cancel settlement attributes owner revenue in the same
+		// transaction.
+		OwnerRevenueShareBPS: norm.OwnerRevenueShareBPS,
 	})
 	if err != nil {
 		return nil, err
@@ -156,6 +165,9 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		AppBaseURL:       norm.AppBaseURL,
 		Catalog:          lessorCatalog{cat: catalog},
 		RetirementNotice: time.Duration(norm.RetirementNoticeDays) * 24 * time.Hour,
+		// B3-08: the payout stub records requests only (no rail, no real
+		// money — IMPLEMENTATION §6.16).
+		PayoutRail: db.NewPayoutStub(store),
 	})
 	if err != nil {
 		return nil, err
@@ -192,7 +204,7 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.reports = reportSvc
-	slaSvc, err := sla.NewService(pool, sla.Config{Now: norm.Now})
+	slaSvc, err := sla.NewService(pool, sla.Config{Now: norm.Now, OwnerRevenueShareBPS: norm.OwnerRevenueShareBPS})
 	if err != nil {
 		return nil, err
 	}

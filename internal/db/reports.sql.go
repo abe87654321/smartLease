@@ -11,6 +11,42 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const listLessorDisplayNames = `-- name: ListLessorDisplayNames :many
+SELECT user_id,
+       display_name
+FROM lessor_profiles
+WHERE user_id = ANY($1::text[])
+ORDER BY user_id
+`
+
+type ListLessorDisplayNamesRow struct {
+	UserID      string
+	DisplayName string
+}
+
+// The report display names (hard rule 7: third-party text — the builder
+// marks them untrusted: true). Owners without a profile row simply have no
+// row (the builder omits the display name, keeps the owner id).
+func (q *Queries) ListLessorDisplayNames(ctx context.Context, ids []string) ([]ListLessorDisplayNamesRow, error) {
+	rows, err := q.db.Query(ctx, listLessorDisplayNames, ids)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLessorDisplayNamesRow{}
+	for rows.Next() {
+		var i ListLessorDisplayNamesRow
+		if err := rows.Scan(&i.UserID, &i.DisplayName); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listReportLeasesForWallet = `-- name: ListReportLeasesForWallet :many
 
 SELECT l.id,
@@ -57,6 +93,53 @@ func (q *Queries) ListReportLeasesForWallet(ctx context.Context, walletID string
 			&i.PeriodEnd,
 			&i.ContractBody,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWalletContractBatchOwners = `-- name: ListWalletContractBatchOwners :many
+SELECT DISTINCT ct.id AS contract_id,
+       n.owner_id
+FROM usage_batches ub
+JOIN contracts ct ON ct.id = ub.contract_id
+JOIN nodes n ON n.id = ub.node_id
+WHERE ct.wallet_id = $1
+  AND ub.window_start >= $2
+  AND ub.window_start < $3
+  AND n.owner_id IS NOT NULL
+ORDER BY ct.id, n.owner_id
+`
+
+type ListWalletContractBatchOwnersParams struct {
+	WalletID      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+type ListWalletContractBatchOwnersRow struct {
+	ContractID string
+	OwnerID    pgtype.Text
+}
+
+// The per-contract owner lines: the DISTINCT node owners of the contract's
+// usage batches IN THE WINDOW (a contract whose in-window batches are all
+// on platform nodes has no row; batches outside the window never count).
+func (q *Queries) ListWalletContractBatchOwners(ctx context.Context, arg ListWalletContractBatchOwnersParams) ([]ListWalletContractBatchOwnersRow, error) {
+	rows, err := q.db.Query(ctx, listWalletContractBatchOwners, arg.WalletID, arg.WindowStart, arg.WindowStart_2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWalletContractBatchOwnersRow{}
+	for rows.Next() {
+		var i ListWalletContractBatchOwnersRow
+		if err := rows.Scan(&i.ContractID, &i.OwnerID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -297,6 +380,43 @@ func (q *Queries) ListWalletFailedConfirmationsInWindow(ctx context.Context, arg
 			&i.CreatedAt,
 			&i.Deadline,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWalletLeaseNodeOwners = `-- name: ListWalletLeaseNodeOwners :many
+SELECT l.id AS lease_id,
+       n.owner_id
+FROM leases l
+JOIN nodes n ON n.id = l.node_id
+WHERE l.wallet_id = $1
+  AND n.owner_id IS NOT NULL
+ORDER BY l.id
+`
+
+type ListWalletLeaseNodeOwnersRow struct {
+	LeaseID string
+	OwnerID pgtype.Text
+}
+
+// The per-lease owner line: the node owner of each wallet lease (a lease
+// whose node is platform or unassigned has no row — no owner line).
+func (q *Queries) ListWalletLeaseNodeOwners(ctx context.Context, walletID string) ([]ListWalletLeaseNodeOwnersRow, error) {
+	rows, err := q.db.Query(ctx, listWalletLeaseNodeOwners, walletID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWalletLeaseNodeOwnersRow{}
+	for rows.Next() {
+		var i ListWalletLeaseNodeOwnersRow
+		if err := rows.Scan(&i.LeaseID, &i.OwnerID); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -671,6 +791,275 @@ func (q *Queries) SumWalletContractUsageTokens(ctx context.Context, arg SumWalle
 		if err := rows.Scan(
 			&i.ContractID,
 			&i.Model,
+			&i.TokensIn,
+			&i.TokensOut,
+			&i.TokensCache,
+			&i.Batches,
+			&i.PendingBatches,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sumWalletLessorContractCharges = `-- name: SumWalletLessorContractCharges :many
+SELECT n.owner_id,
+       c.kind,
+       SUM(c.amount)::text AS amount,
+       COUNT(*)::bigint AS charge_count,
+       MIN(c.ledger_seq)::bigint AS min_seq,
+       MAX(c.ledger_seq)::bigint AS max_seq
+FROM charges c
+JOIN usage_batches ub ON ub.charge_id = c.id
+JOIN contracts ct ON ct.id = c.contract_id
+JOIN nodes n ON n.id = ub.node_id
+WHERE ct.wallet_id = $1
+  AND c.currency = $2
+  AND c.kind = 'usage'
+  AND c.window_start >= $3
+  AND c.window_start < $4
+  AND n.owner_id IS NOT NULL
+GROUP BY n.owner_id, c.kind
+ORDER BY n.owner_id, c.kind
+`
+
+type SumWalletLessorContractChargesParams struct {
+	WalletID      string
+	Currency      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+type SumWalletLessorContractChargesRow struct {
+	OwnerID     pgtype.Text
+	Kind        string
+	Amount      string
+	ChargeCount int64
+	MinSeq      int64
+	MaxSeq      int64
+}
+
+// Flow/plan OVERFLOW usage charges on owned nodes (the charge row carries
+// the usage batch's node through usage_batches.charge_id; the wallet joins
+// through the token contract exactly like the other contract report reads).
+func (q *Queries) SumWalletLessorContractCharges(ctx context.Context, arg SumWalletLessorContractChargesParams) ([]SumWalletLessorContractChargesRow, error) {
+	rows, err := q.db.Query(ctx, sumWalletLessorContractCharges,
+		arg.WalletID,
+		arg.Currency,
+		arg.WindowStart,
+		arg.WindowStart_2,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SumWalletLessorContractChargesRow{}
+	for rows.Next() {
+		var i SumWalletLessorContractChargesRow
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.Kind,
+			&i.Amount,
+			&i.ChargeCount,
+			&i.MinSeq,
+			&i.MaxSeq,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sumWalletLessorContractTokens = `-- name: SumWalletLessorContractTokens :many
+SELECT n.owner_id,
+       COALESCE(SUM(ub.tokens_in), 0)::bigint AS tokens_in,
+       COALESCE(SUM(ub.tokens_out), 0)::bigint AS tokens_out,
+       COALESCE(SUM(ub.tokens_cache), 0)::bigint AS tokens_cache,
+       COUNT(*)::bigint AS batches,
+       COUNT(*) FILTER (WHERE ub.ingested_at IS NULL)::bigint AS pending_batches
+FROM usage_batches ub
+JOIN contracts ct ON ct.id = ub.contract_id
+JOIN nodes n ON n.id = ub.node_id
+WHERE ct.wallet_id = $1
+  AND ub.window_start >= $2
+  AND ub.window_start < $3
+  AND n.owner_id IS NOT NULL
+GROUP BY n.owner_id
+ORDER BY n.owner_id
+`
+
+type SumWalletLessorContractTokensParams struct {
+	WalletID      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+type SumWalletLessorContractTokensRow struct {
+	OwnerID        pgtype.Text
+	TokensIn       int64
+	TokensOut      int64
+	TokensCache    int64
+	Batches        int64
+	PendingBatches int64
+}
+
+func (q *Queries) SumWalletLessorContractTokens(ctx context.Context, arg SumWalletLessorContractTokensParams) ([]SumWalletLessorContractTokensRow, error) {
+	rows, err := q.db.Query(ctx, sumWalletLessorContractTokens, arg.WalletID, arg.WindowStart, arg.WindowStart_2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SumWalletLessorContractTokensRow{}
+	for rows.Next() {
+		var i SumWalletLessorContractTokensRow
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.TokensIn,
+			&i.TokensOut,
+			&i.TokensCache,
+			&i.Batches,
+			&i.PendingBatches,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sumWalletLessorLeaseCharges = `-- name: SumWalletLessorLeaseCharges :many
+
+SELECT n.owner_id,
+       c.kind,
+       SUM(c.amount)::text AS amount,
+       COUNT(*)::bigint AS charge_count,
+       MIN(c.ledger_seq)::bigint AS min_seq,
+       MAX(c.ledger_seq)::bigint AS max_seq
+FROM charges c
+JOIN leases l ON l.id = c.lease_id
+JOIN nodes n ON n.id = l.node_id
+WHERE l.wallet_id = $1
+  AND c.currency = $2
+  AND c.kind IN ('rental_hour', 'usage', 'credit')
+  AND c.window_start >= $3
+  AND c.window_start < $4
+  AND n.owner_id IS NOT NULL
+GROUP BY n.owner_id, c.kind
+ORDER BY n.owner_id, c.kind
+`
+
+type SumWalletLessorLeaseChargesParams struct {
+	WalletID      string
+	Currency      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+type SumWalletLessorLeaseChargesRow struct {
+	OwnerID     pgtype.Text
+	Kind        string
+	Amount      string
+	ChargeCount int64
+	MinSeq      int64
+	MaxSeq      int64
+}
+
+// Lessor supply (B3-08, DESIGN.md §6.1): owner-attributed report rows.
+// Every query is wallet-scoped (hard rule 10) and returns rows only for
+// nodes with a node owner (n.owner_id IS NOT NULL) — a wallet whose rows
+// are all on platform nodes gets NO rows back, so the report output stays
+// byte-identical. Only NODE-ATTRIBUTED money kinds count: rental/usage
+// charges and SLA credits (the lease's node); the plan purchase, plan
+// expiry refunds and plan guarantee credits are prepaid-price money, never
+// attributed to a node (DECISIONS B3-08).
+func (q *Queries) SumWalletLessorLeaseCharges(ctx context.Context, arg SumWalletLessorLeaseChargesParams) ([]SumWalletLessorLeaseChargesRow, error) {
+	rows, err := q.db.Query(ctx, sumWalletLessorLeaseCharges,
+		arg.WalletID,
+		arg.Currency,
+		arg.WindowStart,
+		arg.WindowStart_2,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SumWalletLessorLeaseChargesRow{}
+	for rows.Next() {
+		var i SumWalletLessorLeaseChargesRow
+		if err := rows.Scan(
+			&i.OwnerID,
+			&i.Kind,
+			&i.Amount,
+			&i.ChargeCount,
+			&i.MinSeq,
+			&i.MaxSeq,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const sumWalletLessorLeaseTokens = `-- name: SumWalletLessorLeaseTokens :many
+SELECT n.owner_id,
+       COALESCE(SUM(ub.tokens_in), 0)::bigint AS tokens_in,
+       COALESCE(SUM(ub.tokens_out), 0)::bigint AS tokens_out,
+       COALESCE(SUM(ub.tokens_cache), 0)::bigint AS tokens_cache,
+       COUNT(*)::bigint AS batches,
+       COUNT(*) FILTER (WHERE ub.ingested_at IS NULL)::bigint AS pending_batches
+FROM usage_batches ub
+JOIN leases l ON l.id = ub.lease_id
+JOIN nodes n ON n.id = ub.node_id
+WHERE l.wallet_id = $1
+  AND ub.window_start >= $2
+  AND ub.window_start < $3
+  AND n.owner_id IS NOT NULL
+GROUP BY n.owner_id
+ORDER BY n.owner_id
+`
+
+type SumWalletLessorLeaseTokensParams struct {
+	WalletID      string
+	WindowStart   pgtype.Timestamptz
+	WindowStart_2 pgtype.Timestamptz
+}
+
+type SumWalletLessorLeaseTokensRow struct {
+	OwnerID        pgtype.Text
+	TokensIn       int64
+	TokensOut      int64
+	TokensCache    int64
+	Batches        int64
+	PendingBatches int64
+}
+
+func (q *Queries) SumWalletLessorLeaseTokens(ctx context.Context, arg SumWalletLessorLeaseTokensParams) ([]SumWalletLessorLeaseTokensRow, error) {
+	rows, err := q.db.Query(ctx, sumWalletLessorLeaseTokens, arg.WalletID, arg.WindowStart, arg.WindowStart_2)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []SumWalletLessorLeaseTokensRow{}
+	for rows.Next() {
+		var i SumWalletLessorLeaseTokensRow
+		if err := rows.Scan(
+			&i.OwnerID,
 			&i.TokensIn,
 			&i.TokensOut,
 			&i.TokensCache,

@@ -66,14 +66,21 @@ type Config struct {
 	// contract batches are never charged and stay pending. The lease path
 	// (hourly billing, period close, cancel, lease usage) does not need it.
 	PlatformSigner contract.Signer
+	// OwnerRevenueShareBPS is the server-configured owner share of the
+	// revenue on the owner's node, in basis points (B3-08, DESIGN §0.3
+	// decision C, default 7000 via OWNER_REVENUE_SHARE_BPS). 0 keeps
+	// today's behaviour (the platform keeps 100 %); every process entry
+	// point passes it explicitly — zero means 0 %, never "use the default".
+	OwnerRevenueShareBPS int
 }
 
 // Service runs hourly billing, period close and cancel settlement.
 type Service struct {
-	db      DB
-	catalog *pricing.Catalog
-	signer  contract.Signer
-	now     func() time.Time
+	db            DB
+	catalog       *pricing.Catalog
+	signer        contract.Signer
+	now           func() time.Time
+	ownerShareBPS int
 }
 
 // NewService validates dependencies and builds the billing service.
@@ -87,7 +94,10 @@ func NewService(database DB, catalog *pricing.Catalog, cfg Config) (*Service, er
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
-	return &Service{db: database, catalog: catalog, signer: cfg.PlatformSigner, now: cfg.Now}, nil
+	if err := ValidateOwnerRevenueShareBPS(cfg.OwnerRevenueShareBPS); err != nil {
+		return nil, err
+	}
+	return &Service{db: database, catalog: catalog, signer: cfg.PlatformSigner, now: cfg.Now, ownerShareBPS: cfg.OwnerRevenueShareBPS}, nil
 }
 
 // Settlement reports the charges captured and hold amount released for one
@@ -252,7 +262,7 @@ func (s *Service) settleLease(ctx context.Context, leaseID string, now time.Time
 		return Settlement{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	res, err := settleLeaseInTx(ctx, tx, s.catalog, leaseID, now, mode)
+	res, err := settleLeaseInTx(ctx, tx, s.catalog, leaseID, now, s.ownerShareBPS, mode)
 	if err != nil {
 		return Settlement{}, err
 	}
@@ -265,8 +275,10 @@ func (s *Service) settleLease(ctx context.Context, leaseID string, now time.Time
 // SettleLeaseInTx settles open holds for leaseID inside the caller's
 // transaction using normal period-end semantics (no cancel minimum). It
 // returns ErrNoOpenHold if the lease has no open hold. lease.timers uses this
-// to settle a delayed hold before grace termination.
-func SettleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time) (Settlement, error) {
+// to settle a delayed hold before grace termination. ownerShareBPS is the
+// server-configured owner revenue share (B3-08) applied to every charge on a
+// node with an owner, in the same transaction as the charge.
+func SettleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, ownerShareBPS int) (Settlement, error) {
 	if tx == nil {
 		return Settlement{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
 	}
@@ -276,14 +288,20 @@ func SettleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
 		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
 	}
-	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleNormal)
+	if err := ValidateOwnerRevenueShareBPS(ownerShareBPS); err != nil {
+		return Settlement{}, err
+	}
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, ownerShareBPS, settleNormal)
 }
 
 // SettleCancelInTx charges completed hours (enforcing the contract minimum
 // billable hours) and releases the unused hold inside the caller's transaction.
 // lease.Cancel uses it together with the active->terminating->terminated state
 // transitions so cancellation and money settlement commit atomically.
-func SettleCancelInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time) (Settlement, error) {
+// ownerShareBPS is the server-configured owner revenue share (B3-08) applied
+// to every charge on a node with an owner, in the same transaction as the
+// charge.
+func SettleCancelInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, ownerShareBPS int) (Settlement, error) {
 	if tx == nil {
 		return Settlement{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
 	}
@@ -293,7 +311,10 @@ func SettleCancelInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, 
 	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
 		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
 	}
-	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleCancel)
+	if err := ValidateOwnerRevenueShareBPS(ownerShareBPS); err != nil {
+		return Settlement{}, err
+	}
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, ownerShareBPS, settleCancel)
 }
 
 // SettleReleaseInTx settles open holds for leaseID inside the caller's
@@ -304,8 +325,10 @@ func SettleCancelInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, 
 // frozen hold behind (v1.2 B0-07). A second call finds no open hold and
 // returns ErrNoOpenHold without moving money again. lease.timers uses it to
 // settle and terminate a suspended lease whose suspend_release_at has passed,
-// before or after the lease period ended.
-func SettleReleaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time) (Settlement, error) {
+// before or after the lease period ended. ownerShareBPS is the
+// server-configured owner revenue share (B3-08) applied to every charge on a
+// node with an owner, in the same transaction as the charge.
+func SettleReleaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, ownerShareBPS int) (Settlement, error) {
 	if tx == nil {
 		return Settlement{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
 	}
@@ -315,7 +338,10 @@ func SettleReleaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog,
 	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
 		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
 	}
-	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleRelease)
+	if err := ValidateOwnerRevenueShareBPS(ownerShareBPS); err != nil {
+		return Settlement{}, err
+	}
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, ownerShareBPS, settleRelease)
 }
 
 // SettleSchedulingFailInTx settles open holds for leaseID inside the
@@ -326,7 +352,9 @@ func SettleReleaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog,
 // money again. lease.timers uses it to resolve a signed short slot whose
 // window elapsed before pickup (signed -> failed, reason
 // SCHEDULING_FAILED) in the same transaction as the transition.
-func SettleSchedulingFailInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time) (Settlement, error) {
+// ownerShareBPS keeps the four Settle*InTx signatures uniform (B3-08); this
+// mode never charges, so no owner accrual is possible here.
+func SettleSchedulingFailInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, ownerShareBPS int) (Settlement, error) {
 	if tx == nil {
 		return Settlement{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
 	}
@@ -336,10 +364,13 @@ func SettleSchedulingFailInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.C
 	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
 		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
 	}
-	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, settleSchedulingFail)
+	if err := ValidateOwnerRevenueShareBPS(ownerShareBPS); err != nil {
+		return Settlement{}, err
+	}
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, ownerShareBPS, settleSchedulingFail)
 }
 
-func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, mode settleMode) (Settlement, error) {
+func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, shareBPS int, mode settleMode) (Settlement, error) {
 	q := db.New(tx)
 
 	// Lock order: wallet -> lease -> contract -> holds, then ledger. This
@@ -683,6 +714,30 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			Amount:      charge.ValueString(),
 		}); err != nil {
 			return err
+		}
+		// B3-08 (§6.16): attribute the charged amount to the owning
+		// lessor in the SAME transaction. This runs after the renter-side
+		// ledger append, so the per-region advisory lock is already held
+		// (lock order: row locks -> ledger -> lessor_accounts, the last
+		// step inside AppendOwnerRevenue). A lease whose node is
+		// unassigned has no owner and accrues nothing; a missing node row
+		// fails closed (data drift). The owner entry's seq is deliberately
+		// NOT added to result.LedgerSeqs: that slice tracks the renter's
+		// money movement only (existing settlement tests pin exact seqs).
+		if leaseRow.NodeID.Valid {
+			if _, _, err := AppendOwnerRevenue(ctx, tx, OwnerRevenueWrite{
+				NodeID:     leaseRow.NodeID.String,
+				RegionID:   leaseRow.RegionID,
+				Currency:   walletRow.Currency,
+				Amount:     charge,
+				Kind:       LedgerOwnerRevenueAccrual,
+				RefID:      chargeID,
+				SourceKind: "rental_hour",
+				ShareBPS:   shareBPS,
+				CreatedAt:  now,
+			}); err != nil {
+				return err
+			}
 		}
 		if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
 			AgentID:      billingNullableText(leaseRow.AgentID),

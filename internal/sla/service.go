@@ -16,6 +16,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/shopspring/decimal"
 
+	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
@@ -46,6 +47,11 @@ type Config struct {
 	Now            func() time.Time
 	EndpointDomain string
 	Prober         Prober
+	// OwnerRevenueShareBPS is the server-configured owner share (B3-08)
+	// applied when an SLA credit reverses the owner accrual on the lease's
+	// node, in the same transaction as the credit. 0 keeps today's behaviour
+	// (no owner attribution at all).
+	OwnerRevenueShareBPS int
 }
 
 // Service implements SLA probes, maintenance notices and period settlement.
@@ -54,6 +60,7 @@ type Service struct {
 	now            func() time.Time
 	endpointDomain string
 	prober         Prober
+	ownerShareBPS  int
 }
 
 // NewService validates dependencies and builds the SLA service.
@@ -74,7 +81,10 @@ func NewService(database DB, cfg Config) (*Service, error) {
 	if _, err := endpointkeys.EndpointURL("ls_check", "cn-gd", domain); err != nil {
 		return nil, fmt.Errorf("%w: endpoint domain: %v", ErrInvalidInput, err)
 	}
-	return &Service{db: database, now: cfg.Now, endpointDomain: domain, prober: cfg.Prober}, nil
+	if err := billing.ValidateOwnerRevenueShareBPS(cfg.OwnerRevenueShareBPS); err != nil {
+		return nil, err
+	}
+	return &Service{db: database, now: cfg.Now, endpointDomain: domain, prober: cfg.Prober, ownerShareBPS: cfg.OwnerRevenueShareBPS}, nil
 }
 
 // ClientProbeInput records a client-side probe for a lease.
@@ -897,6 +907,28 @@ func (s *Service) settlePeriod(ctx context.Context, leaseID string, periodStart,
 			LedgerSeq: entry.Seq, Amount: creditAmount.ValueString(),
 		}); err != nil {
 			return SettlementResult{}, false, err
+		}
+		// B3-08 (§6.16): the credit reverses the owner accrual on the
+		// lease's node, in the SAME transaction — the same rounding is
+		// applied to the reversed amount and the lessor account balance may
+		// go negative (tracked owner liability, no zero floor). A lease
+		// whose node is unassigned or platform has no owner accrual to
+		// reverse. Runs after the renter-side ledger append (advisory lock
+		// already held; lessor_accounts last).
+		if leaseRow.NodeID.Valid {
+			if _, _, err := billing.AppendOwnerRevenue(ctx, tx, billing.OwnerRevenueWrite{
+				NodeID:     leaseRow.NodeID.String,
+				RegionID:   leaseRow.RegionID,
+				Currency:   walletRow.Currency,
+				Amount:     creditAmount,
+				Kind:       billing.LedgerOwnerRevenueReversal,
+				RefID:      chargeID,
+				SourceKind: "sla_credit",
+				ShareBPS:   s.ownerShareBPS,
+				CreatedAt:  now,
+			}); err != nil {
+				return SettlementResult{}, false, err
+			}
 		}
 		eventPayload, err := json.Marshal(struct {
 			LeaseID       string       `json:"lease_id"`

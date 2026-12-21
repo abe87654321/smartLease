@@ -734,6 +734,60 @@ func (q *Queries) InsertNodeRetirement(ctx context.Context, arg InsertNodeRetire
 	return err
 }
 
+const insertPayout = `-- name: InsertPayout :one
+INSERT INTO payouts (id, owner_id, region_id, currency, amount, status, created_at)
+VALUES ($1, $2, $3, $4, $6::text::numeric, 'pending', $5)
+RETURNING id, owner_id, region_id, currency, amount::text AS amount, status, created_at
+`
+
+type InsertPayoutParams struct {
+	ID        string
+	OwnerID   string
+	RegionID  string
+	Currency  string
+	CreatedAt pgtype.Timestamptz
+	Amount    string
+}
+
+type InsertPayoutRow struct {
+	ID        string
+	OwnerID   string
+	RegionID  string
+	Currency  string
+	Amount    string
+	Status    string
+	CreatedAt pgtype.Timestamptz
+}
+
+// B3-08 payout stub (IMPLEMENTATION §6.16, SI-39): records the request
+// ONLY — a 'pending' row, no rail, no real money. The status moves to
+// paid/failed out-of-band when a real rail lands (launch gate); nothing in
+// B3 transitions it, and no statement in this repository debits
+// lessor_accounts or a wallet from the payouts path. Amount is an exact
+// decimal string (never a float — SI-1); the 0024 CHECK (amount >= 0) is
+// the backstop.
+func (q *Queries) InsertPayout(ctx context.Context, arg InsertPayoutParams) (InsertPayoutRow, error) {
+	row := q.db.QueryRow(ctx, insertPayout,
+		arg.ID,
+		arg.OwnerID,
+		arg.RegionID,
+		arg.Currency,
+		arg.CreatedAt,
+		arg.Amount,
+	)
+	var i InsertPayoutRow
+	err := row.Scan(
+		&i.ID,
+		&i.OwnerID,
+		&i.RegionID,
+		&i.Currency,
+		&i.Amount,
+		&i.Status,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
 const insertReputationEvent = `-- name: InsertReputationEvent :exec
 INSERT INTO lessor_reputation_events (
     owner_id, node_id, kind, delta, ref_id, created_at
@@ -2046,4 +2100,38 @@ func (q *Queries) UpdateLessorReputation(ctx context.Context, arg UpdateLessorRe
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const upsertLessorAccountBalance = `-- name: UpsertLessorAccountBalance :exec
+INSERT INTO lessor_accounts (owner_id, region_id, currency, balance, updated_at)
+VALUES ($1, $2, $3, $5::text::numeric, $4)
+ON CONFLICT (owner_id, region_id, currency) DO UPDATE
+SET balance = lessor_accounts.balance + EXCLUDED.balance,
+    updated_at = $4
+`
+
+type UpsertLessorAccountBalanceParams struct {
+	OwnerID   string
+	RegionID  string
+	Currency  string
+	UpdatedAt pgtype.Timestamptz
+	Delta     string
+}
+
+// B3-08: the owner revenue account update, run in the SAME transaction as
+// the charge/refund it mirrors (§6.16). The balance has NO zero floor:
+// a reversal may drive it negative — a tracked owner liability, exact
+// decimal (0024 deliberately has no CHECK (balance >= 0)). Delta is an
+// exact decimal string (never a float — SI-1); the ON CONFLICT row is
+// locked by the upsert for the transaction, so concurrent accruals for the
+// same (owner, region, currency) serialize.
+func (q *Queries) UpsertLessorAccountBalance(ctx context.Context, arg UpsertLessorAccountBalanceParams) error {
+	_, err := q.db.Exec(ctx, upsertLessorAccountBalance,
+		arg.OwnerID,
+		arg.RegionID,
+		arg.Currency,
+		arg.UpdatedAt,
+		arg.Delta,
+	)
+	return err
 }
