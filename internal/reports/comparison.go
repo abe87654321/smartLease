@@ -180,8 +180,15 @@ func loadComparisonData(ctx context.Context, q *db.Queries, walletID, currency, 
 		})
 	}
 
+	// The retiring predicate compares node_retirements.effective_at > now:
+	// the report clock MUST be passed (a zero value is a SQL NULL, and
+	// `effective_at > NULL` is NULL-false — NOT EXISTS would then always
+	// hold and a node with a future-dated retirement notice would be
+	// listed as an offering even though the router's admission excludes
+	// it, B4-05 MEDIUM fix; the SQL comment in comparison.sql documents
+	// the same predicate).
 	deployments, err := q.ListRegionPoolDeploymentsForModel(ctx, db.ListRegionPoolDeploymentsForModelParams{
-		RegionID: region, Model: model,
+		RegionID: region, Model: model, Now: reportTS(now),
 	})
 	if err != nil {
 		return comparisonData{}, fmt.Errorf("reports: list region pool deployments: %w", err)
@@ -616,7 +623,7 @@ func BuildComparison(meta buildMeta, d comparisonData, cat *pricing.Catalog, mar
 		}
 		if cheaper > 0 {
 			addSuggestion("cheaper_offering_available",
-				fmt.Sprintf("%d offering line(s) are cheaper than your current effective per-1k output price (best: %s at %s per 1k).",
+				fmt.Sprintf("%d offering line(s) are cheaper than your current effective per-1k output price (best: %s, saving %s per 1k).",
 					cheaper, bestKind, bestSavings.ValueString()), false)
 		}
 	}

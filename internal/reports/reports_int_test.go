@@ -675,8 +675,10 @@ func TestInt_ReportsPlanContractInclusion(t *testing.T) {
 // TOU-adjusted effective per-1k price (the router's price), the cited
 // fresh/stale official-API baseline (stale omitted with a note, never
 // mixed), the region's offerings (catalog + pool deployments, the lessor
-// display name untrusted), wallet/region isolation (hard rule 10) and the
-// 400-class input errors.
+// display name untrusted; the pool-deployment lines apply the router's
+// admission — B4-05: a future-dated retirement notice and a non-active
+// lessor profile are EXCLUDED), wallet/region isolation (hard rule 10) and
+// the 400-class input errors.
 func TestInt_ReportsComparison(t *testing.T) {
 	ctx := context.Background()
 	pool := openReportsTestPool(t)
@@ -702,6 +704,27 @@ func TestInt_ReportsComparison(t *testing.T) {
 		suffix)
 	mustExec(t, pool, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, reputation_score, uptime_pct, created_at, updated_at)
 		VALUES ($1, 'Acme GPUs', 'cn-gd', 'active', 87.50, 99.10, now(), now())`, u2)
+	// B4-05 (MEDIUM fix): the offerings apply the router's admission — a
+	// node with a FUTURE-dated retirement notice (effective_at after the
+	// pinned report clock 2026-12-18) and an owned node whose lessor
+	// profile is NOT active are not sellable, so their deployments are
+	// never listed. Before the fix the retiring node was listed: the
+	// zero-valued now is a SQL NULL, `effective_at > NULL` is NULL-false,
+	// so the NOT EXISTS exclusion never fired.
+	mustExec(t, pool, `INSERT INTO users (id, created_at) VALUES ($1, now())`, "u_c3_"+suffix)
+	mustExec(t, pool, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ('nd_c3_'+$1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-cmp-3', 'active', NULL),
+		       ('nd_c4_'+$1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-cmp-4', 'active', $2)`,
+		suffix, "u_c3_"+suffix)
+	mustExec(t, pool, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
+		VALUES ('pd_c3_'+$1, 'nd_c3_'+$1, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now()),
+		       ('pd_c4_'+$1, 'nd_c4_'+$1, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now())`,
+		suffix)
+	mustExec(t, pool, `INSERT INTO node_retirements (node_id, announced_at, effective_at, status, created_at, updated_at)
+		VALUES ('nd_c3_'+$1, '2026-12-01T00:00:00Z', '2027-01-01T00:00:00Z', 'notice', now(), now())`,
+		suffix)
+	mustExec(t, pool, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, reputation_score, uptime_pct, created_at, updated_at)
+		VALUES ($1, 'Suspended GPUs', 'cn-gd', 'suspended', 50.00, 90.00, now(), now())`, "u_c3_"+suffix)
 	// The wallet's signed ACTIVE flow contract for the model, with a usage
 	// price pin (the seed catalog's cn-gd DSV41F price: 8.00 CNY / 1M out).
 	ctID := "ct_c1_" + suffix
@@ -756,10 +779,14 @@ func TestInt_ReportsComparison(t *testing.T) {
 		t.Errorf("baseline source = %#v, want untrusted: true", v)
 	}
 	kinds := map[string]bool{}
+	depIDs := map[string]bool{}
 	var lessorSeen bool
 	for _, raw := range asSlice(rep.Data["offerings"]) {
 		o := asMap(raw)
 		kinds[o["kind"].(string)] = true
+		if o["kind"] == "pool_deployment" {
+			depIDs[o["deployment_id"].(string)] = true
+		}
 		if l := asMap(o["lessor"]); len(l) > 0 {
 			lessorSeen = true
 			name := asMap(l["display_name"])
@@ -778,6 +805,14 @@ func TestInt_ReportsComparison(t *testing.T) {
 	}
 	if !lessorSeen {
 		t.Error("the owned pool deployment is missing its lessor line")
+	}
+	// B4-05: exactly the two ELIGIBLE pool deployments are listed — the
+	// future-dated-retirement platform node and the suspended-lessor owned
+	// node are admitted by no router path, so their deployments never
+	// appear (the offerings must never list a deployment the router would
+	// reject).
+	if len(depIDs) != 2 || !depIDs["pd_c1_"+suffix] || !depIDs["pd_c2_"+suffix] {
+		t.Errorf("pool deployment offerings = %v, want exactly [pd_c1 pd_c2] (retiring + suspended-lessor excluded)", depIDs)
 	}
 	// Every figure carries a source_ref.
 	for _, path := range []string{"wallet/cost_per_1k_tokens", "wallet/effective_per_1k_out", "baseline/per_1k_out", "baseline/savings_per_1k_out"} {

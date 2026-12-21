@@ -242,7 +242,11 @@ func (c *Client) RevokePoolKey(ctx context.Context, contractID, keyID string) er
 // CreateTokenSession calls POST /v1/token/sessions with a fresh
 // idempotency key. The plaintext qls_ session key exists only in this
 // response (shown once); the platform stores a hash and last-4 only.
-func (c *Client) CreateTokenSession(ctx context.Context, poolKey string) (*api.TokenSessionResponse, error) {
+// strategy is "" (omit the field — the server default is cheapest) or one
+// of cheapest | best_value | strongest (DESIGN §8.8/§10.3, decision D2:
+// session-sticky — it applies at creation only and never changes for the
+// session's TTL). The caller validates it locally.
+func (c *Client) CreateTokenSession(ctx context.Context, poolKey, strategy string) (*api.TokenSessionResponse, error) {
 	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
@@ -252,7 +256,12 @@ func (c *Client) CreateTokenSession(ctx context.Context, poolKey string) (*api.T
 		return nil, err
 	}
 	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
-		payload, err := json.Marshal(api.TokenSessionCreateRequest{PoolKey: poolKey})
+		req := api.TokenSessionCreateRequest{PoolKey: poolKey}
+		if strategy != "" {
+			s := api.TokenSessionCreateRequestStrategy(strategy)
+			req.Strategy = &s
+		}
+		payload, err := json.Marshal(req)
 		if err != nil {
 			return nil, err
 		}
@@ -590,7 +599,7 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 	}
 	keyCmd.AddCommand(keyCreateCmd, keyListCmd, keyRevokeCmd)
 
-	var sessionPoolKey string
+	var sessionPoolKey, sessionStrategy string
 	sessionCmd := &cobra.Command{
 		Use:   "session",
 		Short: "Resolve a pool key to a short-lived inference session (session key shown once)",
@@ -610,11 +619,21 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 			if !strings.HasPrefix(poolKey, "qlk_") {
 				return errors.New("--pool-key must be a pool key (qlk_...) as shown at pool key creation")
 			}
+			// The routing strategy (DESIGN §8.8/§10.3, decision D2):
+			// session-sticky, server-side default is cheapest. Validated
+			// locally so a bad value exits 2 before anything is signed and
+			// sent (the server answers the same 400 INVALID_INPUT).
+			strategy := strings.TrimSpace(sessionStrategy)
+			switch strategy {
+			case "", "cheapest", "best_value", "strongest":
+			default:
+				return fmt.Errorf(`--strategy must be "cheapest", "best_value" or "strongest" (default cheapest)`)
+			}
 			client, err := a.newClient(*opts)
 			if err != nil {
 				return err
 			}
-			res, err := client.CreateTokenSession(cmd.Context(), poolKey)
+			res, err := client.CreateTokenSession(cmd.Context(), poolKey, strategy)
 			if err != nil {
 				return a.fail(err)
 			}
@@ -622,6 +641,7 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 		},
 	}
 	sessionCmd.Flags().StringVar(&sessionPoolKey, "pool-key", "", "pool key (qlk_...) to resolve")
+	sessionCmd.Flags().StringVar(&sessionStrategy, "strategy", "", "routing strategy: cheapest (default) | best_value | strongest — session-sticky (DESIGN §8.8, decision D2)")
 
 	tokenCmd.AddCommand(contractCmd, keyCmd, sessionCmd)
 	return tokenCmd
@@ -771,9 +791,16 @@ func (a *App) writePoolKeyList(format string, r *api.PoolKeyListResponse) error 
 
 func (a *App) writeTokenSession(format string, r *api.TokenSessionResponse) error {
 	if format == "md" {
+		// B4-02: the routing outcome (strategy is the server-echoed value —
+		// decision D2 session-sticky; score_components/reasons stay in the
+		// JSON output, the md keeps the OpenAI export focus).
+		strategy := ""
+		if r.Strategy != nil {
+			strategy = "\n- Strategy: " + string(*r.Strategy)
+		}
 		_, err := fmt.Fprintf(a.Stdout,
-			"# Token session %s\n\n- Contract: %s\n- Model: %s\n- Node URL: %s\n- Expires at: %s (TTL %d s)\n\n**Session key shown once — store it now; it is never returned again and is not logged.**\n\nOpenAI-compatible export:\n\n```\nexport OPENAI_BASE_URL=%s\nexport OPENAI_API_KEY=%s\n```\n\nThe session lives until expiry; resolve a new one with `butler token session --pool-key <pool key>`.\n",
-			mdCell(r.SessionId), mdCell(r.ContractId), mdCell(r.Model), mdCell(r.NodeUrl),
+			"# Token session %s\n\n- Contract: %s\n- Model: %s%s- Node URL: %s\n- Expires at: %s (TTL %d s)\n\n**Session key shown once — store it now; it is never returned again and is not logged.**\n\nOpenAI-compatible export:\n\n```\nexport OPENAI_BASE_URL=%s\nexport OPENAI_API_KEY=%s\n```\n\nThe session lives until expiry; resolve a new one with `butler token session --pool-key <pool key>`.\n",
+			mdCell(r.SessionId), mdCell(r.ContractId), mdCell(r.Model), strategy, mdCell(r.NodeUrl),
 			r.ExpiresAt.UTC().Format(time.RFC3339), r.SessionTtlSeconds,
 			mdCell(r.NodeUrl), mdCell(r.SessionKey))
 		return err

@@ -486,6 +486,10 @@ func (f *fakeTokenAPI) handleCreateTokenSession(w http.ResponseWriter, r *http.R
 	f.sessionSeq++
 	seq := f.sessionSeq
 	model := f.contract.Workload.Model
+	strategy := "cheapest" // the server-side default (decision D2)
+	if req.Strategy != nil {
+		strategy = string(*req.Strategy)
+	}
 	f.mu.Unlock()
 	writeTestJSON(w, http.StatusCreated, map[string]any{
 		"spec_version":        "1.1",
@@ -494,6 +498,7 @@ func (f *fakeTokenAPI) handleCreateTokenSession(w http.ResponseWriter, r *http.R
 		"node_url":            "https://pd-01.cn-gd.ep.ql.example",
 		"session_key":         fmt.Sprintf("qls_cn-gd_FAKE_SESSION_KEY_%04d", seq),
 		"model":               model,
+		"strategy":            strategy,
 		"expires_at":          f.clock.Now().Add(time.Hour).UTC().Format(time.RFC3339),
 		"session_ttl_seconds": 3600,
 	})
@@ -1271,8 +1276,8 @@ func TestCLITokenSession(t *testing.T) {
 	if err := json.Unmarshal(reqs[0].body, &sessBody); err != nil {
 		t.Fatalf("decode session body: %v", err)
 	}
-	if sessBody.PoolKey != poolKey || sessBody.TtlSeconds != nil {
-		t.Fatalf("session body = %+v", sessBody)
+	if sessBody.PoolKey != poolKey || sessBody.TtlSeconds != nil || sessBody.Strategy != nil {
+		t.Fatalf("session body = %+v, want pool key only — the strategy field is omitted when the flag is absent", sessBody)
 	}
 
 	// Session (md): OpenAI-compatible export, key shown once.
@@ -1311,6 +1316,60 @@ func TestCLITokenSession(t *testing.T) {
 	}
 	if strings.TrimSpace(errOut.String()) != "" {
 		t.Errorf("API error also written to stderr: %s", errOut.String())
+	}
+
+	// The strategy flag (DESIGN §8.8/§10.3, decision D2): each valid value
+	// is sent in the request body (session-sticky — it applies at creation
+	// only); the omitted case (the field absent) is asserted on the first
+	// session above.
+	drained := fake.take() // the md + rejected requests above
+	if len(drained) != 2 {
+		t.Fatalf("drain requests = %d, want 2", len(drained))
+	}
+	for _, want := range []string{"cheapest", "best_value", "strongest"} {
+		out.Reset()
+		errOut.Reset()
+		code = app.Run(ctx, []string{"--api", fake.URL(), "token", "session", "--pool-key", poolKey, "--strategy", want})
+		if code != ExitOK {
+			t.Fatalf("strategy %s exit=%d stdout=%s stderr=%s", want, code, out.String(), errOut.String())
+		}
+		stratReqs := fake.take()
+		if len(stratReqs) != 1 || stratReqs[0].method != http.MethodPost || stratReqs[0].path != "/v1/token/sessions" {
+			t.Fatalf("strategy %s requests = %+v", want, stratReqs)
+		}
+		var stratBody api.TokenSessionCreateRequest
+		if err := json.Unmarshal(stratReqs[0].body, &stratBody); err != nil {
+			t.Fatalf("strategy %s decode body: %v (%s)", want, err, stratReqs[0].body)
+		}
+		if stratBody.PoolKey != poolKey || stratBody.Strategy == nil || string(*stratBody.Strategy) != want {
+			t.Fatalf("strategy %s body = %+v, want the flag value sent in the body", want, stratBody)
+		}
+	}
+	// md: the server-echoed strategy is rendered (DESIGN §10.3).
+	out.Reset()
+	errOut.Reset()
+	code = app.Run(ctx, []string{"--api", fake.URL(), "--format", "md", "token", "session", "--pool-key", poolKey, "--strategy", "strongest"})
+	if code != ExitOK {
+		t.Fatalf("strategy md exit=%d stdout=%s stderr=%s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "- Strategy: strongest") {
+		t.Fatalf("md output missing the strategy line: %s", out.String())
+	}
+	if reqs := fake.take(); len(reqs) != 1 || reqs[0].path != "/v1/token/sessions" {
+		t.Fatalf("md strategy requests = %+v, want the one session request", reqs)
+	}
+	// Invalid strategy: local error, exit 2, nothing signed or sent.
+	out.Reset()
+	errOut.Reset()
+	code = app.Run(ctx, []string{"--api", fake.URL(), "token", "session", "--pool-key", poolKey, "--strategy", "fastest"})
+	if code != ExitUsage {
+		t.Fatalf("invalid strategy exit=%d, want %d; stderr=%s stdout=%s", code, ExitUsage, errOut.String(), out.String())
+	}
+	if !strings.Contains(errOut.String(), `--strategy must be "cheapest", "best_value" or "strongest"`) {
+		t.Fatalf("invalid strategy stderr = %q", errOut.String())
+	}
+	if reqs := fake.take(); len(reqs) != 0 {
+		t.Fatalf("invalid strategy must not send a request: %+v", reqs)
 	}
 }
 
@@ -1372,6 +1431,7 @@ func TestCLITokenLocalValidationExitCodes(t *testing.T) {
 		{"session empty pool key", []string{"token", "session", "--pool-key", "  "}, "--pool-key is required"},
 		{"session not a pool key", []string{"token", "session", "--pool-key", "qla_notapoolkey_1234567890"}, "qlk_"},
 		{"session not logged in", []string{"token", "session", "--pool-key", "qlk_cn-gd_VALIDLOOKING_0123456789"}, "not logged in"},
+		{"session bad strategy", []string{"token", "session", "--pool-key", "qlk_cn-gd_VALIDLOOKING_0123456789", "--strategy", "fastest"}, `--strategy must be "cheapest", "best_value" or "strongest"`},
 		// B2-09: plan kind + plan flag validation (all exit 2, no request sent).
 		{"bad kind", []string{"token", "contract", "create", "--region", "cn-gd", "--recipe", "rc-1", "--kind", "rental"}, `--kind must be "flow" or "plan"`},
 		{"plan missing quota-in", dropFlag("--quota-in"), "--quota-in is required with --kind plan"},

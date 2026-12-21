@@ -104,7 +104,10 @@ func (s *intRouterStore) LessorProfile(ctx context.Context, ownerID string) (*ro
 	if err != nil || row == nil {
 		return nil, err // a missing profile is a degraded term, not an error
 	}
-	p := &router.LessorProfile{DisplayName: row.DisplayName}
+	// Status mirrors the production adapter (cmd/api/router_store.go): it
+	// gates ADMISSION (B4-03 lessor-active) — a fixture that dropped it
+	// would silently exclude every owned node in these tests.
+	p := &router.LessorProfile{DisplayName: row.DisplayName, Status: row.Status}
 	// Exact decimal strings (never a float — hard rule 1); a missing or
 	// unrenderable value is a degraded term, not zero.
 	if s, ok := db.NumericDecimalString(row.ReputationScore); ok {
@@ -622,5 +625,118 @@ func TestInt_TokenSessionConcurrentUniqueHashes(t *testing.T) {
 		`SELECT count(*) FROM events WHERE type = 'token_session.created'
 		 AND payload->>'session_id' = ANY($1::text[])`, ids).Scan(&createdEvents); err != nil || createdEvents != n {
 		t.Fatalf("created events = %d err=%v, want %d", createdEvents, err, n)
+	}
+}
+
+// TestInt_TokenSessionOwnedNodeLessorAdmission pins the B4-03 lessor-active
+// admission gate over the REAL store (B4-05 fix round 1): an owned node's
+// pool deployment is a routing candidate only while its owner's lessor
+// profile is ACTIVE — a suspended profile (and a MISSING profile) exclude
+// the owner's nodes with the generic none-admitted no-capacity (409 at the
+// API, never an oracle about the profile's state), and the intRouterStore
+// fixture now carries the profile Status like the production adapter
+// (cmd/api/router_store.go) — before the fix, the fixture silently excluded
+// every owned node in these tests.
+func TestInt_TokenSessionOwnedNodeLessorAdmission(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("own_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 20, 5, 0, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	clockNow := now
+	svc, keys, _ := newFlowSessionService(t, pool, func() time.Time { return clockNow })
+
+	// A signed flow contract + pool key (the same shape as the lifecycle
+	// test). The contract workload is rc-12 / DeepSeek-V4.1-Flash in cn-gd.
+	res, err := svc.CreateFlow(ctx, flowCreateInput(f))
+	if err != nil {
+		t.Fatalf("CreateFlow: %v", err)
+	}
+	sig := flowLesseeSignature(t, res.Contract, f.lesseePriv, clockNow)
+	if _, err := svc.Sign(ctx, tokenflow.SignInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID, LesseeSig: sig,
+	}); err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+	pk, err := keys.CreatePoolKey(ctx, endpointkeys.PoolKeyCreateInput{
+		ContractID: res.ContractID, AgentID: f.agentID, WalletID: f.walletID,
+	})
+	if err != nil {
+		t.Fatalf("CreatePoolKey: %v", err)
+	}
+
+	// The owner: a separate user with an ACTIVE lessor profile, an owned
+	// node and the region's only active pool deployment for the workload.
+	owner := "u_own_" + suffix
+	nodeID, depID := "nd_own_"+suffix, "pd_own_"+suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, owner, now); err != nil {
+		t.Fatalf("seed owner: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, reputation_score, uptime_pct, created_at, updated_at)
+		VALUES ($1, 'Own GPUs', 'cn-gd', 'active', 90.00, 99.00, $2, $2)`, owner, now); err != nil {
+		t.Fatalf("seed lessor profile: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'fp_own_'+$2, 'active', $3)`,
+		nodeID, suffix, owner); err != nil {
+		t.Fatalf("seed owned node: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
+		VALUES ($1, $2, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', $3, $3)`,
+		depID, nodeID, now); err != nil {
+		t.Fatalf("seed pool deployment: %v", err)
+	}
+
+	sessionCount := func() int {
+		t.Helper()
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM token_sessions WHERE pool_key_id = $1`, pk.KeyID).
+			Scan(&n); err != nil {
+			t.Fatalf("query sessions: %v", err)
+		}
+		return n
+	}
+
+	// 1. ACTIVE profile: the owned node is admitted and selected.
+	sess, err := svc.CreateSession(ctx, tokenflow.SessionInput{
+		AgentID: f.agentID, WalletID: f.walletID, PoolKey: pk.APIKey,
+	})
+	if err != nil {
+		t.Fatalf("CreateSession (active lessor): %v", err)
+	}
+	if sess.DeploymentID != depID {
+		t.Fatalf("session deployment = %q, want the owned node's deployment %q", sess.DeploymentID, depID)
+	}
+	if sessionCount() != 1 {
+		t.Fatalf("sessions = %d, want 1", sessionCount())
+	}
+
+	// 2. SUSPENDED profile: the owner's nodes are excluded — the generic
+	// none-admitted no-capacity (409 at the API), no session row, no oracle
+	// about the profile state.
+	if _, err := pool.Exec(ctx, `UPDATE lessor_profiles SET status = 'suspended', updated_at = $2 WHERE user_id = $1`,
+		owner, now); err != nil {
+		t.Fatalf("suspend profile: %v", err)
+	}
+	if _, err := svc.CreateSession(ctx, tokenflow.SessionInput{
+		AgentID: f.agentID, WalletID: f.walletID, PoolKey: pk.APIKey,
+	}); !errors.Is(err, tokenflow.ErrCalendarNoCapacity) {
+		t.Fatalf("suspended-lessor CreateSession err = %v, want ErrCalendarNoCapacity", err)
+	}
+	if n := sessionCount(); n != 1 {
+		t.Fatalf("sessions after suspended attempt = %d, want 1 (no row written)", n)
+	}
+
+	// 3. MISSING profile: the same generic exclusion (fail closed).
+	if _, err := pool.Exec(ctx, `DELETE FROM lessor_profiles WHERE user_id = $1`, owner); err != nil {
+		t.Fatalf("delete profile: %v", err)
+	}
+	if _, err := svc.CreateSession(ctx, tokenflow.SessionInput{
+		AgentID: f.agentID, WalletID: f.walletID, PoolKey: pk.APIKey,
+	}); !errors.Is(err, tokenflow.ErrCalendarNoCapacity) {
+		t.Fatalf("missing-profile CreateSession err = %v, want ErrCalendarNoCapacity", err)
+	}
+	if n := sessionCount(); n != 1 {
+		t.Fatalf("sessions after missing-profile attempt = %d, want 1 (no row written)", n)
 	}
 }

@@ -165,8 +165,13 @@ func (s *Service) Import(ctx context.Context, src MarketDataSource) (ImportResul
 
 // validateSnapshot checks every entry fail-closed: the region must be
 // registered (hard rule 10 — a snapshot entry for an unknown region fails
-// the WHOLE import, never a partial write), the model non-empty, and both
-// prices non-negative exact decimals.
+// the WHOLE import, never a partial write), the model non-empty, both
+// prices non-negative exact decimals, and the (region, model) pair
+// UNIQUE within the snapshot (the store computes ONE new version per pair
+// and writes one row per pair per import — a duplicate pair would race the
+// UNIQUE (version, region_id, model) constraint mid-transaction, surfacing
+// as a constraint error instead of a clean input error; the whole import
+// fails closed instead, B4-05 fix).
 func (s *Service) validateSnapshot(snap Snapshot) error {
 	if snap.Source == "" {
 		return fmt.Errorf("%w: snapshot source label is required (the citation is the response shape)", ErrInvalidInput)
@@ -174,6 +179,7 @@ func (s *Service) validateSnapshot(snap Snapshot) error {
 	if snap.AsOf.IsZero() {
 		return fmt.Errorf("%w: snapshot as_of is required", ErrInvalidInput)
 	}
+	seen := make(map[string]bool, len(snap.Entries))
 	for i, e := range snap.Entries {
 		if _, err := s.regions.Get(e.RegionID); err != nil {
 			if errors.Is(err, region.ErrUnknownRegion) {
@@ -190,6 +196,13 @@ func (s *Service) validateSnapshot(snap Snapshot) error {
 		if err := nonNegative(e.PriceOut1K); err != nil {
 			return fmt.Errorf("%w: entry %d (%s/%s) price_out_1k: %v", ErrInvalidInput, i, e.RegionID, e.Model, err)
 		}
+		// The pair key is NUL-separated: region ids and model names are
+		// free text, so no concatenation ambiguity.
+		key := e.RegionID + "\x00" + e.Model
+		if seen[key] {
+			return fmt.Errorf("%w: entry %d (%s/%s) duplicates an earlier entry in the snapshot (one entry per region/model pair per import)", ErrInvalidInput, i, e.RegionID, e.Model)
+		}
+		seen[key] = true
 	}
 	return nil
 }

@@ -10,6 +10,8 @@ package reports
 
 import (
 	"errors"
+	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -424,4 +426,80 @@ func suggestionsCodes(rep Report) []string {
 		out = append(out, asMap(raw)["code"].(string))
 	}
 	return out
+}
+
+// TestComparisonRetiringPredicateReceivesReportClock pins the B4-05 MEDIUM
+// fix statically: loadComparisonData must pass the report clock to
+// ListRegionPoolDeploymentsForModel as Now. The SQL's retirement exclusion
+// compares node_retirements.effective_at > now (timestamptz): a zero-valued
+// pgtype.Timestamptz encodes as SQL NULL, `effective_at > NULL` is
+// NULL-false, so NOT EXISTS would always hold and a node with a
+// future-dated retirement notice would be listed as an offering even though
+// the router's admission (B3-07 predicate) excludes it. The behaviour is
+// pinned end to end by TestInt_ReportsComparison (the retiring +
+// suspended-lessor fixture); this pin stops the caller from silently
+// dropping the argument again (the query interface is the concrete sqlc
+// type — not mockable — so the pin is source-level).
+func TestComparisonRetiringPredicateReceivesReportClock(t *testing.T) {
+	src, err := os.ReadFile("comparison.go")
+	if err != nil {
+		t.Fatalf("read comparison.go: %v", err)
+	}
+	re := regexp.MustCompile(`ListRegionPoolDeploymentsForModel\(ctx, db\.ListRegionPoolDeploymentsForModelParams\{([^}]*)\}\)`)
+	m := re.FindSubmatch(src)
+	if m == nil {
+		t.Fatal("the ListRegionPoolDeploymentsForModel call was not found in loadComparisonData")
+	}
+	if !strings.Contains(string(m[1]), "Now: reportTS(now)") {
+		t.Fatalf("the call does not pass the report clock: params = %q", m[1])
+	}
+}
+
+// TestBuildComparisonCheaperOfferingSuggestion pins the reworded
+// cheaper_offering_available note (B4-05 low fix): the figure is a SAVING
+// (the wallet's effective per-1k output price MINUS the offering's per-1k
+// output price), not a price — "best: <kind>, saving <amount> per 1k"
+// (the old text rendered it as "at <amount> per 1k"). The fixture reaches
+// the positive-savings branch by pinning the wallet's active contract to
+// the pricier DSV41F usage reference (8.00 CNY/1M out) while the report is
+// for the cheaper Qwen3-32B catalog price (1.50 CNY/1M out): the builder
+// never cross-checks the contract body's model against the report model
+// (the SQL load pre-filters contracts by model), so this is a
+// builder-level rendering pin, not a price-consistency claim. At the
+// pinned clock (18:00 Asia/Shanghai, TOU peak multiplier 1.00) the
+// effective price is 8.00/1000 = 0.008 and each catalog offering line is
+// 1.50/1000 = 0.0015 — savings 0.0065 > 0 on the usage AND plan lines.
+func TestBuildComparisonCheaperOfferingSuggestion(t *testing.T) {
+	meta := cmpMeta()
+	cat := cmpCatalog(t)
+	d := comparisonData{
+		Model:     "Qwen3-32B",
+		TokensOut: 1000,
+		ActiveContracts: []activeModelContract{
+			{ID: "ct_s1", Kind: "flow", Body: cmpFlowContractBody("ct_s1", cmpPriceRefDSV41F)},
+		},
+	}
+	rep, err := BuildComparison(meta, d, cat, 90)
+	if err != nil {
+		t.Fatalf("BuildComparison: %v", err)
+	}
+	var saw bool
+	for _, raw := range asSlice(rep.Data["suggestions"]) {
+		s := asMap(raw)
+		if s["code"] != "cheaper_offering_available" {
+			continue
+		}
+		saw = true
+		note := asMap(s["note"])
+		const want = "2 offering line(s) are cheaper than your current effective per-1k output price (best: usage, saving 0.0065 per 1k)."
+		if note["text"] != want {
+			t.Fatalf("suggestion text = %q, want %q", note["text"], want)
+		}
+		if note["untrusted"] != false {
+			t.Errorf("the suggestion note is server-built and must be trusted: %#v", note)
+		}
+	}
+	if !saw {
+		t.Fatalf("suggestions = %v, want cheaper_offering_available", rep.Data["suggestions"])
+	}
 }

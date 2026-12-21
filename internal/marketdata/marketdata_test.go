@@ -150,7 +150,10 @@ func TestSeedSourceOverrideFailsClosed(t *testing.T) {
 
 // TestImportValidatesFailClosed pins the snapshot gate: one bad entry fails
 // the WHOLE import (no store write) — unknown region, empty model,
-// negative price, missing source label and missing as_of.
+// negative price, missing source label, missing as_of, and a duplicate
+// (region, model) pair (the store writes ONE new version per pair per
+// import; a duplicate pair is a clean input error, never a mid-tx UNIQUE
+// violation).
 func TestImportValidatesFailClosed(t *testing.T) {
 	mk := func(mut func(*Snapshot)) *Snapshot {
 		s := &Snapshot{
@@ -172,6 +175,11 @@ func TestImportValidatesFailClosed(t *testing.T) {
 		"negative out price": func(s *Snapshot) { s.Entries[0].PriceOut1K = decimal.RequireFromString("-0.1") },
 		"missing source":     func(s *Snapshot) { s.Source = "" },
 		"missing as_of":      func(s *Snapshot) { s.AsOf = time.Time{} },
+		"duplicate pair": func(s *Snapshot) {
+			dup := s.Entries[0] // same (region, model), different price
+			dup.PriceOut1K = decimal.RequireFromString("0.3")
+			s.Entries = append(s.Entries, dup)
+		},
 	}
 	for name, mut := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -187,6 +195,41 @@ func TestImportValidatesFailClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestImportNearDuplicatePairsAreNotDuplicates pins the duplicate-pair gate
+// boundary: the (region, model) PAIR is the unit — the same model in a
+// different region and the same region with a different model are distinct
+// pairs and import normally (one store call with both entries).
+func TestImportNearDuplicatePairsAreNotDuplicates(t *testing.T) {
+	t.Run("different region same model", func(t *testing.T) {
+		store := newFakeStore()
+		svc := newTestService(t, store)
+		snap := Snapshot{Source: "s", AsOf: testClock, Entries: []Entry{
+			{RegionID: "cn-gd", Model: "M", PriceIn1K: decimal.RequireFromString("0.1"), PriceOut1K: decimal.RequireFromString("0.2")},
+			{RegionID: "us-east", Model: "M", PriceIn1K: decimal.RequireFromString("0.1"), PriceOut1K: decimal.RequireFromString("0.2")},
+		}}
+		if _, err := svc.Import(context.Background(), staticSource{snap: snap}); err != nil {
+			t.Fatalf("Import: %v", err)
+		}
+		if store.importCount() != 1 || len(store.imported[0].Entries) != 2 {
+			t.Fatalf("imports=%d entries=%d, want 1 import with both entries", store.importCount(), len(store.imported[0].Entries))
+		}
+	})
+	t.Run("same region different model", func(t *testing.T) {
+		store := newFakeStore()
+		svc := newTestService(t, store)
+		snap := Snapshot{Source: "s", AsOf: testClock, Entries: []Entry{
+			{RegionID: "cn-gd", Model: "M", PriceIn1K: decimal.RequireFromString("0.1"), PriceOut1K: decimal.RequireFromString("0.2")},
+			{RegionID: "cn-gd", Model: "N", PriceIn1K: decimal.RequireFromString("0.1"), PriceOut1K: decimal.RequireFromString("0.2")},
+		}}
+		if _, err := svc.Import(context.Background(), staticSource{snap: snap}); err != nil {
+			t.Fatalf("Import: %v", err)
+		}
+		if store.importCount() != 1 || len(store.imported[0].Entries) != 2 {
+			t.Fatalf("imports=%d entries=%d, want 1 import with both entries", store.importCount(), len(store.imported[0].Entries))
+		}
+	})
 }
 
 // TestImportZeroPriceIsLegal pins: zero is a legal reference price (a free
