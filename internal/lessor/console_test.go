@@ -46,8 +46,9 @@ func consoleTestService(t *testing.T, store *fakeLessorStore) *Service {
 
 func consoleActiveProfileStore() *fakeLessorStore {
 	return &fakeLessorStore{
-		profile:       Profile{UserID: "u_1", RegionID: "cn-gd", Status: ProfileActive},
-		ownerWalletID: "w_u1_gd",
+		profile:        Profile{UserID: "u_1", RegionID: "cn-gd", Status: ProfileActive},
+		ownerWalletID:  "w_u1_gd",
+		regionCurrency: "CNY", // cn-gd settles in CNY (hard rule 10)
 	}
 }
 
@@ -220,6 +221,126 @@ func TestConsolePayoutIsOwnerOnlyAndActiveOnly(t *testing.T) {
 		rail.in.AgentID != "" || rail.in.WalletID != "w_u1_gd" || rail.in.IdempotencyKey != "co_1" {
 		t.Fatalf("rail saw %+v, want the session owner + profile region + no agent + region wallet", rail.in)
 	}
+	// The currency is the PROFILE REGION's currency (server-derived — the
+	// form value is display convenience only, B3-09 fix round 1).
+	if rail.in.Currency != "CNY" {
+		t.Fatalf("rail currency = %q, want the region currency CNY", rail.in.Currency)
+	}
+}
+
+// newConsolePayoutService builds an active-profile service wired with a
+// recording rail (the payout money-path test helper).
+func newConsolePayoutService(t *testing.T, store *fakeLessorStore) (*Service, *recordingPayoutRail) {
+	t.Helper()
+	rail := &recordingPayoutRail{}
+	svc, err := NewService(store, Config{
+		Catalog:          &fakeLessorCatalog{},
+		Now:              func() time.Time { return consoleNow },
+		RetirementNotice: 30 * 24 * time.Hour,
+		PayoutRail:       rail,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return svc, rail
+}
+
+// TestConsolePayoutCurrencyBoundToRegion pins hard rule 10 (B3-09 fix
+// round 1): the payout currency is the PROFILE REGION's currency —
+// server-derived, never client-chosen. A form value that disagrees is
+// rejected (no row, no rail call); a lookup failure fails closed the same
+// way.
+func TestConsolePayoutCurrencyBoundToRegion(t *testing.T) {
+	ctx := context.Background()
+	t.Run("form currency mismatch is rejected", func(t *testing.T) {
+		store := consoleActiveProfileStore() // cn-gd -> CNY
+		svc, rail := newConsolePayoutService(t, store)
+		_, err := svc.ConsoleRequestPayout(ctx, "u_1", PayoutRequest{
+			Currency: "USD", Amount: mustAmount("5.00", "USD"), IdempotencyKey: "co_1",
+		})
+		if !errors.Is(err, ErrPayoutRegionMismatch) {
+			t.Fatalf("err = %v, want ErrPayoutRegionMismatch", err)
+		}
+		if rail.in.IdempotencyKey != "" {
+			t.Fatalf("the rail saw a request %+v — a mismatch must not write a row", rail.in)
+		}
+	})
+	t.Run("lookup failure fails closed", func(t *testing.T) {
+		store := consoleActiveProfileStore()
+		store.regionCurrencyErr = ErrPayoutRegionMismatch // the db layer's no-region answer
+		svc, rail := newConsolePayoutService(t, store)
+		_, err := svc.ConsoleRequestPayout(ctx, "u_1", PayoutRequest{
+			Currency: "CNY", Amount: mustAmount("5.00", "CNY"), IdempotencyKey: "co_1",
+		})
+		if err == nil {
+			t.Fatal("a region lookup failure must reject the payout")
+		}
+		if rail.in.IdempotencyKey != "" {
+			t.Fatalf("the rail saw a request %+v — a lookup failure must not write a row", rail.in)
+		}
+	})
+	t.Run("absent form currency is derived", func(t *testing.T) {
+		store := consoleActiveProfileStore()
+		svc, rail := newConsolePayoutService(t, store)
+		if _, err := svc.ConsoleRequestPayout(ctx, "u_1", PayoutRequest{
+			Amount: mustAmount("5.00", "CNY"), IdempotencyKey: "co_1",
+		}); err != nil {
+			t.Fatalf("err = %v (an absent currency is derived, not rejected)", err)
+		}
+		if rail.in.Currency != "CNY" {
+			t.Fatalf("rail currency = %q, want the derived region currency CNY", rail.in.Currency)
+		}
+	})
+}
+
+// TestRequestPayoutBindsRegionCurrency pins the service-layer check (B3-09
+// fix round 1): EVERY RequestPayout caller is bound to the region's
+// currency — a mismatch or an unknown region fails closed (no row, no rail
+// call), a matching currency passes to the rail.
+func TestRequestPayoutBindsRegionCurrency(t *testing.T) {
+	ctx := context.Background()
+	base := func() PayoutRequest {
+		return PayoutRequest{
+			OwnerID: "u_1", RegionID: "cn-gd", Currency: "CNY",
+			Amount: mustAmount("5.00", "CNY"), IdempotencyKey: "co_1",
+		}
+	}
+	t.Run("wrong currency rejected", func(t *testing.T) {
+		store := consoleActiveProfileStore()
+		svc, rail := newConsolePayoutService(t, store)
+		in := base()
+		in.Currency = "USD"
+		in.Amount = mustAmount("5.00", "USD")
+		_, err := svc.RequestPayout(ctx, in)
+		if !errors.Is(err, ErrPayoutRegionMismatch) {
+			t.Fatalf("err = %v, want ErrPayoutRegionMismatch", err)
+		}
+		if rail.in.IdempotencyKey != "" {
+			t.Fatalf("the rail saw a request %+v — a mismatch must not write a row", rail.in)
+		}
+	})
+	t.Run("unknown region rejected", func(t *testing.T) {
+		store := consoleActiveProfileStore()
+		store.regionCurrencyErr = ErrPayoutRegionMismatch
+		svc, rail := newConsolePayoutService(t, store)
+		_, err := svc.RequestPayout(ctx, base())
+		if err == nil {
+			t.Fatal("an unknown region must reject the payout")
+		}
+		if rail.in.IdempotencyKey != "" {
+			t.Fatalf("the rail saw a request %+v — an unknown region must not write a row", rail.in)
+		}
+	})
+	t.Run("matching currency passes", func(t *testing.T) {
+		store := consoleActiveProfileStore()
+		svc, rail := newConsolePayoutService(t, store)
+		if _, err := svc.RequestPayout(ctx, base()); err != nil {
+			t.Fatalf("err = %v", err)
+		}
+		if rail.in.IdempotencyKey != "co_1" || rail.in.Currency != "CNY" {
+			t.Fatalf("rail saw %+v, want the region currency", rail.in)
+		}
+	})
 }
 
 // TestAdminActionsFailClosedWithoutRole pins SI-40: every Admin* write and

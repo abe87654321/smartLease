@@ -437,6 +437,11 @@ type Store interface {
 	// events are wallet-scoped and wallet_id is NOT NULL. A missing wallet
 	// is the no-oracle ErrOwnerWalletNotFound.
 	GetOwnerWalletByRegion(ctx context.Context, ownerID, regionID string) (string, error)
+	// GetRegionCurrency returns the region's settlement currency
+	// (regions.currency — hard rule 10: one region, one currency). Payout
+	// requests bind their currency to it (B3-09 fix round 1); an
+	// unresolvable region is the fail-closed ErrPayoutRegionMismatch.
+	GetRegionCurrency(ctx context.Context, regionID string) (string, error)
 	// DenyOnboarding denies one pending lessor_onboarding confirmation in
 	// ONE transaction: it locks the confirmation, re-verifies the
 	// server-built subject (kind + agent + user, constant-time hash),
@@ -562,6 +567,18 @@ func NewService(store Store, cfg Config) (*Service, error) {
 	}, nil
 }
 
+// RegionCurrency returns the region's settlement currency (regions.currency,
+// hard rule 10). It is platform catalog data — public — but the payout
+// binding (RequestPayout / ConsoleRequestPayout) is the authoritative use:
+// a payout's currency is the region's currency, never client-chosen. A
+// blank or unresolvable region fails closed with ErrPayoutRegionMismatch.
+func (s *Service) RegionCurrency(ctx context.Context, regionID string) (string, error) {
+	if strings.TrimSpace(regionID) == "" {
+		return "", ErrPayoutRegionMismatch
+	}
+	return s.store.GetRegionCurrency(ctx, regionID)
+}
+
 // RequestPayout validates one owner payout request and hands it to the
 // configured PayoutRail. B3-08 ships the Stub only: a recorded 'pending'
 // request + payout.requested event + audit row, NO money movement
@@ -588,6 +605,15 @@ func (s *Service) RequestPayout(ctx context.Context, in PayoutRequest) (PayoutRe
 	}
 	if err := in.Amount.CheckCurrency(money.Currency(in.Currency)); err != nil {
 		return PayoutRecord{}, fmt.Errorf("%w: %v", ErrPayoutInvalid, err)
+	}
+	// The payout is denominated in the region's currency (hard rule 10,
+	// B3-09 fix round 1): the region lookup is authoritative, and a
+	// disagreement — or an unresolvable region — fails closed (no rail
+	// call, no row). This binds EVERY PayoutRail caller, not just the
+	// owner console (the amount is never converted).
+	regionCurrency, err := s.store.GetRegionCurrency(ctx, in.RegionID)
+	if err != nil || regionCurrency == "" || regionCurrency != in.Currency {
+		return PayoutRecord{}, ErrPayoutRegionMismatch
 	}
 	if in.Now.IsZero() {
 		in.Now = s.now()

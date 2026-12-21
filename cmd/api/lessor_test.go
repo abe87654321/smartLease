@@ -253,6 +253,9 @@ func (f *fakeLessorService) ConsoleRetireNode(context.Context, string, string) (
 func (f *fakeLessorService) ConsoleRequestPayout(context.Context, string, lessor.PayoutRequest) (lessor.PayoutRecord, error) {
 	return lessor.PayoutRecord{}, lessor.ErrProfileNotFound
 }
+func (f *fakeLessorService) RegionCurrency(context.Context, string) (string, error) {
+	return "", lessor.ErrPayoutRegionMismatch
+}
 func (f *fakeLessorService) AdminHasRole(context.Context, string) (bool, error) {
 	return false, nil
 }

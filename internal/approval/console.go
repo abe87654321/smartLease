@@ -61,6 +61,11 @@ var (
 	// admin role (fail closed — the console gate and every action). Maps to
 	// 403.
 	ErrConsoleNotAdmin = errors.New("console: admin role required")
+	// ErrConsoleMismatch is the region-currency binding refusal (B3-09 fix
+	// round 1): a payout form value that disagrees with the profile
+	// region's currency, or an unresolvable region (fail closed). Maps to
+	// 422 — the API's REGION_MISMATCH status (hard rule 1).
+	ErrConsoleMismatch = errors.New("console: region currency mismatch")
 )
 
 // consoleStatus maps a console error onto an HTTP status.
@@ -74,6 +79,8 @@ func consoleStatus(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, ErrConsoleNotAdmin):
 		return http.StatusForbidden
+	case errors.Is(err, ErrConsoleMismatch):
+		return http.StatusUnprocessableEntity
 	default:
 		return http.StatusInternalServerError
 	}
@@ -417,6 +424,10 @@ func (h *Handler) handleOwnerRetire(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.console == nil {
+		h.render(w, http.StatusNotFound, "link_message.html", messageView{Title: "Not found", Message: "The owner console is not enabled."})
+		return
+	}
 	if !consoleFormCSRF(w, r, s) {
 		return
 	}
@@ -472,6 +483,10 @@ func (h *Handler) handleOwnerCalendarDeclare(w http.ResponseWriter, r *http.Requ
 	if !ok {
 		return
 	}
+	if h.console == nil {
+		h.render(w, http.StatusNotFound, "link_message.html", messageView{Title: "Not found", Message: "The owner console is not enabled."})
+		return
+	}
 	if !consoleFormCSRF(w, r, s) {
 		return
 	}
@@ -494,6 +509,10 @@ func (h *Handler) handleOwnerCalendarDeclare(w http.ResponseWriter, r *http.Requ
 func (h *Handler) handleOwnerCalendarCancel(w http.ResponseWriter, r *http.Request) {
 	s, ok := h.ownerSignedIn(w, r)
 	if !ok {
+		return
+	}
+	if h.console == nil {
+		h.render(w, http.StatusNotFound, "link_message.html", messageView{Title: "Not found", Message: "The owner console is not enabled."})
 		return
 	}
 	if !consoleFormCSRF(w, r, s) {
@@ -557,6 +576,10 @@ func (h *Handler) handleOwnerPayout(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if h.console == nil {
+		h.render(w, http.StatusNotFound, "link_message.html", messageView{Title: "Not found", Message: "The owner console is not enabled."})
+		return
+	}
 	if !consoleFormCSRF(w, r, s) {
 		return
 	}
@@ -570,7 +593,7 @@ func (h *Handler) handleOwnerPayout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if _, err := h.console.ConsoleRequestPayout(r.Context(), s.UserID, in); err != nil {
-		if errors.Is(err, ErrConsoleNotFound) || errors.Is(err, ErrConsoleInvalid) {
+		if errors.Is(err, ErrConsoleNotFound) || errors.Is(err, ErrConsoleInvalid) || errors.Is(err, ErrConsoleMismatch) {
 			h.render(w, consoleStatus(err), "link_message.html", messageView{Title: "Not requested", Message: "The payout could not be requested."})
 			return
 		}
@@ -608,6 +631,12 @@ func (h *Handler) handleAdminHome(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// maxConsoleShortenDays mirrors lessor.maxShortenDays (the approval package
+// must not import the domain): whole days 0..365 at the BEGIN step. The
+// service check (AdminShortenRetirement) is authoritative; this keeps an
+// out-of-bounds target from burning a passkey assertion (B3-09 fix round 1).
+const maxConsoleShortenDays = 365
+
 // adminActionTarget parses the action-specific form fields for a console
 // action and validates them (server-side, before the step-up) so a malformed
 // target never burns a passkey assertion.
@@ -630,6 +659,9 @@ func adminActionTarget(action string, r *http.Request) (*PendingConsoleAction, e
 		days, err := strconv.Atoi(r.PostFormValue("days"))
 		if n == "" || err != nil {
 			return nil, errors.New("node id and whole days required")
+		}
+		if days < 0 || days > maxConsoleShortenDays {
+			return nil, fmt.Errorf("days must be in 0..%d", maxConsoleShortenDays)
 		}
 		return &PendingConsoleAction{Action: action, NodeID: n, Days: days}, nil
 	case ConsoleActionDispute:
@@ -785,9 +817,9 @@ func parseConsoleDeclare(r *http.Request) (ConsoleDeclareInput, error) {
 	return in, nil
 }
 
-// newConsoleID generates a 'co_…' server-issued console id (the same
-// time + random scheme as the lease/billing/payout id helpers — 6 timestamp
-// bytes + 10 random bytes, standard base32, no padding). Used for the
+// newConsoleID generates a 'co_…' server-issued console id: 16 random
+// bytes (crypto/rand), standard base32, no padding. Console ids need
+// uniqueness only — no ordering, no timestamp prefix. Used for the
 // per-rendered-form payout idempotency key (a re-posted form replays the
 // recorded payout; a fresh render issues a fresh key).
 func newConsoleID() (string, error) {

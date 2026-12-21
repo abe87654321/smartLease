@@ -754,6 +754,9 @@ func (f *fakeReputationStore) HasAdminRole(context.Context, string) (bool, error
 func (f *fakeReputationStore) GetOwnerWalletByRegion(context.Context, string, string) (string, error) {
 	return "", nil
 }
+func (f *fakeReputationStore) GetRegionCurrency(context.Context, string) (string, error) {
+	return "", nil
+}
 func (f *fakeReputationStore) DenyOnboarding(context.Context, DenyParams) error {
 	return nil
 }

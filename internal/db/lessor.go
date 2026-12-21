@@ -1889,6 +1889,20 @@ func (s *Store) GetOwnerWalletByRegion(ctx context.Context, ownerID, regionID st
 	return id, nil
 }
 
+// GetRegionCurrency implements lessor.Store (the payout currency binding,
+// B3-09 fix round 1). An unresolvable region fails closed as a mismatch —
+// the no-oracle, no-row answer (the payout is simply refused).
+func (s *Store) GetRegionCurrency(ctx context.Context, regionID string) (string, error) {
+	cur, err := s.q.GetRegionCurrency(ctx, regionID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", lessor.ErrPayoutRegionMismatch
+		}
+		return "", err
+	}
+	return cur, nil
+}
+
 // ListPendingOnboardings implements lessor.Store (admin console read).
 func (s *Store) ListPendingOnboardings(ctx context.Context) ([]lessor.PendingOnboarding, error) {
 	rows, err := s.q.ListPendingOnboardings(ctx)

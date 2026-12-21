@@ -44,6 +44,10 @@ type lessorService interface {
 	ConsoleCancelWindow(ctx context.Context, userID, windowID string) (lessor.CalendarWindow, error)
 	ConsoleRetireNode(ctx context.Context, userID, nodeID string) (lessor.Retirement, error)
 	ConsoleRequestPayout(ctx context.Context, userID string, in lessor.PayoutRequest) (lessor.PayoutRecord, error)
+	// RegionCurrency returns the region's settlement currency (the payout
+	// currency binding, B3-09 fix round 1 — the console derives an absent
+	// form currency from the profile region).
+	RegionCurrency(ctx context.Context, regionID string) (string, error)
 	AdminHasRole(ctx context.Context, adminID string) (bool, error)
 	AdminDenyOnboarding(ctx context.Context, adminID, confirmationID string) error
 	AdminSuspendLessor(ctx context.Context, adminID, lessorUserID string) error

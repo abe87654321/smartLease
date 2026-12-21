@@ -296,6 +296,21 @@ func (s *Service) ConsoleRequestPayout(ctx context.Context, userID string, in Pa
 	if profile.Status != ProfileActive {
 		return PayoutRecord{}, ErrProfileNotFound
 	}
+	// The payout currency is the PROFILE REGION's currency (hard rule 10,
+	// B3-09 fix round 1): server-derived, never client-chosen. An absent
+	// form value is derived; a disagreeing one is rejected (no row, no
+	// rail call); an unresolvable region fails closed the same way.
+	// Service.RequestPayout re-binds the currency as the authoritative
+	// layer for every rail caller.
+	regionCurrency, err := s.store.GetRegionCurrency(ctx, profile.RegionID)
+	if err != nil || regionCurrency == "" {
+		return PayoutRecord{}, ErrPayoutRegionMismatch
+	}
+	if in.Currency == "" {
+		in.Currency = regionCurrency
+	} else if in.Currency != regionCurrency {
+		return PayoutRecord{}, ErrPayoutRegionMismatch
+	}
 	in.OwnerID = userID
 	in.RegionID = profile.RegionID // hard rule 10: the account is per region
 	in.AgentID = ""

@@ -34,7 +34,16 @@ package security
 //       'rejected' rows exist (guarded, like 0025);
 //   (g) the group_by=lessor lease-owner report line is WINDOW-SCOPED: a
 //       lease with no in-window owner-attributed revenue rows has no line
-//       (B3-08 low fix, the windowed ListWalletLeaseNodeOwners).
+//       (B3-08 low fix, the windowed ListWalletLeaseNodeOwners);
+//   (h) the payout currency is the PROFILE REGION's currency (hard rule 10,
+//       B3-09 fix round 1): an absent form value is derived, a disagreeing
+//       one is rejected (422 REGION_MISMATCH, no row, no rail call), and a
+//       region-lookup failure fails closed — bound at BOTH the console entry
+//       and the service layer (every PayoutRail caller); the four owner
+//       WRITE handlers fail closed on a missing backend (404, no
+//       dereference, no write); the admin shorten target is bounds-checked
+//       (0..365 whole days) at BEGIN before the passkey step-up; and the
+//       console id is 16 random bytes (no timestamp).
 
 import (
 	"regexp"
@@ -502,5 +511,113 @@ func TestSec_SI40_ReportsWindowFilter(t *testing.T) {
 	svc := si39Read(t, "internal/reports/service.go")
 	if !strings.Contains(si40Flat(svc), "CreatedAt: reportTS(w.From), CreatedAt_2: reportTS(w.To),") {
 		t.Error("internal/reports/service.go: ListWalletLeaseNodeOwners must be called with the report window bounds")
+	}
+}
+
+// SI-40 (h): the payout currency is the profile region's currency (hard
+// rule 10, B3-09 fix round 1) — server-derived, never client-chosen. The
+// binding runs at BOTH the console entry and the service layer (every
+// PayoutRail caller is bound), a lookup failure fails closed, the four
+// owner WRITE handlers fail closed on a missing backend, the admin shorten
+// target is bounds-checked at BEGIN, and the console id is pure random.
+func TestSec_SI40_PayoutCurrencyBoundToRegion(t *testing.T) {
+	// (1) The console entry binds before the service call.
+	consoleSrc := si39Read(t, "internal/lessor/console.go")
+	payout := si40Flat(si35FuncBody(consoleSrc, "func (s *Service) ConsoleRequestPayout("))
+	if payout == "" {
+		t.Fatal("internal/lessor/console.go: ConsoleRequestPayout missing")
+	}
+	idxLookup := strings.Index(payout, "GetRegionCurrency(ctx, profile.RegionID)")
+	idxService := strings.Index(payout, "s.RequestPayout(ctx, in)")
+	if idxLookup < 0 || idxService < 0 || idxLookup > idxService {
+		t.Errorf("ConsoleRequestPayout must bind the region currency BEFORE the service call (found lookup@%d service@%d)", idxLookup, idxService)
+	}
+	for _, want := range []string{
+		"in.Currency = regionCurrency",
+		"ErrPayoutRegionMismatch",
+	} {
+		if !strings.Contains(payout, want) {
+			t.Errorf("ConsoleRequestPayout missing %s (an absent currency is derived, a disagreement is rejected)", want)
+		}
+	}
+
+	// (2) The service layer binds EVERY rail caller (the PayoutRail
+	// contract, not just the console entry).
+	svcSrc := si39Read(t, "internal/lessor/service.go")
+	req := si40Flat(si35FuncBody(svcSrc, "func (s *Service) RequestPayout("))
+	if req == "" {
+		t.Fatal("internal/lessor/service.go: RequestPayout missing")
+	}
+	idxLookup = strings.Index(req, "s.store.GetRegionCurrency(ctx, in.RegionID)")
+	idxRail := strings.Index(req, "s.payout.RequestPayout(ctx, in)")
+	if idxLookup < 0 || idxRail < 0 || idxLookup > idxRail {
+		t.Errorf("RequestPayout must bind the region currency BEFORE the rail call (found lookup@%d rail@%d)", idxLookup, idxRail)
+	}
+	if !strings.Contains(req, "ErrPayoutRegionMismatch") {
+		t.Error("RequestPayout must fail closed with ErrPayoutRegionMismatch (a mismatch or an unresolvable region — never a conversion)")
+	}
+
+	// (3) The sentinel + the mapping: the web layer never names a domain
+	// sentinel, and the refusal is the 422 class (the API's
+	// REGION_MISMATCH status), never a 500.
+	if !strings.Contains(si39Read(t, "internal/lessor/payout.go"), "ErrPayoutRegionMismatch = errors.New(") {
+		t.Error("internal/lessor/payout.go: the ErrPayoutRegionMismatch sentinel is missing")
+	}
+	adapter := si40Flat(si39Read(t, "cmd/api/console.go"))
+	if !strings.Contains(adapter, "errors.Is(err, lessor.ErrPayoutRegionMismatch)") {
+		t.Error("cmd/api/console.go: mapConsoleError must map ErrPayoutRegionMismatch onto the approval console error set")
+	}
+	approval := si39Read(t, "internal/approval/console.go")
+	if !strings.Contains(approval, "ErrConsoleMismatch = errors.New(") {
+		t.Error("internal/approval/console.go: ErrConsoleMismatch missing (the approval-owned mismatch error)")
+	}
+	if !strings.Contains(si35FuncBody(approval, "func consoleStatus("), "http.StatusUnprocessableEntity") {
+		t.Error("consoleStatus must map the mismatch onto 422 (the API's REGION_MISMATCH status)")
+	}
+	if !strings.Contains(si35FuncBody(approval, "func (h *Handler) handleOwnerPayout("), "ErrConsoleMismatch") {
+		t.Error("handleOwnerPayout must render the mismatch (422) — never fall through to a 500")
+	}
+
+	// (4) The four owner WRITE handlers fail closed on a missing backend:
+	// the 404 guard precedes the first backend call (no nil-interface
+	// dereference, no write reaches the absent backend).
+	for _, name := range []string{"handleOwnerRetire", "handleOwnerCalendarDeclare", "handleOwnerCalendarCancel", "handleOwnerPayout"} {
+		body := si40Flat(si35FuncBody(approval, "func (h *Handler) "+name+"("))
+		if body == "" {
+			t.Errorf("approval/console.go: %s missing", name)
+			continue
+		}
+		idxGuard := strings.Index(body, "if h.console == nil {")
+		idxCall := strings.Index(body, "h.console.")
+		if idxGuard < 0 || idxCall < 0 || idxGuard > idxCall {
+			t.Errorf("%s: the missing-backend 404 guard must precede the first backend call (found guard@%d call@%d)", name, idxGuard, idxCall)
+		}
+	}
+
+	// (5) The admin shorten target is bounds-checked (0..365 whole days —
+	// the service's bound mirrored locally; the approval package must not
+	// import the domain) at BEGIN, before the passkey step-up starts.
+	if !strings.Contains(approval, "maxConsoleShortenDays = 365") {
+		t.Error("approval/console.go: the shorten bound (365, mirroring lessor.maxShortenDays) is missing")
+	}
+	target := si40Flat(si35FuncBody(approval, "func adminActionTarget("))
+	if !strings.Contains(target, "days < 0 || days > maxConsoleShortenDays") {
+		t.Error("adminActionTarget: the shorten case must bounds-check days (0..365) — an invalid target never burns a passkey assertion")
+	}
+	begin := si40Flat(si35FuncBody(approval, "func (h *Handler) handleAdminActionBegin("))
+	idxTarget := strings.Index(begin, "adminActionTarget(action, r)")
+	idxStart := strings.Index(begin, "h.svc.StartAssertion(")
+	if idxTarget < 0 || idxStart < 0 || idxTarget > idxStart {
+		t.Error("handleAdminActionBegin: target parsing/bounds must run before the passkey step-up (StartAssertion)")
+	}
+
+	// (6) The console id is 16 random bytes — the old comment claimed a
+	// "6 timestamp + 10 random" scheme the code never had.
+	idHelper := si35FuncBody(approval, "func newConsoleID(")
+	if !strings.Contains(idHelper, "[16]byte") || !strings.Contains(idHelper, "rand.Read(raw[:])") {
+		t.Error("newConsoleID must be 16 random bytes (crypto/rand)")
+	}
+	if strings.Contains(strings.ToLower(idHelper), "timestamp") {
+		t.Error("newConsoleID comment must not claim a timestamp scheme (it is pure random)")
 	}
 }

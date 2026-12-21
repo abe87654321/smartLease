@@ -267,6 +267,53 @@ func TestOwnerConsoleWritesRequireCSRFAndScopeToSession(t *testing.T) {
 	}
 }
 
+// TestOwnerWriteHandlersFailClosedWithoutConsoleBackend pins the defensive
+// nil-backend guard (B3-09 fix round 1): every owner WRITE handler answers
+// 404 when the console backend is absent — it never dereferences the absent
+// backend, and no write reaches it.
+func TestOwnerWriteHandlersFailClosedWithoutConsoleBackend(t *testing.T) {
+	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	cd := newFakeConsoleData()
+	h, _, owner := newConsoleTestHandler(t, &now, "u_1", cd)
+	h.console = nil // defensive: the backend is gone after route registration
+
+	cases := []struct {
+		path   string
+		values url.Values
+	}{
+		{"/owner/retire", url.Values{"node_id": {"nd_1"}}},
+		{"/owner/calendar/declare", url.Values{
+			"node_id": {"nd_1"}, "kind": {"self_use"},
+			"starts_at": {"2026-12-25T09:00:00Z"}, "ends_at": {"2026-12-26T09:00:00Z"},
+		}},
+		{"/owner/calendar/cancel", url.Values{"window_id": {"na_1"}}},
+		{"/owner/revenue/payout", url.Values{"currency": {"CNY"}, "amount": {"1.00"}, "payout_idem": {"co_1"}}},
+	}
+	for _, tc := range cases {
+		if rec := postForm(t, owner, tc.path, tc.values); rec.Code != http.StatusNotFound {
+			t.Errorf("POST %s without backend status=%d body=%s, want 404", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+	if cd.retired != "" || cd.declareCalls != 0 || cd.payoutCalls != 0 {
+		t.Fatalf("a write reached the absent backend: retired=%q declare=%d payout=%d", cd.retired, cd.declareCalls, cd.payoutCalls)
+	}
+}
+
+// TestOwnerPayoutMismatchSurfaces422 pins the region-currency binding status
+// (B3-09 fix round 1): a mismatch (or an unresolvable region) is a 422
+// (the API's REGION_MISMATCH status), never a 500 and never a row.
+func TestOwnerPayoutMismatchSurfaces422(t *testing.T) {
+	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	cd := newFakeConsoleData()
+	cd.payoutErr = ErrConsoleMismatch
+	_, _, owner := newConsoleTestHandler(t, &now, "u_1", cd)
+	rec := postForm(t, owner, "/owner/revenue/payout",
+		url.Values{"currency": {"USD"}, "amount": {"1.00"}, "payout_idem": {"co_1"}})
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("payout mismatch status=%d body=%s, want 422", rec.Code, rec.Body.String())
+	}
+}
+
 // TestAdminConsoleGatesPinsFailClosedRoleAndNoOracles pins: a non-admin
 // session gets 403 on the admin home and on every step-up BEFORE any data
 // read (fail closed); a signed-out visitor never reaches the backend; and a
@@ -304,6 +351,23 @@ func TestAdminConsoleGatesPinsFailClosedRoleAndNoOracles(t *testing.T) {
 		"application/x-www-form-urlencoded", true)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("shorten/begin bad days status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	// Out-of-bounds days (0..365 whole days) are refused at BEGIN too (B3-09
+	// fix round 1) — an invalid target never burns a passkey assertion.
+	for _, days := range []string{"366", "-1"} {
+		rec = okAdmin.request(http.MethodPost, "/admin/shorten/begin",
+			strings.NewReader(url.Values{"node_id": {"nd_1"}, "days": {days}}.Encode()),
+			"application/x-www-form-urlencoded", true)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("shorten/begin days=%s status=%d body=%s, want 400", days, rec.Code, rec.Body.String())
+		}
+	}
+	// And nothing was bound: a finish right after the refused begins is a
+	// 400 (no ceremony in progress) — the step-up was never started.
+	rec = okAdmin.request(http.MethodPost, "/admin/shorten/finish",
+		bytes.NewReader([]byte(`{}`)), "application/json", true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("shorten/finish after refused begins status=%d body=%s, want 400 (no step-up burned)", rec.Code, rec.Body.String())
 	}
 	rec = okAdmin.request(http.MethodPost, "/admin/dispute/begin",
 		strings.NewReader(url.Values{"owner_id": {"u_1"}}.Encode()),

@@ -122,6 +122,9 @@ func (s *si35LessorStore) HasAdminRole(context.Context, string) (bool, error) {
 func (s *si35LessorStore) GetOwnerWalletByRegion(context.Context, string, string) (string, error) {
 	return "", nil
 }
+func (s *si35LessorStore) GetRegionCurrency(context.Context, string) (string, error) {
+	return "", nil
+}
 func (s *si35LessorStore) DenyOnboarding(context.Context, lessor.DenyParams) error {
 	return errors.New("not implemented")
 }

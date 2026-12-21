@@ -123,16 +123,33 @@ func (c consoleData) ConsoleRetireNode(ctx context.Context, userID, nodeID strin
 }
 
 // ConsoleRequestPayout parses the exact-decimal amount (never a float —
-// hard rule 1) in the region currency and records the stub request. The
-// IdempotencyKey comes from the rendered form (server-issued per render);
-// a re-posted form replays the recorded payout.
+// hard rule 1) and records the stub request. The CURRENCY is the profile
+// region's currency (hard rule 10, B3-09 fix round 1): the form value is
+// display convenience — an absent value is derived from the profile region,
+// a disagreeing one is rejected by the service (422 REGION_MISMATCH, no
+// row, no rail call). The IdempotencyKey comes from the rendered form
+// (server-issued per render); a re-posted form replays the recorded payout.
 func (c consoleData) ConsoleRequestPayout(ctx context.Context, userID string, in approval.ConsolePayoutInput) (approval.ConsolePayout, error) {
-	amount, err := money.Parse(in.Amount, in.Currency)
+	currency := in.Currency
+	if currency == "" {
+		// Absent form currency: derive it from the profile region (the
+		// template always sends it; a hand-built form gets the region's
+		// own currency). An unresolvable region fails closed (422).
+		profile, err := c.svc.ConsoleProfile(ctx, userID)
+		if err != nil {
+			return approval.ConsolePayout{}, mapConsoleError(err)
+		}
+		currency, err = c.svc.RegionCurrency(ctx, profile.Region)
+		if err != nil {
+			return approval.ConsolePayout{}, mapConsoleError(err)
+		}
+	}
+	amount, err := money.Parse(in.Amount, currency)
 	if err != nil {
 		return approval.ConsolePayout{}, approval.ErrConsoleInvalid
 	}
 	rec, err := c.svc.ConsoleRequestPayout(ctx, userID, lessor.PayoutRequest{
-		Currency:       in.Currency,
+		Currency:       currency,
 		Amount:         amount,
 		IdempotencyKey: in.IdempotencyKey,
 	})
@@ -303,6 +320,8 @@ func mapConsoleError(err error) error {
 		return approval.ErrConsoleInvalid
 	case errors.Is(err, lessor.ErrNotAdmin):
 		return approval.ErrConsoleNotAdmin
+	case errors.Is(err, lessor.ErrPayoutRegionMismatch):
+		return approval.ErrConsoleMismatch
 	default:
 		return err
 	}

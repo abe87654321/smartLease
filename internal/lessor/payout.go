@@ -85,3 +85,12 @@ type PayoutRail interface {
 // PayoutRail is configured (fail closed — a payout request is a write and
 // must never silently no-op).
 var ErrPayoutUnavailable = errors.New("lessor: payout rail not configured")
+
+// ErrPayoutRegionMismatch is returned when a payout request's currency
+// disagrees with the region's settlement currency (regions.currency —
+// hard rule 10: a wallet, node, schedule and contract share one region and
+// one currency), or when the region cannot be resolved (fail closed — no
+// oracle, no row). It maps to 422 REGION_MISMATCH at the API boundary
+// (hard rule 1) and the amount is NEVER converted (money is exact decimal
+// in one currency; cross-currency arithmetic is refused).
+var ErrPayoutRegionMismatch = errors.New("lessor: payout currency does not match the region currency")

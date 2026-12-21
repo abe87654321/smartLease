@@ -103,23 +103,25 @@ type fakeLessorStore struct {
 	retireNodeErr    error
 
 	// Console + admin (B3-09) fakes.
-	hasAdminRole     bool
-	hasAdminRoleErr  error
-	ownerWalletID    string
-	ownerWalletErr   error
-	denyCalled       bool
-	denyParams       DenyParams
-	denyErr          error
-	suspendCalled    bool
-	suspendParams    SuspendLessorParams
-	suspendErr       error
-	shortenCalled    bool
-	shortenParams    ShortenRetirementParams
-	shortenRow       Retirement
-	shortenErr       error
-	pendingOnboards  []PendingOnboarding
-	adminLessors     []AdminLessor
-	adminRetirements []AdminRetirement
+	hasAdminRole      bool
+	hasAdminRoleErr   error
+	ownerWalletID     string
+	ownerWalletErr    error
+	regionCurrency    string
+	regionCurrencyErr error
+	denyCalled        bool
+	denyParams        DenyParams
+	denyErr           error
+	suspendCalled     bool
+	suspendParams     SuspendLessorParams
+	suspendErr        error
+	shortenCalled     bool
+	shortenParams     ShortenRetirementParams
+	shortenRow        Retirement
+	shortenErr        error
+	pendingOnboards   []PendingOnboarding
+	adminLessors      []AdminLessor
+	adminRetirements  []AdminRetirement
 }
 
 func (f *fakeLessorStore) GetLessorActorContext(context.Context, string) (ActorContext, error) {
@@ -281,6 +283,9 @@ func (f *fakeLessorStore) HasAdminRole(context.Context, string) (bool, error) {
 }
 func (f *fakeLessorStore) GetOwnerWalletByRegion(context.Context, string, string) (string, error) {
 	return f.ownerWalletID, f.ownerWalletErr
+}
+func (f *fakeLessorStore) GetRegionCurrency(context.Context, string) (string, error) {
+	return f.regionCurrency, f.regionCurrencyErr
 }
 func (f *fakeLessorStore) DenyOnboarding(_ context.Context, p DenyParams) error {
 	f.denyCalled = true

@@ -556,6 +556,22 @@ func (q *Queries) GetPayoutByIDempotencyKey(ctx context.Context, arg GetPayoutBy
 	return i, err
 }
 
+const getRegionCurrency = `-- name: GetRegionCurrency :one
+SELECT currency FROM regions WHERE id = $1
+`
+
+// The region's settlement currency (hard rule 10: a wallet, node, schedule
+// and contract share one region — and one currency). Payout requests bind
+// their currency to this (B3-09 fix round 1): a client-supplied currency
+// that disagrees is a region mismatch (rejected, never converted), and an
+// unresolvable region fails closed the same way.
+func (q *Queries) GetRegionCurrency(ctx context.Context, id string) (string, error) {
+	row := q.db.QueryRow(ctx, getRegionCurrency, id)
+	var currency string
+	err := row.Scan(&currency)
+	return currency, err
+}
+
 const grantLessorRole = `-- name: GrantLessorRole :exec
 INSERT INTO user_roles (user_id, role, granted_at, granted_by)
 VALUES ($1, 'lessor', $2, $3)

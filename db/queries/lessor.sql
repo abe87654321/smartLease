@@ -695,6 +695,14 @@ SELECT EXISTS (
 -- to this wallet — events are wallet-scoped and wallet_id is NOT NULL.
 SELECT id FROM wallets WHERE user_id = $1 AND region_id = $2;
 
+-- name: GetRegionCurrency :one
+-- The region's settlement currency (hard rule 10: a wallet, node, schedule
+-- and contract share one region — and one currency). Payout requests bind
+-- their currency to this (B3-09 fix round 1): a client-supplied currency
+-- that disagrees is a region mismatch (rejected, never converted), and an
+-- unresolvable region fails closed the same way.
+SELECT currency FROM regions WHERE id = $1;
+
 -- name: ReopenLessorProfilePending :execrows
 -- Re-apply after an admin deny: guarded rejected -> pending (one winner; a
 -- racing re-apply or a profile that moved gets 0 rows). The new onboarding
