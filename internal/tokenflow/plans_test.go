@@ -199,7 +199,7 @@ func newPlanSignFixture(t *testing.T, perLease, monthly, walletBalance, monthlyC
 		queuedRow{cols: []any{"0.00"}},                             // GetCapsOpenHolds
 		planWalletRow("w_1", "u_1", "cn-gd", "CNY", walletBalance), // ChargeWalletBalance RETURNING
 		queuedRow{cols: []any{true}},                               // RegionExists
-		queuedRow{err: pgx.ErrNoRows},                              // GetLastLedgerEntryForUpdate (genesis)
+		queuedRow{err: pgx.ErrNoRows},                              // GetLastLedgerEntry (genesis)
 	}}
 	svc := newSessionUnitService(t, recordingBeginner{tx}, nil, nil, nil, now)
 	return &planSignFixture{svc: svc, tx: tx, c: c, price: price, lesseeSig: lesseeSig, agentPriv: agentPriv, now: now}

@@ -11,18 +11,26 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const getLastLedgerEntryForUpdate = `-- name: GetLastLedgerEntryForUpdate :one
+const getLastLedgerEntry = `-- name: GetLastLedgerEntry :one
 SELECT region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id
 FROM ledger_entries
 WHERE region_id = $1
 ORDER BY seq DESC
 LIMIT 1
-FOR UPDATE
 `
 
 // B3-02: selects the full ledger row (owner_id, 0024) so the result maps to the LedgerEntry model.
-func (q *Queries) GetLastLedgerEntryForUpdate(ctx context.Context, regionID string) (LedgerEntry, error) {
-	row := q.db.QueryRow(ctx, getLastLedgerEntryForUpdate, regionID)
+//
+// No row-locking clause: the per-region advisory transaction lock
+// (LockLedgerRegion) already serialises appends for this region for the
+// whole transaction, including the genesis entry where no row exists to
+// lock. A row lock here would additionally require UPDATE privilege on
+// ledger_entries, which migration 0018 revokes from the application role
+// on purpose (the table is append-only: SELECT + INSERT only), so every
+// ledger write would fail with "permission denied for table
+// ledger_entries" under the documented role split.
+func (q *Queries) GetLastLedgerEntry(ctx context.Context, regionID string) (LedgerEntry, error) {
+	row := q.db.QueryRow(ctx, getLastLedgerEntry, regionID)
 	var i LedgerEntry
 	err := row.Scan(
 		&i.RegionID,

@@ -87,12 +87,14 @@ func ComputeHash(prevHash [32]byte, seq int64, kind, refID string, body json.Raw
 // Append appends an entry to the region's ledger inside tx. It verifies the
 // region exists, serializes appends per region with a transaction-scoped
 // advisory lock (needed for the genesis entry where no row exists to lock),
-// re-reads the tail FOR UPDATE, computes the chained hash and inserts the row.
-// It must run in the same transaction as the state change the entry records.
+// re-reads the tail (a plain SELECT — the advisory lock is the serializer;
+// a row-locking clause would need UPDATE privilege the append-only app role
+// does not have), computes the chained hash and inserts the row. It must run
+// in the same transaction as the state change the entry records.
 //
 // Lock ordering contract: callers that also lock wallet or lease rows must
 // acquire those locks before calling Append. Append takes the per-region
-// advisory lock and then locks the ledger tail; never acquire a wallet/lease
+// advisory lock and then reads the ledger tail; never acquire a wallet/lease
 // lock after calling Append in the same transaction.
 func Append(ctx context.Context, tx pgx.Tx, in AppendInput) (Entry, error) {
 	if tx == nil {

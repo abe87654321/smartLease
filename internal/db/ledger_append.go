@@ -5,9 +5,8 @@
 // inside this package (the lessor retirement fan-out, B3-07) must chain
 // entries from within their own transactions WITHOUT importing
 // internal/ledger (that would be an import cycle: ledger -> db). So the
-// mechanics — region check, per-region advisory lock, FOR UPDATE tail read,
-// chained hash, insert — live here, exactly once, and ledger.Append
-// delegates here. The hash formula itself (IMPLEMENTATION.md §6.7) is
+// mechanics — region check, per-region advisory lock, tail read, chained
+// hash, insert — live here, exactly once, and ledger.Append delegates here. The hash formula itself (IMPLEMENTATION.md §6.7) is
 // shared: ledger.ComputeHash is a one-line wrapper over ComputeLedgerHash.
 
 package db
@@ -136,13 +135,15 @@ func ComputeLedgerHash(prevHash [32]byte, seq int64, kind, refID string, body js
 // AppendLedgerEntry appends one entry to the region's ledger inside tx. It
 // verifies the region exists, serializes appends per region with a
 // transaction-scoped advisory lock (needed for the genesis entry where no
-// row exists to lock), re-reads the tail FOR UPDATE, computes the chained
-// hash and inserts the row. It must run in the same transaction as the
-// state change the entry records.
+// row exists to lock), re-reads the tail (a plain SELECT — the advisory
+// lock is the serializer; a row-locking clause would need UPDATE privilege
+// that the append-only app role does not have, per migration 0018), computes
+// the chained hash and inserts the row. It must run in the same transaction
+// as the state change the entry records.
 //
 // Lock ordering contract: callers that also lock wallet or lease rows must
 // acquire those locks before calling AppendLedgerEntry. It takes the
-// per-region advisory lock and then locks the ledger tail; never acquire a
+// per-region advisory lock and then reads the ledger tail; never acquire a
 // wallet/lease lock after calling it in the same transaction.
 func AppendLedgerEntry(ctx context.Context, tx DBTX, in LedgerAppendInput) (LedgerAppendResult, error) {
 	if tx == nil {
@@ -180,7 +181,7 @@ func AppendLedgerEntry(ctx context.Context, tx DBTX, in LedgerAppendInput) (Ledg
 
 	var seq int64 = 1
 	var prevHash [32]byte
-	last, err := q.GetLastLedgerEntryForUpdate(ctx, in.RegionID)
+	last, err := q.GetLastLedgerEntry(ctx, in.RegionID)
 	switch {
 	case err == nil:
 		if last.Seq == math.MaxInt64 {
