@@ -1131,6 +1131,49 @@ sudo systemctl restart compute-lease-api compute-lease-worker
 - Rotating `SESSION_SECRET` invalidates existing approval-page sessions; do not casually rotate `PLATFORM_SIGNING_KEY_FILE` (it is the lessor signing identity). Production must move to KMS/HSM (not implemented).
 - Keep keys and env files `0600`; never log or commit `mcp-http-token`, `qla_`/`qlr_`, `qht_`, `qlk_`, `qls_`, or webhook secrets.
 
+## 10.1 Provider performance prober (B5-06, owner setup)
+
+The prober is a separate process that acts like an ordinary customer, opens sessions through the public API, sends the standard test requests and writes `perf_samples` rows directly to PostgreSQL. Run one prober per region.
+
+1. **Probe wallet and cap.** Create a dedicated probe wallet in the prober's region and fund it. Set the probe agents' policy monthly spend cap high enough for continuous probe traffic (for example a few hundred CNY per month per region; see the cost notes in `docs/PERFORMANCE-BILLBOARD-BUILD.md` §5.1).
+2. **Three probe agents.** Bind at least three agents to that wallet with `butler auth login`, each in its own butler config directory (`BUTLER_KEYCHAIN=file` and a separate `XDG_CONFIG_HOME` per agent is the simplest setup, so each directory has its own `butler/credentials.json`). Record the agent ids from `butler auth whoami`. List only those ids in the API environment `PERF_PROBE_AGENT_IDS=ag_...,ag_...,ag_...` and restart `api`. Agents not in that list get `403 FORBIDDEN_SCOPE` if they send `deployment_id` on `POST /v1/token/sessions`.
+3. **Probe contracts and pool keys.** For every recipe to probe (for example `rc-12`), create and sign one flow token contract whose workload `ctx_in` is at least `30000` (`butler token contract create --kind flow --region <region> --recipe <recipe>`, then `butler token contract sign <contract_id>`). For each of the three identities, create one pool key on that contract (`butler token key create <contract_id>`); the plaintext `qlk_...` is shown only once. Store each identity's pool key in a `0600` file outside the repository. Pool keys and session keys are never logged by the prober.
+4. **Prober config.** Set `PERF_PROBER_CONFIG` to a JSON file (paths may be absolute, or relative to the config file):
+
+```json
+{
+  "region": "cn-gd",
+  "api_url": "https://api.example.com",
+  "prompt_seed_file": "/etc/compute-lease/probe/prompt-seed.bin",
+  "identities": [
+    {
+      "name": "probe-a",
+      "butler_config_dir": "/var/lib/compute-lease/probe/agent-a/butler",
+      "pool_key_files": {"rc-12": "/etc/compute-lease/probe/keys/a-rc-12.qlk"}
+    },
+    {
+      "name": "probe-b",
+      "butler_config_dir": "/var/lib/compute-lease/probe/agent-b/butler",
+      "pool_key_files": {"rc-12": "/etc/compute-lease/probe/keys/b-rc-12.qlk"}
+    },
+    {
+      "name": "probe-c",
+      "butler_config_dir": "/var/lib/compute-lease/probe/agent-c/butler",
+      "pool_key_files": {"rc-12": "/etc/compute-lease/probe/keys/c-rc-12.qlk"}
+    }
+  ]
+}
+```
+
+`prompt_seed_file` must contain non-empty random bytes (keep it `0600`). Run the prober on a small host with network access to the region's endpoint URLs and the database:
+
+```bash
+export DATABASE_URL='postgres://lease_runtime:...@127.0.0.1:5432/compute_lease?sslmode=require'
+export PERF_PROBER_CONFIG=/etc/compute-lease/probe/prober.json
+/opt/compute-lease/bin/prober
+```
+
+The prober aligns rounds to the standard intervals, picks an identity by hash of round and deployment, reuses sessions in memory for up to 23 hours, and writes one `perf_samples` row per deployment per round (`ON CONFLICT DO NOTHING`).
 ## 11. Troubleshooting
 
 - **API fails with `PLATFORM_SIGNING_KEY_FILE: ... permissions ... too open`**: the key file must be a regular file with exact mode `0600` (not a symlink).

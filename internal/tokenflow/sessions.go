@@ -173,6 +173,10 @@ type SessionInput struct {
 	// TTL is optional; nil uses DefaultSessionTTL. Bounded MinSessionTTL..
 	// MaxSessionTTL (60..86400 s).
 	TTL *time.Duration
+	// DeploymentID optionally aims the session at one deployment (B5-06
+	// perf prober only, enforced at the API boundary). The list is filtered
+	// to this deployment before admission/routing; admission still applies.
+	DeploymentID string
 }
 
 // SessionResult is returned once from session resolution. SessionKey is the
@@ -307,6 +311,22 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		if deployments[i].RegionID != lookup.RegionID {
 			return SessionResult{}, fmt.Errorf("%w: deployment %q region %q does not match contract region %q",
 				endpointkeys.ErrPoolContractInvalid, deployments[i].ID, deployments[i].RegionID, lookup.RegionID)
+		}
+	}
+	// B5-06: an aimed session keeps only the requested deployment before
+	// admission/routing. The target must still be an active deployment for
+	// this workload; admission (calendar, health/retirement gates etc.)
+	// still applies inside the transaction.
+	if target := strings.TrimSpace(in.DeploymentID); target != "" {
+		kept := deployments[:0]
+		for _, d := range deployments {
+			if d.ID == target {
+				kept = append(kept, d)
+			}
+		}
+		deployments = kept
+		if len(deployments) == 0 {
+			return SessionResult{}, ErrNoCapacity
 		}
 	}
 

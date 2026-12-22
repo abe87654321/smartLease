@@ -273,6 +273,17 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 			return
 		}
 	}
+	// B5-06 aiming: the deployment_id field is probe-only. Checked here,
+	// before any pool-key lookup or service call, so a non-probe agent gets
+	// 403 FORBIDDEN_SCOPE without learning whether anything exists.
+	var targetDeploymentID string
+	if req.DeploymentId != nil {
+		if _, allowed := s.perfProbeAgentIDs[p.AgentID]; !allowed {
+			apierr.WriteError(w, apierr.New(apierr.CodeForbiddenScope, "agent token may not target a deployment"))
+			return
+		}
+		targetDeploymentID = strings.TrimSpace(*req.DeploymentId)
+	}
 	poolKey := strings.TrimSpace(req.PoolKey)
 	if poolKey == "" {
 		apierr.WriteError(w, badRequest("pool_key is required"))
@@ -296,11 +307,12 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 		strategy = string(*req.Strategy)
 	}
 	res, err := s.tokenflow.CreateSession(r.Context(), tokenflow.SessionInput{
-		AgentID:  p.AgentID,
-		WalletID: p.WalletID,
-		PoolKey:  poolKey,
-		Strategy: strategy,
-		TTL:      ttl,
+		AgentID:      p.AgentID,
+		WalletID:     p.WalletID,
+		PoolKey:      poolKey,
+		Strategy:     strategy,
+		TTL:          ttl,
+		DeploymentID: targetDeploymentID,
 	})
 	if err != nil {
 		writeTokenFlowSessionError(w, err)

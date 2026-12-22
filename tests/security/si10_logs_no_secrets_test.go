@@ -23,6 +23,9 @@ var (
 	si10ClientDataPat    = regexp.MustCompile(`(?i)(?:client_data_json|clientDataJSON)["'\s:=]+[A-Za-z0-9+/=_-]{8,}`)
 	si10AttestationPat   = regexp.MustCompile(`(?i)(?:attestation_object|attestationObject)["'\s:=]+[A-Za-z0-9+/=_-]{8,}`)
 	si10AuthenticatorPat = regexp.MustCompile(`(?i)(?:authenticator_data|authenticatorData)["'\s:=]+[A-Za-z0-9+/=_-]{8,}`)
+	// B5-06 prober: a logged generated prompt (or chat messages payload)
+	// would let a provider or log reader correlate probe traffic.
+	si10PromptPat = regexp.MustCompile(`(?i)(?:^|[\s{,])(?:prompt|messages)["']?\s*[:=]\s*["'\[]?[A-Za-z0-9]`)
 )
 
 // SI-10 (scaffold): logs produced by the request pipeline and the redacting
@@ -134,10 +137,11 @@ func TestSec_SI10_ScannerDetectsSecrets(t *testing.T) {
 		`{"client_data_json":"` + "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0In0" + `"}`,
 		`{"attestation_object":"` + "o2NmbXRkbm9uZ2F0dFN0bXQ" + `"}`,
 		`{"authenticator_data":"` + "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2M" + `"}`,
+		`{"prompt":"GENERATED_PROMPT_SENTINEL"}`,
 	}, "\n")
 	findings := scanLogsForSecrets(bad)
-	if len(findings) < 14 {
-		t.Fatalf("scanner findings = %v, want at least 14 (one per secret class incl. qht_, qls_ and qnc_)", findings)
+	if len(findings) < 15 {
+		t.Fatalf("scanner findings = %v, want at least 15 (one per secret class + prompt)", findings)
 	}
 
 	clean := `{"msg":"http_request","method":"POST","path":"/v1/oauth/token","status":200,"request_id":"abc"}` +
@@ -161,6 +165,7 @@ func scanLogsForSecrets(logs string) []string {
 		{"passkey client_data_json", si10ClientDataPat},
 		{"passkey attestation_object", si10AttestationPat},
 		{"passkey authenticator_data", si10AuthenticatorPat},
+		{"probe prompt payload", si10PromptPat},
 	} {
 		for _, loc := range check.re.FindAllString(logs, -1) {
 			findings = append(findings, check.name+": "+loc)

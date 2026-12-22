@@ -5469,6 +5469,11 @@ components:
           enum: [cheapest, best_value, strongest]
           default: cheapest
           description: "Strategy that selects the session's pool deployment (additive, v1.2 Tier 4). The choice is session-sticky: it applies at creation only and the session's deployment never changes for its TTL. cheapest = lowest time-of-use-adjusted per-1k output price (default); strongest = benchmark decode throughput (lexicographic decode desc, ttft asc; no fresh benchmark degrades to the end of the ranking); best_value = weighted composite of price, decode throughput, lessor reputation and uptime (missing terms are re-weighted proportionally, never disqualifying)."
+        deployment_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: "Optional target deployment (additive, performance billboard B5-06). Only agents listed in PERF_PROBE_AGENT_IDS may use it; any other agent gets 403 FORBIDDEN_SCOPE before any lookup. The targeted deployment is kept before routing and admission still applies."
     TokenSessionResponse:
       type: object
       additionalProperties: false

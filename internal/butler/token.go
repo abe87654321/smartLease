@@ -30,6 +30,25 @@ import (
 	"github.com/ql/compute-lease/internal/tokencontract"
 )
 
+// APIErrorStatus reports the HTTP status of a typed API error (B5-06 prober
+// session-outcome classification). ok=false means err was not an API error.
+func APIErrorStatus(err error) (status int, ok bool) {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return ae.Status, true
+	}
+	return 0, false
+}
+
+// APIErrorCode reports the server error code of a typed API error.
+func APIErrorCode(err error) (code string, ok bool) {
+	var ae *apiError
+	if errors.As(err, &ae) {
+		return errorCode(ae.Body), true
+	}
+	return "", false
+}
+
 // CreateTokenContract calls POST /v1/token-contracts with a fresh
 // per-agent idempotency key.
 func (c *Client) CreateTokenContract(ctx context.Context, req api.TokenContractCreateRequest) (*api.TokenContractResponse, error) {
@@ -246,7 +265,35 @@ func (c *Client) RevokePoolKey(ctx context.Context, contractID, keyID string) er
 // of cheapest | best_value | strongest (DESIGN §8.8/§10.3, decision D2:
 // session-sticky — it applies at creation only and never changes for the
 // session's TTL). The caller validates it locally.
-func (c *Client) CreateTokenSession(ctx context.Context, poolKey, strategy string) (*api.TokenSessionResponse, error) {
+func (c *Client) CreateTokenSession(ctx context.Context, poolKey, strategy string, deploymentID ...string) (*api.TokenSessionResponse, error) {
+	req := api.TokenSessionCreateRequest{PoolKey: poolKey}
+	if strategy != "" {
+		s := api.TokenSessionCreateRequestStrategy(strategy)
+		req.Strategy = &s
+	}
+	if len(deploymentID) > 0 {
+		if d := strings.TrimSpace(deploymentID[0]); d != "" {
+			req.DeploymentId = &d
+		}
+	}
+	return c.createTokenSession(ctx, req)
+}
+
+// CreateTokenSessionAimed opens a probe session aimed at deploymentID with
+// the requested TTL (B5-06: the prober reuses a session for up to 23 hours).
+func (c *Client) CreateTokenSessionAimed(ctx context.Context, poolKey, deploymentID string, ttlSeconds int) (*api.TokenSessionResponse, error) {
+	req := api.TokenSessionCreateRequest{PoolKey: poolKey}
+	if d := strings.TrimSpace(deploymentID); d != "" {
+		req.DeploymentId = &d
+	}
+	if ttlSeconds > 0 {
+		t := ttlSeconds
+		req.TtlSeconds = &t
+	}
+	return c.createTokenSession(ctx, req)
+}
+
+func (c *Client) createTokenSession(ctx context.Context, req api.TokenSessionCreateRequest) (*api.TokenSessionResponse, error) {
 	creds, err := c.loadCredentials()
 	if err != nil {
 		return nil, err
@@ -256,11 +303,6 @@ func (c *Client) CreateTokenSession(ctx context.Context, poolKey, strategy strin
 		return nil, err
 	}
 	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
-		req := api.TokenSessionCreateRequest{PoolKey: poolKey}
-		if strategy != "" {
-			s := api.TokenSessionCreateRequestStrategy(strategy)
-			req.Strategy = &s
-		}
 		payload, err := json.Marshal(req)
 		if err != nil {
 			return nil, err

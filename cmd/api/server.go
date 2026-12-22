@@ -113,6 +113,10 @@ type Config struct {
 	// built-in deterministic local model (no external calls/data egress);
 	// a production provider remains an open owner decision (§12.5).
 	AskModel reports.AskModel
+	// PerfProbeAgentIDs are the only agents allowed to target a deployment
+	// with deployment_id on POST /v1/token/sessions (B5-06, env
+	// PERF_PROBE_AGENT_IDS). Empty = nobody can aim sessions.
+	PerfProbeAgentIDs map[string]struct{}
 
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
@@ -438,30 +442,31 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 
 	mux := http.NewServeMux()
 	apiSrv := &apiServer{
-		auth:            authSvc,
-		approvals:       approvalSvc,
-		catalog:         catalog,
-		wallets:         walletSvc,
-		policies:        policySvc,
-		leases:          leaseSvc,
-		tokenflow:       cfg.tokenService,
-		nodes:           cfg.nodeRegistry,
-		endpoints:       cfg.endpointService,
-		poolkeys:        cfg.poolKeyService,
-		events:          cfg.events,
-		webhooks:        cfg.webhooks,
-		reports:         cfg.reports,
-		ask:             cfg.ask,
-		sla:             cfg.sla,
-		audit:           cfg.audit,
-		lessors:         cfg.lessor,
-		benchmarks:      cfg.benchmark,
-		marketdata:      cfg.marketdataFeed,
-		authMW:          authMW,
-		appBaseURL:      cfg.AppBaseURL,
-		devFakePayments: cfg.DevFakePayments,
-		now:             cfg.Now,
-		minSlotHours:    cfg.MinSlotHours,
+		auth:              authSvc,
+		approvals:         approvalSvc,
+		catalog:           catalog,
+		wallets:           walletSvc,
+		policies:          policySvc,
+		leases:            leaseSvc,
+		tokenflow:         cfg.tokenService,
+		nodes:             cfg.nodeRegistry,
+		endpoints:         cfg.endpointService,
+		poolkeys:          cfg.poolKeyService,
+		events:            cfg.events,
+		webhooks:          cfg.webhooks,
+		reports:           cfg.reports,
+		ask:               cfg.ask,
+		sla:               cfg.sla,
+		audit:             cfg.audit,
+		lessors:           cfg.lessor,
+		benchmarks:        cfg.benchmark,
+		marketdata:        cfg.marketdataFeed,
+		authMW:            authMW,
+		appBaseURL:        cfg.AppBaseURL,
+		devFakePayments:   cfg.DevFakePayments,
+		now:               cfg.Now,
+		minSlotHours:      cfg.MinSlotHours,
+		perfProbeAgentIDs: cfg.PerfProbeAgentIDs,
 	}
 	api.HandlerWithOptions(apiSrv, api.StdHTTPServerOptions{
 		BaseRouter:       mux,
@@ -487,30 +492,31 @@ func badRequest(detail string) apierr.Error {
 }
 
 type apiServer struct {
-	auth            *auth.Service
-	approvals       *approval.Service
-	catalog         *pricing.Catalog
-	wallets         *wallet.Service
-	policies        *policy.Service
-	leases          leaseService
-	tokenflow       tokenflowService
-	nodes           freeCountProvider
-	endpoints       endpointService
-	poolkeys        poolKeyService
-	events          eventService
-	webhooks        webhookService
-	reports         reportService
-	ask             reportAskService
-	sla             slaService
-	audit           auditService
-	lessors         lessorService
-	benchmarks      benchmarkService
-	marketdata      marketDataService
-	authMW          *auth.Middleware
-	appBaseURL      string
-	devFakePayments bool
-	now             func() time.Time
-	minSlotHours    int
+	auth              *auth.Service
+	approvals         *approval.Service
+	catalog           *pricing.Catalog
+	wallets           *wallet.Service
+	policies          *policy.Service
+	leases            leaseService
+	tokenflow         tokenflowService
+	nodes             freeCountProvider
+	endpoints         endpointService
+	poolkeys          poolKeyService
+	events            eventService
+	webhooks          webhookService
+	reports           reportService
+	ask               reportAskService
+	sla               slaService
+	audit             auditService
+	lessors           lessorService
+	benchmarks        benchmarkService
+	marketdata        marketDataService
+	authMW            *auth.Middleware
+	appBaseURL        string
+	devFakePayments   bool
+	now               func() time.Time
+	minSlotHours      int
+	perfProbeAgentIDs map[string]struct{}
 }
 
 func (s *apiServer) clock() time.Time {

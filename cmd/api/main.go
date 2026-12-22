@@ -287,6 +287,19 @@ func configFromEnv() (Config, error) {
 		}
 		cfg.OwnerRevenueShareBPS = bps
 	}
+	// PERF_PROBE_AGENT_IDS (B5-06): comma-separated agent ids allowed to
+	// aim a token session at a specific deployment. Empty means nobody.
+	if raw := strings.TrimSpace(os.Getenv("PERF_PROBE_AGENT_IDS")); raw != "" {
+		ids := make(map[string]struct{})
+		for _, part := range strings.Split(raw, ",") {
+			if id := strings.TrimSpace(part); id != "" {
+				ids[id] = struct{}{}
+			}
+		}
+		if len(ids) > 0 {
+			cfg.PerfProbeAgentIDs = ids
+		}
+	}
 	if nodeAddr := strings.TrimSpace(os.Getenv("NODE_CONTROL_ADDR")); nodeAddr != "" {
 		certFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_CERT_FILE"))
 		keyFile := strings.TrimSpace(os.Getenv("NODE_CONTROL_TLS_KEY_FILE"))
