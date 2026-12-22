@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"html/template"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -28,6 +29,7 @@ type HandlerConfig struct {
 	Codec         *SessionCodec
 	SecureCookies bool
 	CodeLimiter   *ratelimit.Limiter
+	Logger        *slog.Logger
 }
 
 // Handler serves the server-rendered /link approval pages and WebAuthn
@@ -39,6 +41,7 @@ type Handler struct {
 	codec       *SessionCodec
 	secure      bool
 	codeLimiter *ratelimit.Limiter
+	logger      *slog.Logger
 	console     ConsoleData
 }
 
@@ -55,7 +58,22 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 			return nil, err
 		}
 	}
-	return &Handler{svc: cfg.Service, codec: cfg.Codec, secure: cfg.SecureCookies, codeLimiter: limiter}, nil
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Handler{svc: cfg.Service, codec: cfg.Codec, secure: cfg.SecureCookies, codeLimiter: limiter, logger: logger}, nil
+}
+
+// logRecoveryRejected writes one ops log line for a failed recovery attempt
+// (AUTH-X review LOW). It never logs the submitted recovery code, user id or
+// WebAuthn bodies.
+func (h *Handler) logRecoveryRejected(route, reason string, r *http.Request) {
+	if h.logger == nil {
+		return
+	}
+	h.logger.Warn("approval: recovery attempt rejected",
+		"route", route, "reason", reason, "remote_addr", r.RemoteAddr)
 }
 
 // Register mounts the approval web routes on mux.
@@ -467,6 +485,7 @@ func (h *Handler) handleRecoverBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if allowed, _, _ := h.codeLimiter.Allow(ratelimit.KeyByRemoteAddr(r)); !allowed {
+		h.logRecoveryRejected("recover/begin", "rate_limited", r)
 		writeJSONError(w, http.StatusTooManyRequests, "too many attempts; wait a minute and try again")
 		return
 	}
@@ -475,11 +494,17 @@ func (h *Handler) handleRecoverBegin(w http.ResponseWriter, r *http.Request) {
 		Code string `json:"code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		h.logRecoveryRejected("recover/begin", "bad_request", r)
 		writeJSONError(w, http.StatusBadRequest, "invalid request")
 		return
 	}
 	res, err := h.svc.StartRecoveryRegistration(r.Context(), req.Code)
 	if err != nil {
+		reason := "error"
+		if errors.Is(err, ErrRecoveryCodeInvalid) {
+			reason = "invalid_code"
+		}
+		h.logRecoveryRejected("recover/begin", reason, r)
 		status := approvalErrorStatus(err)
 		writeJSONError(w, status, publicErrorMessage(status, err))
 		return
@@ -506,12 +531,21 @@ func (h *Handler) handleRecoverFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.Ceremony == nil || s.Ceremony.Kind != CeremonyRecover || s.Ceremony.WebAuthn == nil ||
 		s.Ceremony.UserID == "" || s.Ceremony.RecoveryID <= 0 {
+		h.logRecoveryRejected("recover/finish", "no_ceremony", r)
 		writeJSONError(w, http.StatusBadRequest, "no recovery in progress")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	userID := s.Ceremony.UserID
 	if err := h.svc.FinishRecoveryRegistration(r.Context(), userID, s.Ceremony.RecoveryID, *s.Ceremony.WebAuthn, r); err != nil {
+		reason := "error"
+		switch {
+		case errors.Is(err, ErrRecoveryCodeInvalid):
+			reason = "invalid_code"
+		case errors.Is(err, ErrPasskeyRejected):
+			reason = "attestation_rejected"
+		}
+		h.logRecoveryRejected("recover/finish", reason, r)
 		status := approvalErrorStatus(err)
 		writeJSONError(w, status, publicErrorMessage(status, err))
 		return

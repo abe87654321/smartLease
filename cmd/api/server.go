@@ -390,6 +390,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		Codec:         codec,
 		SecureCookies: cfg.SecureCookies,
 		CodeLimiter:   codeLimiter,
+		Logger:        cfg.Logger,
 	})
 	if err != nil {
 		return nil, err
