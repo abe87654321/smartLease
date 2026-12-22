@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -164,11 +165,28 @@ func TestGatewayMeasuresDurationAndTTFTStreaming(t *testing.T) {
 // sends one oversized first content line (32 MiB: CI runners' loopback socket
 // buffers can swallow 4 MiB whole, and the write to a non-reading client must
 // block; the gateway caps a response at 64 MiB), then the
-// usage chunk; the client sleeps 1 s before reading anything. The stamped
-// ttft is therefore near zero (read time), while the duration spans the
-// whole (client-slow) delivery. On the real clock, the regression (stamp
-// after the client write) would report ttft >= 1000 ms.
+// usage chunk. The clock is under test control, so machine speed cannot
+// matter: the client reads nothing until the gateway has taken the stamp,
+// then moves the clock 5 s on and drains the body. The ttft is therefore
+// exactly 0 and the duration exactly 5 s. With the regression (stamp after
+// the client write) the stamp waits for a client that is waiting for the
+// stamp, and the test fails on its timeout.
 func TestGatewayTTFTUnaffectedByClientBackpressure(t *testing.T) {
+	const clientDelay = 5 * time.Second
+	base := time.Date(2026, 12, 20, 4, 0, 0, 0, time.UTC)
+	var clockOffset atomic.Int64
+	var upstreamSending atomic.Bool
+	stamped := make(chan struct{})
+	var stampOnce sync.Once
+	// The gateway's first clock reading after the upstream starts sending is
+	// the first-token stamp.
+	now := func() time.Time {
+		at := base.Add(time.Duration(clockOffset.Load()))
+		if upstreamSending.Load() {
+			stampOnce.Do(func() { close(stamped) })
+		}
+		return at
+	}
 	pool, pair := testTLS(t)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -177,6 +195,7 @@ func TestGatewayTTFTUnaffectedByClientBackpressure(t *testing.T) {
 			t.Error("no flusher")
 			return
 		}
+		upstreamSending.Store(true)
 		payload := strings.Repeat("x", 32<<20)
 		_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", payload)
 		flusher.Flush()
@@ -191,7 +210,7 @@ func TestGatewayTTFTUnaffectedByClientBackpressure(t *testing.T) {
 	gw, err := gateway.New(gateway.Config{
 		NodeID: "nd_backp", UpstreamURL: upstream.URL,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{pair}},
-		Sink:      sink, Now: time.Now,
+		Sink:      sink, Now: now,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -233,9 +252,14 @@ func TestGatewayTTFTUnaffectedByClientBackpressure(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	// The slow client: no reads for 1 s, so the gateway's write of the
-	// oversized first line blocks until the read below.
-	time.Sleep(1 * time.Second)
+	// The slow client: no reads until the stamp is taken, so the gateway's
+	// write of the oversized first line blocks until the read below.
+	select {
+	case <-stamped:
+	case <-time.After(30 * time.Second):
+		t.Fatal("no ttft stamp while the client was not reading: it must be taken at upstream read time, not after the client write")
+	}
+	clockOffset.Store(int64(clientDelay))
 	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
 		t.Fatal(err)
 	}
@@ -247,17 +271,12 @@ func TestGatewayTTFTUnaffectedByClientBackpressure(t *testing.T) {
 		t.Fatalf("batches = %d, want 1", len(batches))
 	}
 	b := batches[0]
-	// The stamp is read-time: far below the client's 1 s sleep. A stamp
-	// taken after the (blocked) client write would be >= 1000 ms.
-	if b.TTFTMS > 500 {
-		t.Fatalf("ttft_ms = %d, want < 500 (stamped at upstream read time, not after the client write)", b.TTFTMS)
+	if b.TTFTMS != 0 {
+		t.Fatalf("ttft_ms = %d, want 0 (stamped at upstream read time, not after the client write)", b.TTFTMS)
 	}
-	// The stream could only end once the client read: duration spans the
-	// slow delivery and is well above the ttft.
-	if b.DurationMS < 1000 {
-		t.Fatalf("duration_ms = %d, want >= 1000 (stream ends after the client's 1 s read)", b.DurationMS)
-	}
-	if b.DurationMS <= b.TTFTMS {
-		t.Fatalf("duration_ms = %d, want > ttft_ms %d", b.DurationMS, b.TTFTMS)
+	// The stream could only end once the client read: the duration spans the
+	// slow delivery.
+	if b.DurationMS != clientDelay.Milliseconds() {
+		t.Fatalf("duration_ms = %d, want %d (stream ends after the client's delayed read)", b.DurationMS, clientDelay.Milliseconds())
 	}
 }
