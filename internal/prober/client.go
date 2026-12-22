@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -126,8 +127,16 @@ func (c *CheckClient) Check(ctx context.Context, req CheckRequest) CheckResult {
 	if ctx.Err() != nil {
 		return CheckResult{Outcome: OutcomePlatformError, StartedAt: c.Now().UTC()}
 	}
+	// Hard rule 11: the probe session key is presented only over TLS
+	// terminated at the node gateway. EndpointURL is https today; fail
+	// closed here as defense in depth if a non-https URL ever reaches the
+	// prober.
+	baseURL := strings.TrimRight(strings.TrimSpace(req.NodeURL), "/")
+	parsedURL, err := url.Parse(baseURL)
+	if err != nil || parsedURL.Scheme != "https" || parsedURL.Host == "" {
+		return CheckResult{Outcome: OutcomePlatformError, StartedAt: c.Now().UTC()}
+	}
 	client := c.checkClient()
-	baseURL := strings.TrimRight(req.NodeURL, "/")
 
 	// Open the connection first with GET /health (no key; the gateway may
 	// answer 401). Any response is enough to warm the connection.

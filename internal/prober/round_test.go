@@ -16,7 +16,8 @@ import (
 func TestLoadConfigRequiresThreeIdentitiesAndLoadsKeys(t *testing.T) {
 	dir := t.TempDir()
 	seed := filepath.Join(dir, "seed.txt")
-	if err := os.WriteFile(seed, []byte("seed bytes\n"), 0o600); err != nil {
+	const seedText = "0123456789abcdef0123456789abcdef\n"
+	if err := os.WriteFile(seed, []byte(seedText), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	key := filepath.Join(dir, "key.txt")
@@ -52,7 +53,7 @@ func TestLoadConfigRequiresThreeIdentitiesAndLoadsKeys(t *testing.T) {
 		t.Fatalf("LoadConfig: %v", err)
 	}
 	if cfg.Region != "cn-gd" || cfg.APIURL != "http://127.0.0.1:8080" ||
-		string(cfg.PromptSeed) != "seed bytes" || len(cfg.Identities) != 3 ||
+		string(cfg.PromptSeed) != strings.TrimSpace(seedText) || len(cfg.Identities) != 3 ||
 		cfg.Identities[0].PoolKeys["rc-12"] != "qlk_cn-gd_TEST_KEY" {
 		t.Fatalf("loaded config = %+v", cfg)
 	}

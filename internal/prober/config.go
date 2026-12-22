@@ -83,8 +83,8 @@ func LoadConfig(path string) (Config, error) {
 		return Config{}, fmt.Errorf("prober: read prompt_seed_file: %w", err)
 	}
 	seed = []byte(strings.TrimSpace(string(seed)))
-	if len(seed) == 0 {
-		return Config{}, errors.New("prober: prompt_seed_file is empty")
+	if len(seed) < 32 {
+		return Config{}, errors.New("prober: prompt_seed_file must contain at least 32 bytes of random data (for example: openssl rand -base64 48 > prompt-seed.txt)")
 	}
 	cfg := Config{Region: strings.TrimSpace(f.Region), APIURL: apiURL, PromptSeed: seed}
 	seenNames := map[string]bool{}

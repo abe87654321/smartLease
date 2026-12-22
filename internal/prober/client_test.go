@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -19,7 +20,7 @@ func newFakeProbeServer(t *testing.T, chat http.HandlerFunc) *httptest.Server {
 		w.WriteHeader(http.StatusUnauthorized)
 	})
 	mux.HandleFunc("/v1/chat/completions", chat)
-	srv := httptest.NewServer(mux)
+	srv := httptest.NewTLSServer(mux)
 	t.Cleanup(srv.Close)
 	return srv
 }
@@ -35,7 +36,9 @@ func baseCheckRequest(t *testing.T, srv *httptest.Server) CheckRequest {
 
 func TestCheckOutcomes(t *testing.T) {
 	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	newClient := func() *CheckClient { return NewCheckClient(nil, func() time.Time { return now }) }
+	newClient := func(srv *httptest.Server) *CheckClient {
+		return NewCheckClient(srv.Client(), func() time.Time { return now })
+	}
 
 	t.Run("ok", func(t *testing.T) {
 		srv := newFakeProbeServer(t, func(w http.ResponseWriter, r *http.Request) {
@@ -48,7 +51,7 @@ func TestCheckOutcomes(t *testing.T) {
 			_, _ = fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":300}}\n\n")
 			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 		})
-		got := newClient().Check(context.Background(), baseCheckRequest(t, srv))
+		got := newClient(srv).Check(context.Background(), baseCheckRequest(t, srv))
 		if got.Outcome != OutcomeOK || got.TotalMS == nil || got.FirstTokenMS == nil ||
 			got.TokensIn == nil || *got.TokensIn != 1000 || got.TokensOut == nil || *got.TokensOut != 300 ||
 			got.OutputChars == nil || *got.OutputChars != 5 || got.HTTPStatus == nil || *got.HTTPStatus != 200 {
@@ -64,7 +67,7 @@ func TestCheckOutcomes(t *testing.T) {
 			_, _ = fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":5}}\n\n")
 			_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 		})
-		got := newClient().Check(context.Background(), baseCheckRequest(t, srv))
+		got := newClient(srv).Check(context.Background(), baseCheckRequest(t, srv))
 		if got.Outcome != OutcomeShortOutput {
 			t.Fatalf("short output result = %+v", got)
 		}
@@ -75,7 +78,7 @@ func TestCheckOutcomes(t *testing.T) {
 			w.WriteHeader(http.StatusBadGateway)
 			_, _ = fmt.Fprint(w, `{"error":{"code":"INTERNAL","detail":"boom"}}`)
 		})
-		got := newClient().Check(context.Background(), baseCheckRequest(t, srv))
+		got := newClient(srv).Check(context.Background(), baseCheckRequest(t, srv))
 		if got.Outcome != OutcomeHTTP5xx || got.HTTPStatus == nil || *got.HTTPStatus != 502 {
 			t.Fatalf("http_5xx result = %+v", got)
 		}
@@ -86,7 +89,7 @@ func TestCheckOutcomes(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = fmt.Fprint(w, `{"error":{"code":"RATE_LIMITED","detail":"busy"}}`)
 		})
-		got := newClient().Check(context.Background(), baseCheckRequest(t, srv))
+		got := newClient(srv).Check(context.Background(), baseCheckRequest(t, srv))
 		if got.Outcome != OutcomeTooBusy {
 			t.Fatalf("too_busy result = %+v", got)
 		}
@@ -104,7 +107,7 @@ func TestCheckOutcomes(t *testing.T) {
 		})
 		req := baseCheckRequest(t, srv)
 		req.Timeout = 50 * time.Millisecond
-		got := newClient().Check(context.Background(), req)
+		got := newClient(srv).Check(context.Background(), req)
 		if got.Outcome != OutcomeTimeout {
 			t.Fatalf("timeout result = %+v", got)
 		}
@@ -115,7 +118,7 @@ func TestCheckOutcomes(t *testing.T) {
 			w.Header().Set("Content-Type", "text/event-stream")
 			_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n")
 		})
-		got := newClient().Check(context.Background(), baseCheckRequest(t, srv))
+		got := newClient(srv).Check(context.Background(), baseCheckRequest(t, srv))
 		if got.Outcome != OutcomeBrokenStream {
 			t.Fatalf("broken_stream result = %+v", got)
 		}
@@ -128,8 +131,8 @@ func TestCheckOutcomes(t *testing.T) {
 		}
 		addr := ln.Addr().String()
 		_ = ln.Close()
-		req := CheckRequest{NodeURL: "http://" + addr, SessionKey: "qls_cn-gd_x", Model: "m", RequestType: "chat", Prompt: "p", Timeout: 50 * time.Millisecond}
-		got := newClient().Check(context.Background(), req)
+		req := CheckRequest{NodeURL: "https://" + addr, SessionKey: "qls_cn-gd_x", Model: "m", RequestType: "chat", Prompt: "p", Timeout: 50 * time.Millisecond}
+		got := NewCheckClient(nil, func() time.Time { return now }).Check(context.Background(), req)
 		if got.Outcome != OutcomeConnectError {
 			t.Fatalf("connect_error result = %+v", got)
 		}
@@ -140,7 +143,7 @@ func TestCheckOutcomes(t *testing.T) {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = fmt.Fprint(w, `{"error":{"code":"NODE_DRAINING","detail":"draining"}}`)
 		})
-		got := newClient().Check(context.Background(), baseCheckRequest(t, srv))
+		got := newClient(srv).Check(context.Background(), baseCheckRequest(t, srv))
 		if got.Outcome != OutcomeDraining {
 			t.Fatalf("draining result = %+v", got)
 		}
@@ -151,7 +154,7 @@ func TestCheckOutcomes(t *testing.T) {
 			w.WriteHeader(http.StatusTooManyRequests)
 			_, _ = fmt.Fprint(w, `{"error":{"code":"CAP_REACHED","detail":"cap"}}`)
 		})
-		got := newClient().Check(context.Background(), baseCheckRequest(t, srv))
+		got := newClient(srv).Check(context.Background(), baseCheckRequest(t, srv))
 		if got.Outcome != OutcomeCapReached || !got.SessionRefresh {
 			t.Fatalf("cap_reached result = %+v", got)
 		}
@@ -162,7 +165,7 @@ func TestCheckOutcomes(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = fmt.Fprint(w, `{"error":{"code":"INTERNAL","detail":"bad"}}`)
 		})
-		got := newClient().Check(context.Background(), baseCheckRequest(t, srv))
+		got := newClient(srv).Check(context.Background(), baseCheckRequest(t, srv))
 		if got.Outcome != OutcomeClientError {
 			t.Fatalf("client_error result = %+v", got)
 		}
@@ -176,9 +179,32 @@ func TestCheckOutcomes(t *testing.T) {
 		})
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		got := newClient().Check(ctx, baseCheckRequest(t, srv))
+		got := newClient(srv).Check(ctx, baseCheckRequest(t, srv))
 		if got.Outcome != OutcomePlatformError {
 			t.Fatalf("platform_error result = %+v", got)
+		}
+	})
+
+	t.Run("non_https_rejected_before_any_request", func(t *testing.T) {
+		var hits int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			atomic.AddInt32(&hits, 1)
+		}))
+		t.Cleanup(srv.Close)
+		for _, nodeURL := range []string{
+			"http://" + strings.TrimPrefix(srv.URL, "https://"),
+			"",
+			"ftp://example.invalid",
+		} {
+			req := CheckRequest{NodeURL: nodeURL, SessionKey: "qls_cn-gd_fake_session_key",
+				Model: "DeepSeek-V4.1-Flash", RequestType: "chat", Prompt: "probe prompt"}
+			got := NewCheckClient(srv.Client(), func() time.Time { return now }).Check(context.Background(), req)
+			if got.Outcome != OutcomePlatformError {
+				t.Fatalf("NodeURL %q outcome = %+v, want platform_error", nodeURL, got)
+			}
+		}
+		if got := atomic.LoadInt32(&hits); got != 0 {
+			t.Fatalf("non-https probe reached the server %d times, want 0", got)
 		}
 	})
 }
@@ -197,7 +223,7 @@ func TestCheckRoleOnlyEventDoesNotCountFirstToken(t *testing.T) {
 		_, _ = fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":300}}\n\n")
 		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	})
-	got := NewCheckClient(nil, time.Now).Check(context.Background(), baseCheckRequest(t, srv))
+	got := NewCheckClient(srv.Client(), time.Now).Check(context.Background(), baseCheckRequest(t, srv))
 	if got.Outcome != OutcomeOK || got.FirstTokenMS == nil {
 		t.Fatalf("result = %+v", got)
 	}
@@ -220,7 +246,7 @@ func TestCheckReasoningContentCountsAsFirstToken(t *testing.T) {
 		_, _ = fmt.Fprint(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":300}}\n\n")
 		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	})
-	got := NewCheckClient(nil, time.Now).Check(context.Background(), baseCheckRequest(t, srv))
+	got := NewCheckClient(srv.Client(), time.Now).Check(context.Background(), baseCheckRequest(t, srv))
 	if got.Outcome != OutcomeOK || got.FirstTokenMS == nil {
 		t.Fatalf("result = %+v", got)
 	}
@@ -244,7 +270,7 @@ func TestCheckRequestSendsStandardBodyAndPromptIsNotLeaked(t *testing.T) {
 	})
 	req := baseCheckRequest(t, srv)
 	req.Prompt = "UNIQUE_PROMPT_SENTINEL"
-	NewCheckClient(nil, time.Now).Check(context.Background(), req)
+	NewCheckClient(srv.Client(), time.Now).Check(context.Background(), req)
 	if body["stream"] != true || body["temperature"] != float64(0) {
 		t.Fatalf("request body = %v", body)
 	}

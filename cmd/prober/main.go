@@ -90,14 +90,38 @@ func int4FromInt(p *int) pgtype.Int4 {
 	return pgtype.Int4{Int32: clampInt32(int64(*p)), Valid: true}
 }
 
-func listTargets(ctx context.Context, pool *pgxpool.Pool, regionID string, now time.Time) ([]prober.Target, error) {
-	rows, err := db.New(pool).ListOfferDeployments(ctx, ts(now))
-	if err != nil {
-		return nil, err
+// targetRecipes returns the recipes every probe identity has a pool key for.
+// A deployment whose recipe no identity can open a session for is not a probe
+// target: including it would permanently show as draining/platform_error on
+// the board (B5-06 security review LOW 3).
+func targetRecipes(identities []prober.Identity) map[string]bool {
+	allowed := map[string]bool{}
+	if len(identities) == 0 {
+		return allowed
 	}
+	for recipe := range identities[0].PoolKeys {
+		recipe = strings.TrimSpace(recipe)
+		if recipe == "" {
+			continue
+		}
+		all := true
+		for _, id := range identities[1:] {
+			if strings.TrimSpace(id.PoolKeys[recipe]) == "" {
+				all = false
+				break
+			}
+		}
+		if all {
+			allowed[recipe] = true
+		}
+	}
+	return allowed
+}
+
+func selectTargets(rows []db.ListOfferDeploymentsRow, regionID string, allowedRecipes map[string]bool) []prober.Target {
 	out := make([]prober.Target, 0, len(rows))
 	for _, row := range rows {
-		if row.RegionID != regionID {
+		if row.RegionID != regionID || !allowedRecipes[row.RecipeID] {
 			continue
 		}
 		owner := ""
@@ -114,7 +138,15 @@ func listTargets(ctx context.Context, pool *pgxpool.Pool, regionID string, now t
 			OwnerID:      owner,
 		})
 	}
-	return out, nil
+	return out
+}
+
+func listTargets(ctx context.Context, pool *pgxpool.Pool, regionID string, now time.Time, allowedRecipes map[string]bool) ([]prober.Target, error) {
+	rows, err := db.New(pool).ListOfferDeployments(ctx, ts(now))
+	if err != nil {
+		return nil, err
+	}
+	return selectTargets(rows, regionID, allowedRecipes), nil
 }
 
 func run(logger *slog.Logger) error {
@@ -153,6 +185,7 @@ func run(logger *slog.Logger) error {
 }
 
 func schedule(ctx context.Context, runner *prober.RoundRunner, pool *pgxpool.Pool, region string, logger *slog.Logger) error {
+	recipes := targetRecipes(runner.Config.Identities)
 	types := prober.RequestTypes()
 	next := make(map[string]time.Time, len(types))
 	for _, rt := range types {
@@ -187,7 +220,7 @@ func schedule(ctx context.Context, runner *prober.RoundRunner, pool *pgxpool.Poo
 				continue
 			}
 			roundAt := next[rt]
-			targets, err := listTargets(ctx, pool, region, roundAt)
+			targets, err := listTargets(ctx, pool, region, roundAt, recipes)
 			if err != nil && ctx.Err() == nil {
 				logger.Error("prober: list deployments failed", "request_type", rt, "error", err)
 			} else if err == nil && len(targets) > 0 {

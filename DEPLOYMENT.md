@@ -1420,7 +1420,7 @@ The prober is a separate process that acts like an ordinary customer, opens sess
 }
 ```
 
-`prompt_seed_file` must contain non-empty random bytes (keep it `0600`). Run the prober on a small host with network access to the region's endpoint URLs and the database:
+`prompt_seed_file` must contain at least 32 bytes of random data (a short human-chosen seed is brute-forceable offline; keep it `0600`). Generate one with `openssl rand -base64 48 > /etc/compute-lease/probe/prompt-seed.bin && chmod 0600 /etc/compute-lease/probe/prompt-seed.bin`. Run the prober on a small host with network access to the region's endpoint URLs and the database:
 
 ```bash
 export DATABASE_URL='postgres://lease_runtime:...@127.0.0.1:5432/compute_lease?sslmode=require'
