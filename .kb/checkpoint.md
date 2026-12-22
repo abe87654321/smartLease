@@ -29,6 +29,7 @@
 | B5-08 | STOP 门：owner ≥7 天私有跑分（`PERF_ENABLED=on`）+ 5 %/99 %/15 min 参数拍板；前提是先有 ≥1 台模型服务节点（现 0 台） | Owner |
 | B5-11 提前 | 声明依赖只有 B5-07（已完成），但 build file 要求按序推进，B5-08 是 STOP；是否提前开工需 owner 豁免 | Owner（2026-12-22 答"先等一下"） |
 | B2/B3/B4 审查 | 三个批次的独立 security-reviewer 全量审查仍欠（当时无 subagent 环境；现已可用） | Owner/Controller |
+| AUTH-X | 人工认证（passkey）跨平台边界：是否加非 passkey 人工 fallback（headless 场景）、是否加 passkey 丢失恢复。Owner 明确指定由下个会话研讨并决策（本会话不做） | Owner（下个会话） |
 
 ## 4. 下一步
 
@@ -49,3 +50,21 @@ docker exec -i smartlease-postgres psql -U lease_owner -d compute_lease -c "SELE
 
 - `afe71b8` 的 CI（完整 `make test-int`，含 B2/B3/B4/B5 全部 CI-gated 测试）结果未确认——本地无 Docker 跑不了，下次会话看一眼 GitHub Actions。
 - 服务器源码 clone 停在 `afe71b8`（`e168204` 是 docs-only，可不同步；要同步就 `git fetch origin && git merge --ff-only`）。
+- GitHub push 失败（2026-12-22 本机连不上 github.com:443）：origin/main 停在 `afe71b8`，本地领先 2 个 docs-only 提交。下个会话先 `git push origin main`。
+
+## 6. AUTH-X：认证跨平台边界 —— 交接给下个会话研讨决策（Owner 指定，本会话不处理）
+
+**起因**：Owner 问"客户不是 Windows 而是 Mac/Linux，passkey 认证是否过于狭隘"。本会话只做了代码勘查（结论供下个会话直接使用，不必重查），未做任何决定、未写任何代码。
+
+**已勘查的事实（2026-12-22，代码证据）：**
+
+- `internal/approval/service.go:129-142`：WebAuthn 配置 = `ResidentKey: Required` + `UserVerification: Required` + `PreferNoAttestation`，**未设 `authenticatorAttachment: platform`** → 服务器接受任意认证器（系统内置 / USB 安全密钥 / 手机）。协议层（W3C WebAuthn）本身跨平台：Windows Hello、macOS Touch ID、iOS/Android 生物识别都是一等支持；Linux 桌面是弱项（平台内置认证器支持有限），但可走 USB 安全密钥或手机跨设备。
+- RPID 从 `APP_BASE_URL` 派生（`cmd/api/server.go:293-294`）：dev 部署 = `localhost`（109 是 HTTP 无 TLS 所致）；生产 = 真实域名（DEPLOYMENT.md 已要求 Nginx HTTPS 终结）。"localhost 绑定"是开发环境属性，不是设计限制。
+- agent 侧（butler Ed25519 签名）与 OS 无关，绑的是 API 地址不是操作系统。
+- `passkeys` 表（0001）支持一个用户多个凭据（登录校验全部）；但添加新凭据需已登录状态 → 丢唯一设备且登不进去时无自助恢复路径。
+
+**待决策项（与 Owner 研讨后写入 DECISIONS.md，拍板前不开任务）：**
+
+1. 是否加非 passkey 的人工认证 fallback（如 TOTP）——取决于客户画像是否含"纯 headless、无浏览器、不带安全密钥"的运维场景。
+2. 是否加 passkey 丢失的账户恢复路径。
+3. （可选，低风险）DEPLOYMENT.md 上线清单补一条 launch-gate：生产 HTTPS + RPID 域名 + Linux 用户建议配置 USB 安全密钥。
