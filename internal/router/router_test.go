@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math/big"
 	"reflect"
 	"testing"
@@ -1154,5 +1155,107 @@ func TestRatString(t *testing.T) {
 		if got != tc.want {
 			t.Fatalf("ratString(%d/%d) = %q, want %q", tc.num, tc.den, got, tc.want)
 		}
+	}
+}
+
+// TestBestValuePriceTermScaleInvariant pins B5-01: the price term is
+// price_min/price in (0, 1], so a shared price no longer dwarfs the other
+// terms.
+func TestBestValuePriceTermScaleInvariant(t *testing.T) {
+	fresh := fixedNow.Add(-10 * 24 * time.Hour)
+	store := &fakeStore{
+		usage: UsagePrice{Per1MOut: moneyAmount("8.000000")}, // 0.008 per 1k
+		bench: map[string][]Benchmark{
+			"nc_platform\x00rc-12": {bench("b_platform", "nc_platform", "rc-12", 200000, "20", "50", fresh)},
+			"nc_lessor\x00rc-12":   {bench("b_lessor", "nc_lessor", "rc-12", 200000, "100", "50", fresh)},
+		},
+		profile: map[string]*LessorProfile{
+			"u_lessor": profileOf("Lessor", "100", "100"),
+		},
+		benchCalls:   map[string]int{},
+		profileCalls: map[string]int{},
+	}
+	lessorCand := baseCandidate("pd_lessor", "nc_lessor", "u_lessor")
+	lessorCand.Windows = []lessor.CalendarWindow{coveringWindow()}
+	res := mustSelect(t, testRouter(t, store), baseInput(StrategyBestValue,
+		baseCandidate("pd_platform", "nc_platform", ""),
+		lessorCand,
+	))
+	if res.DeploymentID != "pd_lessor" {
+		t.Fatalf("winner = %q, want pd_lessor (shared price must not dwarf decode/reputation/uptime)", res.DeploymentID)
+	}
+}
+
+// TestSpreadKeySharesEqualCandidates pins B5-01: with a SpreadKey, equal
+// candidates share the load deterministically across all three strategies.
+func TestSpreadKeySharesEqualCandidates(t *testing.T) {
+	for _, strategy := range []Strategy{StrategyCheapest, StrategyStrongest, StrategyBestValue} {
+		t.Run(string(strategy), func(t *testing.T) {
+			wins := map[string]int{}
+			for i := 0; i < 200; i++ {
+				store := &fakeStore{
+					usage:        UsagePrice{Per1MOut: moneyAmount("1000.000000")},
+					benchCalls:   map[string]int{},
+					profileCalls: map[string]int{},
+				}
+				in := baseInput(strategy,
+					baseCandidate("pd_b", "nc_a", ""),
+					baseCandidate("pd_a", "nc_a", ""),
+				)
+				in.SpreadKey = fmt.Sprintf("contract-%d", i)
+				res := mustSelect(t, testRouter(t, store), in)
+				wins[res.DeploymentID]++
+			}
+			for _, id := range []string{"pd_a", "pd_b"} {
+				if wins[id] < 70 || wins[id] > 130 {
+					t.Fatalf("%s wins = %d, want between 70 and 130 (all %v)", id, wins[id], wins)
+				}
+			}
+		})
+	}
+}
+
+// TestSpreadKeySameWinnerAnyInputOrder pins B5-01: a fixed key gives the same
+// winner regardless of the candidate order.
+func TestSpreadKeySameWinnerAnyInputOrder(t *testing.T) {
+	orders := [][]Candidate{
+		{baseCandidate("pd_a", "nc_a", ""), baseCandidate("pd_b", "nc_a", ""), baseCandidate("pd_c", "nc_a", "")},
+		{baseCandidate("pd_c", "nc_a", ""), baseCandidate("pd_a", "nc_a", ""), baseCandidate("pd_b", "nc_a", "")},
+		{baseCandidate("pd_b", "nc_a", ""), baseCandidate("pd_c", "nc_a", ""), baseCandidate("pd_a", "nc_a", "")},
+	}
+	for _, strategy := range []Strategy{StrategyCheapest, StrategyStrongest, StrategyBestValue} {
+		t.Run(string(strategy), func(t *testing.T) {
+			newIn := func(cands []Candidate, key string) SelectInput {
+				in := baseInput(strategy, cands...)
+				in.SpreadKey = key
+				return in
+			}
+			newStore := func() *fakeStore {
+				return &fakeStore{
+					usage:        UsagePrice{Per1MOut: moneyAmount("1000.000000")},
+					benchCalls:   map[string]int{},
+					profileCalls: map[string]int{},
+				}
+			}
+			key := ""
+			want := ""
+			for i := 0; i < 200; i++ {
+				k := fmt.Sprintf("contract-%d", i)
+				got := mustSelect(t, testRouter(t, newStore()), newIn(orders[0], k)).DeploymentID
+				if got != "pd_a" {
+					key, want = k, got
+					break
+				}
+			}
+			if key == "" {
+				t.Fatal("no spread key moved an equal candidate off the deployment-id order")
+			}
+			for oi, order := range orders {
+				got := mustSelect(t, testRouter(t, newStore()), newIn(order, key)).DeploymentID
+				if got != want {
+					t.Fatalf("order %d with key %q: winner = %q, want %q", oi, key, got, want)
+				}
+			}
+		})
 	}
 }

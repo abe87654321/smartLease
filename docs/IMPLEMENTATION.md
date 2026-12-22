@@ -1184,6 +1184,7 @@ the Store, same direction as lessor/policy/caps):
     Region, RecipeID, Model, Strategy,            -- cheapest | best_value | strongest
     ContractKind, PlanState,                      -- plan serviceable? throttled? (B2 state)
     DataClass,                                    -- the contract's data_class (§9.3)
+    SpreadKey,                                    -- equal-candidate spread key (the contract id)
     Now,                                          -- server clock (internal/clock)
   }) -> SelectResult{ DeploymentID, Strategy, ScoreComponents, Reasons } | ErrNoCapacity
 
@@ -1262,12 +1263,17 @@ float; deterministic; every component is server-built — no untrusted text):
       degrades to the END of the ranking (decode floor is the point of the
       strategy; it is never promoted above a benchmarked candidate) and
       its reasons component says "no fresh benchmark"
-    best_value (the pinned composite — DECISIONS B4-01 weights):
-      value = w_price × (1/price) + w_perf × (decode/decode_max)
+    best_value (the pinned composite — DECISIONS B4-01 weights, price
+    term rescaled by B5-01):
+      value = w_price × (price_min/price) + w_perf × (decode/decode_max)
               + w_reputation × (reputation/100) + w_uptime × (uptime/100)
       with weights w_price = 0.40, w_perf = 0.35, w_reputation = 0.15,
       w_uptime = 0.10 (exact decimals; weights are server config, sum
-      exactly 1, validated); decode_max = the MAX decode over the admitted
+      exactly 1, validated); price_min = the LOWEST POSITIVE price over
+      the admitted candidate set, so price_min/price lies in (0, 1] (B5-01:
+      the old 1/price was far larger than every other term and dwarfed
+      decode, reputation and uptime when prices were shared); decode_max =
+      the MAX decode over the admitted
       candidate set (so performance is relative within the admitted set —
       no cross-region/recipe comparison); each missing component contributes
       0 for ITS term only and its weight is redistributed proportionally
@@ -1278,9 +1284,15 @@ float; deterministic; every component is server-built — no untrusted text):
       same way — reputation NEVER disqualifies and NEVER changes the
       revenue share (the flat OWNER_REVENUE_SHARE_BPS is untouched)
   TIE-BREAK (every strategy, after all score/tie components are equal):
-    deployment id ascending (deterministic, stable across reruns with the
-    same inputs — the B1 "first deployment" behaviour recovered as a
-    special case; SI-41 pins determinism on a fixed input fixture)
+    spread hash ascending, then deployment id ascending. The spread hash
+    is sha256(SpreadKey + "\x00" + deployment_id) as lowercase hex
+    (B5-01): equal candidates share the load across different keys and
+    each key (the session path passes the contract id) keeps the same
+    provider among equals, whatever the input order. An empty SpreadKey
+    returns an empty spread hash, keeping the deployment-id order exactly
+    as before (deterministic, stable across reruns with the same inputs —
+    the B1 "first deployment" behaviour recovered as a special case;
+    SI-41 pins determinism on a fixed input fixture)
   return: the selected deployment id + strategy + score_components
   (per-candidate scores for the TOP-3, exact decimal strings) + reasons
   (server-built: e.g. "admitted 3, 1 stale benchmark excluded from perf

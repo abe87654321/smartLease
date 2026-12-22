@@ -494,7 +494,9 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		Now:            now,
 		WindowEnd:      expiresAt,
 		RegionLocation: regLoc,
-		Candidates:     cands,
+		// One contract keeps the same provider among equal candidates.
+		SpreadKey:  lookup.ContractID,
+		Candidates: cands,
 	})
 	if err != nil {
 		switch {

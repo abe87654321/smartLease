@@ -2,6 +2,8 @@ package router
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"math/big"
 	"sort"
@@ -45,7 +47,18 @@ type candidateScore struct {
 	hasRep    bool
 	hasUp     bool
 	profile   *LessorProfile
+	spread    string   // equal-candidate load-spreading order
 	composite *big.Rat // best_value only
+}
+
+// spreadHash gives equal candidates a repeatable but key-dependent order, so
+// equal offers share the load. An empty key keeps the deployment-id order.
+func spreadHash(key, deploymentID string) string {
+	if key == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(key + "\x00" + deploymentID))
+	return hex.EncodeToString(sum[:])
 }
 
 // rank resolves the ranking inputs of every admitted candidate (degrading
@@ -87,7 +100,7 @@ func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate
 	scored := make([]candidateScore, 0, len(admitted))
 	for i := range admitted {
 		c := &admitted[i]
-		sc := candidateScore{cand: *c, price: price, hasPrice: priceOK}
+		sc := candidateScore{cand: *c, price: price, hasPrice: priceOK, spread: spreadHash(in.SpreadKey, c.DeploymentID)}
 		if b := freshBench(c.NodeClass); b != nil {
 			sc.decode, sc.ttft, sc.hasBench = b.DecodeTokS, b.TtftMs, true
 		}
@@ -106,9 +119,16 @@ func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate
 	// decode_max is the MAX decode over the ADMITTED set (relative within
 	// the admitted set — no cross-region/recipe comparison).
 	var decodeMax decimal.Decimal
+	// price_min is the LOWEST POSITIVE price over the admitted set, so the
+	// best_value price term (price_min/price) lies in (0, 1].
+	var priceMin decimal.Decimal
 	for i := range scored {
 		if scored[i].hasBench && scored[i].decode.Cmp(decodeMax) > 0 {
 			decodeMax = scored[i].decode
+		}
+		if scored[i].hasPrice && scored[i].price.IsPositive() &&
+			(priceMin.IsZero() || scored[i].price.Cmp(priceMin) < 0) {
+			priceMin = scored[i].price
 		}
 	}
 
@@ -119,13 +139,16 @@ func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate
 		sort.SliceStable(scored, func(i, j int) bool { return lessStrongest(&scored[i], &scored[j]) })
 	case StrategyBestValue:
 		for i := range scored {
-			scored[i].composite = s.composite(scored[i], decodeMax)
+			scored[i].composite = s.composite(scored[i], priceMin, decodeMax)
 		}
 		sort.SliceStable(scored, func(i, j int) bool {
-			// HIGHER value wins (the terms are "goodness": 1/price,
+			// HIGHER value wins (the terms are "goodness": price_min/price,
 			// relative decode, normalized reputation/uptime).
 			if c := scored[i].composite.Cmp(scored[j].composite); c != 0 {
 				return c > 0
+			}
+			if scored[i].spread != scored[j].spread {
+				return scored[i].spread < scored[j].spread
 			}
 			return scored[i].cand.DeploymentID < scored[j].cand.DeploymentID
 		})
@@ -203,6 +226,9 @@ func lessCheapest(a, b *candidateScore) bool {
 			return c < 0
 		}
 	}
+	if a.spread != b.spread {
+		return a.spread < b.spread
+	}
 	return a.cand.DeploymentID < b.cand.DeploymentID
 }
 
@@ -221,6 +247,9 @@ func lessStrongest(a, b *candidateScore) bool {
 		if c := a.ttft.Cmp(b.ttft); c != 0 {
 			return c < 0
 		}
+	}
+	if a.spread != b.spread {
+		return a.spread < b.spread
 	}
 	return a.cand.DeploymentID < b.cand.DeploymentID
 }
@@ -296,17 +325,16 @@ func (s *Service) lessorProfile(ctx context.Context, ownerID string) *LessorProf
 }
 
 // composite computes the exact best_value score: each PRESENT term
-// (1/price, decode/decode_max, reputation/100, uptime/100) weighted by its
-// config weight, with the MISSING terms' weights redistributed proportionally
-// over the present ones — an exact rational (the redistribution fractions
-// are repeating decimals and never touch a float). A candidate with no
-// present term scores 0 (a pure tie-break). Reputation and uptime never
-// disqualify (DECISIONS B4-01(3)).
-func (s *Service) composite(sc candidateScore, decodeMax decimal.Decimal) *big.Rat {
+// (price_min/price, decode/decode_max, reputation/100, uptime/100) weighted
+// by its config weight, with the MISSING terms' weights redistributed
+// proportionally over the present ones — an exact rational (the
+// redistribution fractions are repeating decimals and never touch a float).
+// A candidate with no present term scores 0 (a pure tie-break). Reputation
+// and uptime never disqualify (DECISIONS B4-01(3)).
+func (s *Service) composite(sc candidateScore, priceMin, decodeMax decimal.Decimal) *big.Rat {
 	terms := [termCount]*big.Rat{}
-	one := big.NewRat(1, 1)
-	if sc.hasPrice && sc.price.IsPositive() {
-		terms[termPrice] = new(big.Rat).Quo(one, sc.price.Rat())
+	if sc.hasPrice && sc.price.IsPositive() && priceMin.IsPositive() {
+		terms[termPrice] = new(big.Rat).Quo(priceMin.Rat(), sc.price.Rat())
 	}
 	if sc.hasBench && decodeMax.IsPositive() {
 		terms[termDecode] = new(big.Rat).Quo(sc.decode.Rat(), decodeMax.Rat())

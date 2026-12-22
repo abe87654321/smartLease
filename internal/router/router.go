@@ -154,6 +154,10 @@ type SelectInput struct {
 	// RegionLocation is the contract region's IANA zone (TOU hour
 	// selection — the same source the billing multiplier uses).
 	RegionLocation *time.Location
+	// SpreadKey gives equal candidates a repeatable but key-dependent order
+	// so equal offers share the load ("" keeps the deployment-id order; the
+	// session path passes the contract id so one contract stays sticky).
+	SpreadKey string
 	// Candidates are the active pool deployments in ANY order (the router
 	// sorts by deployment id; the deterministic order is its own).
 	Candidates []Candidate
