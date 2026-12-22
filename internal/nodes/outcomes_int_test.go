@@ -90,6 +90,28 @@ func TestInt_ReportRequestOutcomesRetryStoresOneRowAndGuards(t *testing.T) {
 	if _, err := svc.ReportRequestOutcomes(ctx, nodeA, future); !errors.Is(err, nodes.ErrInvalidNode) {
 		t.Fatalf("future window err = %v, want ErrInvalidNode", err)
 	}
+	// Window more than 10 minutes in the past is refused (B5-03 review LOW):
+	// a valid cert node cannot backdate evidence rows.
+	stale := in
+	stale.BatchID = "ro_stale_" + suffix
+	stale.WindowStart = now.Add(-11 * time.Minute)
+	stale.WindowEnd = now.Add(-10*time.Minute - time.Second)
+	if _, err := svc.ReportRequestOutcomes(ctx, nodeA, stale); !errors.Is(err, nodes.ErrInvalidNode) {
+		t.Fatalf("stale window err = %v, want ErrInvalidNode", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*)::int FROM gateway_outcomes WHERE node_id = $1 AND batch_id = $2`, nodeA, stale.BatchID); n != 0 {
+		t.Fatalf("stale outcome rows = %d, want 0", n)
+	}
+	// A missing deployment is the no-oracle 404 family.
+	missing := in
+	missing.BatchID = "ro_missing_" + suffix
+	missing.DeploymentID = "pd_missing_" + suffix
+	if _, err := svc.ReportRequestOutcomes(ctx, nodeA, missing); !errors.Is(err, nodes.ErrPoolNotFound) {
+		t.Fatalf("missing deployment err = %v, want ErrPoolNotFound", err)
+	}
+	if n := countRows(t, ctx, pool, `SELECT count(*)::int FROM gateway_outcomes WHERE node_id = $1 AND batch_id = $2`, nodeA, missing.BatchID); n != 0 {
+		t.Fatalf("missing deployment outcome rows = %d, want 0", n)
+	}
 	// Negative counts are refused.
 	neg := in
 	neg.BatchID = "ro_neg_" + suffix

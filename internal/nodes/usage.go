@@ -115,6 +115,12 @@ func (in UsageBatchInput) Validate() error {
 // maxRequestOutcomeWindow bounds one gateway request-outcome window (B5-03).
 const maxRequestOutcomeWindow = 10 * time.Minute
 
+// maxRequestOutcomeAge bounds how far in the past a gateway may backdate a
+// request-outcome batch (B5-03 security review LOW 2). Outcomes are
+// evidence-only; a valid node certificate must not be able to rewrite old
+// board history.
+const maxRequestOutcomeAge = 10 * time.Minute
+
 // RequestOutcomeInput is one per-deployment, per-minute request outcome count
 // batch from a node gateway (B5-03). Supporting evidence only — never a
 // billing input and never the reason for a rank. The node identity comes from
@@ -178,6 +184,9 @@ func (s *Service) ReportRequestOutcomes(ctx context.Context, nodeID string, in R
 	now := s.now().UTC()
 	if in.WindowEnd.After(now.Add(5 * time.Minute)) {
 		return RequestOutcomeResult{}, fmt.Errorf("%w: outcome window is too far in the future", ErrInvalidNode)
+	}
+	if in.WindowEnd.Before(now.Add(-maxRequestOutcomeAge)) {
+		return RequestOutcomeResult{}, fmt.Errorf("%w: outcome window is too far in the past", ErrInvalidNode)
 	}
 	tx, err := s.db.Begin(ctx)
 	if err != nil {

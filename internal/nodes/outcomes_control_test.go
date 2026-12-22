@@ -70,4 +70,29 @@ func TestControlRequestOutcomesTakesNodeFromCertAndRejectsUnknownFields(t *testi
 	if backend.outcomeCalls != 1 {
 		t.Fatalf("unauthenticated request reached backend: calls = %d", backend.outcomeCalls)
 	}
+
+	// An unknown but CA-signed certificate (authenticate returns the same
+	// no-oracle error as an unverified one) gets 401 and never reaches the
+	// backend.
+	unknown := ca.issue(t, "unknown-outcomes-node", true)
+	unknownReq := verifiedTLSRequest(http.MethodPost, "/node/v1/request-outcomes", body, unknown, true)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, unknownReq)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unknown cert status = %d body = %s, want 401", rec.Code, rec.Body.String())
+	}
+	if backend.outcomeCalls != 1 {
+		t.Fatalf("unknown cert reached backend: calls = %d", backend.outcomeCalls)
+	}
+
+	// An unknown deployment (ErrPoolNotFound) is mapped to the 404 no-oracle
+	// assignment-not-found response.
+	backend.requestOutcome = func(string, nodes.RequestOutcomeInput) (nodes.RequestOutcomeResult, error) {
+		return nodes.RequestOutcomeResult{}, nodes.ErrPoolNotFound
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/request-outcomes", body, cert, true))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown deployment status = %d body = %s, want 404", rec.Code, rec.Body.String())
+	}
 }

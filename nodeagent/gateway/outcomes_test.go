@@ -323,6 +323,10 @@ func TestGatewayOutcomesStreamEmitFailureIsBroken(t *testing.T) {
 	if resp.StatusCode != http.StatusTooManyRequests || decodeErrorCode(t, raw) != apierr.CodeCapReached {
 		t.Fatalf("follow-up request status=%d body=%s, want 429 CAP_REACHED (sticky metering failure)", resp.StatusCode, raw)
 	}
+	// The refused 429 request itself emits no outcome sample.
+	if outcomes := collectOutcomes(t, env.gw, fixed); len(outcomes) != 0 {
+		t.Fatalf("sticky-metering 429 produced outcomes: %+v", outcomes)
+	}
 }
 
 func TestGatewayOutcomesClientGoneUpstreamFinishedIsOK(t *testing.T) {
@@ -535,6 +539,57 @@ func TestRequestOutcomeQueueRetryKeepsBatchIDAndDropsOldest(t *testing.T) {
 	if len(calls) != 60 || calls[0].BatchID != "ro_6" || calls[59].BatchID != "ro_65" {
 		t.Fatalf("capped drain = %d calls first=%q last=%q, want ro_6..ro_65", len(calls), calls[0].BatchID, calls[len(calls)-1].BatchID)
 	}
+}
+
+func TestRequestOutcomeQueueDrainStopsAtFirstFailureKeepsOrder(t *testing.T) {
+	q := &gateway.RequestOutcomeQueue{}
+	b1 := gateway.RequestOutcomeBatch{BatchID: "ro_1", DeploymentID: "pd_out", OKCount: 1}
+	b2 := gateway.RequestOutcomeBatch{BatchID: "ro_2", DeploymentID: "pd_out", OKCount: 2}
+	b3 := gateway.RequestOutcomeBatch{BatchID: "ro_3", DeploymentID: "pd_out", OKCount: 3}
+	q.Enqueue(b1, b2, b3)
+	sink := &outcomeRecordingSink{failN: 0, success: make(chan gateway.RequestOutcomeBatch, 4)}
+	// Fail on the second call only.
+	sink.failN = 0
+	failingSink := &selectiveOutcomeSink{failID: "ro_2", calls: sink}
+	if err := q.Drain(context.Background(), failingSink); err == nil {
+		t.Fatal("drain succeeded despite failing second batch")
+	}
+	if q.Len() != 2 {
+		t.Fatalf("queue len after mid-drain failure = %d, want 2 (b2, b3 remain)", q.Len())
+	}
+	if got := failingSink.ids(); len(got) != 2 || got[0] != "ro_1" || got[1] != "ro_2" {
+		t.Fatalf("first drain calls = %v, want ro_1 then ro_2", got)
+	}
+	// Retry continues from the head (ro_2) in order with the same batch ids.
+	failingSink.failID = ""
+	if err := q.Drain(context.Background(), failingSink); err != nil {
+		t.Fatalf("second drain: %v", err)
+	}
+	if q.Len() != 0 {
+		t.Fatalf("queue len after successful drain = %d, want 0", q.Len())
+	}
+	got := failingSink.ids()
+	if len(got) != 4 || got[2] != "ro_2" || got[3] != "ro_3" {
+		t.Fatalf("drain order = %v, want ro_1,ro_2,ro_2,ro_3", got)
+	}
+}
+
+type selectiveOutcomeSink struct {
+	failID string
+	calls  *outcomeRecordingSink
+	seen   []string
+}
+
+func (s *selectiveOutcomeSink) ReportRequestOutcomes(ctx context.Context, batch gateway.RequestOutcomeBatch) error {
+	s.seen = append(s.seen, batch.BatchID)
+	if batch.BatchID == s.failID {
+		return errors.New("transient failure")
+	}
+	return s.calls.ReportRequestOutcomes(ctx, batch)
+}
+
+func (s *selectiveOutcomeSink) ids() []string {
+	return append([]string(nil), s.seen...)
 }
 
 func TestGatewayRequestOutcomeReporterRetriesSameBatchID(t *testing.T) {
