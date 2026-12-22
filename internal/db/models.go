@@ -118,6 +118,15 @@ type ContractProposal struct {
 	CreatedAt pgtype.Timestamptz
 }
 
+type DeploymentHealth struct {
+	DeploymentID string
+	Up           bool
+	Misses       int32
+	Hits         int32
+	ChangedAt    pgtype.Timestamptz
+	CheckedAt    pgtype.Timestamptz
+}
+
 type DeviceRequest struct {
 	DeviceCodeHash []byte
 	UserCode       string
@@ -364,6 +373,27 @@ type Payout struct {
 	CreatedAt      pgtype.Timestamptz
 	PaidAt         pgtype.Timestamptz
 	IdempotencyKey pgtype.Text
+}
+
+type PerfSample struct {
+	ID           int64
+	RoundAt      pgtype.Timestamptz
+	RequestType  string
+	DeploymentID string
+	NodeID       string
+	OfferID      string
+	RegionID     string
+	RecipeID     string
+	Model        string
+	Outcome      string
+	StartedAt    pgtype.Timestamptz
+	FirstTokenMs pgtype.Int4
+	TotalMs      pgtype.Int4
+	TokensIn     pgtype.Int4
+	TokensOut    pgtype.Int4
+	OutputChars  pgtype.Int4
+	HttpStatus   pgtype.Int4
+	Prober       string
 }
 
 type PlanGuaranteeCredit struct {

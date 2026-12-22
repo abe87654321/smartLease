@@ -1,0 +1,62 @@
+-- Provider performance billboard queries (docs/PERFORMANCE-BILLBOARD-BUILD.md).
+-- perf_samples is append-only: no UPDATE or DELETE of individual rows; the
+-- retention delete is the only delete.
+
+-- name: InsertPerfSample :execrows
+INSERT INTO perf_samples (
+  round_at, request_type, deployment_id, node_id, offer_id, region_id, recipe_id, model,
+  outcome, started_at, first_token_ms, total_ms, tokens_in, tokens_out, output_chars,
+  http_status, prober
+) VALUES (
+  sqlc.arg(round_at), sqlc.arg(request_type), sqlc.arg(deployment_id), sqlc.arg(node_id),
+  sqlc.arg(offer_id), sqlc.arg(region_id), sqlc.arg(recipe_id), sqlc.arg(model),
+  sqlc.arg(outcome), sqlc.arg(started_at), sqlc.narg(first_token_ms), sqlc.narg(total_ms),
+  sqlc.narg(tokens_in), sqlc.narg(tokens_out), sqlc.narg(output_chars),
+  sqlc.narg(http_status), sqlc.arg(prober)
+)
+ON CONFLICT (round_at, request_type, deployment_id) DO NOTHING;
+
+-- name: ListOfferDeployments :many
+-- Every active pool deployment with what the billboard needs to group it.
+-- sellable is the same rule as ListRegionPoolDeploymentsForModel.
+SELECT pd.id AS deployment_id, pd.node_id, pd.node_class, pd.region_id, pd.recipe_id, pd.model,
+       n.owner_id, lp.display_name,
+       (n.status <> 'disabled'
+        AND NOT EXISTS (SELECT 1 FROM node_retirements r
+                        WHERE r.node_id = n.id AND r.status IN ('notice','retiring')
+                          AND r.effective_at > sqlc.arg(now)::timestamptz)
+        AND (n.owner_id IS NULL OR COALESCE(lp.status = 'active', false)))::boolean AS sellable,
+       dh.up, dh.changed_at AS health_changed_at, dh.checked_at AS health_checked_at
+FROM pool_deployments pd
+JOIN nodes n ON n.id = pd.node_id
+LEFT JOIN lessor_profiles lp ON lp.user_id = n.owner_id
+LEFT JOIN deployment_health dh ON dh.deployment_id = pd.id
+WHERE pd.status = 'active'
+ORDER BY pd.region_id, pd.recipe_id, pd.id;
+
+-- name: ListPerfSamplesForBoard :many
+SELECT * FROM perf_samples
+WHERE region_id = sqlc.arg(region_id)
+  AND recipe_id = sqlc.arg(recipe_id)
+  AND request_type = sqlc.arg(request_type)
+  AND round_at >= sqlc.arg(since)
+ORDER BY round_at, deployment_id;
+
+-- name: DeleteOldPerfSamples :execrows
+DELETE FROM perf_samples WHERE round_at < sqlc.arg(before);
+
+-- name: GetDeploymentHealth :one
+SELECT deployment_id, up, misses, hits, changed_at, checked_at
+FROM deployment_health
+WHERE deployment_id = $1;
+
+-- name: UpsertDeploymentHealth :execrows
+INSERT INTO deployment_health (
+  deployment_id, up, misses, hits, changed_at, checked_at
+) VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (deployment_id) DO UPDATE SET
+  up = EXCLUDED.up,
+  misses = EXCLUDED.misses,
+  hits = EXCLUDED.hits,
+  changed_at = EXCLUDED.changed_at,
+  checked_at = EXCLUDED.checked_at;

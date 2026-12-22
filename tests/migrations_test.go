@@ -100,6 +100,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"market_price_refs",
 		"node_claim_codes",
 		"gateway_outcomes",
+		"perf_samples",
+		"deployment_health",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -914,15 +916,30 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	// Back to head so the full rollback below exercises the whole chain.
 	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head (31): %v", err)
+		t.Fatalf("goose up to head (32): %v", err)
 	}
-	assertGooseVersion(t, ctx, db, 31)
+	assertGooseVersion(t, ctx, db, 32)
 
 	// 0030: node claim codes. Only a 32-byte hash fits the column.
 	if _, err := db.ExecContext(ctx, `INSERT INTO node_claim_codes (node_id, code_hash, created_at, expires_at)
 		VALUES ('nd_1', 'qnc_plaintext', now(), now() + interval '15 minutes')`); err == nil {
 		t.Fatal("node_claim_codes accepted a value that is not a SHA-256 hash, want CHECK violation")
 	}
+
+	// 0032: perf_samples is append-only (rows may be inserted, never updated).
+	mustExec(t, ctx, db, `INSERT INTO perf_samples (
+		round_at, request_type, deployment_id, node_id, offer_id, region_id, recipe_id, model,
+		outcome, started_at, first_token_ms, total_ms, tokens_in, tokens_out, output_chars,
+		http_status, prober
+	) VALUES (
+		'2026-12-21T10:00:00Z', 'chat', 'pd_1', 'nd_2', 'of_migration_test', 'cn-gd', 'rc_1',
+		'DeepSeek-V4.1-Flash', 'ok', '2026-12-21T10:00:00Z', 100, 500, 1000, 300, 1200, 200, 'probe_a'
+	)`)
+	if _, err := db.ExecContext(ctx, `UPDATE perf_samples SET total_ms = 501 WHERE offer_id = 'of_migration_test'`); err == nil {
+		t.Fatal("UPDATE perf_samples accepted, want append-only trigger rejection")
+	}
+	mustExec(t, ctx, db, `INSERT INTO deployment_health (deployment_id, up, misses, hits, changed_at, checked_at)
+		VALUES ('pd_1', true, 0, 1, '2026-12-21T10:00:00Z', '2026-12-21T10:00:00Z')`)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
