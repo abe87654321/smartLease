@@ -1061,7 +1061,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if err := goose.UpContext(ctx, db, dir); err != nil {
 		t.Fatalf("goose up to head after 0034 down: %v", err)
 	}
-	assertGooseVersion(t, ctx, db, 34)
+	assertGooseVersion(t, ctx, db, 35)
 
 	// 0035: AUTH-X recovery codes (hashed at rest, unique hash, user FK).
 	if err := goose.UpToContext(ctx, db, dir, 35); err != nil {
