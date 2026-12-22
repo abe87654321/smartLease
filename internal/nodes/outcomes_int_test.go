@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 	"time"
 
@@ -112,10 +111,12 @@ func TestInt_NodeReportUsageBatchStreamingStored(t *testing.T) {
 		t.Fatal(err)
 	}
 	nodeID := "nd_stream_" + suffix
+	ca := newTestCA(t)
+	cert := ca.issue(t, nodeID, true)
 	if _, err := svc.Register(ctx, nodes.RegisterInput{
 		ID: nodeID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
 		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform,
-		CertFp: "sha256:" + strings.Repeat("ae", 32),
+		CertFp: nodes.CertFingerprint(cert),
 	}); err != nil {
 		t.Fatalf("Register: %v", err)
 	}
