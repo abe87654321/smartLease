@@ -48,6 +48,11 @@ type controlUsageSink struct {
 }
 
 func (s controlUsageSink) EmitUsageBatch(ctx context.Context, batch gateway.UsageBatch) error {
+	var streaming *bool
+	if batch.Streaming {
+		v := true
+		streaming = &v
+	}
 	_, err := s.control.ReportUsageBatch(ctx, nodes.UsageBatchInput{
 		BatchID:     batch.BatchID,
 		LeaseID:     batch.LeaseID,
@@ -60,6 +65,28 @@ func (s controlUsageSink) EmitUsageBatch(ctx context.Context, batch gateway.Usag
 		WindowEnd:   batch.WindowEnd,
 		DurationMS:  batch.DurationMS,
 		TTFTMS:      batch.TTFTMS,
+		Streaming:   streaming,
+	})
+	return err
+}
+
+// controlOutcomeSink pushes gateway request-outcome batches to the mTLS
+// control channel (B5-03).
+type controlOutcomeSink struct {
+	control *nodes.FakeNode
+}
+
+func (s controlOutcomeSink) ReportRequestOutcomes(ctx context.Context, batch gateway.RequestOutcomeBatch) error {
+	_, err := s.control.ReportRequestOutcomes(ctx, nodes.RequestOutcomeInput{
+		BatchID:      batch.BatchID,
+		DeploymentID: batch.DeploymentID,
+		WindowStart:  batch.WindowStart,
+		WindowEnd:    batch.WindowEnd,
+		OKCount:      int64(batch.OKCount),
+		HTTP5xxCount: int64(batch.HTTP5xxCount),
+		TimeoutCount: int64(batch.TimeoutCount),
+		BrokenCount:  int64(batch.BrokenCount),
+		TooBusyCount: int64(batch.TooBusyCount),
 	})
 	return err
 }
@@ -205,6 +232,7 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 			cancel()
 		}
 	}()
+	go gw.RunRequestOutcomeReporter(runCtx, controlOutcomeSink{control: control}, time.Minute, cfg.Logger)
 
 	var (
 		activeLease string

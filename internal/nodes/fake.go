@@ -83,6 +83,16 @@ func (f *FakeNode) ReportUsageBatch(ctx context.Context, batch UsageBatchInput) 
 	return res, nil
 }
 
+// ReportRequestOutcomes posts one per-minute request outcome count batch to
+// the control channel (B5-03).
+func (f *FakeNode) ReportRequestOutcomes(ctx context.Context, batch RequestOutcomeInput) (RequestOutcomeResult, error) {
+	var res RequestOutcomeResult
+	if err := f.doJSON(ctx, http.MethodPost, "/node/v1/request-outcomes", batch, &res); err != nil {
+		return RequestOutcomeResult{}, err
+	}
+	return res, nil
+}
+
 // ReportDrainComplete posts the self-use drain-complete report to the
 // control channel (B3-04, §6.15). The body is strict: the endpoint takes no
 // fields — the identity is the client certificate and the drain window is

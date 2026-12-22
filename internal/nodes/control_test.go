@@ -108,6 +108,9 @@ type fakeControlBackend struct {
 	lastPassed     bool
 	healthCalls    int
 	usageBatch     func(nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error)
+	requestOutcome func(nodeID string, batch nodes.RequestOutcomeInput) (nodes.RequestOutcomeResult, error)
+	outcomeCalls   int
+	lastOutcome    nodes.RequestOutcomeInput
 	drain          func(context.Context, string) (nodes.DrainCompleteResult, error)
 	drainCalls     int
 	claimCode      func(ctx context.Context, nodeID string) (nodes.ClaimCodeResult, error)
@@ -177,6 +180,16 @@ func (f *fakeControlBackend) ReportUsageBatch(_ context.Context, nodeID string, 
 		return f.usageBatch(nodeID, batch)
 	}
 	return nodes.UsageBatchResult{SpecVersion: nodes.SpecVersion, LeaseID: batch.LeaseID, BatchID: batch.BatchID, Accepted: true}, nil
+}
+
+func (f *fakeControlBackend) ReportRequestOutcomes(_ context.Context, nodeID string, batch nodes.RequestOutcomeInput) (nodes.RequestOutcomeResult, error) {
+	f.lastNodeID = nodeID
+	f.lastOutcome = batch
+	f.outcomeCalls++
+	if f.requestOutcome != nil {
+		return f.requestOutcome(nodeID, batch)
+	}
+	return nodes.RequestOutcomeResult{SpecVersion: nodes.SpecVersion, BatchID: batch.BatchID, DeploymentID: batch.DeploymentID, Accepted: true}, nil
 }
 
 func (f *fakeControlBackend) ReportDrainComplete(ctx context.Context, nodeID string) (nodes.DrainCompleteResult, error) {

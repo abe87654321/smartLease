@@ -153,6 +153,20 @@ type Event struct {
 	CreatedAt pgtype.Timestamptz
 }
 
+type GatewayOutcome struct {
+	NodeID       string
+	BatchID      string
+	DeploymentID string
+	WindowStart  pgtype.Timestamptz
+	WindowEnd    pgtype.Timestamptz
+	OkCount      int32
+	Http5xxCount int32
+	TimeoutCount int32
+	BrokenCount  int32
+	TooBusyCount int32
+	ReceivedAt   pgtype.Timestamptz
+}
+
 type Hold struct {
 	ID          string
 	LeaseID     string
@@ -518,6 +532,7 @@ type UsageBatch struct {
 	SessionID      pgtype.Text
 	DurationMs     pgtype.Int8
 	TtftMs         pgtype.Numeric
+	Streaming      pgtype.Bool
 }
 
 type User struct {

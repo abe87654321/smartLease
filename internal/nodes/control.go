@@ -25,6 +25,7 @@ type ControlBackend interface {
 	ReportDeployStage(ctx context.Context, nodeID, leaseID, stage string) (DeployStageResult, error)
 	ReportPoolHealthcheck(ctx context.Context, nodeID, deploymentID string, passed bool) (PoolHealthcheckResult, error)
 	ReportUsageBatch(ctx context.Context, nodeID string, batch UsageBatchInput) (UsageBatchResult, error)
+	ReportRequestOutcomes(ctx context.Context, nodeID string, batch RequestOutcomeInput) (RequestOutcomeResult, error)
 	ReportDrainComplete(ctx context.Context, nodeID string) (DrainCompleteResult, error)
 	IssueClaimCode(ctx context.Context, nodeID string) (ClaimCodeResult, error)
 }
@@ -115,6 +116,32 @@ func NewControlHandler(backend ControlBackend) (http.Handler, error) {
 			writeControlError(w, mapControlError(err))
 			return
 		}
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusOK, res)
+	})
+	mux.HandleFunc("POST /node/v1/request-outcomes", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeControlError(w, badControlRequest("invalid request body"))
+			return
+		}
+		var req RequestOutcomeInput
+		if err := decodeControlJSON(raw, &req); err != nil {
+			writeControlError(w, badControlRequest("invalid JSON request body"))
+			return
+		}
+		res, err := backend.ReportRequestOutcomes(r.Context(), node.ID, req)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		res.SpecVersion = SpecVersion
 		w.Header().Set("Cache-Control", "no-store")
 		writeControlJSON(w, http.StatusOK, res)
 	})

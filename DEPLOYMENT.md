@@ -1124,6 +1124,7 @@ done
 sudo systemctl restart compute-lease-api compute-lease-worker
 ```
 
+- Control-plane-first upgrade (B5-03 request outcomes): update and restart the control plane (`api`) before any `nodeagent`. The control plane rejects unknown JSON fields, so an older `api` refuses a newer node agent's `POST /node/v1/request-outcomes` reports until the control plane is updated.
 - Backups: use `pg_dump`/`pg_basebackup` regularly. The ledger is append-only (database triggers reject `UPDATE`/`DELETE`/`TRUNCATE`), but owner-role access must still be restricted.
 - Multiple `worker` instances can run concurrently (each job uses a PostgreSQL advisory lock); ensure they share the same database and `ENDPOINT_DOMAIN`.
 - Collect logs via journald; alert on `ALERT ledger chain verification FAILED`.

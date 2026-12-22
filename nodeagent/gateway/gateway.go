@@ -84,6 +84,9 @@ type UsageBatch struct {
 	// chunk, not [DONE]); non-streaming: response completion (equals the
 	// duration). B2-07 (0023 usage_batches.ttft_ms); 0 = not measured.
 	TTFTMS int64 `json:"ttft_ms,omitempty"`
+	// Streaming is B5-03: true only for a streamed response (proxyStream);
+	// omitted for non-streaming batches.
+	Streaming bool `json:"streaming,omitempty"`
 }
 
 // UsageBatchSink receives metered usage batches. Implementations must be
@@ -204,9 +207,10 @@ type Gateway struct {
 	maxResponseBody int64
 	maxInflight     int
 
-	mu     sync.RWMutex
-	leases map[string]*leaseState
-	pools  map[string]*poolState
+	mu       sync.RWMutex
+	leases   map[string]*leaseState
+	pools    map[string]*poolState
+	outcomes outcomeTracker
 	// draining (B3-04, §6.15) is the gateway-wide self-use drain flag: while
 	// set, every authenticated request (lease or pool key) answers 503
 	// NODE_DRAINING before slot/upstream/metering. It is read once per
@@ -905,6 +909,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if auth.kind == "pool" {
 		if !g.acquirePoolSlot(auth.deployment) {
+			g.recordPoolOutcomeIf(auth, outcomeTooBusy, g.now().UTC())
 			writeGatewayError(w, apierr.New(apierr.CodeRateLimited, "too many concurrent inference requests for this pool deployment",
 				"retry after an in-flight request completes"))
 			return
@@ -957,6 +962,11 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := g.now().UTC()
 	resp, err := g.client.Do(outReq)
 	if err != nil {
+		outcome := outcomeHTTP5xx
+		if isDeadlineExceeded(err, upCtx) {
+			outcome = outcomeTimeout
+		}
+		g.recordPoolOutcomeIf(auth, outcome, g.now().UTC())
 		writeBadGateway(w, "upstream inference request failed")
 		return
 	}
@@ -969,6 +979,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	body, err := readLimitedBody(resp.Body, g.maxResponseBody)
 	if err != nil {
+		switch {
+		case resp.StatusCode >= 500:
+			g.recordPoolOutcomeIf(auth, outcomeHTTP5xx, g.now().UTC())
+		case resp.StatusCode >= 200 && resp.StatusCode < 300:
+			g.recordPoolOutcomeIf(auth, outcomeBroken, g.now().UTC())
+		}
 		writeBadGateway(w, "upstream inference response failed")
 		return
 	}
@@ -990,12 +1006,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			// non-zero usage must not be delivered unmetered.
 			if !hasUsage || tokensIn+tokensOut+tokensCache <= 0 {
 				g.flagMeteringFailure(auth)
+				g.recordPoolOutcomeIf(auth, outcomeBroken, end)
 				writeBadGateway(w, "upstream usage missing or invalid")
 				return
 			}
 		}
 		if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
-			if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, durationMS, ttftMS, start, end); err != nil {
+			if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, durationMS, ttftMS, start, end, false); err != nil {
+				g.recordPoolOutcomeIf(auth, outcomeBroken, end)
 				writeBadGateway(w, "usage metering failed")
 				return
 			}
@@ -1005,6 +1023,12 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	copyResponseHeaders(w.Header(), resp.Header, len(body))
 	w.WriteHeader(resp.StatusCode)
 	_, _ = w.Write(body)
+	switch {
+	case resp.StatusCode >= 200 && resp.StatusCode < 300:
+		g.recordPoolOutcomeIf(auth, outcomeOK, end)
+	case resp.StatusCode >= 500:
+		g.recordPoolOutcomeIf(auth, outcomeHTTP5xx, end)
+	}
 }
 
 // proxyStream passes an SSE inference response through incrementally,
@@ -1025,6 +1049,7 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 	var tokensIn, tokensOut, tokensCache int64
 	hasUsage := false
 	clientGone := false
+	endedEarly := false
 	// B2-07: firstData is when the first SSE data event (content start)
 	// arrives from upstream — the streaming ttft_ms. It is read-time on the
 	// gateway clock, captured whether or not the client is still attached:
@@ -1040,6 +1065,7 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 		if len(line) > 0 {
 			total += int64(len(line))
 			if total > g.maxResponseBody {
+				endedEarly = true
 				break
 			}
 			if firstData.IsZero() && isSSEContentLine(line) {
@@ -1059,6 +1085,9 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 			}
 		}
 		if readErr != nil {
+			if !errors.Is(readErr, io.EOF) {
+				endedEarly = true
+			}
 			break
 		}
 	}
@@ -1079,16 +1108,18 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 			ttftMS = durationMS
 		}
 	}
-	if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
-		if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, durationMS, ttftMS, start, end); err != nil {
+	if !endedEarly && hasUsage && tokensIn+tokensOut+tokensCache > 0 {
+		if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, durationMS, ttftMS, start, end, true); err != nil {
 			g.flagMeteringFailure(auth)
 		}
+		g.recordPoolOutcomeIf(auth, outcomeOK, end)
 		return
 	}
 	// A 2xx streamed response with no usage chunk (or an all-zero usage
 	// claim) means the upstream did not honour stream_options.include_usage.
 	// Fail closed with a sticky flag: only removal of the scope clears it.
 	g.flagMeteringFailure(auth)
+	g.recordPoolOutcomeIf(auth, outcomeBroken, end)
 }
 
 func (g *Gateway) flagMeteringFailure(auth authScope) {
@@ -1109,7 +1140,7 @@ func (g *Gateway) flagMeteringFailure(auth authScope) {
 	}
 }
 
-func (g *Gateway) emitUsage(r *http.Request, auth authScope, tokensIn, tokensOut, tokensCache, durationMS, ttftMS int64, start, end time.Time) error {
+func (g *Gateway) emitUsage(r *http.Request, auth authScope, tokensIn, tokensOut, tokensCache, durationMS, ttftMS int64, start, end time.Time, streaming bool) error {
 	batch := UsageBatch{
 		NodeID:      g.nodeID,
 		BatchID:     g.newBatchID(start),
@@ -1120,6 +1151,7 @@ func (g *Gateway) emitUsage(r *http.Request, auth authScope, tokensIn, tokensOut
 		WindowEnd:   end,
 		DurationMS:  durationMS,
 		TTFTMS:      ttftMS,
+		Streaming:   streaming,
 	}
 	if auth.kind == "pool" {
 		// Pool batches carry the contract + session (LeaseID stays empty);

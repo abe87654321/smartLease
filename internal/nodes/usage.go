@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -50,6 +51,10 @@ type UsageBatchInput struct {
 	// node (DESIGN.md §4.1). Lease/flow batches may omit them (zero).
 	DurationMS int64 `json:"duration_ms"`
 	TTFTMS     int64 `json:"ttft_ms"`
+	// Streaming is B5-03: nil = an old-style gateway batch that did not send
+	// the flag (stored as NULL); true/false distinguishes a streaming
+	// response from a non-streaming one.
+	Streaming *bool `json:"streaming,omitempty"`
 }
 
 // Validate checks the batch structural invariants before storage.
@@ -105,6 +110,128 @@ func (in UsageBatchInput) Validate() error {
 		return fmt.Errorf("%w: ttft_ms must not exceed duration_ms", ErrInvalidNode)
 	}
 	return nil
+}
+
+// maxRequestOutcomeWindow bounds one gateway request-outcome window (B5-03).
+const maxRequestOutcomeWindow = 10 * time.Minute
+
+// RequestOutcomeInput is one per-deployment, per-minute request outcome count
+// batch from a node gateway (B5-03). Supporting evidence only — never a
+// billing input and never the reason for a rank. The node identity comes from
+// the verified mTLS client certificate, never this body.
+type RequestOutcomeInput struct {
+	BatchID      string    `json:"batch_id"`
+	DeploymentID string    `json:"deployment_id"`
+	WindowStart  time.Time `json:"window_start"`
+	WindowEnd    time.Time `json:"window_end"`
+	OKCount      int64     `json:"ok_count"`
+	HTTP5xxCount int64     `json:"http_5xx_count"`
+	TimeoutCount int64     `json:"timeout_count"`
+	BrokenCount  int64     `json:"broken_count"`
+	TooBusyCount int64     `json:"too_busy_count"`
+}
+
+// Validate checks the outcome batch structural invariants before storage.
+func (in RequestOutcomeInput) Validate() error {
+	if !usageBatchIDPattern.MatchString(in.BatchID) {
+		return fmt.Errorf("%w: bad batch_id", ErrInvalidNode)
+	}
+	if strings.TrimSpace(in.DeploymentID) == "" || len(in.DeploymentID) > 128 {
+		return fmt.Errorf("%w: deployment_id is required", ErrInvalidNode)
+	}
+	for _, count := range []int64{in.OKCount, in.HTTP5xxCount, in.TimeoutCount, in.BrokenCount, in.TooBusyCount} {
+		if count < 0 || count > math.MaxInt32 {
+			return fmt.Errorf("%w: outcome counts must be between 0 and %d", ErrInvalidNode, math.MaxInt32)
+		}
+	}
+	if in.WindowStart.IsZero() || in.WindowEnd.IsZero() || !in.WindowEnd.After(in.WindowStart) ||
+		in.WindowEnd.Sub(in.WindowStart) > maxRequestOutcomeWindow {
+		return fmt.Errorf("%w: invalid outcome window", ErrInvalidNode)
+	}
+	return nil
+}
+
+// RequestOutcomeResult reports whether an outcome batch was newly stored or
+// was an idempotent duplicate for (node_id, batch_id).
+type RequestOutcomeResult struct {
+	SpecVersion  string `json:"spec_version"`
+	BatchID      string `json:"batch_id"`
+	DeploymentID string `json:"deployment_id"`
+	Accepted     bool   `json:"accepted"`
+	Duplicate    bool   `json:"duplicate"`
+}
+
+// ReportRequestOutcomes stores one gateway request-outcome batch into
+// gateway_outcomes (B5-03). The node comes from the verified client
+// certificate; the deployment must be on that node. A retry with the same
+// (node_id, batch_id) is idempotent (ON CONFLICT DO NOTHING) and stores one
+// row.
+func (s *Service) ReportRequestOutcomes(ctx context.Context, nodeID string, in RequestOutcomeInput) (RequestOutcomeResult, error) {
+	if strings.TrimSpace(nodeID) == "" {
+		return RequestOutcomeResult{}, fmt.Errorf("%w: node_id is required", ErrInvalidNode)
+	}
+	in.BatchID = strings.TrimSpace(in.BatchID)
+	in.DeploymentID = strings.TrimSpace(in.DeploymentID)
+	if err := in.Validate(); err != nil {
+		return RequestOutcomeResult{}, err
+	}
+	now := s.now().UTC()
+	if in.WindowEnd.After(now.Add(5 * time.Minute)) {
+		return RequestOutcomeResult{}, fmt.Errorf("%w: outcome window is too far in the future", ErrInvalidNode)
+	}
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return RequestOutcomeResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := db.New(tx)
+	nodeRow, err := q.GetNodeByID(ctx, nodeID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RequestOutcomeResult{}, ErrNodeNotFound
+		}
+		return RequestOutcomeResult{}, err
+	}
+	node := nodeFromRow(nodeRow)
+	if node.Status == NodeStatusDisabled {
+		return RequestOutcomeResult{}, ErrNodeDisabled
+	}
+	depRow, err := q.GetPoolDeploymentByID(ctx, in.DeploymentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return RequestOutcomeResult{}, ErrPoolNotFound
+		}
+		return RequestOutcomeResult{}, err
+	}
+	if depRow.NodeID != node.ID {
+		return RequestOutcomeResult{}, ErrNodeNotAssigned
+	}
+	rows, err := q.InsertGatewayOutcome(ctx, db.InsertGatewayOutcomeParams{
+		NodeID:       node.ID,
+		BatchID:      in.BatchID,
+		DeploymentID: depRow.ID,
+		WindowStart:  ts(in.WindowStart),
+		WindowEnd:    ts(in.WindowEnd),
+		OkCount:      int32(in.OKCount),
+		Http5xxCount: int32(in.HTTP5xxCount),
+		TimeoutCount: int32(in.TimeoutCount),
+		BrokenCount:  int32(in.BrokenCount),
+		TooBusyCount: int32(in.TooBusyCount),
+		ReceivedAt:   ts(now),
+	})
+	if err != nil {
+		return RequestOutcomeResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RequestOutcomeResult{}, err
+	}
+	return RequestOutcomeResult{
+		SpecVersion:  SpecVersion,
+		BatchID:      in.BatchID,
+		DeploymentID: depRow.ID,
+		Accepted:     rows == 1,
+		Duplicate:    rows == 0,
+	}, nil
 }
 
 // UsageBatchResult reports whether a batch was newly stored or was an
@@ -232,6 +359,7 @@ func (s *Service) ReportUsageBatch(ctx context.Context, nodeID string, in UsageB
 		// window bounds above keep any stored value plausible.
 		DurationMs: measuredInt8(in.DurationMS),
 		TtftMs:     nullableText(measuredIntText(in.TTFTMS)),
+		Streaming:  nullableBool(in.Streaming),
 	})
 	if err != nil {
 		return UsageBatchResult{}, err
@@ -390,4 +518,13 @@ func measuredIntText(v int64) string {
 		return ""
 	}
 	return strconv.FormatInt(v, 10)
+}
+
+// nullableBool maps an optional streaming flag: nil (an old-style gateway
+// batch) stores NULL; present true/false stores the value.
+func nullableBool(v *bool) pgtype.Bool {
+	if v == nil {
+		return pgtype.Bool{}
+	}
+	return pgtype.Bool{Bool: *v, Valid: true}
 }

@@ -12,10 +12,23 @@
 -- CHECKs cannot fire here.
 INSERT INTO usage_batches (
     node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache,
-    window_start, window_end, duration_ms, ttft_ms
+    window_start, window_end, duration_ms, ttft_ms, streaming
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-    sqlc.narg(duration_ms), sqlc.narg(ttft_ms)::text::numeric
+    sqlc.narg(duration_ms), sqlc.narg(ttft_ms)::text::numeric, sqlc.narg(streaming)
+)
+ON CONFLICT (node_id, batch_id) DO NOTHING;
+
+-- name: InsertGatewayOutcome :execrows
+-- B5-03: per-minute request outcome counts from a node gateway. Not billing
+-- evidence: ON CONFLICT DO NOTHING makes a gateway retry with the same
+-- batch_id idempotent (one row per node + batch_id).
+INSERT INTO gateway_outcomes (
+    node_id, batch_id, deployment_id, window_start, window_end,
+    ok_count, http_5xx_count, timeout_count, broken_count, too_busy_count,
+    received_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
 )
 ON CONFLICT (node_id, batch_id) DO NOTHING;
 

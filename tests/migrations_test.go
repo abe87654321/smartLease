@@ -99,6 +99,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"benchmark_submissions",
 		"market_price_refs",
 		"node_claim_codes",
+		"gateway_outcomes",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -913,9 +914,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	// Back to head so the full rollback below exercises the whole chain.
 	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head (30): %v", err)
+		t.Fatalf("goose up to head (31): %v", err)
 	}
-	assertGooseVersion(t, ctx, db, 30)
+	assertGooseVersion(t, ctx, db, 31)
 
 	// 0030: node claim codes. Only a 32-byte hash fits the column.
 	if _, err := db.ExecContext(ctx, `INSERT INTO node_claim_codes (node_id, code_hash, created_at, expires_at)

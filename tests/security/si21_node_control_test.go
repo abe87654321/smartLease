@@ -79,6 +79,12 @@ func (b *secNodeBackend) ReportUsageBatch(_ context.Context, nodeID string, batc
 	return nodes.UsageBatchResult{SpecVersion: nodes.SpecVersion, LeaseID: batch.LeaseID, BatchID: batch.BatchID, Accepted: true}, nil
 }
 
+func (b *secNodeBackend) ReportRequestOutcomes(_ context.Context, nodeID string, batch nodes.RequestOutcomeInput) (nodes.RequestOutcomeResult, error) {
+	b.calls++
+	b.lastNode = nodeID
+	return nodes.RequestOutcomeResult{SpecVersion: nodes.SpecVersion, BatchID: batch.BatchID, DeploymentID: batch.DeploymentID, Accepted: true}, nil
+}
+
 func (b *secNodeBackend) ReportDrainComplete(_ context.Context, nodeID string) (nodes.DrainCompleteResult, error) {
 	b.calls++
 	b.lastNode = nodeID
@@ -251,6 +257,27 @@ func TestSec_NodeControlChannelRequiresVerifiedCertAndCertIdentity(t *testing.T)
 	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/usage-batches", usageBody, known, true))
 	if rec.Code != http.StatusOK || backend.lastNode != "nd_known" || backend.lastLease != "ls_1" {
 		t.Fatalf("usage-batches valid cert status=%d node=%q lease=%q", rec.Code, backend.lastNode, backend.lastLease)
+	}
+
+	// request-outcomes (B5-03) shares the same mTLS, strict-JSON and
+	// cert-identity rules.
+	beforeOutcomes := backend.calls
+	outcomeBody := []byte(`{"batch_id":"ro_1","deployment_id":"pd_1","window_start":"2026-12-18T10:00:00Z","window_end":"2026-12-18T10:01:00Z","ok_count":1,"http_5xx_count":0,"timeout_count":0,"broken_count":0,"too_busy_count":0}`)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/request-outcomes", outcomeBody, nil, false))
+	if rec.Code != http.StatusUnauthorized || backend.calls != beforeOutcomes {
+		t.Fatalf("request-outcomes without cert status=%d calls=%d, want 401/no backend call", rec.Code, backend.calls)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/request-outcomes",
+		[]byte(`{"batch_id":"ro_1","deployment_id":"pd_1","node_id":"nd_other"}`), known, true))
+	if rec.Code != http.StatusBadRequest || backend.calls != beforeOutcomes {
+		t.Fatalf("request-outcomes body node_id status=%d calls=%d, want 400/no backend call", rec.Code, backend.calls)
+	}
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, secNodeRequest(http.MethodPost, "/node/v1/request-outcomes", outcomeBody, known, true))
+	if rec.Code != http.StatusOK || backend.lastNode != "nd_known" {
+		t.Fatalf("request-outcomes valid cert status=%d node=%q, want 200/nd_known", rec.Code, backend.lastNode)
 	}
 
 	// pool-healthcheck (v1.2 B1-06) shares the same mTLS, strict-JSON and

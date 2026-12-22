@@ -169,14 +169,62 @@ func (q *Queries) InsertEventIfAbsent(ctx context.Context, arg InsertEventIfAbse
 	return result.RowsAffected(), nil
 }
 
+const insertGatewayOutcome = `-- name: InsertGatewayOutcome :execrows
+INSERT INTO gateway_outcomes (
+    node_id, batch_id, deployment_id, window_start, window_end,
+    ok_count, http_5xx_count, timeout_count, broken_count, too_busy_count,
+    received_at
+) VALUES (
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11
+)
+ON CONFLICT (node_id, batch_id) DO NOTHING
+`
+
+type InsertGatewayOutcomeParams struct {
+	NodeID       string
+	BatchID      string
+	DeploymentID string
+	WindowStart  pgtype.Timestamptz
+	WindowEnd    pgtype.Timestamptz
+	OkCount      int32
+	Http5xxCount int32
+	TimeoutCount int32
+	BrokenCount  int32
+	TooBusyCount int32
+	ReceivedAt   pgtype.Timestamptz
+}
+
+// B5-03: per-minute request outcome counts from a node gateway. Not billing
+// evidence: ON CONFLICT DO NOTHING makes a gateway retry with the same
+// batch_id idempotent (one row per node + batch_id).
+func (q *Queries) InsertGatewayOutcome(ctx context.Context, arg InsertGatewayOutcomeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertGatewayOutcome,
+		arg.NodeID,
+		arg.BatchID,
+		arg.DeploymentID,
+		arg.WindowStart,
+		arg.WindowEnd,
+		arg.OkCount,
+		arg.Http5xxCount,
+		arg.TimeoutCount,
+		arg.BrokenCount,
+		arg.TooBusyCount,
+		arg.ReceivedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const insertUsageBatch = `-- name: InsertUsageBatch :execrows
 
 INSERT INTO usage_batches (
     node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache,
-    window_start, window_end, duration_ms, ttft_ms
+    window_start, window_end, duration_ms, ttft_ms, streaming
 ) VALUES (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
-    $11, $12::text::numeric
+    $11, $12::text::numeric, $13
 )
 ON CONFLICT (node_id, batch_id) DO NOTHING
 `
@@ -194,6 +242,7 @@ type InsertUsageBatchParams struct {
 	WindowEnd   pgtype.Timestamptz
 	DurationMs  pgtype.Int8
 	TtftMs      pgtype.Text
+	Streaming   pgtype.Bool
 }
 
 // Usage metering ingest, charging and usage-cap queries.
@@ -220,6 +269,7 @@ func (q *Queries) InsertUsageBatch(ctx context.Context, arg InsertUsageBatchPara
 		arg.WindowEnd,
 		arg.DurationMs,
 		arg.TtftMs,
+		arg.Streaming,
 	)
 	if err != nil {
 		return 0, err
