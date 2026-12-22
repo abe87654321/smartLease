@@ -625,6 +625,12 @@ func (s *Service) DeployStatus(ctx context.Context, in DeployInput) (DeployStatu
 		return DeployStatus{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// The lease and its stages must come from one snapshot: under READ COMMITTED
+	// an activation committing between the two reads would report status "ready"
+	// with lease_state "provisioning".
+	if _, err := tx.Exec(ctx, `SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY`); err != nil {
+		return DeployStatus{}, fmt.Errorf("lease: deploy status snapshot: %w", err)
+	}
 	q := db.New(tx)
 	row, err := s.loadOwnedLeaseTx(ctx, q, LeaseInput(in))
 	if err != nil {
