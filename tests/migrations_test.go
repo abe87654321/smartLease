@@ -102,6 +102,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"gateway_outcomes",
 		"perf_samples",
 		"deployment_health",
+		"board_snapshots",
+		"board_state",
+		"board_changes",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -916,9 +919,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	// Back to head so the full rollback below exercises the whole chain.
 	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head (32): %v", err)
+		t.Fatalf("goose up to head (33): %v", err)
 	}
-	assertGooseVersion(t, ctx, db, 32)
+	assertGooseVersion(t, ctx, db, 33)
 
 	// 0030: node claim codes. Only a 32-byte hash fits the column.
 	if _, err := db.ExecContext(ctx, `INSERT INTO node_claim_codes (node_id, code_hash, created_at, expires_at)
@@ -940,6 +943,30 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	mustExec(t, ctx, db, `INSERT INTO deployment_health (deployment_id, up, misses, hits, changed_at, checked_at)
 		VALUES ('pd_1', true, 0, 1, '2026-12-21T10:00:00Z', '2026-12-21T10:00:00Z')`)
+
+	// 0033: board trail is append-only and non-updatable.
+	var snapshotID int64
+	if err := db.QueryRowContext(ctx, `INSERT INTO board_snapshots
+		(region_id, recipe_id, model, request_type, computed_at, window_start, settings_version, seed, body)
+		VALUES ('cn-gd', 'rc_1', 'DeepSeek-V4.1-Flash', 'chat', now(), now() - interval '1 day', '2026-12-1', 1, '{}')
+		RETURNING id`).Scan(&snapshotID); err != nil {
+		t.Fatalf("insert board_snapshot: %v", err)
+	}
+	mustExec(t, ctx, db, `INSERT INTO board_changes
+		(region_id, recipe_id, model, request_type, kind, reason_code, reason_text, reason_params, snapshot_after, created_at)
+		VALUES ('cn-gd', 'rc_1', 'DeepSeek-V4.1-Flash', 'chat', 'leader_changed', 'first_leader', 'A is the first.', '{"to":"A"}', $1, now())`, snapshotID)
+	if _, err := db.ExecContext(ctx, `UPDATE board_changes SET reason_text = 'x' WHERE snapshot_after = $1`, snapshotID); err == nil {
+		t.Fatal("UPDATE board_changes accepted, want append-only trigger rejection")
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM board_changes WHERE snapshot_after = $1`, snapshotID); err == nil {
+		t.Fatal("DELETE board_changes accepted, want append-only trigger rejection")
+	}
+	if _, err := db.ExecContext(ctx, `TRUNCATE board_changes`); err == nil {
+		t.Fatal("TRUNCATE board_changes accepted, want append-only trigger rejection")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE board_snapshots SET model = 'x' WHERE id = $1`, snapshotID); err == nil {
+		t.Fatal("UPDATE board_snapshots accepted, want append-only trigger rejection")
+	}
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {

@@ -71,6 +71,48 @@ type BenchmarkSubmission struct {
 	UpdatedAt    pgtype.Timestamptz
 }
 
+type BoardChange struct {
+	ID             int64
+	RegionID       string
+	RecipeID       string
+	Model          string
+	RequestType    string
+	Kind           string
+	OfferID        pgtype.Text
+	FromValue      pgtype.Text
+	ToValue        pgtype.Text
+	ReasonCode     string
+	ReasonText     string
+	ReasonParams   []byte
+	SnapshotBefore pgtype.Int8
+	SnapshotAfter  int64
+	CreatedAt      pgtype.Timestamptz
+}
+
+type BoardSnapshot struct {
+	ID              int64
+	RegionID        string
+	RecipeID        string
+	Model           string
+	RequestType     string
+	ComputedAt      pgtype.Timestamptz
+	WindowStart     pgtype.Timestamptz
+	SettingsVersion string
+	Seed            int64
+	LeaderOfferID   pgtype.Text
+	Body            []byte
+}
+
+type BoardState struct {
+	RegionID          string
+	RecipeID          string
+	RequestType       string
+	LeaderOfferID     pgtype.Text
+	ChallengerOfferID pgtype.Text
+	ChallengerSince   pgtype.Timestamptz
+	UpdatedAt         pgtype.Timestamptz
+}
+
 type Charge struct {
 	ID          string
 	LeaseID     pgtype.Text

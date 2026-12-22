@@ -39,6 +39,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("MARKETDATA_IMPORT_INTERVAL", "")
 	t.Setenv("PERF_ENABLED", "")
 	t.Setenv("PERF_HEALTH_INTERVAL", "")
+	t.Setenv("PERF_SCORE_INTERVAL", "")
+	t.Setenv("PERF_RETENTION_INTERVAL", "")
 	cfg, err := configFromEnv()
 	if err != nil {
 		t.Fatalf("configFromEnv defaults: %v", err)
@@ -65,6 +67,8 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.MarketDataImportInterval != defaultMarketDataImportInterval ||
 		cfg.PerfEnabled || // all perf jobs are DEFAULT OFF (B5-05)
 		cfg.PerfHealthInterval != defaultPerfHealthInterval ||
+		cfg.PerfScoreInterval != defaultPerfScoreInterval ||
+		cfg.PerfRetentionInterval != defaultPerfRetentionInterval ||
 		cfg.AppBaseURL != "https://app.ql.example" ||
 		cfg.DatabaseURL == "" || cfg.Now == nil {
 		t.Fatalf("config defaults = %+v", cfg)
@@ -94,6 +98,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("MARKETDATA_IMPORT_INTERVAL", "30m")
 	t.Setenv("PERF_ENABLED", "on")
 	t.Setenv("PERF_HEALTH_INTERVAL", "45s")
+	t.Setenv("PERF_SCORE_INTERVAL", "75s")
+	t.Setenv("PERF_RETENTION_INTERVAL", "12h")
 	t.Setenv("APP_BASE_URL", "https://app.example.test")
 	cfg, err = configFromEnv()
 	if err != nil {
@@ -118,6 +124,8 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.MarketDataImportInterval != 30*time.Minute ||
 		!cfg.PerfEnabled ||
 		cfg.PerfHealthInterval != 45*time.Second ||
+		cfg.PerfScoreInterval != 75*time.Second ||
+		cfg.PerfRetentionInterval != 12*time.Hour ||
 		cfg.EndpointDomain != "ep.example.test" ||
 		cfg.AppBaseURL != "https://app.example.test" {
 		t.Fatalf("custom config = %+v", cfg)
@@ -178,7 +186,7 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	t.Setenv("PERF_ENABLED", "")
 
-	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL", "MARKETDATA_IMPORT_INTERVAL", "PERF_HEALTH_INTERVAL"} {
+	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL", "MARKETDATA_IMPORT_INTERVAL", "PERF_HEALTH_INTERVAL", "PERF_SCORE_INTERVAL", "PERF_RETENTION_INTERVAL"} {
 		for _, bad := range []string{"garbage", "0s", "-5s"} {
 			t.Setenv("BILLING_INTERVAL", "")
 			t.Setenv("USAGE_INTERVAL", "")
@@ -203,6 +211,8 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("MARKETDATA_IMPORT_INTERVAL", "")
 			t.Setenv("PERF_ENABLED", "")
 			t.Setenv("PERF_HEALTH_INTERVAL", "")
+			t.Setenv("PERF_SCORE_INTERVAL", "")
+			t.Setenv("PERF_RETENTION_INTERVAL", "")
 			t.Setenv(env, bad)
 			if _, err := configFromEnv(); err == nil {
 				t.Errorf("configFromEnv accepted %s=%q", env, bad)

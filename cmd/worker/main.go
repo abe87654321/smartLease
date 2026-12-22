@@ -49,6 +49,8 @@ const (
 	defaultPlanExpireInterval      = 5 * time.Minute
 	defaultPlanGuaranteeInterval   = 5 * time.Minute
 	defaultPerfHealthInterval      = 30 * time.Second
+	defaultPerfScoreInterval       = time.Minute
+	defaultPerfRetentionInterval   = 24 * time.Hour
 	nonceRetention                 = 10 * time.Minute
 	idempotencyRetention           = 24 * time.Hour
 	gcJobLockKey                   = "worker:auth.gc"
@@ -66,6 +68,8 @@ const (
 	planGuaranteeJobLockKey        = "worker:plan.guarantee"
 	calendarDrainJobLockKey        = "worker:calendar.drain"
 	perfHealthJobLockKey           = "worker:perf.health"
+	perfScoreJobLockKey            = "worker:perf.score"
+	perfRetentionJobLockKey        = "worker:perf.retention"
 	// lessorReputationJobLockKey guards the lessor.reputation job (B3-06):
 	// every lessor profile is recomputed from scratch over the trailing
 	// 30-day window under one advisory lock (IMPLEMENTATION §6.15).
@@ -170,6 +174,12 @@ type Config struct {
 	// PerfHealthInterval is the perf.health tick cadence (env
 	// PERF_HEALTH_INTERVAL, default 30 s).
 	PerfHealthInterval time.Duration
+	// PerfScoreInterval is the perf.score tick cadence (env
+	// PERF_SCORE_INTERVAL, default 60 s).
+	PerfScoreInterval time.Duration
+	// PerfRetentionInterval is the perf.retention tick cadence (env
+	// PERF_RETENTION_INTERVAL, default 24 h).
+	PerfRetentionInterval time.Duration
 }
 
 func main() {
@@ -344,6 +354,14 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	perfScoreInterval, err := parsePositiveDuration("PERF_SCORE_INTERVAL", os.Getenv("PERF_SCORE_INTERVAL"), defaultPerfScoreInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	perfRetentionInterval, err := parsePositiveDuration("PERF_RETENTION_INTERVAL", os.Getenv("PERF_RETENTION_INTERVAL"), defaultPerfRetentionInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:              dsn,
 		AppBaseURL:               appBase,
@@ -372,6 +390,8 @@ func configFromEnv() (Config, error) {
 		MarketDataImportInterval: marketDataImportInterval,
 		PerfEnabled:              perfEnabled,
 		PerfHealthInterval:       perfHealthInterval,
+		PerfScoreInterval:        perfScoreInterval,
+		PerfRetentionInterval:    perfRetentionInterval,
 		Now:                      time.Now,
 		Logger:                   slog.Default(),
 	}, nil
@@ -446,6 +466,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.PerfHealthInterval <= 0 {
 		cfg.PerfHealthInterval = defaultPerfHealthInterval
+	}
+	if cfg.PerfScoreInterval <= 0 {
+		cfg.PerfScoreInterval = defaultPerfScoreInterval
+	}
+	if cfg.PerfRetentionInterval <= 0 {
+		cfg.PerfRetentionInterval = defaultPerfRetentionInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -529,7 +555,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"lessor_reputation_interval", cfg.LessorReputationInterval.String(),
 		"node_retire_interval", cfg.NodeRetireInterval.String(),
 		"perf_enabled", cfg.PerfEnabled,
-		"perf_health_interval", cfg.PerfHealthInterval.String())
+		"perf_health_interval", cfg.PerfHealthInterval.String(),
+		"perf_score_interval", cfg.PerfScoreInterval.String(),
+		"perf_retention_interval", cfg.PerfRetentionInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -588,6 +616,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 			if err := runPerfHealthTick(ctx, pool, cfg.EndpointDomain, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("perf.health failed", "error", err)
 			}
+			if err := runPerfScoreTick(ctx, pool, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("perf.score failed", "error", err)
+			}
+			if err := runPerfRetentionTick(ctx, pool, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("perf.retention failed", "error", err)
+			}
 		}
 	}
 	runAll()
@@ -635,11 +669,21 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	// All perf jobs are gated OFF by default (PERF_ENABLED=on turns them on);
 	// the perf.health ticker exists only when the gate is on.
-	var perfHealthTick <-chan time.Time
+	var (
+		perfHealthTick    <-chan time.Time
+		perfScoreTick     <-chan time.Time
+		perfRetentionTick <-chan time.Time
+	)
 	if cfg.PerfEnabled {
 		perfHealthTicker := time.NewTicker(cfg.PerfHealthInterval)
 		defer perfHealthTicker.Stop()
 		perfHealthTick = perfHealthTicker.C
+		perfScoreTicker := time.NewTicker(cfg.PerfScoreInterval)
+		defer perfScoreTicker.Stop()
+		perfScoreTick = perfScoreTicker.C
+		perfRetentionTicker := time.NewTicker(cfg.PerfRetentionInterval)
+		defer perfRetentionTicker.Stop()
+		perfRetentionTick = perfRetentionTicker.C
 	}
 	for {
 		select {
@@ -717,8 +761,44 @@ func runLoop(ctx context.Context, cfg Config) error {
 			if err := runPerfHealthTick(ctx, pool, cfg.EndpointDomain, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("perf.health failed", "error", err)
 			}
+		case <-perfScoreTick:
+			if err := runPerfScoreTick(ctx, pool, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("perf.score failed", "error", err)
+			}
+		case <-perfRetentionTick:
+			if err := runPerfRetentionTick(ctx, pool, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("perf.retention failed", "error", err)
+			}
 		}
 	}
+}
+
+// runPerfScoreTick runs the 'perf.score' worker (B5-07) under the
+// worker:perf.score advisory lock: each board is scored in one transaction
+// (lock board_state, build, snapshot, trail rows, state update).
+func runPerfScoreTick(ctx context.Context, pool *pgxpool.Pool, now time.Time, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, perfScoreJobLockKey, logger, func(ctx context.Context) error {
+		res, err := perfstore.RunScoreTick(ctx, perfstore.New(pool).BoardRepo(), now, logger)
+		if res.Snapshots > 0 || res.Changes > 0 {
+			logger.Info("perf.score tick",
+				"boards", res.Boards, "snapshots", res.Snapshots, "changes", res.Changes)
+		}
+		return err
+	})
+}
+
+// runPerfRetentionTick runs the daily 'perf.retention' worker (B5-07) under
+// the worker:perf.retention advisory lock.
+func runPerfRetentionTick(ctx context.Context, pool *pgxpool.Pool, now time.Time, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, perfRetentionJobLockKey, logger, func(ctx context.Context) error {
+		res, err := perfstore.New(pool).RunRetentionTick(ctx, now)
+		if res.PerfSamplesDeleted > 0 || res.BoardSnapshotsDeleted > 0 {
+			logger.Info("perf.retention tick",
+				"perf_samples_deleted", res.PerfSamplesDeleted,
+				"board_snapshots_deleted", res.BoardSnapshotsDeleted)
+		}
+		return err
+	})
 }
 
 // runPerfHealthTick runs the 'perf.health' worker (B5-05) under the

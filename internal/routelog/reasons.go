@@ -1,0 +1,80 @@
+// Package routelog implements the append-only provider-change audit trail
+// (docs/PERFORMANCE-BILLBOARD-BUILD.md §7).
+package routelog
+
+import (
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+type reasonTemplate struct {
+	kind     string
+	code     string
+	template string
+}
+
+var boardReasons = []reasonTemplate{
+	{"leader_changed", "first_leader", "{to} is the first recommended provider on this board."},
+	{"leader_changed", "overtaken", "{to} replaced {from}. It stayed ahead for {hold_minutes} minutes. Typical answer {to_seconds} s, against {from_seconds} s."},
+	{"leader_changed", "leader_unavailable", "{to} replaced {from} at once because {from} was {status_text}."},
+	{"leader_changed", "no_ranked_offer", "No provider is recommended now. {from} was {status_text}, and no other provider is ranked."},
+	{"rank_changed", "measured_gap", "{offer} moved from rank {from} to rank {to}. Typical answer {seconds} s over {rounds} checks."},
+	{"status_changed", "health_missed", "{offer} is down. {misses} health checks in a row had no answer."},
+	{"status_changed", "checks_failed", "{offer} is down. Its last {n} chat checks failed."},
+	{"status_changed", "slower_than_usual", "{offer} is slower than usual. Three checks in a row took longer than its normal slow case of {seconds} s."},
+	{"status_changed", "draining", "{offer} is not taking new sessions."},
+	{"status_changed", "recovered", "{offer} is up again."},
+	{"offer_added", "new_offer", "{offer} joined. It is ranked after {min_rounds} checks."},
+	{"offer_removed", "no_deployment", "{offer} left. It has no active deployment for this variant."},
+	{"offer_gated", "failing_checks", "{offer} is no longer ranked. {failures} of {checks} checks failed. We require 99% success."},
+	{"offer_gated", "model_check_failed", "{offer} is no longer ranked. Its model check did not pass."},
+	{"offer_gated", "too_few_checks", "{offer} is no longer ranked. It has {rounds} recent checks and needs {min_rounds}."},
+	{"offer_ungated", "gate_passed", "{offer} is ranked again."},
+	{"settings_changed", "new_settings", "Ranking settings changed from version {from} to {to}."},
+}
+
+var reasonPlaceholder = regexp.MustCompile(`\{([a-z0-9_]+)\}`)
+
+// RenderReason builds the server reason text from the strict kind/code
+// template table. An unknown pair, a missing parameter, or a parameter the
+// template does not use is an error.
+func RenderReason(kind, code string, params map[string]string) (string, error) {
+	var tmpl string
+	found := false
+	for _, r := range boardReasons {
+		if r.kind == kind && r.code == code {
+			tmpl = r.template
+			found = true
+			break
+		}
+	}
+	if !found {
+		return "", fmt.Errorf("routelog: unknown reason %s/%s", kind, code)
+	}
+	used := map[string]bool{}
+	for _, m := range reasonPlaceholder.FindAllStringSubmatch(tmpl, -1) {
+		used[m[1]] = true
+	}
+	for name := range used {
+		if strings.TrimSpace(params[name]) == "" {
+			return "", fmt.Errorf("routelog: reason %s/%s missing parameter %q", kind, code, name)
+		}
+	}
+	var extra []string
+	for name := range params {
+		if !used[name] {
+			extra = append(extra, name)
+		}
+	}
+	if len(extra) > 0 {
+		sort.Strings(extra)
+		return "", fmt.Errorf("routelog: reason %s/%s does not use parameter %s", kind, code, strings.Join(extra, ","))
+	}
+	text := reasonPlaceholder.ReplaceAllStringFunc(tmpl, func(token string) string {
+		name := token[1 : len(token)-1]
+		return params[name]
+	})
+	return text, nil
+}

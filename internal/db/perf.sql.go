@@ -11,6 +11,23 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deleteOldBoardSnapshots = `-- name: DeleteOldBoardSnapshots :execrows
+DELETE FROM board_snapshots b
+WHERE b.computed_at < $1
+  AND NOT EXISTS (SELECT 1 FROM board_changes c WHERE c.snapshot_before = b.id)
+  AND NOT EXISTS (SELECT 1 FROM board_changes c WHERE c.snapshot_after = b.id)
+`
+
+// A snapshot named by an audit trail row is evidence: keep it. (B5-11 adds
+// the route_changes and token_sessions references when those columns exist.)
+func (q *Queries) DeleteOldBoardSnapshots(ctx context.Context, before pgtype.Timestamptz) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteOldBoardSnapshots, before)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteOldPerfSamples = `-- name: DeleteOldPerfSamples :execrows
 DELETE FROM perf_samples WHERE round_at < $1
 `
@@ -21,6 +38,35 @@ func (q *Queries) DeleteOldPerfSamples(ctx context.Context, before pgtype.Timest
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const getBoardStateForUpdate = `-- name: GetBoardStateForUpdate :one
+SELECT region_id, recipe_id, request_type, leader_offer_id, challenger_offer_id,
+       challenger_since, updated_at
+FROM board_state
+WHERE region_id = $1 AND recipe_id = $2 AND request_type = $3
+FOR UPDATE
+`
+
+type GetBoardStateForUpdateParams struct {
+	RegionID    string
+	RecipeID    string
+	RequestType string
+}
+
+func (q *Queries) GetBoardStateForUpdate(ctx context.Context, arg GetBoardStateForUpdateParams) (BoardState, error) {
+	row := q.db.QueryRow(ctx, getBoardStateForUpdate, arg.RegionID, arg.RecipeID, arg.RequestType)
+	var i BoardState
+	err := row.Scan(
+		&i.RegionID,
+		&i.RecipeID,
+		&i.RequestType,
+		&i.LeaderOfferID,
+		&i.ChallengerOfferID,
+		&i.ChallengerSince,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const getDeploymentHealth = `-- name: GetDeploymentHealth :one
@@ -41,6 +87,107 @@ func (q *Queries) GetDeploymentHealth(ctx context.Context, deploymentID string) 
 		&i.CheckedAt,
 	)
 	return i, err
+}
+
+const getLatestBoardSnapshot = `-- name: GetLatestBoardSnapshot :one
+SELECT id, region_id, recipe_id, model, request_type, computed_at, window_start, settings_version, seed, leader_offer_id, body FROM board_snapshots
+WHERE region_id = $1
+  AND recipe_id = $2
+  AND request_type = $3
+ORDER BY id DESC
+LIMIT 1
+`
+
+type GetLatestBoardSnapshotParams struct {
+	RegionID    string
+	RecipeID    string
+	RequestType string
+}
+
+func (q *Queries) GetLatestBoardSnapshot(ctx context.Context, arg GetLatestBoardSnapshotParams) (BoardSnapshot, error) {
+	row := q.db.QueryRow(ctx, getLatestBoardSnapshot, arg.RegionID, arg.RecipeID, arg.RequestType)
+	var i BoardSnapshot
+	err := row.Scan(
+		&i.ID,
+		&i.RegionID,
+		&i.RecipeID,
+		&i.Model,
+		&i.RequestType,
+		&i.ComputedAt,
+		&i.WindowStart,
+		&i.SettingsVersion,
+		&i.Seed,
+		&i.LeaderOfferID,
+		&i.Body,
+	)
+	return i, err
+}
+
+const insertBoardSnapshot = `-- name: InsertBoardSnapshot :one
+INSERT INTO board_snapshots (
+  region_id, recipe_id, model, request_type, computed_at, window_start,
+  settings_version, seed, leader_offer_id, body
+) VALUES (
+  $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+)
+RETURNING id
+`
+
+type InsertBoardSnapshotParams struct {
+	RegionID        string
+	RecipeID        string
+	Model           string
+	RequestType     string
+	ComputedAt      pgtype.Timestamptz
+	WindowStart     pgtype.Timestamptz
+	SettingsVersion string
+	Seed            int64
+	LeaderOfferID   pgtype.Text
+	Body            []byte
+}
+
+func (q *Queries) InsertBoardSnapshot(ctx context.Context, arg InsertBoardSnapshotParams) (int64, error) {
+	row := q.db.QueryRow(ctx, insertBoardSnapshot,
+		arg.RegionID,
+		arg.RecipeID,
+		arg.Model,
+		arg.RequestType,
+		arg.ComputedAt,
+		arg.WindowStart,
+		arg.SettingsVersion,
+		arg.Seed,
+		arg.LeaderOfferID,
+		arg.Body,
+	)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
+const insertBoardStateIfAbsent = `-- name: InsertBoardStateIfAbsent :execrows
+INSERT INTO board_state (region_id, recipe_id, request_type, updated_at)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (region_id, recipe_id, request_type) DO NOTHING
+`
+
+type InsertBoardStateIfAbsentParams struct {
+	RegionID    string
+	RecipeID    string
+	RequestType string
+	UpdatedAt   pgtype.Timestamptz
+}
+
+func (q *Queries) InsertBoardStateIfAbsent(ctx context.Context, arg InsertBoardStateIfAbsentParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertBoardStateIfAbsent,
+		arg.RegionID,
+		arg.RecipeID,
+		arg.RequestType,
+		arg.UpdatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const insertPerfSample = `-- name: InsertPerfSample :execrows
@@ -313,6 +460,44 @@ func (q *Queries) ListPerfSamplesForBoard(ctx context.Context, arg ListPerfSampl
 		return nil, err
 	}
 	return items, nil
+}
+
+const upsertBoardState = `-- name: UpsertBoardState :execrows
+INSERT INTO board_state (
+  region_id, recipe_id, request_type, leader_offer_id, challenger_offer_id,
+  challenger_since, updated_at
+) VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (region_id, recipe_id, request_type) DO UPDATE SET
+  leader_offer_id = EXCLUDED.leader_offer_id,
+  challenger_offer_id = EXCLUDED.challenger_offer_id,
+  challenger_since = EXCLUDED.challenger_since,
+  updated_at = EXCLUDED.updated_at
+`
+
+type UpsertBoardStateParams struct {
+	RegionID          string
+	RecipeID          string
+	RequestType       string
+	LeaderOfferID     pgtype.Text
+	ChallengerOfferID pgtype.Text
+	ChallengerSince   pgtype.Timestamptz
+	UpdatedAt         pgtype.Timestamptz
+}
+
+func (q *Queries) UpsertBoardState(ctx context.Context, arg UpsertBoardStateParams) (int64, error) {
+	result, err := q.db.Exec(ctx, upsertBoardState,
+		arg.RegionID,
+		arg.RecipeID,
+		arg.RequestType,
+		arg.LeaderOfferID,
+		arg.ChallengerOfferID,
+		arg.ChallengerSince,
+		arg.UpdatedAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const upsertDeploymentHealth = `-- name: UpsertDeploymentHealth :execrows
