@@ -66,6 +66,10 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /link/passkey/register/finish", h.wrap(h.handleRegisterFinish))
 	mux.HandleFunc("POST /link/passkey/login/begin", h.wrap(h.handleLoginBegin))
 	mux.HandleFunc("POST /link/passkey/login/finish", h.wrap(h.handleLoginFinish))
+	mux.HandleFunc("GET /link/recover", h.wrap(h.handleRecoverPage))
+	mux.HandleFunc("POST /link/passkey/recover/begin", h.wrap(h.handleRecoverBegin))
+	mux.HandleFunc("POST /link/passkey/recover/finish", h.wrap(h.handleRecoverFinish))
+	mux.HandleFunc("POST /link/recovery/codes", h.wrap(h.handleRecoveryCodes))
 	mux.HandleFunc("GET /link/approve", h.wrap(h.handleApprovePage))
 	mux.HandleFunc("POST /link/approve/begin", h.wrap(h.handleApproveBegin))
 	mux.HandleFunc("POST /link/approve/finish", h.wrap(h.handleApproveFinish))
@@ -187,7 +191,7 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 
 func approvalErrorStatus(err error) int {
 	switch {
-	case errors.Is(err, ErrPasskeyRejected):
+	case errors.Is(err, ErrPasskeyRejected), errors.Is(err, ErrRecoveryCodeInvalid):
 		return http.StatusUnauthorized
 	case errors.Is(err, ErrConfirmationNotFound), errors.Is(err, ErrConfirmationForbidden):
 		return http.StatusNotFound
@@ -209,6 +213,9 @@ func publicErrorMessage(status int, err error) string {
 		return "internal error"
 	}
 	if status == http.StatusUnauthorized {
+		if errors.Is(err, ErrRecoveryCodeInvalid) {
+			return "recovery code invalid"
+		}
 		return "passkey verification failed"
 	}
 	return err.Error()
@@ -359,7 +366,8 @@ func (h *Handler) handleRegisterFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	userID := s.Ceremony.UserID
-	if _, err := h.svc.FinishRegistration(r.Context(), userID, *s.Ceremony.WebAuthn, r); err != nil {
+	_, recoveryCodes, err := h.svc.FinishRegistration(r.Context(), userID, *s.Ceremony.WebAuthn, r)
+	if err != nil {
 		status := approvalErrorStatus(err)
 		writeJSONError(w, status, publicErrorMessage(status, err))
 		return
@@ -370,7 +378,12 @@ func (h *Handler) handleRegisterFinish(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 500, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"next": "/link/approve"})
+	// The recovery codes are shown once in this response; only hashes were
+	// stored. Clients must present them to the user before continuing.
+	writeJSON(w, http.StatusOK, map[string]any{
+		"next":           "/link/approve",
+		"recovery_codes": recoveryCodes,
+	})
 }
 
 func (h *Handler) handleLoginBegin(w http.ResponseWriter, r *http.Request) {
@@ -429,6 +442,119 @@ func (h *Handler) handleLoginFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"next": "/link/approve"})
+}
+
+// handleRecoverPage serves the AUTH-X lost-passkey recovery page (reachable
+// without a passkey; the recovery code authorizes registering a replacement
+// passkey, never a password/TOTP login).
+func (h *Handler) handleRecoverPage(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.begin(w, r)
+	if !ok {
+		return
+	}
+	h.render(w, http.StatusOK, "link_recover.html", authView{CSRF: s.CSRF})
+}
+
+// handleRecoverBegin validates an unused recovery code and begins the
+// replacement-passkey WebAuthn registration ceremony. Invalid codes are the
+// generic 401 (no oracle about users or earlier codes).
+func (h *Handler) handleRecoverBegin(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.begin(w, r)
+	if !ok {
+		return
+	}
+	if !requireHeaderCSRF(w, r, s) {
+		return
+	}
+	if allowed, _, _ := h.codeLimiter.Allow(ratelimit.KeyByRemoteAddr(r)); !allowed {
+		writeJSONError(w, http.StatusTooManyRequests, "too many attempts; wait a minute and try again")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 4<<10)
+	var req struct {
+		Code string `json:"code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid request")
+		return
+	}
+	res, err := h.svc.StartRecoveryRegistration(r.Context(), req.Code)
+	if err != nil {
+		status := approvalErrorStatus(err)
+		writeJSONError(w, status, publicErrorMessage(status, err))
+		return
+	}
+	s.Ceremony = &Ceremony{
+		Kind: CeremonyRecover, UserID: res.UserID, RecoveryID: res.CodeID, WebAuthn: res.Session,
+	}
+	if err := h.saveSession(w, s); err != nil {
+		writeJSONError(w, 500, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, res.Creation)
+}
+
+// handleRecoverFinish verifies the replacement passkey attestation and
+// atomically consumes the recovery code + stores the new passkey.
+func (h *Handler) handleRecoverFinish(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.begin(w, r)
+	if !ok {
+		return
+	}
+	if !requireHeaderCSRF(w, r, s) {
+		return
+	}
+	if s.Ceremony == nil || s.Ceremony.Kind != CeremonyRecover || s.Ceremony.WebAuthn == nil ||
+		s.Ceremony.UserID == "" || s.Ceremony.RecoveryID <= 0 {
+		writeJSONError(w, http.StatusBadRequest, "no recovery in progress")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	userID := s.Ceremony.UserID
+	if err := h.svc.FinishRecoveryRegistration(r.Context(), userID, s.Ceremony.RecoveryID, *s.Ceremony.WebAuthn, r); err != nil {
+		status := approvalErrorStatus(err)
+		writeJSONError(w, status, publicErrorMessage(status, err))
+		return
+	}
+	next := "/link"
+	if s.PendingCode != "" {
+		next = "/link/approve"
+	}
+	s.UserID = userID
+	s.Ceremony = nil
+	if err := h.saveSession(w, s); err != nil {
+		writeJSONError(w, 500, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"next": next})
+}
+
+// handleRecoveryCodes issues fresh recovery codes for the signed-in user
+// (passkey session + CSRF required). Plaintext is returned once; old unused
+// codes are revoked in the same transaction.
+func (h *Handler) handleRecoveryCodes(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.begin(w, r)
+	if !ok {
+		return
+	}
+	if !requireHeaderCSRF(w, r, s) {
+		return
+	}
+	if s.UserID == "" {
+		writeJSONError(w, http.StatusUnauthorized, "sign in required")
+		return
+	}
+	codes, err := h.svc.SetRecoveryCodes(r.Context(), s.UserID)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			writeJSONError(w, http.StatusUnauthorized, "sign in required")
+			return
+		}
+		status := approvalErrorStatus(err)
+		writeJSONError(w, status, publicErrorMessage(status, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 }
 
 func formatAge(d time.Duration) string {

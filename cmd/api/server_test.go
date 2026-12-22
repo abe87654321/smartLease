@@ -286,13 +286,22 @@ func TestOauthRefreshEndpoint(t *testing.T) {
 
 type stubApprovalStore struct{}
 
-func (stubApprovalStore) CreateUserWithPasskey(context.Context, string, webauthn.Credential, time.Time) error {
+func (stubApprovalStore) CreateUserWithPasskey(context.Context, string, webauthn.Credential, [][]byte, time.Time) error {
 	return errors.New("not implemented")
 }
 func (stubApprovalStore) GetUser(context.Context, string) (*approval.User, error) {
 	return nil, auth.ErrNotFound
 }
 func (stubApprovalStore) UpdatePasskey(context.Context, webauthn.Credential) error {
+	return errors.New("not implemented")
+}
+func (stubApprovalStore) SetRecoveryCodes(context.Context, string, [][]byte, time.Time) error {
+	return errors.New("not implemented")
+}
+func (stubApprovalStore) LookupActiveRecoveryCodeByHash(context.Context, []byte) (approval.RecoveryCode, error) {
+	return approval.RecoveryCode{}, approval.ErrRecoveryCodeInvalid
+}
+func (stubApprovalStore) ConsumeRecoveryCodeAndAddPasskey(context.Context, string, int64, webauthn.Credential, time.Time) error {
 	return errors.New("not implemented")
 }
 func (stubApprovalStore) GetDeviceRequestByUserCode(context.Context, string) (auth.DeviceRequest, error) {

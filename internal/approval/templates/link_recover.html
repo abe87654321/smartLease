@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Recover your passkey — smartLease</title>
+<link rel="stylesheet" href="/link/static/link.css">
+<script src="/link/static/link.js" defer></script>
+</head>
+<body data-csrf="{{.CSRF}}">
+<main>
+<h1>Recover your account</h1>
+<p>Enter one of the recovery codes you saved when you created your account, then register a new passkey.</p>
+<label for="recovery-code">Recovery code</label>
+<input id="recovery-code" name="recovery_code" type="text" autocomplete="off" spellcheck="false" placeholder="QLRC-XXXX-XXXX-XXXX-XXXX-XXXX" required>
+<button type="button" id="recover-btn">Use recovery code and register a new passkey</button>
+<p id="status" role="status"></p>
+<p><a href="/link">Back</a></p>
+</main>
+</body>
+</html>

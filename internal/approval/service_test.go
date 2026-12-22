@@ -35,6 +35,13 @@ type fakeHumanToken struct {
 	expiresAt      time.Time
 }
 
+type fakeRecoveryCode struct {
+	id     int64
+	userID string
+	hash   string
+	used   bool
+}
+
 type fakeApprovalStore struct {
 	mu            sync.Mutex
 	users         map[string]*User
@@ -43,6 +50,8 @@ type fakeApprovalStore struct {
 	approved      []ApproveParams
 	confirmations map[string]Confirmation
 	humanTokens   map[string]fakeHumanToken
+	recoveryCodes map[string]*fakeRecoveryCode // key hex(hash)
+	nextRecovery  int64
 }
 
 func newFakeApprovalStore() *fakeApprovalStore {
@@ -52,16 +61,71 @@ func newFakeApprovalStore() *fakeApprovalStore {
 		device:        make(map[string]auth.DeviceRequest),
 		confirmations: make(map[string]Confirmation),
 		humanTokens:   make(map[string]fakeHumanToken),
+		recoveryCodes: make(map[string]*fakeRecoveryCode),
 	}
 }
 
-func (f *fakeApprovalStore) CreateUserWithPasskey(_ context.Context, userID string, cred webauthn.Credential, _ time.Time) error {
+func (f *fakeApprovalStore) CreateUserWithPasskey(_ context.Context, userID string, cred webauthn.Credential, recoveryCodeHashes [][]byte, _ time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.users[userID]; ok {
 		return errors.New("duplicate user")
 	}
 	f.users[userID] = &User{ID: userID, Credentials: []webauthn.Credential{cred}}
+	for _, h := range recoveryCodeHashes {
+		f.nextRecovery++
+		f.recoveryCodes[hex.EncodeToString(h)] = &fakeRecoveryCode{id: f.nextRecovery, userID: userID, hash: hex.EncodeToString(h)}
+	}
+	return nil
+}
+
+func (f *fakeApprovalStore) SetRecoveryCodes(_ context.Context, userID string, hashes [][]byte, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.users[userID]; !ok {
+		return auth.ErrNotFound
+	}
+	for _, rc := range f.recoveryCodes {
+		if rc.userID == userID && !rc.used {
+			rc.used = true
+		}
+	}
+	for _, h := range hashes {
+		f.nextRecovery++
+		f.recoveryCodes[hex.EncodeToString(h)] = &fakeRecoveryCode{id: f.nextRecovery, userID: userID, hash: hex.EncodeToString(h)}
+	}
+	return nil
+}
+
+func (f *fakeApprovalStore) LookupActiveRecoveryCodeByHash(_ context.Context, codeHash []byte) (RecoveryCode, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rc, ok := f.recoveryCodes[hex.EncodeToString(codeHash)]
+	if !ok || rc.used {
+		return RecoveryCode{}, ErrRecoveryCodeInvalid
+	}
+	return RecoveryCode{ID: rc.id, UserID: rc.userID}, nil
+}
+
+func (f *fakeApprovalStore) ConsumeRecoveryCodeAndAddPasskey(_ context.Context, userID string, codeID int64, cred webauthn.Credential, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var found *fakeRecoveryCode
+	for _, rc := range f.recoveryCodes {
+		if rc.id == codeID && rc.userID == userID {
+			found = rc
+			break
+		}
+	}
+	if found == nil || found.used {
+		return ErrRecoveryCodeInvalid
+	}
+	u, ok := f.users[userID]
+	if !ok {
+		return auth.ErrNotFound
+	}
+	found.used = true
+	u.Credentials = append(u.Credentials, cred)
 	return nil
 }
 
@@ -269,7 +333,7 @@ func TestPasskeyRegistrationLoginAndApproval(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/link/passkey/register/finish", bytes.NewReader(regResp))
 	req.Header.Set("Content-Type", "application/json")
-	cred, err := svc.FinishRegistration(ctx, userID, *regSession, req)
+	cred, _, err := svc.FinishRegistration(ctx, userID, *regSession, req)
 	if err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
 	}
@@ -526,7 +590,7 @@ func TestFinishRegistrationRejectsBadResponse(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/link/passkey/register/finish", strings.NewReader("not json"))
 	req.Header.Set("Content-Type", "application/json")
-	if _, err := svc.FinishRegistration(ctx, userID, *sd, req); err == nil {
+	if _, _, err := svc.FinishRegistration(ctx, userID, *sd, req); err == nil {
 		t.Fatal("invalid registration response accepted")
 	}
 	if _, err := store.GetUser(ctx, userID); !errors.Is(err, auth.ErrNotFound) {

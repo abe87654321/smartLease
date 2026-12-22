@@ -178,9 +178,38 @@ SELECT id, created_at
 FROM users
 WHERE id = $1;
 
+-- name: GetUserForUpdate :one
+-- AUTH-X: serializes recovery-code regeneration per user.
+SELECT id
+FROM users
+WHERE id = $1
+FOR UPDATE;
+
 -- name: InsertPasskey :exec
 INSERT INTO passkeys (id, user_id, public_key, sign_count, created_at, credential)
 VALUES ($1, $2, $3, $4, $5, $6);
+
+-- name: RevokeUnusedRecoveryCodes :execrows
+-- AUTH-X: regenerating recovery codes invalidates every unused old code.
+UPDATE recovery_codes
+SET used_at = sqlc.arg(now)::timestamptz
+WHERE user_id = sqlc.arg(user_id) AND used_at IS NULL;
+
+-- name: InsertRecoveryCode :execrows
+INSERT INTO recovery_codes (user_id, code_hash, created_at)
+VALUES ($1, $2, $3)
+ON CONFLICT (code_hash) DO NOTHING;
+
+-- name: GetActiveRecoveryCodeByHash :one
+SELECT id, user_id
+FROM recovery_codes
+WHERE code_hash = $1 AND used_at IS NULL;
+
+-- name: ConsumeRecoveryCode :execrows
+-- Single-use: the guard makes a concurrent second consumption lose (0 rows).
+UPDATE recovery_codes
+SET used_at = sqlc.arg(now)::timestamptz
+WHERE id = sqlc.arg(id) AND user_id = sqlc.arg(user_id) AND used_at IS NULL;
 
 -- name: ListPasskeysByUser :many
 SELECT id, user_id, public_key, sign_count, created_at, credential

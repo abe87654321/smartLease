@@ -478,7 +478,7 @@ func TestAdminConsoleStepUpRunsBoundAction(t *testing.T) {
 	}
 	req := httptest.NewRequest(http.MethodPost, "/x", bytes.NewReader(regResp))
 	req.Header.Set("Content-Type", "application/json")
-	if _, err := svc.FinishRegistration(ctx, adminID, *regSession, req); err != nil {
+	if _, _, err := svc.FinishRegistration(ctx, adminID, *regSession, req); err != nil {
 		t.Fatal(err)
 	}
 	cd.hasAdmin[adminID] = true

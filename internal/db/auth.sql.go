@@ -29,6 +29,27 @@ func (q *Queries) ApproveDeviceRequest(ctx context.Context, arg ApproveDeviceReq
 	return err
 }
 
+const consumeRecoveryCode = `-- name: ConsumeRecoveryCode :execrows
+UPDATE recovery_codes
+SET used_at = $1::timestamptz
+WHERE id = $2 AND user_id = $3 AND used_at IS NULL
+`
+
+type ConsumeRecoveryCodeParams struct {
+	Now    pgtype.Timestamptz
+	ID     int64
+	UserID string
+}
+
+// Single-use: the guard makes a concurrent second consumption lose (0 rows).
+func (q *Queries) ConsumeRecoveryCode(ctx context.Context, arg ConsumeRecoveryCodeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, consumeRecoveryCode, arg.Now, arg.ID, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const deleteExpiredNonces = `-- name: DeleteExpiredNonces :execrows
 DELETE FROM request_nonces
 WHERE seen_at < $1
@@ -91,6 +112,24 @@ func (q *Queries) GetAccessTokenByHash(ctx context.Context, tokenHash []byte) (G
 		&i.AgentPubkey,
 		&i.AgentStatus,
 	)
+	return i, err
+}
+
+const getActiveRecoveryCodeByHash = `-- name: GetActiveRecoveryCodeByHash :one
+SELECT id, user_id
+FROM recovery_codes
+WHERE code_hash = $1 AND used_at IS NULL
+`
+
+type GetActiveRecoveryCodeByHashRow struct {
+	ID     int64
+	UserID string
+}
+
+func (q *Queries) GetActiveRecoveryCodeByHash(ctx context.Context, codeHash []byte) (GetActiveRecoveryCodeByHashRow, error) {
+	row := q.db.QueryRow(ctx, getActiveRecoveryCodeByHash, codeHash)
+	var i GetActiveRecoveryCodeByHashRow
+	err := row.Scan(&i.ID, &i.UserID)
 	return i, err
 }
 
@@ -394,6 +433,21 @@ func (q *Queries) GetUser(ctx context.Context, id string) (User, error) {
 	return i, err
 }
 
+const getUserForUpdate = `-- name: GetUserForUpdate :one
+SELECT id
+FROM users
+WHERE id = $1
+FOR UPDATE
+`
+
+// AUTH-X: serializes recovery-code regeneration per user.
+func (q *Queries) GetUserForUpdate(ctx context.Context, id string) (string, error) {
+	row := q.db.QueryRow(ctx, getUserForUpdate, id)
+	var id_2 string
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
 const getWalletForUser = `-- name: GetWalletForUser :one
 SELECT id, user_id, region_id, currency, balance::text AS balance, held::text AS held
 FROM wallets
@@ -644,6 +698,26 @@ func (q *Queries) InsertPolicy(ctx context.Context, arg InsertPolicyParams) erro
 		arg.ApprovedAt,
 	)
 	return err
+}
+
+const insertRecoveryCode = `-- name: InsertRecoveryCode :execrows
+INSERT INTO recovery_codes (user_id, code_hash, created_at)
+VALUES ($1, $2, $3)
+ON CONFLICT (code_hash) DO NOTHING
+`
+
+type InsertRecoveryCodeParams struct {
+	UserID    string
+	CodeHash  []byte
+	CreatedAt pgtype.Timestamptz
+}
+
+func (q *Queries) InsertRecoveryCode(ctx context.Context, arg InsertRecoveryCodeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, insertRecoveryCode, arg.UserID, arg.CodeHash, arg.CreatedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const insertRefreshToken = `-- name: InsertRefreshToken :exec
@@ -903,6 +977,26 @@ type RevokeRefreshTokensForAgentParams struct {
 func (q *Queries) RevokeRefreshTokensForAgent(ctx context.Context, arg RevokeRefreshTokensForAgentParams) error {
 	_, err := q.db.Exec(ctx, revokeRefreshTokensForAgent, arg.AgentID, arg.UsedAt)
 	return err
+}
+
+const revokeUnusedRecoveryCodes = `-- name: RevokeUnusedRecoveryCodes :execrows
+UPDATE recovery_codes
+SET used_at = $1::timestamptz
+WHERE user_id = $2 AND used_at IS NULL
+`
+
+type RevokeUnusedRecoveryCodesParams struct {
+	Now    pgtype.Timestamptz
+	UserID string
+}
+
+// AUTH-X: regenerating recovery codes invalidates every unused old code.
+func (q *Queries) RevokeUnusedRecoveryCodes(ctx context.Context, arg RevokeUnusedRecoveryCodesParams) (int64, error) {
+	result, err := q.db.Exec(ctx, revokeUnusedRecoveryCodes, arg.Now, arg.UserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updatePasskeyCredential = `-- name: UpdatePasskeyCredential :exec

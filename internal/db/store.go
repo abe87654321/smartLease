@@ -484,8 +484,10 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params auth.RotateParams
 	}, nil
 }
 
-// CreateUserWithPasskey implements approval.Store.
-func (s *Store) CreateUserWithPasskey(ctx context.Context, userID string, cred webauthn.Credential, createdAt time.Time) error {
+// CreateUserWithPasskey implements approval.Store. The initial one-time
+// recovery-code hashes are inserted in the same transaction (AUTH-X); no
+// plaintext code is ever stored.
+func (s *Store) CreateUserWithPasskey(ctx context.Context, userID string, cred webauthn.Credential, recoveryCodeHashes [][]byte, createdAt time.Time) error {
 	credJSON, err := json.Marshal(cred)
 	if err != nil {
 		return err
@@ -506,6 +508,134 @@ func (s *Store) CreateUserWithPasskey(ctx context.Context, userID string, cred w
 		SignCount:  int64(cred.Authenticator.SignCount),
 		CreatedAt:  ts(createdAt),
 		Credential: credJSON,
+	}); err != nil {
+		return err
+	}
+	if err := insertRecoveryHashes(ctx, q, userID, recoveryCodeHashes, createdAt); err != nil {
+		return err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		UserID:    nullableText(userID),
+		Action:    "user.passkey_registered",
+		Result:    nullableText("recovery_codes_issued"),
+		CreatedAt: ts(createdAt),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func insertRecoveryHashes(ctx context.Context, q *Queries, userID string, hashes [][]byte, now time.Time) error {
+	if len(hashes) == 0 {
+		return errors.New("approval: recovery code hashes are required")
+	}
+	for _, hash := range hashes {
+		if len(hash) != 32 {
+			return errors.New("approval: recovery code hash must be 32 bytes")
+		}
+		rows, err := q.InsertRecoveryCode(ctx, InsertRecoveryCodeParams{
+			UserID:    userID,
+			CodeHash:  hash,
+			CreatedAt: ts(now),
+		})
+		if err != nil {
+			return err
+		}
+		if rows != 1 {
+			return errors.New("approval: duplicate recovery code hash")
+		}
+	}
+	return nil
+}
+
+// SetRecoveryCodes implements approval.Store atomically: revoke every unused
+// old code and insert the new hashes, plus one audit row (no code material).
+func (s *Store) SetRecoveryCodes(ctx context.Context, userID string, recoveryCodeHashes [][]byte, now time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+	// Lock the user row first: two concurrent regenerations serialize so the
+	// revoke+insert pairs never interleave.
+	if _, err := q.GetUserForUpdate(ctx, userID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.ErrNotFound
+		}
+		return err
+	}
+	if _, err := q.RevokeUnusedRecoveryCodes(ctx, RevokeUnusedRecoveryCodesParams{
+		Now: ts(now), UserID: userID,
+	}); err != nil {
+		return err
+	}
+	if err := insertRecoveryHashes(ctx, q, userID, recoveryCodeHashes, now); err != nil {
+		return err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		UserID:    nullableText(userID),
+		Action:    "user.recovery_codes_issued",
+		Result:    nullableText("issued"),
+		CreatedAt: ts(now),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// LookupActiveRecoveryCodeByHash implements approval.Store: an unknown or
+// already-used code returns ErrRecoveryCodeInvalid (one generic answer).
+func (s *Store) LookupActiveRecoveryCodeByHash(ctx context.Context, codeHash []byte) (approval.RecoveryCode, error) {
+	row, err := s.q.GetActiveRecoveryCodeByHash(ctx, codeHash)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return approval.RecoveryCode{}, approval.ErrRecoveryCodeInvalid
+		}
+		return approval.RecoveryCode{}, err
+	}
+	return approval.RecoveryCode{ID: row.ID, UserID: row.UserID}, nil
+}
+
+// ConsumeRecoveryCodeAndAddPasskey implements approval.Store: one transaction
+// marks the unused code used (guarded single-use UPDATE), adds the new
+// passkey and writes the audit row. A concurrent second recovery loses with
+// ErrRecoveryCodeInvalid and adds no passkey.
+func (s *Store) ConsumeRecoveryCodeAndAddPasskey(ctx context.Context, userID string, codeID int64, cred webauthn.Credential, now time.Time) error {
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+	rows, err := q.ConsumeRecoveryCode(ctx, ConsumeRecoveryCodeParams{
+		Now: ts(now), ID: codeID, UserID: userID,
+	})
+	if err != nil {
+		return err
+	}
+	if rows != 1 {
+		return approval.ErrRecoveryCodeInvalid
+	}
+	if err := q.InsertPasskey(ctx, InsertPasskeyParams{
+		ID:         cred.ID,
+		UserID:     userID,
+		PublicKey:  cred.PublicKey,
+		SignCount:  int64(cred.Authenticator.SignCount),
+		CreatedAt:  ts(now),
+		Credential: credJSON,
+	}); err != nil {
+		return err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		UserID:    nullableText(userID),
+		Action:    "user.passkey_recovered",
+		Result:    nullableText("passkey_added"),
+		CreatedAt: ts(now),
 	}); err != nil {
 		return err
 	}

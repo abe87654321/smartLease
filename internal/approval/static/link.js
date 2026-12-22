@@ -112,7 +112,24 @@
           return postJSON("/link/passkey/register/finish", credentialToJSON(cred));
         })
         .then(function (result) {
-          window.location.href = result.next || "/link/approve";
+          var codes = result.recovery_codes || [];
+          var next = result.next || "/link/approve";
+          if (codes.length > 0) {
+            var panel = document.getElementById("recovery-panel");
+            var pre = document.getElementById("recovery-codes");
+            var cont = document.getElementById("recovery-continue");
+            if (panel && pre && cont) {
+              pre.textContent = codes.join("\n");
+              panel.hidden = false;
+              setStatus("Save your recovery codes before continuing.");
+              cont.addEventListener("click", function () {
+                window.location.href = next;
+              });
+              return;
+            }
+            window.alert("Save these recovery codes now:\n\n" + codes.join("\n"));
+          }
+          window.location.href = next;
         })
         .catch(function (err) {
           setStatus("Passkey registration failed: " + err.message);
@@ -143,6 +160,55 @@
         })
         .catch(function (err) {
           setStatus("Passkey sign-in failed: " + err.message);
+        });
+    });
+  }
+
+  var recoverBtn = document.getElementById("recover-btn");
+  if (recoverBtn) {
+    recoverBtn.addEventListener("click", function () {
+      var input = document.getElementById("recovery-code");
+      var code = input ? input.value : "";
+      setStatus("Checking your recovery code…");
+      postJSON("/link/passkey/recover/begin", { code: code })
+        .then(function (options) {
+          var pk = options.publicKey;
+          pk.challenge = b64ToBuf(pk.challenge);
+          pk.user.id = b64ToBuf(pk.user.id);
+          if (pk.excludeCredentials) {
+            pk.excludeCredentials = pk.excludeCredentials.map(function (c) {
+              return Object.assign({}, c, { id: b64ToBuf(c.id) });
+            });
+          }
+          return navigator.credentials.create({ publicKey: pk });
+        })
+        .then(function (cred) {
+          return postJSON("/link/passkey/recover/finish", credentialToJSON(cred));
+        })
+        .then(function (result) {
+          window.location.href = result.next || "/link";
+        })
+        .catch(function (err) {
+          setStatus("Recovery failed: " + err.message);
+        });
+    });
+  }
+
+  var regenBtn = document.getElementById("regen-codes-btn");
+  if (regenBtn) {
+    regenBtn.addEventListener("click", function () {
+      setStatus("Generating recovery codes…");
+      postJSON("/link/recovery/codes", {})
+        .then(function (result) {
+          var pre = document.getElementById("regen-codes");
+          if (pre) {
+            pre.textContent = (result.recovery_codes || []).join("\n");
+            pre.hidden = false;
+          }
+          setStatus("Save these recovery codes now; they will not be shown again.");
+        })
+        .catch(function (err) {
+          setStatus("Could not generate recovery codes: " + err.message);
         });
     });
   }

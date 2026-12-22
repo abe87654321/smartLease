@@ -33,6 +33,7 @@ var (
 const (
 	CeremonyRegister       = "register"
 	CeremonyLogin          = "login"
+	CeremonyRecover        = "recover"
 	CeremonyApprove        = "approve"
 	CeremonyConfirmLogin   = "confirm_login"
 	CeremonyConfirmApprove = "confirm_approve"
@@ -55,11 +56,12 @@ type Session struct {
 // Ceremony holds a WebAuthn ceremony in progress and any server-side approval
 // choices bound to it.
 type Ceremony struct {
-	Kind      string                `json:"k"`
-	UserID    string                `json:"u,omitempty"`
-	WebAuthn  *webauthn.SessionData `json:"w,omitempty"`
-	Approve   *PendingApproval      `json:"a,omitempty"`
-	ConfirmID string                `json:"i,omitempty"`
+	Kind       string                `json:"k"`
+	UserID     string                `json:"u,omitempty"`
+	RecoveryID int64                 `json:"r,omitempty"`
+	WebAuthn   *webauthn.SessionData `json:"w,omitempty"`
+	Approve    *PendingApproval      `json:"a,omitempty"`
+	ConfirmID  string                `json:"i,omitempty"`
 	// Console is the B3-09 admin console action bound to the console_action
 	// ceremony (nil for the other kinds).
 	Console *PendingConsoleAction `json:"n,omitempty"`

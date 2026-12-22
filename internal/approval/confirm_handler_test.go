@@ -46,7 +46,7 @@ func TestConfirmPagePasskeyApprovalMintsSingleUseHumanToken(t *testing.T) {
 	}
 	regReq := httptest.NewRequest(http.MethodPost, "/link/passkey/register/finish", bytes.NewReader(regResp))
 	regReq.Header.Set("Content-Type", "application/json")
-	if _, err := svc.FinishRegistration(ctx, userID, *regSession, regReq); err != nil {
+	if _, _, err := svc.FinishRegistration(ctx, userID, *regSession, regReq); err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
 	}
 

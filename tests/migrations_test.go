@@ -107,6 +107,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"board_changes",
 		"route_preferences",
 		"route_changes",
+		"recovery_codes",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -921,9 +922,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	// Back to head so the full rollback below exercises the whole chain.
 	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head (34): %v", err)
+		t.Fatalf("goose up to head (35): %v", err)
 	}
-	assertGooseVersion(t, ctx, db, 34)
+	assertGooseVersion(t, ctx, db, 35)
 
 	// 0030: node claim codes. Only a 32-byte hash fits the column.
 	if _, err := db.ExecContext(ctx, `INSERT INTO node_claim_codes (node_id, code_hash, created_at, expires_at)
@@ -1061,6 +1062,32 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatalf("goose up to head after 0034 down: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 34)
+
+	// 0035: AUTH-X recovery codes (hashed at rest, unique hash, user FK).
+	if err := goose.UpToContext(ctx, db, dir, 35); err != nil {
+		t.Fatalf("goose up to 35: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 35)
+	mustExec(t, ctx, db, `INSERT INTO recovery_codes (user_id, code_hash, created_at)
+		VALUES ('u_1', '\x3535353535353535353535353535353535353535353535353535353535353535', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO recovery_codes (user_id, code_hash, created_at)
+		VALUES ('u_1', '\x3535353535353535353535353535353535353535353535353535353535353535', now())`); err == nil {
+		t.Fatal("duplicate recovery code hash accepted, want UNIQUE violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO recovery_codes (user_id, code_hash, created_at)
+		VALUES ('u_missing', '\x3636363636363636363636363636363636363636363636363636363636363636', now())`); err == nil {
+		t.Fatal("recovery code for missing user accepted, want FK violation")
+	}
+	if err := goose.DownToContext(ctx, db, dir, 34); err != nil {
+		t.Fatalf("goose down to 34: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 34)
+	assertTableExists(t, ctx, db, "recovery_codes", false)
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to head after 0035 down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 35)
+	assertTableExists(t, ctx, db, "recovery_codes", true)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {

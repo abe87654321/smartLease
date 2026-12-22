@@ -73,6 +73,12 @@ Only continue if you asked an agent to connect in the last 10 minutes.
 <button type="submit" id="approve-btn">Approve with passkey</button>
 <p id="status" role="status"></p>
 </form>
+<section aria-labelledby="recovery-heading">
+<h2 id="recovery-heading">Recovery codes</h2>
+<p class="muted">Generate a fresh set of one-time recovery codes. This invalidates unused older codes.</p>
+<button type="button" id="regen-codes-btn">Show new recovery codes</button>
+<pre id="regen-codes" hidden></pre>
+</section>
 </main>
 </body>
 </html>

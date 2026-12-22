@@ -5,6 +5,7 @@ package approval
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base32"
 	"encoding/binary"
 	"errors"
@@ -33,7 +34,29 @@ var (
 	ErrWalletNotFound = errors.New("wallet not found")
 	// ErrPasskeyRejected wraps WebAuthn verification failures.
 	ErrPasskeyRejected = errors.New("passkey verification failed")
+	// ErrRecoveryCodeInvalid is the generic, no-oracle error for an unknown,
+	// malformed, already-used or otherwise unusable recovery code.
+	ErrRecoveryCodeInvalid = errors.New("recovery code invalid")
 )
+
+// RecoveryCodeCount is the number of one-time recovery codes issued per
+// generation (shown once, stored only as SHA-256 hashes).
+const RecoveryCodeCount = 10
+
+// RecoveryCode is the active recovery-code row metadata (never the plaintext).
+type RecoveryCode struct {
+	ID     int64
+	UserID string
+}
+
+// RecoveryRegistration is the server state after a valid recovery code
+// begins a replacement-passkey registration ceremony.
+type RecoveryRegistration struct {
+	UserID   string
+	CodeID   int64
+	Creation *protocol.CredentialCreation
+	Session  *webauthn.SessionData
+}
 
 var userCodePattern = regexp.MustCompile(`^[A-Z0-9]{4}-[A-Z0-9]{4}$`)
 
@@ -81,9 +104,18 @@ type ApproveParams struct {
 
 // Store is the persistence contract used by the approval service.
 type Store interface {
-	CreateUserWithPasskey(ctx context.Context, userID string, cred webauthn.Credential, createdAt time.Time) error
+	CreateUserWithPasskey(ctx context.Context, userID string, cred webauthn.Credential, recoveryCodeHashes [][]byte, createdAt time.Time) error
 	GetUser(ctx context.Context, userID string) (*User, error)
 	UpdatePasskey(ctx context.Context, cred webauthn.Credential) error
+	// SetRecoveryCodes atomically revokes the user's unused recovery codes
+	// and stores the new hashes (AUTH-X). It never stores plaintext codes.
+	SetRecoveryCodes(ctx context.Context, userID string, recoveryCodeHashes [][]byte, now time.Time) error
+	// LookupActiveRecoveryCodeByHash returns an unused code's row metadata, or
+	// ErrRecoveryCodeInvalid when none matches (no oracle).
+	LookupActiveRecoveryCodeByHash(ctx context.Context, codeHash []byte) (RecoveryCode, error)
+	// ConsumeRecoveryCodeAndAddPasskey atomically marks one unused code used
+	// and adds the new passkey for that user (one winner; reuse fails).
+	ConsumeRecoveryCodeAndAddPasskey(ctx context.Context, userID string, codeID int64, cred webauthn.Credential, now time.Time) error
 	GetDeviceRequestByUserCode(ctx context.Context, userCode string) (auth.DeviceRequest, error)
 	ListWalletsByUser(ctx context.Context, userID string) ([]Wallet, error)
 	GetWalletForUser(ctx context.Context, userID, walletID string) (Wallet, error)
@@ -183,18 +215,173 @@ func (s *Service) StartRegistration(userID string) (*protocol.CredentialCreation
 	return creation, sd, nil
 }
 
-// FinishRegistration verifies the create() response and persists the user and
-// passkey.
-func (s *Service) FinishRegistration(ctx context.Context, userID string, sd webauthn.SessionData, r *http.Request) (*webauthn.Credential, error) {
+// FinishRegistration verifies the create() response, persists the user and
+// passkey, and issues the initial one-time recovery codes (AUTH-X). The
+// plaintext codes are returned to the caller exactly once; only hashes are
+// stored.
+func (s *Service) FinishRegistration(ctx context.Context, userID string, sd webauthn.SessionData, r *http.Request) (*webauthn.Credential, []string, error) {
 	user := &User{ID: userID}
 	cred, err := s.wa.FinishRegistration(user, sd, r)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrPasskeyRejected, err)
+		return nil, nil, fmt.Errorf("%w: %v", ErrPasskeyRejected, err)
 	}
-	if err := s.store.CreateUserWithPasskey(ctx, userID, *cred, s.cfg.Now()); err != nil {
-		return nil, fmt.Errorf("approval: persist passkey: %w", err)
+	codes, hashes, err := generateRecoveryCodes(RecoveryCodeCount)
+	if err != nil {
+		return nil, nil, err
 	}
-	return cred, nil
+	if err := s.store.CreateUserWithPasskey(ctx, userID, *cred, hashes, s.cfg.Now()); err != nil {
+		return nil, nil, fmt.Errorf("approval: persist passkey: %w", err)
+	}
+	return cred, codes, nil
+}
+
+// SetRecoveryCodes issues a fresh set of one-time recovery codes for an
+// authenticated user, revoking all unused older codes in the same
+// transaction. Plaintext is returned once; only hashes are stored.
+func (s *Service) SetRecoveryCodes(ctx context.Context, userID string) ([]string, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, fmt.Errorf("%w: user id is required", ErrInvalidInput)
+	}
+	if _, err := s.store.GetUser(ctx, userID); err != nil {
+		return nil, err
+	}
+	codes, hashes, err := generateRecoveryCodes(RecoveryCodeCount)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.store.SetRecoveryCodes(ctx, userID, hashes, s.cfg.Now()); err != nil {
+		return nil, err
+	}
+	return codes, nil
+}
+
+// recoveryCodeEntropyBytes gives 96 random bits per recovery code (20
+// uppercase base32 characters, five groups of four).
+const recoveryCodeEntropyBytes = 12
+
+var recoveryCodePattern = regexp.MustCompile(`^QLRC-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}$`)
+
+// NormalizeRecoveryCode canonicalizes a human-entered recovery code
+// (case-insensitive; spaces/hyphens ignored; the QLRC prefix is optional)
+// and reports whether it has the valid shape. It never echoes the value.
+func NormalizeRecoveryCode(raw string) (string, bool) {
+	var b strings.Builder
+	for _, r := range strings.ToUpper(strings.TrimSpace(raw)) {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= '2' && r <= '7':
+			b.WriteRune(r)
+		case r == '0':
+			return "", false
+		case r == '1':
+			return "", false
+		case r == '-', r == ' ', r == '\t':
+		default:
+			return "", false
+		}
+	}
+	compact := strings.TrimPrefix(b.String(), "QLRC")
+	if len(compact) != 20 {
+		return "", false
+	}
+	canonical := "QLRC-" + compact[0:4] + "-" + compact[4:8] + "-" + compact[8:12] + "-" + compact[12:16] + "-" + compact[16:20]
+	if !recoveryCodePattern.MatchString(canonical) {
+		return "", false
+	}
+	return canonical, true
+}
+
+func generateRecoveryCodes(n int) ([]string, [][]byte, error) {
+	if n <= 0 {
+		return nil, nil, fmt.Errorf("%w: recovery code count", ErrInvalidInput)
+	}
+	codes := make([]string, 0, n)
+	hashes := make([][]byte, 0, n)
+	seen := make(map[string]struct{}, n)
+	for len(codes) < n {
+		raw := make([]byte, recoveryCodeEntropyBytes)
+		if _, err := rand.Read(raw); err != nil {
+			return nil, nil, fmt.Errorf("approval: generate recovery code: %w", err)
+		}
+		enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw)
+		compact := strings.ToUpper(enc)
+		if len(compact) > 20 {
+			compact = compact[:20]
+		}
+		if len(compact) != 20 {
+			continue
+		}
+		canonical, ok := NormalizeRecoveryCode(compact)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[canonical]; dup {
+			continue
+		}
+		seen[canonical] = struct{}{}
+		sum := sha256.Sum256([]byte(canonical))
+		codes = append(codes, canonical)
+		hashes = append(hashes, append([]byte(nil), sum[:]...))
+	}
+	return codes, hashes, nil
+}
+
+// StartRecoveryRegistration validates an unused recovery code and begins a
+// WebAuthn registration ceremony for that user's existing account (a
+// replacement passkey is added; the code is consumed only at finish).
+func (s *Service) StartRecoveryRegistration(ctx context.Context, rawCode string) (RecoveryRegistration, error) {
+	canonical, ok := NormalizeRecoveryCode(rawCode)
+	if !ok {
+		return RecoveryRegistration{}, ErrRecoveryCodeInvalid
+	}
+	sum := sha256.Sum256([]byte(canonical))
+	rc, err := s.store.LookupActiveRecoveryCodeByHash(ctx, sum[:])
+	if err != nil {
+		if errors.Is(err, ErrRecoveryCodeInvalid) || errors.Is(err, auth.ErrNotFound) {
+			return RecoveryRegistration{}, ErrRecoveryCodeInvalid
+		}
+		return RecoveryRegistration{}, err
+	}
+	user, err := s.store.GetUser(ctx, rc.UserID)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			return RecoveryRegistration{}, ErrRecoveryCodeInvalid
+		}
+		return RecoveryRegistration{}, err
+	}
+	creation, sd, err := s.wa.BeginRegistration(user,
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+		webauthn.WithExclusions(webauthn.Credentials(user.Credentials).CredentialDescriptors()),
+	)
+	if err != nil {
+		return RecoveryRegistration{}, fmt.Errorf("%w: %v", ErrPasskeyRejected, err)
+	}
+	return RecoveryRegistration{UserID: rc.UserID, CodeID: rc.ID, Creation: creation, Session: sd}, nil
+}
+
+// FinishRecoveryRegistration verifies the replacement passkey attestation and
+// atomically consumes the recovery code and stores the new passkey. A used
+// or unknown code fails with ErrRecoveryCodeInvalid (no oracle); a failed
+// passkey ceremony leaves the code unused.
+func (s *Service) FinishRecoveryRegistration(ctx context.Context, userID string, codeID int64, sd webauthn.SessionData, r *http.Request) error {
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			return ErrRecoveryCodeInvalid
+		}
+		return err
+	}
+	cred, err := s.wa.FinishRegistration(user, sd, r)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrPasskeyRejected, err)
+	}
+	if err := s.store.ConsumeRecoveryCodeAndAddPasskey(ctx, userID, codeID, *cred, s.cfg.Now()); err != nil {
+		if errors.Is(err, ErrRecoveryCodeInvalid) || errors.Is(err, auth.ErrNotFound) {
+			return ErrRecoveryCodeInvalid
+		}
+		return err
+	}
+	return nil
 }
 
 // StartDiscoverableLogin begins an usernameless passkey login.

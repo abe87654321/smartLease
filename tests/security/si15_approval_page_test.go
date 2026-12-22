@@ -24,13 +24,22 @@ type si15Store struct {
 	confirmations map[string]approval.Confirmation
 }
 
-func (s *si15Store) CreateUserWithPasskey(context.Context, string, webauthn.Credential, time.Time) error {
+func (s *si15Store) CreateUserWithPasskey(context.Context, string, webauthn.Credential, [][]byte, time.Time) error {
 	return errors.New("unused")
 }
 func (s *si15Store) GetUser(context.Context, string) (*approval.User, error) {
 	return nil, auth.ErrNotFound
 }
 func (s *si15Store) UpdatePasskey(context.Context, webauthn.Credential) error {
+	return errors.New("unused")
+}
+func (s *si15Store) SetRecoveryCodes(context.Context, string, [][]byte, time.Time) error {
+	return errors.New("unused")
+}
+func (s *si15Store) LookupActiveRecoveryCodeByHash(context.Context, []byte) (approval.RecoveryCode, error) {
+	return approval.RecoveryCode{}, approval.ErrRecoveryCodeInvalid
+}
+func (s *si15Store) ConsumeRecoveryCodeAndAddPasskey(context.Context, string, int64, webauthn.Credential, time.Time) error {
 	return errors.New("unused")
 }
 func (s *si15Store) GetDeviceRequestByUserCode(_ context.Context, code string) (auth.DeviceRequest, error) {
