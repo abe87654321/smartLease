@@ -170,6 +170,7 @@ APP_BASE_URL=https://lease.example.com
 PUBLIC_API_HOST=lease.example.com
 SESSION_SECRET=<openssl-rand-hex-32>
 PLATFORM_SIGNING_KEY_FILE=/etc/compute-lease/keys/platform-signing-key.pem
+WEBHOOK_SECRET_KEY_FILE=/etc/compute-lease/keys/webhook-secret-keys.json
 ADDR=127.0.0.1:8080
 SECURE_COOKIES=true
 
@@ -232,6 +233,7 @@ DATABASE_URL=postgres://lease_runtime:<runtime-url-encoded-password>@127.0.0.1:5
 APP_BASE_URL=https://lease.example.com
 ENDPOINT_DOMAIN=ep.ql.example
 PLATFORM_SIGNING_KEY_FILE=/etc/compute-lease/keys/platform-signing-key.pem
+WEBHOOK_SECRET_KEY_FILE=/etc/compute-lease/keys/webhook-secret-keys.json
 
 # 可选：任务周期（Go duration，必须为正数）
 # BILLING_INTERVAL=5m
@@ -698,8 +700,8 @@ sudo systemctl restart compute-lease-api compute-lease-worker
 
 1. **平台签名密钥**：只有 dev-only `FileSigner`；生产 KMS/HSM 尚未接入（`IMPLEMENTATION.md` §12.2）。
 2. **支付通道**：真实支付 rail 未实现；`DEV_FAKE_PAYMENTS=true` 仅可用于测试，生产禁止。
-3. **frps 多租户与高可用**：当前 dev 配置使用共享 `FRP_DEV_TOKEN`，任意持有者可认领任意 `customDomains`；生产需要每节点独立凭据、域归属校验插件、每区域 ≥2 实例和稳定 CA 证书（`docs/AUDIT-M4-M5-INFRA.md` M4）。
-4. **Webhook 签名密钥**：`webhook_subscriptions.secret_key` 目前可直接从数据库读取用于 HMAC；生产需要独立 KMS 信封加密（M5）。
+3. **frps 多租户与高可用**：dev 配置仍使用共享 `FRP_DEV_TOKEN`（仅开发/测试）。审计 M4 的代码路径已实现（每节点凭据 broker、`cmd/frps-plugin` 的 `Login`/`NewProxy`/`Ping` 插件、`nodeagent` 的 `NODE_TUNNEL_CREDENTIAL_BROKER=true`，示例见 `deploy/prod/frps/frps.example.toml`）；生产仍需要每地域 ≥2 实例与 DNS 故障转移、稳定 CA 证书、节点证书生命周期和插件只读数据库角色（`docs/AUDIT-M4-M5-INFRA.md` M4）。
+4. **Webhook 签名密钥**：迁移 0037 后数据库只保存信封密文（`secret_ciphertext`/`secret_wrapped_key`/密钥 id/version；旧明文订阅与投递会被清空，需重新创建订阅）。`WEBHOOK_SECRET_KEY_FILE` 是显式的**仅开发用**本地密钥文件 provider（AES-256-GCM DEK + KEK，详见 `docs/AUDIT-M4-M5-INFRA.md` M5）；生产仍需与平台签名密钥分离的 KMS 信封加密和仅 worker 可解密的 IAM（M5）。
 5. **per-lease 证书签发/投递**：平台 CA 与自动签发/投递未实现（`IMPLEMENTATION.md` §12.1）；`nodeagent` real 模式的租约证书需手工放置。
 6. **用户/钱包开通**：没有注册/开户页面，需手工 SQL 初始化用户钱包（第 7 节）。
 7. **Endpoint 域名**：`api` 内置默认 `ep.ql.example`，未通过 env 配置；DNS/frps 域名与证书需与之一致（`IMPLEMENTATION.md` §12.1）。
@@ -875,6 +877,7 @@ APP_BASE_URL=https://lease.example.com
 PUBLIC_API_HOST=lease.example.com
 SESSION_SECRET=<openssl-rand-hex-32>
 PLATFORM_SIGNING_KEY_FILE=/etc/compute-lease/keys/platform-signing-key.pem
+WEBHOOK_SECRET_KEY_FILE=/etc/compute-lease/keys/webhook-secret-keys.json
 ADDR=127.0.0.1:8080
 SECURE_COOKIES=true
 
@@ -937,6 +940,7 @@ DATABASE_URL=postgres://lease_runtime:<runtime-url-encoded-password>@127.0.0.1:5
 APP_BASE_URL=https://lease.example.com
 ENDPOINT_DOMAIN=ep.ql.example
 PLATFORM_SIGNING_KEY_FILE=/etc/compute-lease/keys/platform-signing-key.pem
+WEBHOOK_SECRET_KEY_FILE=/etc/compute-lease/keys/webhook-secret-keys.json
 
 # Optional job intervals (Go durations; must be positive)
 # BILLING_INTERVAL=5m
@@ -1378,7 +1382,7 @@ done
 sudo systemctl restart compute-lease-api compute-lease-worker
 ```
 
-- When upgrading an older install: if the database is below version 18, have a superuser create `lease_app` first (3.1); add `PLATFORM_SIGNING_KEY_FILE` to `worker.env` (4.4); and update and restart `nodeagent` on every node (older builds have no `claim-code`).
+- When upgrading an older install: if the database is below version 18, have a superuser create `lease_app` first (3.1); add `PLATFORM_SIGNING_KEY_FILE` and `WEBHOOK_SECRET_KEY_FILE` to `worker.env` (4.4) and `WEBHOOK_SECRET_KEY_FILE` to `api.env` (4.3); generate the dev-only webhook key file with `go run ./cmd/webhook-keygen -out /etc/compute-lease/keys/webhook-secret-keys.json` (0600; production uses KMS); and update and restart `nodeagent` on every node (older builds have no `claim-code`). Migration 0037 drops existing plaintext webhook subscriptions/deliveries: agents must re-create subscriptions to receive a fresh secret.
 - Control-plane-first upgrade (B5-03 request outcomes): update and restart the control plane (`api`) before any `nodeagent`. The control plane rejects unknown JSON fields, so an older `api` refuses a newer node agent's `POST /node/v1/request-outcomes` reports until the control plane is updated.
 - Backups: use `pg_dump`/`pg_basebackup` regularly. The ledger is append-only (database triggers reject `UPDATE`/`DELETE`/`TRUNCATE`), but owner-role access must still be restricted.
 - Multiple `worker` instances can run concurrently (each job uses a PostgreSQL advisory lock); ensure they share the same database and `ENDPOINT_DOMAIN`.
@@ -1448,8 +1452,8 @@ This guide is validated for test/staging hosts. The following are not production
 
 1. **Platform signing key**: only the dev-only `FileSigner`; production KMS/HSM is not integrated (`IMPLEMENTATION.md` §12.2).
 2. **Payment rails**: real rails are stubbed; `DEV_FAKE_PAYMENTS=true` is test-only and must never be enabled in production.
-3. **frps multi-tenancy and HA**: the dev config uses a shared `FRP_DEV_TOKEN` and any holder can claim any `customDomains`; production needs per-node credentials, a domain-authorization plugin, ≥2 instances per region, and a stable CA certificate (`docs/AUDIT-M4-M5-INFRA.md` M4).
-4. **Webhook signing secrets**: `webhook_subscriptions.secret_key` is stored retrievably for HMAC; production needs KMS envelope encryption with a separate key (M5).
+3. **frps 多租户与高可用**：dev 配置仍使用共享 `FRP_DEV_TOKEN`（仅开发/测试）。审计 M4 的代码路径已实现（每节点凭据 broker、`cmd/frps-plugin` 的 `Login`/`NewProxy`/`Ping` 插件、`nodeagent` 的 `NODE_TUNNEL_CREDENTIAL_BROKER=true`，示例见 `deploy/prod/frps/frps.example.toml`）；生产仍需要每地域 ≥2 实例与 DNS 故障转移、稳定 CA 证书、节点证书生命周期和插件只读数据库角色（`docs/AUDIT-M4-M5-INFRA.md` M4）。
+4. **Webhook signing secrets**: migration 0037 stores only envelope ciphertext (`secret_ciphertext`/`secret_wrapped_key`/key id/version; legacy plaintext rows are dropped and subscriptions must be recreated). `WEBHOOK_SECRET_KEY_FILE` is the explicit **dev-only** local key-file provider (AES-256-GCM DEK + KEK; see `docs/AUDIT-M4-M5-INFRA.md` M5); production still needs KMS envelope encryption with a key separate from platform signing and worker-only decrypt IAM (M5).
 5. **Per-lease certificate issuance/delivery**: the platform CA and automated issuance are not implemented (`IMPLEMENTATION.md` §12.1); `nodeagent` real mode requires manually placed lease certs.
 6. **User/wallet provisioning**: no signup or wallet UI/API; a test host must seed wallets in SQL (section 7).
 7. **Endpoint domain**: `api` uses the built-in default `ep.ql.example` with no env override; DNS/frps domains and certificates must match until `IMPLEMENTATION.md` §12.1 is resolved.
