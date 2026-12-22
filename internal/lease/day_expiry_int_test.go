@@ -136,6 +136,12 @@ func TestInt_DaySignedLeasePickupBoundaryAtPeriodEnd(t *testing.T) {
 	ctx := context.Background()
 	pool := openLeaseTestPool(t)
 	now0 := time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC)
+	// Register seeds a node before signDayLease seeds the fixture region, so
+	// the region must exist in a fresh CI database up front.
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
 
 	registerPlatformNode := func(t *testing.T, id string) {
 		t.Helper()
