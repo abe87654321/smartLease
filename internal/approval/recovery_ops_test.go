@@ -65,4 +65,27 @@ func TestRecoveryFailuresLogOpsLineWithoutCode(t *testing.T) {
 	if strings.Contains(text, attempted) || strings.Contains(text, "QLRC-") {
 		t.Fatalf("rate-limited ops log leaked the submitted recovery code: %s", text)
 	}
+
+	// The finish path logs its rejection too, without the WebAuthn body or any
+	// user id/code material.
+	logs.Reset()
+	b2 := &testBrowser{t: t, mux: mux, codec: codec}
+	if rec := b2.request(http.MethodGet, "/link/recover", nil, "", false); rec.Code != http.StatusOK {
+		t.Fatalf("GET /link/recover (finish browser) = %d", rec.Code)
+	}
+	const authBodySentinel = `{"id":"AUTHENTICATOR_SENTINEL","rawId":"RAW_SENTINEL","response":{}}`
+	rec = b2.request(http.MethodPost, "/link/passkey/recover/finish", strings.NewReader(authBodySentinel), "application/json", true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("recover/finish without ceremony = %d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	text = logs.String()
+	if !strings.Contains(text, "recovery attempt rejected") || !strings.Contains(text, "route=recover/finish") ||
+		!strings.Contains(text, "reason=no_ceremony") {
+		t.Fatalf("ops log missing finish rejection event: %s", text)
+	}
+	for _, leak := range []string{authBodySentinel, "AUTHENTICATOR_SENTINEL", "RAW_SENTINEL", "QLRC-"} {
+		if strings.Contains(text, leak) {
+			t.Fatalf("finish ops log leaked %q: %s", leak, text)
+		}
+	}
 }
