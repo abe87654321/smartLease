@@ -177,7 +177,7 @@ func benchmarkRecordToAPI(rec benchmarks.Record) api.Benchmark {
 
 // mergedCatalogBenchmarks is the C-6 catalog read: the platform seed
 // benchmarks (source=platform, no node) merged with the recorded
-// user-run records (source platform|owner, node_id cited). Deterministic
+// user-run records (agent submissions are source=owner, node_id cited). Deterministic
 // order: benchmark id ascending. Seed ids and minted ids never collide
 // (different shapes), but a duplicate id still loses to the seed row.
 func (s *apiServer) mergedCatalogBenchmarks(ctx context.Context) ([]api.Benchmark, error) {
@@ -219,7 +219,8 @@ func (s *apiServer) mergedCatalogBenchmarks(ctx context.Context) ([]api.Benchmar
 // ListCatalogBenchmarks implements GET /v1/catalog/benchmarks (public).
 // Since C-6 the list merges the platform seed benchmarks with the
 // recorded user-run benchmark records; every row carries the additive
-// source (platform | owner) and node_id citations.
+// source (platform | owner) and node_id citations (agent submissions are
+// source=owner since the B4 review fix).
 func (s *apiServer) ListCatalogBenchmarks(w http.ResponseWriter, r *http.Request) {
 	out, err := s.mergedCatalogBenchmarks(r.Context())
 	if err != nil {

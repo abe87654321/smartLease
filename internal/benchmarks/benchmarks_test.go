@@ -239,8 +239,13 @@ func TestSubmitPlatformNodeHappyPath(t *testing.T) {
 	if res.Submission.Status != StatusRecorded || res.Submission.OwnerID != "" {
 		t.Fatalf("submission = %+v, want platform-run (no owner)", res.Submission)
 	}
+	// B4 security-review fix: every C-6 API submission is agent-submitted
+	// (unverified) and is labelled source=owner (submitter-asserted),
+	// NEVER source=platform — the platform source is reserved for platform
+	// seed/operator measurements. The router ignores source=owner (B5-02),
+	// so a client-asserted measurement can never steer ranking.
 	rec := *res.Record
-	if rec.NodeID != "nd_1" || rec.Source != SourcePlatform || rec.NodeClass != "l40s-48g" ||
+	if rec.NodeID != "nd_1" || rec.Source != SourceOwner || rec.NodeClass != "l40s-48g" ||
 		rec.RecipeID != "rc-20" || rec.EngineImage != "vllm/vllm-openai" || rec.EngineVersion != "0.11.0" ||
 		rec.Method != "vllm-bench-serving" || rec.CtxIn != 32768 {
 		t.Fatalf("record = %+v, want the catalog-pinned identity", rec)

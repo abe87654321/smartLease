@@ -455,9 +455,9 @@ func TestBenchmarkRunHandlerRecorded200Shape(t *testing.T) {
 		rec.NodeClass != "l40s-48g" || rec.RecipeId != "rc-20" || rec.CtxIn != 32768 ||
 		rec.EngineVersion == nil || *rec.EngineVersion != "0.11.0" ||
 		rec.Method == nil || *rec.Method != "vllm-bench-serving" ||
-		rec.Source == nil || *rec.Source != "platform" ||
+		rec.Source == nil || *rec.Source != "owner" ||
 		rec.NodeId == nil || *rec.NodeId != "nd_1" {
-		t.Fatalf("record = %+v, want the catalog-pinned record with the platform source + node citation", rec)
+		t.Fatalf("record = %+v, want the catalog-pinned record with the submitter-asserted owner source + node citation", rec)
 	}
 	if rec.DecodeTokS <= 0 || rec.TtftMs <= 0 ||
 		abs32(rec.DecodeTokS-64.5) > 1e-3 || abs32(rec.TtftMs-690) > 1e-1 {

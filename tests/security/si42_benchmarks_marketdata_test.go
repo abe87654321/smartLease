@@ -394,8 +394,11 @@ func si42Service(t *testing.T, store *si42BenchStore) *benchmarks.Service {
 
 // SI-42(d): the SAME no-oracle sentinel for unknown / cross-region /
 // foreign-owned nodes and the missing wallet; the consent rule (owner node
-// = the owner's own wallet, source=owner; platform node = any agent in the
-// region, source=platform).
+// = the owner's own wallet; platform node = any agent in the region) and
+// the source rule: every C-6 agent submission is source=owner
+// (submitter-asserted, excluded from routing by B5-02), NEVER
+// source=platform — the platform source is reserved for platform
+// seed/operator-measured records.
 func TestSec_SI42_BenchmarkNoOracleConsentGate(t *testing.T) {
 	ctx := context.Background()
 	cases := map[string]struct {
@@ -449,14 +452,26 @@ func TestSec_SI42_BenchmarkNoOracleConsentGate(t *testing.T) {
 			res.Submission, res.Record.Source, res.Record.NodeID)
 	}
 
-	// Platform node: any agent in the region; the record cites platform.
+	// Platform node: any agent in the region may submit, but the record is
+	// still agent-submitted/unverified -> source=owner (NEVER platform).
 	platform := newSI42BenchStore()
 	res, err = si42Service(t, platform).Submit(ctx, si42Catalog{}, si42Input())
 	if err != nil || res.Rejected || res.Record == nil {
 		t.Fatalf("platform submission: err=%v res=%+v, want recorded", err, res)
 	}
-	if res.Submission.OwnerID != "" || res.Record.Source != benchmarks.SourcePlatform {
-		t.Fatalf("platform citation = sub.%+v source=%q, want no owner / platform", res.Submission, res.Record.Source)
+	if res.Submission.OwnerID != "" || res.Record.Source != benchmarks.SourceOwner {
+		t.Fatalf("platform-node submission citation = sub.%+v source=%q, want no owner / owner (submitter-asserted)", res.Submission, res.Record.Source)
+	}
+	benchSvc := si35FuncBody(si42Read(t, "internal/benchmarks/benchmarks.go"), "func (s *Service) Submit(")
+	if benchSvc == "" {
+		t.Fatal("benchmarks.go: Service.Submit missing")
+	}
+	if strings.Contains(benchSvc, "source := SourcePlatform") || strings.Contains(benchSvc, "source = SourcePlatform") {
+		t.Fatal("Service.Submit must never label an agent submission source=platform")
+	}
+	merge := si35FuncBody(si42Read(t, "cmd/api/router_store.go"), "func mergeRankingBenchmarks(")
+	if merge == "" || !strings.Contains(merge, "rec.Source == benchmarks.SourceOwner") {
+		t.Fatal("mergeRankingBenchmarks must skip source=owner records (B5-02) so agent submissions cannot steer routing")
 	}
 
 	// Handler mapping: the no-oracle sentinels are the SAME 404 with a

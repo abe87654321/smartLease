@@ -91,7 +91,7 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 	// B4-03: the comparison report is scoped to one model (required — a
 	// missing model is a 400 input error, checked pre-DB like every other
 	// input validation) and to the wallet's region (an explicit ?region=
-	// that differs from the wallet's region is a 400 REGION_MISMATCH — the
+	// that differs from the wallet's region is a 422 REGION_MISMATCH — the
 	// wallet figures are wallet-scoped and hard rule 10 keeps them in one
 	// region; the detail is generic, no oracle).
 	q.Region = strings.TrimSpace(q.Region)

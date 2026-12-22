@@ -112,7 +112,10 @@ type Record struct {
 }
 
 // SourcePlatform and SourceOwner are the benchmarks.source vocabulary
-// (0028 CHECK).
+// (0028 CHECK). SourcePlatform marks platform seed / operator-measured
+// records (trusted ranking inputs); SourceOwner marks user/agent-submitted
+// records (submitter-asserted, unverified — excluded from routing since
+// B5-02, and the only source the agent C-6 route ever writes).
 const (
 	SourcePlatform = "platform"
 	SourceOwner    = "owner"
@@ -320,8 +323,15 @@ func (s *Service) Submit(ctx context.Context, cat Catalog, in SubmitInput) (Resu
 	if node.RegionID != walletRegion {
 		return Result{}, ErrNodeNotFound
 	}
+	// Security ruling (B4 review fix): EVERY C-6 API submission is made by
+	// an agent credential and its figures are submitter-asserted/unverified
+	// (the B4 runner is a stub), so the recorded source is ALWAYS owner —
+	// regardless of whether the node is owned or a platform node.
+	// SourcePlatform is reserved for platform seed / operator-measured
+	// records; the router's B5-02 filter skips source=owner records, so an
+	// agent-submitted benchmark can never steer strongest/best_value
+	// ranking, and the public catalog never endorses it as platform data.
 	ownerID := ""
-	source := SourcePlatform
 	if node.OwnerID != "" {
 		owner, err := s.store.GetWalletOwner(ctx, in.WalletID)
 		if err != nil {
@@ -334,8 +344,8 @@ func (s *Service) Submit(ctx context.Context, cat Catalog, in SubmitInput) (Resu
 			return Result{}, ErrNodeNotFound
 		}
 		ownerID = owner
-		source = SourceOwner
 	}
+	source := SourceOwner
 
 	recipe, err := cat.Recipe(in.RecipeID)
 	if err != nil {
