@@ -2,21 +2,24 @@
 
 | | |
 | --- | --- |
-| 保存时间 | 2026-12-23 05:45+08:00（近似） |
-| HEAD | e064205 |
-| 工作区 | 32+ 个 `.go` 是 autocrlf 纯 CRLF 幻影（`git diff --ignore-cr-at-eol` 无差异）；`DEPLOYMENT.md`、`docs/PERFORMANCE-BILLBOARD-BUILD.md`、v1.2 proposal/B0-B4 plans 已提交；仍有意保留未跟踪：`docs/RESEARCH-*.md`、`docs/smartLease-architecture/`、两份 PDF、`tmp_manualtest/` |
-| 本地门禁 | gofmt / go vet / staticcheck / unit（跳过 Int/Sec）/ `tests/security` / compile-all 全绿；本轮在全新远端 PG15 临时库实跑通过 `TestInt_PlanCreateSignPurchaseLifecycle`（tokenflow）与 `TestInt_PlanGuaranteeCreditsBreachedWindow`（billing），临时库已删除 |
+| 保存时间 | 2026-12-23 06:10+08:00（近似） |
+| HEAD | b28df6d（AUDIT-M4/M5 三次提交：`1ab863a` M4 代码、`44e25d9` M5 代码、`b28df6d` docs/review） |
+| 工作区 | 32+ 个 `.go` 是 autocrlf 纯 CRLF 幻影（`git diff --ignore-cr-at-eol` 无差异）；M4/M5 代码/迁移/测试/文档均已提交；仍有意保留未跟踪：`docs/RESEARCH-*.md`、`docs/smartLease-architecture/`、两份 PDF、`tmp_manualtest/` |
+| 本地门禁 | gofmt / go vet / staticcheck / unit（跳过 Int/Sec）/ `tests/security` / compile-all 全绿；本轮在全新远端 PG15 临时库实跑通过 `TestInt_TunnelCredentialIssueRotateRevokeAndScopes`（nodes）、`TestInt_RetirementEffective`（lessor，含凭据撤销断言）、`TestInt_WebhookSubscriptionDeliveryPersistence`、`TestInt_WebhookSecretRotationAndDecryptFailureAudit`（events）；迁移 0036/0037 up/down/约束段在 `TestInt_Migrations0001UpDown` 通过，全链 down-to-0 仍只在共享集群 0018 `DROP ROLE lease_app` 失败（已知环境限制）；临时库已删除 |
 
 ## 1. 手头这一步
 
-- **队列第 3→7 项 + 非任务表收尾项 + owner 后续两项裁定实现已完成**；无进行中任务。
+- **AUDIT-M4/M5 代码部分已完成并提交（生产基础设施 launch gate 仍未做）**；无进行中任务。
+  - `1ab863a` AUDIT-M4：每节点 frpc 凭据 broker（迁移 0036、mTLS `POST /node/v1/tunnel-credential`、SHA-256 存储/轮换/显式撤销/退役同事务撤销）、`nodeagent` `NODE_TUNNEL_CREDENTIAL_BROKER=true`（启动取新凭据、0600 frpc metadata、节点 mTLS 证书、重启轮换）、frp v0.72.1 原生 JSON HTTP 插件 `internal/frpsauth` + `cmd/frps-plugin`（`Login`/`NewProxy`/`Ping`，按节点活跃凭据和已分配 lease/pool deployment 域名授权，Ping 撤销/轮换断活连接）、`deploy/prod/frps/frps.example.toml`（空 auth token + mTLS trustedCaFile + 插件；无共享密钥）、`qft_` 脱敏/SI-10、`TestSec_SI20_FrpsConfigNoPlaintextVhost` 配置静态 pin；dev compose/frps 仍显式 dev-only 共享 token。
+  - `44e25d9` AUDIT-M5（dev-only）：迁移 0037 移除明文 `secret_key`（旧订阅/投递按预发布 clean break 清空，需重建订阅），新增 ciphertext/wrapped_key/key_id/version 与约束；`internal/secretenc` 接口 + 显式 dev-only `LocalKeyCipher` 密钥环（`dev_only=true`、0600/regular/no-symlink，AES-256-GCM DEK+KEK，未知 key/篡改 fail-closed）；`cmd/webhook-keygen`；API 只拿 Encrypter、worker 拿 Cipher，`deliverOne` 在 HMAC 前才解密并在签名后清零；`secret_hash` 保留；worker 每 tick `ReencryptSecrets` 做密钥轮换重加密 + 固定原因审计/日志（无密文/明文），解密失败 fail-closed 且不发 HTTP；`WEBHOOK_SECRET_KEY_FILE` 缺失/非法使 API/worker 启动失败。
+  - `b28df6d` 文档/裁定（AUDIT-M4-M5-INFRA、PROGRESS、DECISIONS、DEPLOYMENT 双语）；独立 `security-reviewer` 对工作区 M4/M5 diff 结论 **PASS WITH FINDINGS（1 LOW，无 HIGH/MEDIUM）**，LOW（PROGRESS compose 描述漂移）与缺失测试（frps 配置 SI-20 static pin）均已修复并记录在 DECISIONS。
   - 之前已完成：`700ed21` B5-LEASE-EXPIRE、`f3e1866` B4-SEC-FIX、`9557f76` B5-03-SEC-FIX、`0c6a674` B5-11、`9855f97` AUTH-X。
   - 收尾：`bd053fd` DEPLOYMENT.md（含 AUTH-X 上线清单第 13 条）；`9c14c70` 迁移头断言 35；`b536b50` 补交 sqlc models；`9fc9b83` B3-SEC-FIX；`2dcc55e` B5-LEASE-EXPIRE pickup 测试 region seed；`b087af2` B5-06-SEC-FIX；`1f377b3` B5-03-SEC-FOLLOWUP；`e85ec46` AUTH-X-SEC-FOLLOWUP；`ce635ea` B2/B4-SEC-FOLLOWUP；`7a71da2`/`4962086` docs；`a1ee71b`/`863a2e3` review 收尾与 checkpoint。
   - **本轮 owner 裁定实现**：AUTH-X 恢复码**保持不过期**（仅记录裁定，无代码改动）；B2 `token-contract/2.0`（scheme C 预发布 clean break，无 1.0 兼容）：
     - `97ebf34` B2-CONTRACT-2.0：`spec_version = token-contract/2.0`；保证期 `min_decode_tok_s` / `max_ttft_ms` / `credit_tiers[].threshold` 改为精确十进制 JSON 字符串（`ThroughputGuarantee`/`CreditTier` 自定义严格 JSON 编解码；拒绝 number/null/缺失/指数；新增 `contract.DecimalFromStringPlain`；1.0 双重 fail-closed 拒绝）；OpenAPI `TokenContract`（含 `plan_state.guarantee` 模式）改为 `type: string` + 严格十进制 pattern + 重新生成 `api/api.gen.go`（生成字段 string，无 float32）；owner 豁免 A0 `/v1` 响应形状冻结仅限这三个字段；`plan_state.guarantee` 本来即字符串；butler MD 直接打印字符串，签名仍走 raw bytes + JCS hash；新增 `TestTokenContract20StringGuaranteeDecimals`、SI-27 2.0 pinned canonical/hash 与 `TestSec_SI27_TokenContract20StringFields`；DESIGN/IMPLEMENTATION 同步。
     - `e064205` B2-CONTRACT-2.0-SEC-FIX：独立 `security-reviewer` PASS WITH FINDINGS（2 LOW，无 HIGH/MEDIUM），两条 LOW 已修——收紧 OpenAPI 保证期字段 pattern 为 `^(0|[1-9][0-9]*)(?:\.[0-9]{1,6})?$`，并让 `tokenflow/plans.go`（及测试 fixture）用 `contract.DecimalFromStringPlain` 解析 benchmark 保证期下限；补 SI-27 static pin。
-- **待办（最近）**：`B5-LEASE-EXPIRE` 尚未部署到 192.168.3.109；2026-12-23 18:00 CST 后先核验两份 1 天租约（预期仍 `signed`、2 笔 hold open、138 CNY held、钱包 `w_manual_bd725c47` 862.00、无 `billing.*` 行），然后部署当前 main（含 `9855f97` 及后续修复）到 109：control-plane（api/worker/prober）先于 nodeagent，且在任何节点接入前；观察 worker 把两份租约解析为 `failed` + hold 全释放 + 钱包 1000.00。
-- **CI**：`2dcc55e`（run 51074647503）、`7a71da2`（run 51075460854）、`4962086`（run 51075657730）、`863a2e3`（run 51077014749）均 success；`97ebf34`（run 51175061571）success；**`e064205` 推送后的最新 run 需确认绿**。
+- **待办（最近）**：`B5-LEASE-EXPIRE` 尚未部署到 192.168.3.109；2026-12-23 18:00 CST 后先核验两份 1 天租约（预期仍 `signed`、2 笔 hold open、138 CNY held、钱包 `w_manual_bd725c47` 862.00、无 `billing.*` 行），然后部署当前 main（含 `9855f97` 及后续修复、以及本次 M4/M5 迁移 0036/0037）到 109：control-plane（api/worker/prober）先于 nodeagent，且在任何节点接入前；观察 worker 把两份租约解析为 `failed` + hold 全释放 + 钱包 1000.00。**部署 109 前必须为 api/worker 生成 dev-only `WEBHOOK_SECRET_KEY_FILE`（`go run ./cmd/webhook-keygen -out ...`，0600），否则 API/worker 会 fail-closed 启动失败；迁移 0037 会清空旧 webhook 订阅/投递（需重建订阅）。**
+- **CI**：`2dcc55e`（run 51074647503）、`7a71da2`（run 51075460854）、`4962086`（run 51075657730）、`863a2e3`（run 51077014749）、`97ebf34`（run 51175061571）、`e064205`、`18241f2`（run 51177378786）均 success；**`1ab863a`/`44e25d9`/`b28df6d` 推送后的最新 CI run 需确认绿**。
 
 ## 2. 安全审查结论（全部记入 DECISIONS 2026-12-22）
 
@@ -37,15 +40,16 @@
 
 ## 4. 下一步（按优先级）
 
-1. 确认 `e064205` 后的最新 GitHub Actions run 为 success；若失败按日志修复。
-2. 2026-12-23 18:00 CST 后按 §1 核验 109 活库两份租约，然后部署当前 main 到 109（api/worker/prober 重建，保留 .bak 回滚；先不要接节点），观察 `lease.timers` 把两份 signed day lease 解析为 failed + hold 全释放 + 钱包 1000.00。**部署前注意**：本地若有旧 `token-contract/1.0` dev 数据，2.0 代码会拒绝；无正式客户可按需清理/重建。
+1. 确认 `1ab863a`/`44e25d9`/`b28df6d` 推送后的最新 GitHub Actions run 为 success；若失败按日志修复。
+2. 2026-12-23 18:00 CST 后按 §1 核验 109 活库两份租约，然后部署当前 main 到 109（api/worker/prober 重建，保留 .bak 回滚；先不要接节点），部署前生成 `/etc/compute-lease/keys/webhook-secret-keys.json` 并给 api/worker 设 `WEBHOOK_SECRET_KEY_FILE`；观察 `lease.timers` 把两份 signed day lease 解析为 failed + hold 全释放 + 钱包 1000.00。**部署前注意**：本地若有旧 `token-contract/1.0` dev 数据，2.0 代码会拒绝；无正式客户可按需清理/重建；迁移 0037 清空旧 webhook 数据。
 3. `B5-08` 保持 blocked；`B5-09` 及依赖任务 blocked。
 4. 后续可选：B5-12（sessions follow choice）需先获 owner 解除 B5-08 hold；B5-13/14/15/16 按 build file。
-5. 剩余 recorded 项：B4 DataClass call-site pin 等合约引入 data-class 字段时再做；其他已裁定/关闭；launch gate 的人工/基础设施项仍见 PROGRESS/DECISIONS。
+5. M4/M5 生产 launch gate（不在代码任务内）：M4 frps ≥2/地域+DNS 故障转移、稳定 CA/节点证书生命周期、插件只读 DB 角色、真实 frps/frpc e2e；M5 生产 KMS/HSM（与平台签名密钥分离）+ 仅 worker 解密 IAM + 轮换演练。
+6. 剩余 recorded 项：B4 DataClass call-site pin 等合约引入 data-class 字段时再做；其他已裁定/关闭；launch gate 的人工/基础设施项仍见 PROGRESS/DECISIONS。
 
 ## 5. 本次会话未解决的疑问
 
-- `e064205` 最新 CI 尚未在写入 checkpoint 前确认（需看 GitHub Actions run）。
+- `1ab863a`/`44e25d9`/`b28df6d` 最新 CI 尚未在写入 checkpoint 前确认（需看 GitHub Actions run）。
 - 未跟踪的 `docs/RESEARCH-*.md`、`docs/smartLease-architecture/`、两份 PDF、`tmp_manualtest/` 未提交（research/architecture/PDF 是否纳入版本库待 owner 决定；`tmp_manualtest` 是临时目录）。
 - 共享远端 Postgres 15 跑完整 `TestInt_Migrations0001UpDown` 仍在 0018 `DROP ROLE lease_app` 受集群其他库依赖影响；CI fresh Postgres 16 已完整通过。
 - 192.168.3.109 上 butler 凭据绑在 browser-demo agent（钱包 `w_demo_bd725c48`）——被结算观察的是旧 agent 的 `w_manual_bd725c47`，两者别混。
