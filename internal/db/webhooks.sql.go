@@ -73,6 +73,17 @@ func (q *Queries) DeleteResolvedWebhookDeliveriesBefore(ctx context.Context, cre
 	return result.RowsAffected(), nil
 }
 
+const getWebhookSubscriptionAgentID = `-- name: GetWebhookSubscriptionAgentID :one
+SELECT agent_id FROM webhook_subscriptions WHERE id = $1
+`
+
+func (q *Queries) GetWebhookSubscriptionAgentID(ctx context.Context, id string) (string, error) {
+	row := q.db.QueryRow(ctx, getWebhookSubscriptionAgentID, id)
+	var agent_id string
+	err := row.Scan(&agent_id)
+	return agent_id, err
+}
+
 const getWebhookSubscriptionForWalletForUpdate = `-- name: GetWebhookSubscriptionForWalletForUpdate :one
 SELECT id, wallet_id, agent_id, url, event_globs, status, after_event_id, created_at
 FROM webhook_subscriptions
@@ -132,24 +143,28 @@ func (q *Queries) InsertWebhookDelivery(ctx context.Context, arg InsertWebhookDe
 const insertWebhookSubscription = `-- name: InsertWebhookSubscription :exec
 
 INSERT INTO webhook_subscriptions (
-    id, wallet_id, agent_id, url, secret_hash, secret_key,
+    id, wallet_id, agent_id, url, secret_hash,
+    secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version,
     event_globs, status, after_event_id, created_at
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
 )
 `
 
 type InsertWebhookSubscriptionParams struct {
-	ID           string
-	WalletID     string
-	AgentID      string
-	Url          string
-	SecretHash   []byte
-	SecretKey    []byte
-	EventGlobs   []string
-	Status       string
-	AfterEventID int64
-	CreatedAt    pgtype.Timestamptz
+	ID               string
+	WalletID         string
+	AgentID          string
+	Url              string
+	SecretHash       []byte
+	SecretCiphertext []byte
+	SecretWrappedKey []byte
+	SecretKeyID      string
+	SecretKeyVersion int32
+	EventGlobs       []string
+	Status           string
+	AfterEventID     int64
+	CreatedAt        pgtype.Timestamptz
 }
 
 // Webhook subscriptions and outbox delivery queue.
@@ -160,7 +175,10 @@ func (q *Queries) InsertWebhookSubscription(ctx context.Context, arg InsertWebho
 		arg.AgentID,
 		arg.Url,
 		arg.SecretHash,
-		arg.SecretKey,
+		arg.SecretCiphertext,
+		arg.SecretWrappedKey,
+		arg.SecretKeyID,
+		arg.SecretKeyVersion,
 		arg.EventGlobs,
 		arg.Status,
 		arg.AfterEventID,
@@ -170,7 +188,7 @@ func (q *Queries) InsertWebhookSubscription(ctx context.Context, arg InsertWebho
 }
 
 const listActiveWebhookSubscriptions = `-- name: ListActiveWebhookSubscriptions :many
-SELECT id, wallet_id, agent_id, url, secret_key, event_globs, status, after_event_id, created_at
+SELECT id, wallet_id, agent_id, url, event_globs, status, after_event_id, created_at
 FROM webhook_subscriptions
 WHERE status = 'active'
 ORDER BY id ASC
@@ -181,7 +199,6 @@ type ListActiveWebhookSubscriptionsRow struct {
 	WalletID     string
 	AgentID      string
 	Url          string
-	SecretKey    []byte
 	EventGlobs   []string
 	Status       string
 	AfterEventID int64
@@ -202,7 +219,6 @@ func (q *Queries) ListActiveWebhookSubscriptions(ctx context.Context) ([]ListAct
 			&i.WalletID,
 			&i.AgentID,
 			&i.Url,
-			&i.SecretKey,
 			&i.EventGlobs,
 			&i.Status,
 			&i.AfterEventID,
@@ -227,7 +243,10 @@ SELECT
     d.status,
     d.created_at AS delivery_created_at,
     s.url,
-    s.secret_key,
+    s.secret_ciphertext,
+    s.secret_wrapped_key,
+    s.secret_key_id,
+    s.secret_key_version,
     e.wallet_id,
     e.agent_id,
     e.type,
@@ -254,7 +273,10 @@ type ListDueWebhookDeliveriesRow struct {
 	Status            string
 	DeliveryCreatedAt pgtype.Timestamptz
 	Url               string
-	SecretKey         []byte
+	SecretCiphertext  []byte
+	SecretWrappedKey  []byte
+	SecretKeyID       string
+	SecretKeyVersion  int32
 	WalletID          string
 	AgentID           pgtype.Text
 	Type              string
@@ -279,7 +301,10 @@ func (q *Queries) ListDueWebhookDeliveries(ctx context.Context, arg ListDueWebho
 			&i.Status,
 			&i.DeliveryCreatedAt,
 			&i.Url,
-			&i.SecretKey,
+			&i.SecretCiphertext,
+			&i.SecretWrappedKey,
+			&i.SecretKeyID,
+			&i.SecretKeyVersion,
 			&i.WalletID,
 			&i.AgentID,
 			&i.Type,
@@ -343,6 +368,62 @@ func (q *Queries) ListWebhookSubscriptionsByWallet(ctx context.Context, walletID
 	return items, nil
 }
 
+const listWebhookSubscriptionsNeedingReencrypt = `-- name: ListWebhookSubscriptionsNeedingReencrypt :many
+SELECT id, secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version
+FROM webhook_subscriptions
+WHERE (secret_key_id <> $1::text
+    OR secret_key_version <> $2::int)
+  AND id > $3::text
+ORDER BY id ASC
+LIMIT $4
+`
+
+type ListWebhookSubscriptionsNeedingReencryptParams struct {
+	ActiveKeyID      string
+	ActiveKeyVersion int32
+	AfterID          string
+	RowLimit         int32
+}
+
+type ListWebhookSubscriptionsNeedingReencryptRow struct {
+	ID               string
+	SecretCiphertext []byte
+	SecretWrappedKey []byte
+	SecretKeyID      string
+	SecretKeyVersion int32
+}
+
+func (q *Queries) ListWebhookSubscriptionsNeedingReencrypt(ctx context.Context, arg ListWebhookSubscriptionsNeedingReencryptParams) ([]ListWebhookSubscriptionsNeedingReencryptRow, error) {
+	rows, err := q.db.Query(ctx, listWebhookSubscriptionsNeedingReencrypt,
+		arg.ActiveKeyID,
+		arg.ActiveKeyVersion,
+		arg.AfterID,
+		arg.RowLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWebhookSubscriptionsNeedingReencryptRow{}
+	for rows.Next() {
+		var i ListWebhookSubscriptionsNeedingReencryptRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.SecretCiphertext,
+			&i.SecretWrappedKey,
+			&i.SecretKeyID,
+			&i.SecretKeyVersion,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const maxEventID = `-- name: MaxEventID :one
 SELECT COALESCE(MAX(id), 0)::bigint AS max_id
 FROM events
@@ -395,6 +476,43 @@ func (q *Queries) UpdateWebhookDelivery(ctx context.Context, arg UpdateWebhookDe
 		arg.Attempts,
 		arg.Status,
 		arg.NextAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const updateWebhookSubscriptionSecret = `-- name: UpdateWebhookSubscriptionSecret :execrows
+UPDATE webhook_subscriptions
+SET secret_ciphertext = $1,
+    secret_wrapped_key = $2,
+    secret_key_id = $3::text,
+    secret_key_version = $4::int
+WHERE id = $5::text
+  AND secret_key_id = $6::text
+  AND secret_key_version = $7::int
+`
+
+type UpdateWebhookSubscriptionSecretParams struct {
+	SecretCiphertext    []byte
+	SecretWrappedKey    []byte
+	SecretKeyID         string
+	SecretKeyVersion    int32
+	ID                  string
+	OldSecretKeyID      string
+	OldSecretKeyVersion int32
+}
+
+func (q *Queries) UpdateWebhookSubscriptionSecret(ctx context.Context, arg UpdateWebhookSubscriptionSecretParams) (int64, error) {
+	result, err := q.db.Exec(ctx, updateWebhookSubscriptionSecret,
+		arg.SecretCiphertext,
+		arg.SecretWrappedKey,
+		arg.SecretKeyID,
+		arg.SecretKeyVersion,
+		arg.ID,
+		arg.OldSecretKeyID,
+		arg.OldSecretKeyVersion,
 	)
 	if err != nil {
 		return 0, err

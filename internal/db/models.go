@@ -395,6 +395,14 @@ type NodeRetirement struct {
 	UpdatedAt   pgtype.Timestamptz
 }
 
+type NodeTunnelCredential struct {
+	NodeID            string
+	TokenHash         []byte
+	CredentialVersion int32
+	IssuedAt          pgtype.Timestamptz
+	RevokedAt         pgtype.Timestamptz
+}
+
 type Passkey struct {
 	ID         []byte
 	UserID     string
@@ -682,14 +690,17 @@ type WebhookDelivery struct {
 }
 
 type WebhookSubscription struct {
-	ID           string
-	WalletID     string
-	AgentID      string
-	Url          string
-	SecretHash   []byte
-	SecretKey    []byte
-	EventGlobs   []string
-	Status       string
-	AfterEventID int64
-	CreatedAt    pgtype.Timestamptz
+	ID               string
+	WalletID         string
+	AgentID          string
+	Url              string
+	SecretHash       []byte
+	EventGlobs       []string
+	Status           string
+	AfterEventID     int64
+	CreatedAt        pgtype.Timestamptz
+	SecretCiphertext []byte
+	SecretWrappedKey []byte
+	SecretKeyID      string
+	SecretKeyVersion int32
 }

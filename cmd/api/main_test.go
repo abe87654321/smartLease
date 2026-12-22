@@ -15,6 +15,7 @@ import (
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/router"
+	"github.com/ql/compute-lease/internal/secretenc"
 )
 
 func TestConfigFromEnvPlatformSigningKeyFile(t *testing.T) {
@@ -23,6 +24,7 @@ func TestConfigFromEnvPlatformSigningKeyFile(t *testing.T) {
 	t.Setenv("DEV_FAKE_PAYMENTS", "")
 	t.Setenv("PLATFORM_SIGNING_KEY_FILE", "")
 	t.Setenv("DEV_EPHEMERAL_PLATFORM_SIGNER", "")
+	t.Setenv("WEBHOOK_SECRET_KEY_FILE", "")
 
 	cfg, err := configFromEnv()
 	if err != nil {
@@ -80,9 +82,10 @@ func TestConfigFromEnvPlatformSigningKeyFile(t *testing.T) {
 
 func TestNewHandlerPlatformSignerGate(t *testing.T) {
 	base := Config{
-		AppBaseURL:    "https://app.ql.example",
-		SessionSecret: []byte("0123456789abcdef0123456789abcdef"),
-		Logger:        redact.NewLogger(io.Discard, nil),
+		AppBaseURL:             "https://app.ql.example",
+		SessionSecret:          []byte("0123456789abcdef0123456789abcdef"),
+		Logger:                 redact.NewLogger(io.Discard, nil),
+		WebhookSecretEncrypter: testWebhookSecretEncrypter(),
 	}
 	// No signer and no explicit dev opt-in fails closed before any DB use.
 	if _, err := NewHandler(nil, base); err == nil || !strings.Contains(err.Error(), "platform signing key is required") {
@@ -103,6 +106,43 @@ func TestNewHandlerPlatformSignerGate(t *testing.T) {
 	explicit.PlatformSigner = signer
 	if _, err := NewHandler(nil, explicit); err != nil {
 		t.Fatalf("NewHandler with explicit PlatformSigner: %v", err)
+	}
+	// Missing webhook secret encrypter fails closed (M5: no plaintext fallback).
+	noWebhook := explicit
+	noWebhook.WebhookSecretEncrypter = nil
+	if _, err := NewHandler(nil, noWebhook); err == nil || !strings.Contains(err.Error(), "webhook secret encrypter is required") {
+		t.Fatalf("NewHandler without webhook encrypter error = %v, want webhook secret encrypter required", err)
+	}
+}
+
+func TestConfigFromEnvWebhookSecretKeyFile(t *testing.T) {
+	t.Setenv("APP_BASE_URL", "https://app.ql.example")
+	t.Setenv("SESSION_SECRET", "0123456789abcdef0123456789abcdef")
+	t.Setenv("PLATFORM_SIGNING_KEY_FILE", "")
+	t.Setenv("DEV_EPHEMERAL_PLATFORM_SIGNER", "")
+	t.Setenv("WEBHOOK_SECRET_KEY_FILE", "")
+	cfg, err := configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv without webhook key: %v", err)
+	}
+	if cfg.WebhookSecretEncrypter != nil {
+		t.Fatal("WebhookSecretEncrypter should be nil when WEBHOOK_SECRET_KEY_FILE is unset")
+	}
+	t.Setenv("WEBHOOK_SECRET_KEY_FILE", filepath.Join(t.TempDir(), "missing.json"))
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted missing WEBHOOK_SECRET_KEY_FILE")
+	}
+	path := filepath.Join(t.TempDir(), "webhook-keys.json")
+	if _, err := secretenc.GenerateLocalKeyFile(path, "whk", 1); err != nil {
+		t.Fatalf("GenerateLocalKeyFile: %v", err)
+	}
+	t.Setenv("WEBHOOK_SECRET_KEY_FILE", path)
+	cfg, err = configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv with webhook key: %v", err)
+	}
+	if cfg.WebhookSecretEncrypter == nil || cfg.WebhookSecretEncrypter.CurrentKey().ID != "whk" {
+		t.Fatalf("WebhookSecretEncrypter = %v", cfg.WebhookSecretEncrypter)
 	}
 }
 

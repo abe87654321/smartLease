@@ -26,6 +26,7 @@ import (
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/secretenc"
 )
 
 func main() {
@@ -44,6 +45,9 @@ func run(logger *slog.Logger) error {
 	cfg.Logger = logger
 	if cfg.DevFakePayments {
 		logger.Warn("DEV_FAKE_PAYMENTS is enabled: using the dev-only Fake payment rail; never enable this in production")
+	}
+	if cfg.WebhookSecretEncrypter != nil {
+		logger.Warn("DEV-only local webhook secret key-file provider is enabled; configure a KMS provider before production")
 	}
 
 	dsn := os.Getenv("DATABASE_URL")
@@ -196,6 +200,16 @@ func configFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("PLATFORM_SIGNING_KEY_FILE: %w", err)
 		}
 		cfg.PlatformSigner = signer
+	}
+	// Audit M5: webhook signing secrets are envelope-encrypted at rest. The
+	// local key-file provider is explicitly dev-only; production KMS/IAM is a
+	// launch-gate item (docs/AUDIT-M4-M5-INFRA.md).
+	if keyFile := strings.TrimSpace(os.Getenv("WEBHOOK_SECRET_KEY_FILE")); keyFile != "" {
+		cipher, err := secretenc.NewLocalFileCipher(keyFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("WEBHOOK_SECRET_KEY_FILE: %w", err)
+		}
+		cfg.WebhookSecretEncrypter = cipher
 	}
 	if raw := strings.TrimSpace(os.Getenv("DEV_EPHEMERAL_PLATFORM_SIGNER")); raw != "" {
 		enabled, err := strconv.ParseBool(raw)

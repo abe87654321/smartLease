@@ -45,6 +45,7 @@ import (
 	"github.com/ql/compute-lease/internal/reports"
 	"github.com/ql/compute-lease/internal/requestid"
 	"github.com/ql/compute-lease/internal/router"
+	"github.com/ql/compute-lease/internal/secretenc"
 	"github.com/ql/compute-lease/internal/sla"
 	"github.com/ql/compute-lease/internal/tokenflow"
 	"github.com/ql/compute-lease/internal/wallet"
@@ -105,6 +106,11 @@ type Config struct {
 	// opt-in.
 	PlatformSigner             contract.Signer
 	DevEphemeralPlatformSigner bool
+	// WebhookSecretEncrypter seals new webhook signing secrets (audit M5).
+	// Production must use a KMS-backed provider; the local key-file provider
+	// loaded from WEBHOOK_SECRET_KEY_FILE is explicitly dev-only. The API
+	// role only needs the encrypt half.
+	WebhookSecretEncrypter secretenc.Encrypter
 	// NodeControlAddr enables the mTLS node control-channel listener when
 	// non-empty. NodeControlTLSConfig requires verified client certificates.
 	NodeControlAddr      string
@@ -167,6 +173,9 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 			return nil, err
 		}
 		norm.Logger.Warn("DEV_EPHEMERAL_PLATFORM_SIGNER is enabled: using an ephemeral dev-only platform signing key; never enable this in production")
+	}
+	if norm.WebhookSecretEncrypter == nil {
+		return nil, errors.New("webhook secret encrypter is required: set WEBHOOK_SECRET_KEY_FILE to the dev-only local key file (production KMS is a launch-gate item)")
 	}
 	catalog, err := pricing.NewDefaultCatalog()
 	if err != nil {
@@ -237,7 +246,9 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.events = eventSvc
-	webhookSvc, err := eventbus.NewWebhookService(store, eventbus.WebhookConfig{Now: norm.Now, Logger: norm.Logger})
+	webhookSvc, err := eventbus.NewWebhookService(store, eventbus.WebhookConfig{
+		Now: norm.Now, Logger: norm.Logger, Encrypter: norm.WebhookSecretEncrypter,
+	})
 	if err != nil {
 		return nil, err
 	}

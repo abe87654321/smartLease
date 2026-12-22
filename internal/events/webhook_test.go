@@ -1,6 +1,7 @@
 package events
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -9,22 +10,37 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/netip"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ql/compute-lease/internal/secretenc"
 )
 
+var testWebhookCipher = func() *secretenc.LocalKeyCipher {
+	id := secretenc.KeyID{ID: "test-webhook-key", Version: 1}
+	c, err := secretenc.NewLocalKeyCipherFromRing(id, map[secretenc.KeyID][]byte{id: bytes.Repeat([]byte{0x42}, secretenc.KeySize)})
+	if err != nil {
+		panic(err)
+	}
+	return c
+}()
+
 type fakeWebhookStore struct {
-	mu          sync.Mutex
-	subs        map[string]WebhookSubscription
-	events      []Event
-	deliveries  map[string]*WebhookDelivery
-	maxEventID  int64
-	auditCalled int
-	updateErr   error
+	mu             sync.Mutex
+	subs           map[string]WebhookSubscription
+	events         []Event
+	deliveries     map[string]*WebhookDelivery
+	maxEventID     int64
+	auditCalled    int
+	updateErr      error
+	decryptAudits  []string
+	reencryptCalls int
 }
 
 func newFakeWebhookStore() *fakeWebhookStore {
@@ -86,8 +102,7 @@ func (f *fakeWebhookStore) ListWebhookSubscriptions(_ context.Context, walletID 
 	var out []WebhookSubscription
 	for _, sub := range f.subs {
 		if sub.WalletID == walletID {
-			sub.Secret = nil
-			sub.SecretHash = nil
+			stripWebhookSecrets(&sub)
 			out = append(out, sub)
 		}
 	}
@@ -167,7 +182,10 @@ func (f *fakeWebhookStore) ListDueWebhookDeliveries(_ context.Context, now time.
 		}
 		item := *d
 		item.URL = sub.URL
-		item.Secret = append([]byte(nil), sub.Secret...)
+		item.SecretCiphertext = append([]byte(nil), sub.SecretCiphertext...)
+		item.SecretWrappedKey = append([]byte(nil), sub.SecretWrappedKey...)
+		item.SecretKeyID = sub.SecretKeyID
+		item.SecretKeyVersion = sub.SecretKeyVersion
 		item.Event = *ev
 		out = append(out, item)
 		if len(out) == limit {
@@ -193,6 +211,58 @@ func (f *fakeWebhookStore) UpdateWebhookDelivery(_ context.Context, subscription
 	return nil
 }
 
+func (f *fakeWebhookStore) ListWebhookSubscriptionsNeedingReencrypt(_ context.Context, activeKeyID string, activeKeyVersion int, afterID string, limit int) ([]WebhookSubscription, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reencryptCalls++
+	ids := make([]string, 0, len(f.subs))
+	for id, sub := range f.subs {
+		if id <= afterID {
+			continue
+		}
+		if sub.SecretKeyID == activeKeyID && sub.SecretKeyVersion == activeKeyVersion {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	if len(ids) > limit {
+		ids = ids[:limit]
+	}
+	out := make([]WebhookSubscription, 0, len(ids))
+	for _, id := range ids {
+		sub := f.subs[id]
+		out = append(out, WebhookSubscription{
+			ID: sub.ID, SecretCiphertext: append([]byte(nil), sub.SecretCiphertext...),
+			SecretWrappedKey: append([]byte(nil), sub.SecretWrappedKey...),
+			SecretKeyID:      sub.SecretKeyID, SecretKeyVersion: sub.SecretKeyVersion,
+		})
+	}
+	return out, nil
+}
+
+func (f *fakeWebhookStore) UpdateWebhookSubscriptionSecret(_ context.Context, subscriptionID, oldKeyID string, oldKeyVersion int, enc secretenc.Encrypted) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	sub, ok := f.subs[subscriptionID]
+	if !ok || sub.SecretKeyID != oldKeyID || sub.SecretKeyVersion != oldKeyVersion {
+		return false, nil
+	}
+	sub.SecretCiphertext = append([]byte(nil), enc.Ciphertext...)
+	sub.SecretWrappedKey = append([]byte(nil), enc.WrappedKey...)
+	sub.SecretKeyID = enc.KeyID
+	sub.SecretKeyVersion = enc.KeyVersion
+	f.subs[subscriptionID] = sub
+	return true, nil
+}
+
+func (f *fakeWebhookStore) AuditWebhookDecryptFailure(_ context.Context, _ string, _ time.Time, reason string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.decryptAudits = append(f.decryptAudits, reason)
+	return nil
+}
+
 func (f *fakeWebhookStore) delivery(subID string, eventID int64) WebhookDelivery {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -215,9 +285,15 @@ func webhookResponse(status int, body string) *http.Response {
 }
 
 func testSubscription(id string) WebhookSubscription {
+	enc, err := testWebhookCipher.Encrypt(context.Background(), []byte("whsec_test_secret"))
+	if err != nil {
+		panic(err)
+	}
 	return WebhookSubscription{
 		ID: id, WalletID: "w_wh", AgentID: "ag_wh",
-		URL: "https://hooks.example.com/events", Secret: []byte("whsec_test_secret"),
+		URL:              "https://hooks.example.com/events",
+		SecretCiphertext: enc.Ciphertext, SecretWrappedKey: enc.WrappedKey,
+		SecretKeyID: enc.KeyID, SecretKeyVersion: enc.KeyVersion,
 		EventGlobs: []string{"lease.*"}, Status: WebhookSubscriptionActive,
 		CreatedAt: time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC),
 	}
@@ -229,7 +305,7 @@ func TestCreateWebhookSubscriptionValidatesAndHashesSecret(t *testing.T) {
 	resolver := resolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 	})
-	svc, err := NewWebhookService(store, WebhookConfig{
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher,
 		Now:      func() time.Time { return time.Date(2026, 12, 18, 1, 2, 3, 0, time.UTC) },
 		Resolver: resolver,
 	})
@@ -261,11 +337,23 @@ func TestCreateWebhookSubscriptionValidatesAndHashesSecret(t *testing.T) {
 	if string(stored.SecretHash) != string(wantHash[:]) {
 		t.Fatal("stored secret hash does not match sha256(secret)")
 	}
-	if string(stored.Secret) != res.Secret {
-		t.Fatal("stored signing key does not match returned secret")
+	if len(stored.SecretCiphertext) == 0 || len(stored.SecretWrappedKey) == 0 || stored.SecretKeyID == "" || stored.SecretKeyVersion < 1 {
+		t.Fatalf("stored secret envelope missing: %+v", stored)
 	}
+	if bytes.Contains(stored.SecretCiphertext, []byte(res.Secret)) || bytes.Contains(stored.SecretWrappedKey, []byte(res.Secret)) {
+		t.Fatal("stored signing secret is not encrypted")
+	}
+	plain, err := testWebhookCipher.Decrypt(context.Background(), secretenc.Encrypted{
+		Ciphertext: stored.SecretCiphertext, WrappedKey: stored.SecretWrappedKey,
+		KeyID: stored.SecretKeyID, KeyVersion: stored.SecretKeyVersion,
+	})
+	if err != nil || string(plain) != res.Secret {
+		t.Fatalf("stored ciphertext decrypt = %q err=%v, want returned secret", plain, err)
+	}
+	clear(plain)
 	listed, err := svc.ListSubscriptions(context.Background(), "w_wh")
-	if err != nil || len(listed) != 1 || len(listed[0].Secret) != 0 || len(listed[0].SecretHash) != 0 {
+	if err != nil || len(listed) != 1 || len(listed[0].SecretHash) != 0 ||
+		len(listed[0].SecretCiphertext) != 0 || len(listed[0].SecretWrappedKey) != 0 || listed[0].SecretKeyID != "" {
 		t.Fatalf("ListSubscriptions = %+v err=%v, secret must not be returned", listed, err)
 	}
 }
@@ -275,7 +363,7 @@ func TestCreateWebhookSubscriptionRejectsBadInputs(t *testing.T) {
 	resolver := resolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 	})
-	svc, err := NewWebhookService(store, WebhookConfig{Resolver: resolver})
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher, Resolver: resolver})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +416,7 @@ func TestRunWebhookDeliveriesSignsAndAdvancesCursor(t *testing.T) {
 	resolver := resolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 	})
-	svc, err := NewWebhookService(store, WebhookConfig{
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher,
 		Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client,
 	})
 	if err != nil {
@@ -407,7 +495,7 @@ func TestRunWebhookDeliveriesRetriesWithBackoffThenSucceeds(t *testing.T) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 	})
 	clock := now
-	svc, err := NewWebhookService(store, WebhookConfig{
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher,
 		Now: func() time.Time { return clock }, Resolver: resolver, HTTPClient: client,
 	})
 	if err != nil {
@@ -461,8 +549,9 @@ func TestRunWebhookDeliveriesStopsAtMaxRetriesAndWindow(t *testing.T) {
 		store.deliveries[deliveryKey(sub.ID, 1)] = &WebhookDelivery{
 			EventID: 1, SubscriptionID: sub.ID, Attempts: WebhookMaxRetries, NextAt: now, Status: WebhookDeliveryPending,
 		}
-		store.subs[sub.ID] = WebhookSubscription{ID: sub.ID, WalletID: "w_wh", AgentID: "ag_wh", URL: sub.URL, Secret: sub.Secret, EventGlobs: sub.EventGlobs, Status: WebhookSubscriptionActive, AfterEventID: 1}
-		svc, err := NewWebhookService(store, WebhookConfig{Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: failing})
+		sub.AfterEventID = 1
+		store.subs[sub.ID] = sub
+		svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher, Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: failing})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -483,7 +572,7 @@ func TestRunWebhookDeliveriesStopsAtMaxRetriesAndWindow(t *testing.T) {
 		store.deliveries[deliveryKey(sub.ID, 2)] = &WebhookDelivery{
 			EventID: 2, SubscriptionID: sub.ID, Attempts: 0, NextAt: now, Status: WebhookDeliveryPending,
 		}
-		svc, err := NewWebhookService(store, WebhookConfig{Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: failing})
+		svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher, Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: failing})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -513,7 +602,7 @@ func TestRunWebhookDeliveriesRejectsDNSRebindingWithoutHTTP(t *testing.T) {
 		calls++
 		return webhookResponse(200, "ok"), nil
 	})}
-	svc, err := NewWebhookService(store, WebhookConfig{Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client})
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher, Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,7 +632,7 @@ func TestRunWebhookDeliveriesDoesNotFollowRedirects(t *testing.T) {
 	resolver := resolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 	})
-	svc, err := NewWebhookService(store, WebhookConfig{Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client})
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher, Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -576,7 +665,7 @@ func TestRunWebhookDeliveriesRetriesTransientDNSFailure(t *testing.T) {
 		return webhookResponse(200, "ok"), nil
 	})}
 	clock := now
-	svc, err := NewWebhookService(store, WebhookConfig{
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher,
 		Now: func() time.Time { return clock }, Resolver: resolver, HTTPClient: client,
 	})
 	if err != nil {
@@ -621,7 +710,7 @@ func TestRunWebhookDeliveriesIsolatesWallets(t *testing.T) {
 	resolver := resolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 	})
-	svc, err := NewWebhookService(store, WebhookConfig{Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client})
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher, Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -648,7 +737,7 @@ func TestWebhookSubscriptionCapAndRevoke(t *testing.T) {
 	resolver := resolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 	})
-	svc, err := NewWebhookService(store, WebhookConfig{Resolver: resolver})
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher, Resolver: resolver})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -672,7 +761,7 @@ func TestWebhookSubscriptionCapAndRevoke(t *testing.T) {
 		t.Fatalf("over-cap create error = %v, want ErrWebhookSubscriptionLimit", err)
 	}
 	revoked, err := svc.RevokeSubscription(context.Background(), "w_cap", firstID)
-	if err != nil || revoked.Status != WebhookSubscriptionRevoked || len(revoked.Secret) != 0 {
+	if err != nil || revoked.Status != WebhookSubscriptionRevoked || len(revoked.SecretCiphertext) != 0 || revoked.SecretKeyID != "" {
 		t.Fatalf("revoke = %+v err=%v", revoked, err)
 	}
 	// Idempotent revoke keeps status revoked.
@@ -710,7 +799,7 @@ func TestRunWebhookDeliveriesStopsOnStoreUpdateError(t *testing.T) {
 	resolver := resolverFunc(func(context.Context, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 	})
-	svc, err := NewWebhookService(store, WebhookConfig{
+	svc, err := NewWebhookService(store, WebhookConfig{Encrypter: testWebhookCipher, Decrypter: testWebhookCipher,
 		Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client, DeliveryBatchSize: 1,
 	})
 	if err != nil {
@@ -767,6 +856,118 @@ func (r *flipResolver) count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.n
+}
+
+func TestNewWebhookServiceRequiresEncrypter(t *testing.T) {
+	if _, err := NewWebhookService(newFakeWebhookStore(), WebhookConfig{}); !errors.Is(err, ErrWebhookSecretEncrypterRequired) {
+		t.Fatalf("NewWebhookService without encrypter err = %v, want ErrWebhookSecretEncrypterRequired", err)
+	}
+}
+
+func TestRunWebhookDeliveriesDecryptFailureFailsAndAuditsWithoutSecrets(t *testing.T) {
+	store := newFakeWebhookStore()
+	sub := testSubscription("whs_badkey")
+	sub.SecretCiphertext = append([]byte(nil), sub.SecretCiphertext...)
+	sub.SecretCiphertext[len(sub.SecretCiphertext)-1] ^= 0x01
+	store.subs[sub.ID] = sub
+	now := time.Date(2026, 12, 18, 8, 0, 0, 0, time.UTC)
+	store.events = []Event{{ID: 1, WalletID: "w_wh", Type: "lease.signed", CreatedAt: now}}
+	calls := 0
+	client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return webhookResponse(200, "ok"), nil
+	})}
+	resolver := resolverFunc(func(context.Context, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	})
+	var logs bytes.Buffer
+	svc, err := NewWebhookService(store, WebhookConfig{
+		Encrypter: testWebhookCipher, Decrypter: testWebhookCipher,
+		Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client,
+		Logger: slog.New(slog.NewTextHandler(&logs, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.RunDeliveries(context.Background())
+	if err != nil || res.Failed != 1 || res.Delivered != 0 || calls != 0 {
+		t.Fatalf("run = %+v err=%v calls=%d, want failed 1 no HTTP", res, err, calls)
+	}
+	if d := store.delivery(sub.ID, 1); d.Status != WebhookDeliveryFailed || d.Attempts != 1 {
+		t.Fatalf("delivery = %+v, want failed attempts=1", d)
+	}
+	if len(store.decryptAudits) != 1 || store.decryptAudits[0] != "decrypt_failed" {
+		t.Fatalf("decrypt audits = %v, want [decrypt_failed]", store.decryptAudits)
+	}
+	if !strings.Contains(logs.String(), "webhook secret decrypt failed") || !strings.Contains(logs.String(), "whs_badkey") {
+		t.Fatalf("decrypt failure log missing expected fields: %s", logs.String())
+	}
+	// Secret plaintext and envelope bytes must never appear in logs.
+	if strings.Contains(logs.String(), "whsec_") || strings.Contains(logs.String(), string(sub.SecretCiphertext)) {
+		t.Fatal("decrypt failure log leaked secret material")
+	}
+}
+
+func TestReencryptWebhookSecretsRotatesAndAuditsBadRows(t *testing.T) {
+	id1 := secretenc.KeyID{ID: "whk", Version: 1}
+	id2 := secretenc.KeyID{ID: "whk", Version: 2}
+	key1 := bytes.Repeat([]byte{0x11}, secretenc.KeySize)
+	key2 := bytes.Repeat([]byte{0x22}, secretenc.KeySize)
+	oldCipher, err := secretenc.NewLocalKeyCipherFromRing(id1, map[secretenc.KeyID][]byte{id1: key1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCipher, err := secretenc.NewLocalKeyCipherFromRing(id2, map[secretenc.KeyID][]byte{id1: key1, id2: key2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := newFakeWebhookStore()
+	now := time.Date(2026, 12, 18, 9, 0, 0, 0, time.UTC)
+	oldEnc, err := oldCipher.Encrypt(context.Background(), []byte("whsec_reencrypt_me"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sub := testSubscription("whs_reenc")
+	sub.SecretCiphertext, sub.SecretWrappedKey = oldEnc.Ciphertext, oldEnc.WrappedKey
+	sub.SecretKeyID, sub.SecretKeyVersion = oldEnc.KeyID, oldEnc.KeyVersion
+	store.subs[sub.ID] = sub
+	// A second row references a key this provider does not hold: it must be
+	// audited and skipped without blocking the first row.
+	missing := testSubscription("whs_missingkey")
+	missing.SecretKeyID, missing.SecretKeyVersion = "gone", 9
+	store.subs[missing.ID] = missing
+	svc, err := NewWebhookService(store, WebhookConfig{
+		Encrypter: newCipher, Decrypter: newCipher,
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := svc.ReencryptSecrets(context.Background())
+	if err != nil {
+		t.Fatalf("ReencryptSecrets: %v", err)
+	}
+	if res.Scanned != 2 || res.Reencrypted != 1 || res.Failed != 1 {
+		t.Fatalf("reencrypt result = %+v, want scanned 2 reencrypted 1 failed 1", res)
+	}
+	updated := store.subs[sub.ID]
+	if updated.SecretKeyID != id2.ID || updated.SecretKeyVersion != id2.Version {
+		t.Fatalf("reencrypted key = %s/%d, want %s", updated.SecretKeyID, updated.SecretKeyVersion, id2)
+	}
+	if bytes.Equal(updated.SecretCiphertext, oldEnc.Ciphertext) || bytes.Equal(updated.SecretWrappedKey, oldEnc.WrappedKey) {
+		t.Fatal("reencrypt did not produce new envelope ciphertext")
+	}
+	plain, err := newCipher.Decrypt(context.Background(), secretenc.Encrypted{
+		Ciphertext: updated.SecretCiphertext, WrappedKey: updated.SecretWrappedKey,
+		KeyID: updated.SecretKeyID, KeyVersion: updated.SecretKeyVersion,
+	})
+	if err != nil || string(plain) != "whsec_reencrypt_me" {
+		t.Fatalf("decrypt reencrypted = %q err=%v", plain, err)
+	}
+	clear(plain)
+	if len(store.decryptAudits) != 1 || store.decryptAudits[0] != "unknown_key" {
+		t.Fatalf("decrypt audits = %v, want [unknown_key]", store.decryptAudits)
+	}
 }
 
 func TestRedactWebhookResponse(t *testing.T) {

@@ -113,6 +113,7 @@ func TestInt_EndpointKeysEndToEndShowOnceRedactedInDB(t *testing.T) {
 		Now:                        nowFunc,
 		Logger:                     redact.NewLogger(io.Discard, nil),
 		DevEphemeralPlatformSigner: true,
+		WebhookSecretEncrypter:     testWebhookSecretEncrypter(),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)

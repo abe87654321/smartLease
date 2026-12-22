@@ -9,13 +9,15 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/ql/compute-lease/internal/events"
+	"github.com/ql/compute-lease/internal/secretenc"
 )
 
 var _ events.WebhookStore = (*Store)(nil)
 
 // CreateWebhookSubscription implements events.WebhookStore: it inserts the
 // subscription and audit row in one tx, starting the delivery cursor at the
-// current maximum event id so only future events are delivered.
+// current maximum event id so only future events are delivered. Only envelope
+// ciphertext is persisted; plaintext signing secrets never reach the DB.
 func (s *Store) CreateWebhookSubscription(ctx context.Context, sub events.WebhookSubscription) (int64, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -43,16 +45,19 @@ func (s *Store) CreateWebhookSubscription(ctx context.Context, sub events.Webhoo
 		return 0, err
 	}
 	if err := q.InsertWebhookSubscription(ctx, InsertWebhookSubscriptionParams{
-		ID:           sub.ID,
-		WalletID:     sub.WalletID,
-		AgentID:      sub.AgentID,
-		Url:          sub.URL,
-		SecretHash:   sub.SecretHash,
-		SecretKey:    sub.Secret,
-		EventGlobs:   sub.EventGlobs,
-		Status:       sub.Status,
-		AfterEventID: maxID,
-		CreatedAt:    ts(sub.CreatedAt),
+		ID:               sub.ID,
+		WalletID:         sub.WalletID,
+		AgentID:          sub.AgentID,
+		Url:              sub.URL,
+		SecretHash:       sub.SecretHash,
+		SecretCiphertext: sub.SecretCiphertext,
+		SecretWrappedKey: sub.SecretWrappedKey,
+		SecretKeyID:      sub.SecretKeyID,
+		SecretKeyVersion: int32(sub.SecretKeyVersion),
+		EventGlobs:       sub.EventGlobs,
+		Status:           sub.Status,
+		AfterEventID:     maxID,
+		CreatedAt:        ts(sub.CreatedAt),
 	}); err != nil {
 		return 0, err
 	}
@@ -161,8 +166,8 @@ func (s *Store) DeleteResolvedWebhookDeliveriesBefore(ctx context.Context, befor
 	return s.q.DeleteResolvedWebhookDeliveriesBefore(ctx, ts(before))
 }
 
-// ListActiveWebhookSubscriptions implements events.WebhookStore and includes
-// the signing key needed for delivery (never exposed by list APIs).
+// ListActiveWebhookSubscriptions implements events.WebhookStore (secret-free;
+// enqueueing only needs cursor/globs).
 func (s *Store) ListActiveWebhookSubscriptions(ctx context.Context) ([]events.WebhookSubscription, error) {
 	rows, err := s.q.ListActiveWebhookSubscriptions(ctx)
 	if err != nil {
@@ -175,7 +180,6 @@ func (s *Store) ListActiveWebhookSubscriptions(ctx context.Context) ([]events.We
 			WalletID:     row.WalletID,
 			AgentID:      row.AgentID,
 			URL:          row.Url,
-			Secret:       append([]byte(nil), row.SecretKey...),
 			EventGlobs:   append([]string(nil), row.EventGlobs...),
 			Status:       row.Status,
 			AfterEventID: row.AfterEventID,
@@ -226,7 +230,8 @@ func (s *Store) AdvanceWebhookCursorAndEnqueue(ctx context.Context, subscription
 	return true, nil
 }
 
-// ListDueWebhookDeliveries implements events.WebhookStore.
+// ListDueWebhookDeliveries implements events.WebhookStore. Signing secrets are
+// returned only as envelope ciphertext for the worker to decrypt at signing.
 func (s *Store) ListDueWebhookDeliveries(ctx context.Context, now time.Time, limit int) ([]events.WebhookDelivery, error) {
 	if limit <= 0 {
 		return nil, nil
@@ -245,14 +250,17 @@ func (s *Store) ListDueWebhookDeliveries(ctx context.Context, now time.Time, lim
 			agentID = row.AgentID.String
 		}
 		out = append(out, events.WebhookDelivery{
-			EventID:        row.EventID,
-			SubscriptionID: row.SubscriptionID,
-			Attempts:       int(row.Attempts),
-			NextAt:         timeFrom(row.NextAt),
-			Status:         row.Status,
-			CreatedAt:      timeFrom(row.DeliveryCreatedAt),
-			URL:            row.Url,
-			Secret:         append([]byte(nil), row.SecretKey...),
+			EventID:          row.EventID,
+			SubscriptionID:   row.SubscriptionID,
+			Attempts:         int(row.Attempts),
+			NextAt:           timeFrom(row.NextAt),
+			Status:           row.Status,
+			CreatedAt:        timeFrom(row.DeliveryCreatedAt),
+			URL:              row.Url,
+			SecretCiphertext: append([]byte(nil), row.SecretCiphertext...),
+			SecretWrappedKey: append([]byte(nil), row.SecretWrappedKey...),
+			SecretKeyID:      row.SecretKeyID,
+			SecretKeyVersion: int(row.SecretKeyVersion),
 			Event: events.Event{
 				ID:        row.EventID,
 				WalletID:  row.WalletID,
@@ -276,6 +284,74 @@ func (s *Store) UpdateWebhookDelivery(ctx context.Context, subscriptionID string
 		NextAt:         ts(nextAt),
 	})
 	return err
+}
+
+// ListWebhookSubscriptionsNeedingReencrypt implements key rotation: it returns
+// rows whose envelope key differs from the active KEK, ordered by id after
+// afterID. Only envelope fields are returned.
+func (s *Store) ListWebhookSubscriptionsNeedingReencrypt(ctx context.Context, activeKeyID string, activeKeyVersion int, afterID string, limit int) ([]events.WebhookSubscription, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := s.q.ListWebhookSubscriptionsNeedingReencrypt(ctx, ListWebhookSubscriptionsNeedingReencryptParams{
+		ActiveKeyID:      activeKeyID,
+		ActiveKeyVersion: int32(activeKeyVersion),
+		AfterID:          afterID,
+		RowLimit:         int32(limit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]events.WebhookSubscription, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, events.WebhookSubscription{
+			ID:               row.ID,
+			SecretCiphertext: append([]byte(nil), row.SecretCiphertext...),
+			SecretWrappedKey: append([]byte(nil), row.SecretWrappedKey...),
+			SecretKeyID:      row.SecretKeyID,
+			SecretKeyVersion: int(row.SecretKeyVersion),
+		})
+	}
+	return out, nil
+}
+
+// UpdateWebhookSubscriptionSecret replaces the envelope only if the row still
+// carries the expected old key id/version (guarded race with rotation).
+func (s *Store) UpdateWebhookSubscriptionSecret(ctx context.Context, subscriptionID, oldKeyID string, oldKeyVersion int, enc secretenc.Encrypted) (bool, error) {
+	rows, err := s.q.UpdateWebhookSubscriptionSecret(ctx, UpdateWebhookSubscriptionSecretParams{
+		SecretCiphertext:    enc.Ciphertext,
+		SecretWrappedKey:    enc.WrappedKey,
+		SecretKeyID:         enc.KeyID,
+		SecretKeyVersion:    int32(enc.KeyVersion),
+		ID:                  subscriptionID,
+		OldSecretKeyID:      oldKeyID,
+		OldSecretKeyVersion: int32(oldKeyVersion),
+	})
+	if err != nil {
+		return false, err
+	}
+	return rows == 1, nil
+}
+
+// AuditWebhookDecryptFailure records a decrypt failure without ciphertext or
+// plaintext. The row is scoped to the subscription's agent when present.
+func (s *Store) AuditWebhookDecryptFailure(ctx context.Context, subscriptionID string, now time.Time, reason string) error {
+	agentID, err := s.q.GetWebhookSubscriptionAgentID(ctx, subscriptionID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	return s.q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(agentID),
+		UserID:       pgtype.Text{},
+		Action:       "webhook.secret_decrypt_failed",
+		ParamsDigest: nil,
+		Result:       nullableText(reason),
+		LedgerSeq:    pgtype.Int8{},
+		CreatedAt:    ts(now),
+	})
 }
 
 var _ = pgtype.Text{}

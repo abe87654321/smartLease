@@ -108,6 +108,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"route_preferences",
 		"route_changes",
 		"recovery_codes",
+		"node_tunnel_credentials",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -279,8 +280,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	mustExec(t, ctx, db, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at) VALUES ('ek_1', 'ls_1', '\x01', 'abcd', now())`)
 	mustExec(t, ctx, db, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at) VALUES ('cn-gd', 1, 'lease.signed', 'ls_1', '{}', '\x00', '\x01', now())`)
 	mustExec(t, ctx, db, `INSERT INTO usage_batches (node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end) VALUES ('nd_1', 'b_1', 'ls_1', 10, 20, 0, now(), now() + interval '1 minute')`)
-	mustExec(t, ctx, db, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_key, event_globs, status, after_event_id, created_at) VALUES ('whs_1', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', '\x01', ARRAY['lease.*'], 'active', 0, now())`)
-	if _, err := db.ExecContext(ctx, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_key, event_globs, status, after_event_id, created_at) VALUES ('whs_bad', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', '\x01', ARRAY['*'], 'bogus', 0, now())`); err == nil {
+	mustExec(t, ctx, db, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version, event_globs, status, after_event_id, created_at) VALUES ('whs_1', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', decode(repeat('aa', 32), 'hex'), decode(repeat('bb', 32), 'hex'), 'dev-key', 1, ARRAY['lease.*'], 'active', 0, now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version, event_globs, status, after_event_id, created_at) VALUES ('whs_bad', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', decode(repeat('aa', 32), 'hex'), decode(repeat('bb', 32), 'hex'), 'dev-key', 1, ARRAY['*'], 'bogus', 0, now())`); err == nil {
 		t.Fatal("invalid webhook subscription status was accepted, want CHECK violation")
 	}
 	mustExec(t, ctx, db, `INSERT INTO webhook_deliveries (event_id, subscription_id, attempts, next_at, status, created_at) VALUES (1, 'whs_1', 0, now(), 'pending', now())`)
@@ -920,9 +921,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM token_sessions`).Scan(&sessionCount); err != nil || sessionCount < 2 {
 		t.Fatalf("token_sessions after 0029 down = %d err=%v, want the rows to survive the column drop", sessionCount, err)
 	}
-	// Back to head so the full rollback below exercises the whole chain.
-	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head (35): %v", err)
+	// Back to 35 so the next sections can step through 0030..0037.
+	if err := goose.UpToContext(ctx, db, dir, 35); err != nil {
+		t.Fatalf("goose up to 35: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 35)
 
@@ -1057,9 +1058,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		VALUES ('ts_34y', 'ct_flow', 'ek_flow', 'pd_1', '\x45', 'wxyz', 'cn-gd', now(), now() + interval '1 hour', 'fastest')`); err == nil {
 		t.Fatal("token session strategy 'fastest' accepted after 0034 down, want old CHECK violation")
 	}
-	// Back to head so the full rollback below exercises the whole chain.
-	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head after 0034 down: %v", err)
+	// Back to 35 so the next sections can step through 0035..0037.
+	if err := goose.UpToContext(ctx, db, dir, 35); err != nil {
+		t.Fatalf("goose up to 35 after 0034 down: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 35)
 
@@ -1083,11 +1084,77 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	assertGooseVersion(t, ctx, db, 34)
 	assertTableExists(t, ctx, db, "recovery_codes", false)
-	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head after 0035 down: %v", err)
+	if err := goose.UpToContext(ctx, db, dir, 35); err != nil {
+		t.Fatalf("goose up to 35 after 0035 down: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 35)
 	assertTableExists(t, ctx, db, "recovery_codes", true)
+
+	// 0036: audit M4 per-node tunnel credentials (hashed token, node FK,
+	// version check, revoked_at).
+	if err := goose.UpToContext(ctx, db, dir, 36); err != nil {
+		t.Fatalf("goose up to 36: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 36)
+	assertTableExists(t, ctx, db, "node_tunnel_credentials", true)
+	mustExec(t, ctx, db, `INSERT INTO node_tunnel_credentials (node_id, token_hash, credential_version, issued_at)
+		VALUES ('nd_1', '\x3636363636363636363636363636363636363636363636363636363636363636', 1, now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_tunnel_credentials (node_id, token_hash, credential_version, issued_at)
+		VALUES ('nd_1', '\x3737373737373737373737373737373737373737373737373737373737373737', 2, now())`); err == nil {
+		t.Fatal("second tunnel credential for same node accepted, want PRIMARY KEY violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_tunnel_credentials (node_id, token_hash, credential_version, issued_at)
+		VALUES ('nd_missing', '\x3838383838383838383838383838383838383838383838383838383838383838', 1, now())`); err == nil {
+		t.Fatal("tunnel credential for missing node accepted, want FK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO node_tunnel_credentials (node_id, token_hash, credential_version, issued_at)
+		VALUES ('nd_badver', '\x3939393939393939393939393939393939393939393939393939393939393939', 0, now())`); err == nil {
+		t.Fatal("tunnel credential with version 0 accepted, want CHECK violation")
+	}
+
+	// 0037: audit M5 webhook secret envelope encryption. The legacy plaintext
+	// secret_key column is gone; only ciphertext + KEK metadata remain.
+	if err := goose.UpToContext(ctx, db, dir, 37); err != nil {
+		t.Fatalf("goose up to 37: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 37)
+	var legacySecretCol, encryptedCols int
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*)::int FROM information_schema.columns WHERE table_name='webhook_subscriptions' AND column_name='secret_key'),
+		(SELECT count(*)::int FROM information_schema.columns WHERE table_name='webhook_subscriptions' AND column_name IN ('secret_ciphertext','secret_wrapped_key','secret_key_id','secret_key_version'))`).
+		Scan(&legacySecretCol, &encryptedCols); err != nil {
+		t.Fatalf("inspect webhook subscription columns: %v", err)
+	}
+	if legacySecretCol != 0 || encryptedCols != 4 {
+		t.Fatalf("webhook secret columns legacy=%d encrypted=%d, want 0/4", legacySecretCol, encryptedCols)
+	}
+	mustExec(t, ctx, db, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version, event_globs, status, after_event_id, created_at)
+		VALUES ('whs_env', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', decode(repeat('aa', 32), 'hex'), decode(repeat('bb', 32), 'hex'), 'dev-key', 1, ARRAY['lease.*'], 'active', 0, now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version, event_globs, status, after_event_id, created_at)
+		VALUES ('whs_plain', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', '\x01', '\x02', 'dev-key', 1, ARRAY['*'], 'active', 0, now())`); err == nil {
+		t.Fatal("short webhook secret envelope accepted, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO webhook_subscriptions (id, wallet_id, agent_id, url, secret_hash, secret_key, event_globs, status, after_event_id, created_at)
+		VALUES ('whs_legacy', 'w_1', 'ag_1', 'https://example.com/hook', '\x00', '\x01', ARRAY['*'], 'active', 0, now())`); err == nil {
+		t.Fatal("legacy plaintext secret_key column still accepted")
+	}
+	if err := goose.DownToContext(ctx, db, dir, 36); err != nil {
+		t.Fatalf("goose down to 36: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 36)
+	if err := db.QueryRowContext(ctx, `SELECT
+		(SELECT count(*)::int FROM information_schema.columns WHERE table_name='webhook_subscriptions' AND column_name='secret_key'),
+		(SELECT count(*)::int FROM information_schema.columns WHERE table_name='webhook_subscriptions' AND column_name IN ('secret_ciphertext','secret_wrapped_key','secret_key_id','secret_key_version'))`).
+		Scan(&legacySecretCol, &encryptedCols); err != nil {
+		t.Fatalf("inspect webhook columns after 0037 down: %v", err)
+	}
+	if legacySecretCol != 1 || encryptedCols != 0 {
+		t.Fatalf("after 0037 down legacy=%d encrypted=%d, want 1/0", legacySecretCol, encryptedCols)
+	}
+	if err := goose.UpToContext(ctx, db, dir, 37); err != nil {
+		t.Fatalf("goose up to 37 after 0037 down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 37)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {

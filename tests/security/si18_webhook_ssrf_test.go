@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ql/compute-lease/internal/events"
+	"github.com/ql/compute-lease/internal/secretenc"
 )
 
 type si18Resolver struct {
@@ -66,7 +67,6 @@ func (s *si18Store) ListActiveWebhookSubscriptions(context.Context) ([]events.We
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	out := s.sub
-	out.Secret = append([]byte(nil), s.sub.Secret...)
 	return []events.WebhookSubscription{out}, nil
 }
 
@@ -117,7 +117,10 @@ func (s *si18Store) ListDueWebhookDeliveries(_ context.Context, now time.Time, _
 		}
 		item := *d
 		item.URL = s.sub.URL
-		item.Secret = append([]byte(nil), s.sub.Secret...)
+		item.SecretCiphertext = append([]byte(nil), s.sub.SecretCiphertext...)
+		item.SecretWrappedKey = append([]byte(nil), s.sub.SecretWrappedKey...)
+		item.SecretKeyID = s.sub.SecretKeyID
+		item.SecretKeyVersion = s.sub.SecretKeyVersion
 		item.Event = *ev
 		out = append(out, item)
 	}
@@ -133,6 +136,32 @@ func (s *si18Store) UpdateWebhookDelivery(_ context.Context, _ string, eventID i
 		d.NextAt = nextAt
 	}
 	return nil
+}
+
+func (s *si18Store) ListWebhookSubscriptionsNeedingReencrypt(context.Context, string, int, string, int) ([]events.WebhookSubscription, error) {
+	return nil, nil
+}
+
+func (s *si18Store) UpdateWebhookSubscriptionSecret(context.Context, string, string, int, secretenc.Encrypted) (bool, error) {
+	return false, nil
+}
+
+func (s *si18Store) AuditWebhookDecryptFailure(context.Context, string, time.Time, string) error {
+	return nil
+}
+
+func si18Cipher(t *testing.T) *secretenc.LocalKeyCipher {
+	t.Helper()
+	id := secretenc.KeyID{ID: "si18-webhook-key", Version: 1}
+	key := make([]byte, secretenc.KeySize)
+	for i := range key {
+		key[i] = byte(i + 1)
+	}
+	c, err := secretenc.NewLocalKeyCipherFromRing(id, map[secretenc.KeyID][]byte{id: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
 }
 
 // SI-18: webhook SSRF is blocked at registration and at delivery. URLs to
@@ -169,8 +198,10 @@ func TestSec_SI18_WebhookSSRFBlocked(t *testing.T) {
 		calls++
 		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("ok")), Header: make(http.Header)}, nil
 	})}
+	cipher := si18Cipher(t)
 	svc, err := events.NewWebhookService(store, events.WebhookConfig{
 		Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client,
+		Encrypter: cipher, Decrypter: cipher,
 	})
 	if err != nil {
 		t.Fatal(err)

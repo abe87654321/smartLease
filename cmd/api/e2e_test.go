@@ -113,6 +113,7 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 		Logger:                     redact.NewLogger(&logBuf, nil),
 		DevFakePayments:            true,
 		DevEphemeralPlatformSigner: true,
+		WebhookSecretEncrypter:     testWebhookSecretEncrypter(),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)
@@ -748,6 +749,7 @@ func TestInt_A010CLIEndToEnd(t *testing.T) {
 		City:                       func(string) string { return "Test City" },
 		Logger:                     redact.NewLogger(io.Discard, nil),
 		DevEphemeralPlatformSigner: true,
+		WebhookSecretEncrypter:     testWebhookSecretEncrypter(),
 	})
 	if err != nil {
 		t.Fatalf("NewHandler: %v", err)

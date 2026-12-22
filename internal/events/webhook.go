@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ql/compute-lease/internal/redact"
+	"github.com/ql/compute-lease/internal/secretenc"
 )
 
 const (
@@ -58,35 +59,49 @@ var (
 	// ErrWebhookSubscriptionNotFound is returned when a subscription does not
 	// exist in the wallet.
 	ErrWebhookSubscriptionNotFound = errors.New("events: webhook subscription not found")
+	// ErrWebhookSecretEncrypterRequired is returned when no secret encryption
+	// provider is configured (audit M5: plaintext storage is never allowed).
+	ErrWebhookSecretEncrypterRequired = errors.New("events: webhook secret encrypter is required")
+	// ErrWebhookSecretDecrypterRequired is returned when a worker operation
+	// needs to decrypt webhook secrets without a configured decrypter.
+	ErrWebhookSecretDecrypterRequired = errors.New("events: webhook secret decrypter is required")
 )
 
-// WebhookSubscription is a registered webhook endpoint. Secret fields are
-// populated only for internal delivery/creation paths and never by list APIs.
+// WebhookSubscription is a registered webhook endpoint. Secret material is
+// stored only as envelope ciphertext (never plaintext) and is never returned
+// by list/revoke APIs.
 type WebhookSubscription struct {
-	ID           string
-	WalletID     string
-	AgentID      string
-	URL          string
-	SecretHash   []byte
-	Secret       []byte
-	EventGlobs   []string
-	Status       string
-	AfterEventID int64
-	CreatedAt    time.Time
+	ID               string
+	WalletID         string
+	AgentID          string
+	URL              string
+	SecretHash       []byte
+	SecretCiphertext []byte
+	SecretWrappedKey []byte
+	SecretKeyID      string
+	SecretKeyVersion int
+	EventGlobs       []string
+	Status           string
+	AfterEventID     int64
+	CreatedAt        time.Time
 }
 
 // WebhookDelivery is a due outbox delivery joined with its subscription and
-// event data.
+// event data. Secret fields carry the encrypted envelope; the worker decrypts
+// immediately before HMAC computation and clears the plaintext buffer.
 type WebhookDelivery struct {
-	EventID        int64
-	SubscriptionID string
-	Attempts       int
-	NextAt         time.Time
-	Status         string
-	CreatedAt      time.Time
-	URL            string
-	Secret         []byte
-	Event          Event
+	EventID          int64
+	SubscriptionID   string
+	Attempts         int
+	NextAt           time.Time
+	Status           string
+	CreatedAt        time.Time
+	URL              string
+	SecretCiphertext []byte
+	SecretWrappedKey []byte
+	SecretKeyID      string
+	SecretKeyVersion int
+	Event            Event
 }
 
 // CreateSubscriptionInput registers one wallet webhook subscription.
@@ -113,8 +128,15 @@ type WebhookRunResult struct {
 	Failed        int
 }
 
+// WebhookReencryptResult summarizes one key-rotation re-encryption pass.
+type WebhookReencryptResult struct {
+	Scanned     int
+	Reencrypted int
+	Failed      int
+}
+
 // WebhookStore is the persistence contract for webhook subscriptions and
-// deliveries.
+// deliveries. Stores only ever see envelope ciphertext for signing secrets.
 type WebhookStore interface {
 	CreateWebhookSubscription(ctx context.Context, sub WebhookSubscription) (afterEventID int64, err error)
 	ListWebhookSubscriptions(ctx context.Context, walletID string) ([]WebhookSubscription, error)
@@ -124,6 +146,9 @@ type WebhookStore interface {
 	AdvanceWebhookCursorAndEnqueue(ctx context.Context, subscriptionID string, expectedAfter, newAfter int64, eventIDs []int64, now time.Time) (bool, error)
 	ListDueWebhookDeliveries(ctx context.Context, now time.Time, limit int) ([]WebhookDelivery, error)
 	UpdateWebhookDelivery(ctx context.Context, subscriptionID string, eventID int64, attempts int, status string, nextAt time.Time) error
+	ListWebhookSubscriptionsNeedingReencrypt(ctx context.Context, activeKeyID string, activeKeyVersion int, afterID string, limit int) ([]WebhookSubscription, error)
+	UpdateWebhookSubscriptionSecret(ctx context.Context, subscriptionID, oldKeyID string, oldKeyVersion int, enc secretenc.Encrypted) (bool, error)
+	AuditWebhookDecryptFailure(ctx context.Context, subscriptionID string, now time.Time, reason string) error
 }
 
 // WebhookConfig configures a WebhookService.
@@ -135,6 +160,11 @@ type WebhookConfig struct {
 	DeliveryTimeout   time.Duration
 	DeliveryBatchSize int
 	EnqueueBatchSize  int
+	// Encrypter seals new webhook signing secrets (required).
+	Encrypter secretenc.Encrypter
+	// Decrypter opens stored envelopes on delivery/re-encryption. Only the
+	// worker path needs it; the API read/create path can run without it.
+	Decrypter secretenc.Decrypter
 }
 
 // WebhookService manages webhook subscriptions and signed outbox delivery.
@@ -147,12 +177,19 @@ type WebhookService struct {
 	deliveryTimeout   time.Duration
 	deliveryBatchSize int
 	enqueueBatchSize  int
+	encrypter         secretenc.Encrypter
+	decrypter         secretenc.Decrypter
 }
+
+const webhookReencryptBatchSize = 100
 
 // NewWebhookService builds the webhook subscription/delivery service.
 func NewWebhookService(store WebhookStore, cfg WebhookConfig) (*WebhookService, error) {
 	if store == nil {
 		return nil, errors.New("events: webhook store is required")
+	}
+	if cfg.Encrypter == nil {
+		return nil, ErrWebhookSecretEncrypterRequired
 	}
 	if cfg.Now == nil {
 		cfg.Now = time.Now
@@ -189,6 +226,8 @@ func NewWebhookService(store WebhookStore, cfg WebhookConfig) (*WebhookService, 
 		deliveryTimeout:   cfg.DeliveryTimeout,
 		deliveryBatchSize: cfg.DeliveryBatchSize,
 		enqueueBatchSize:  cfg.EnqueueBatchSize,
+		encrypter:         cfg.Encrypter,
+		decrypter:         cfg.Decrypter,
 	}, nil
 }
 
@@ -317,7 +356,8 @@ func randomHex(n int) (string, error) {
 }
 
 // CreateSubscription validates the URL/globs, creates a random show-once HMAC
-// secret and stores only its hash plus the retrievable signing key.
+// secret, stores only its hash and envelope ciphertext, and returns the
+// plaintext secret once.
 func (s *WebhookService) CreateSubscription(ctx context.Context, in CreateSubscriptionInput) (SubscriptionResult, error) {
 	walletID := strings.TrimSpace(in.WalletID)
 	agentID := strings.TrimSpace(in.AgentID)
@@ -343,18 +383,28 @@ func (s *WebhookService) CreateSubscription(ctx context.Context, in CreateSubscr
 		return SubscriptionResult{}, fmt.Errorf("events: generate webhook secret: %w", err)
 	}
 	secret := WebhookSecretPrefix + base64.RawURLEncoding.EncodeToString(secretRaw)
+	clear(secretRaw)
 	secretHash := sha256.Sum256([]byte(secret))
+	plain := []byte(secret)
+	enc, err := s.encrypter.Encrypt(ctx, plain)
+	clear(plain)
+	if err != nil {
+		return SubscriptionResult{}, fmt.Errorf("events: encrypt webhook secret: %w", err)
+	}
 	now := s.now().UTC().Truncate(time.Microsecond)
 	sub := WebhookSubscription{
-		ID:         "whs_" + idSuffix,
-		WalletID:   walletID,
-		AgentID:    agentID,
-		URL:        in.URL,
-		SecretHash: secretHash[:],
-		Secret:     []byte(secret),
-		EventGlobs: globs,
-		Status:     WebhookSubscriptionActive,
-		CreatedAt:  now,
+		ID:               "whs_" + idSuffix,
+		WalletID:         walletID,
+		AgentID:          agentID,
+		URL:              in.URL,
+		SecretHash:       secretHash[:],
+		SecretCiphertext: enc.Ciphertext,
+		SecretWrappedKey: enc.WrappedKey,
+		SecretKeyID:      enc.KeyID,
+		SecretKeyVersion: enc.KeyVersion,
+		EventGlobs:       globs,
+		Status:           WebhookSubscriptionActive,
+		CreatedAt:        now,
 	}
 	afterID, err := s.store.CreateWebhookSubscription(ctx, sub)
 	if err != nil {
@@ -362,9 +412,16 @@ func (s *WebhookService) CreateSubscription(ctx context.Context, in CreateSubscr
 	}
 	sub.AfterEventID = afterID
 	resultSub := sub
-	resultSub.Secret = nil
-	resultSub.SecretHash = nil
+	stripWebhookSecrets(&resultSub)
 	return SubscriptionResult{Subscription: resultSub, Secret: secret}, nil
+}
+
+func stripWebhookSecrets(sub *WebhookSubscription) {
+	sub.SecretHash = nil
+	sub.SecretCiphertext = nil
+	sub.SecretWrappedKey = nil
+	sub.SecretKeyID = ""
+	sub.SecretKeyVersion = 0
 }
 
 // ListSubscriptions lists wallet subscriptions without any secret material.
@@ -378,8 +435,7 @@ func (s *WebhookService) ListSubscriptions(ctx context.Context, walletID string)
 	}
 	out := make([]WebhookSubscription, 0, len(subs))
 	for _, sub := range subs {
-		sub.Secret = nil
-		sub.SecretHash = nil
+		stripWebhookSecrets(&sub)
 		sub.EventGlobs = append([]string(nil), sub.EventGlobs...)
 		out = append(out, sub)
 	}
@@ -402,8 +458,7 @@ func (s *WebhookService) RevokeSubscription(ctx context.Context, walletID, subsc
 	if err != nil {
 		return WebhookSubscription{}, err
 	}
-	sub.Secret = nil
-	sub.SecretHash = nil
+	stripWebhookSecrets(&sub)
 	sub.EventGlobs = append([]string(nil), sub.EventGlobs...)
 	return sub, nil
 }
@@ -552,9 +607,22 @@ func (s *WebhookService) deliverOne(ctx context.Context, d WebhookDelivery, now 
 		return s.recordFailure(ctx, d, now, res, err)
 	}
 	// Stamp each attempt at signing time so long ticks cannot push late
-	// deliveries outside the receiver's 5-minute skew window.
+	// deliveries outside the receiver's 5-minute skew window. Decrypt the
+	// envelope only here, immediately before HMAC computation, and clear the
+	// plaintext key buffer right after signing (audit M5).
+	if s.decrypter == nil {
+		return s.failSecretDecrypt(ctx, d, now, res, "decrypter_unavailable")
+	}
+	secret, err := s.decrypter.Decrypt(ctx, secretenc.Encrypted{
+		Ciphertext: d.SecretCiphertext, WrappedKey: d.SecretWrappedKey,
+		KeyID: d.SecretKeyID, KeyVersion: d.SecretKeyVersion,
+	})
+	if err != nil {
+		return s.failSecretDecrypt(ctx, d, now, res, secretDecryptReason(err))
+	}
 	ts := s.now().UTC().Unix()
-	sig := ComputeWebhookSignature(d.Secret, ts, body)
+	sig := ComputeWebhookSignature(secret, ts, body)
+	clear(secret)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("User-Agent", "compute-lease-webhook/1.1")
 	req.Header.Set(WebhookSignatureHeader, fmt.Sprintf("t=%d,v1=%s", ts, sig))
@@ -581,6 +649,94 @@ func (s *WebhookService) deliverOne(ctx context.Context, d WebhookDelivery, now 
 		return nil
 	}
 	return s.recordFailure(ctx, d, now, res, deliveryErr)
+}
+
+func secretDecryptReason(err error) string {
+	switch {
+	case errors.Is(err, secretenc.ErrUnknownKey):
+		return "unknown_key"
+	case errors.Is(err, secretenc.ErrDecryptFailed):
+		return "decrypt_failed"
+	default:
+		return "decrypt_error"
+	}
+}
+
+func (s *WebhookService) failSecretDecrypt(ctx context.Context, d WebhookDelivery, now time.Time, res *WebhookRunResult, reason string) error {
+	attempts := d.Attempts + 1
+	if err := s.store.UpdateWebhookDelivery(ctx, d.SubscriptionID, d.EventID, attempts, WebhookDeliveryFailed, now); err != nil {
+		return err
+	}
+	s.auditSecretDecryptFailure(ctx, d.SubscriptionID, now, reason)
+	res.Failed++
+	return nil
+}
+
+func (s *WebhookService) auditSecretDecryptFailure(ctx context.Context, subscriptionID string, now time.Time, reason string) {
+	if s.logger != nil {
+		s.logger.Warn("webhook secret decrypt failed",
+			"subscription_id", subscriptionID,
+			"reason", reason)
+	}
+	if err := s.store.AuditWebhookDecryptFailure(ctx, subscriptionID, now, reason); err != nil && s.logger != nil {
+		s.logger.Warn("webhook secret decrypt failure audit write failed",
+			"subscription_id", subscriptionID,
+			"reason", reason,
+			"error", redact.Redact(err.Error()))
+	}
+}
+
+// ReencryptSecrets walks subscriptions whose envelope was sealed under an
+// older KEK and re-encrypts them under the active key (key rotation path,
+// audit M5). Rows that fail to decrypt are audited/logged without logging
+// ciphertext or plaintext and left for operator inspection; the cursor still
+// advances so one bad row cannot block the rotation pass.
+func (s *WebhookService) ReencryptSecrets(ctx context.Context) (WebhookReencryptResult, error) {
+	var res WebhookReencryptResult
+	if s.decrypter == nil {
+		return res, ErrWebhookSecretDecrypterRequired
+	}
+	active := s.encrypter.CurrentKey()
+	afterID := ""
+	for page := 0; page < maxWebhookEnqueuePages; page++ {
+		subs, err := s.store.ListWebhookSubscriptionsNeedingReencrypt(ctx, active.ID, active.Version, afterID, webhookReencryptBatchSize)
+		if err != nil {
+			return res, err
+		}
+		if len(subs) == 0 {
+			return res, nil
+		}
+		now := s.now().UTC().Truncate(time.Microsecond)
+		for _, sub := range subs {
+			res.Scanned++
+			afterID = sub.ID
+			plain, err := s.decrypter.Decrypt(ctx, secretenc.Encrypted{
+				Ciphertext: sub.SecretCiphertext, WrappedKey: sub.SecretWrappedKey,
+				KeyID: sub.SecretKeyID, KeyVersion: sub.SecretKeyVersion,
+			})
+			if err != nil {
+				s.auditSecretDecryptFailure(ctx, sub.ID, now, secretDecryptReason(err))
+				res.Failed++
+				continue
+			}
+			enc, err := s.encrypter.Encrypt(ctx, plain)
+			clear(plain)
+			if err != nil {
+				return res, fmt.Errorf("events: re-encrypt webhook secret %s: %w", sub.ID, err)
+			}
+			updated, err := s.store.UpdateWebhookSubscriptionSecret(ctx, sub.ID, sub.SecretKeyID, sub.SecretKeyVersion, enc)
+			if err != nil {
+				return res, err
+			}
+			if updated {
+				res.Reencrypted++
+			}
+		}
+		if len(subs) < webhookReencryptBatchSize {
+			return res, nil
+		}
+	}
+	return res, nil
 }
 
 func (s *WebhookService) recordFailure(ctx context.Context, d WebhookDelivery, now time.Time, res *WebhookRunResult, attemptErr error) error {

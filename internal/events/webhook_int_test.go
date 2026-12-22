@@ -13,8 +13,11 @@ import (
 	"testing"
 	"time"
 
+	"bytes"
+
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/events"
+	"github.com/ql/compute-lease/internal/secretenc"
 )
 
 type intResolver struct{}
@@ -69,8 +72,16 @@ func TestInt_WebhookSubscriptionDeliveryPersistence(t *testing.T) {
 		}
 		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
 	})}
+	keyID := secretenc.KeyID{ID: "int-webhook-key", Version: 1}
+	cipher, err := secretenc.NewLocalKeyCipherFromRing(keyID, map[secretenc.KeyID][]byte{
+		keyID: bytes.Repeat([]byte{0x24}, secretenc.KeySize),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	svc, err := events.NewWebhookService(db.NewStore(pool), events.WebhookConfig{
 		Now: func() time.Time { return now }, Resolver: intResolver{}, HTTPClient: client,
+		Encrypter: cipher, Decrypter: cipher,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -82,17 +93,31 @@ func TestInt_WebhookSubscriptionDeliveryPersistence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateSubscription: %v", err)
 	}
-	// DB stores secret hash + retrievable signing key, and cursor starts at max event id.
-	var storedHash, storedKey []byte
+	// DB stores secret hash + envelope ciphertext (never plaintext), and the
+	// cursor starts at the max event id.
+	var storedHash, storedCiphertext, storedWrapped []byte
+	var storedKeyID string
+	var storedKeyVersion int
 	var afterID int64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT secret_hash, secret_key, after_event_id FROM webhook_subscriptions WHERE id = $1`, res.Subscription.ID).
-		Scan(&storedHash, &storedKey, &afterID); err != nil {
+	if err := sqlDB.QueryRowContext(ctx, `SELECT secret_hash, secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version, after_event_id FROM webhook_subscriptions WHERE id = $1`, res.Subscription.ID).
+		Scan(&storedHash, &storedCiphertext, &storedWrapped, &storedKeyID, &storedKeyVersion, &afterID); err != nil {
 		t.Fatalf("query subscription: %v", err)
 	}
 	wantHash := sha256.Sum256([]byte(res.Secret))
-	if string(storedHash) != string(wantHash[:]) || string(storedKey) != res.Secret {
-		t.Fatalf("stored secret material mismatch")
+	if string(storedHash) != string(wantHash[:]) {
+		t.Fatal("stored secret hash mismatch")
 	}
+	if len(storedCiphertext) == 0 || len(storedWrapped) == 0 || storedKeyID != keyID.ID || storedKeyVersion != keyID.Version {
+		t.Fatalf("stored secret envelope missing: key=%s/%d ct=%d wrap=%d", storedKeyID, storedKeyVersion, len(storedCiphertext), len(storedWrapped))
+	}
+	if bytes.Contains(storedCiphertext, []byte(res.Secret)) || bytes.Contains(storedWrapped, []byte(res.Secret)) {
+		t.Fatal("DB stored plaintext webhook secret bytes")
+	}
+	plain, err := cipher.Decrypt(ctx, secretenc.Encrypted{Ciphertext: storedCiphertext, WrappedKey: storedWrapped, KeyID: storedKeyID, KeyVersion: storedKeyVersion})
+	if err != nil || string(plain) != res.Secret {
+		t.Fatalf("stored envelope decrypt = %q err=%v", plain, err)
+	}
+	clear(plain)
 	if afterID != oldEventID {
 		t.Fatalf("after_event_id = %d, want %d (old event not backfilled)", afterID, oldEventID)
 	}
@@ -129,7 +154,8 @@ func TestInt_WebhookSubscriptionDeliveryPersistence(t *testing.T) {
 
 	// List is secret-free.
 	listed, err := svc.ListSubscriptions(ctx, walletID)
-	if err != nil || len(listed) != 1 || len(listed[0].Secret) != 0 || len(listed[0].SecretHash) != 0 {
+	if err != nil || len(listed) != 1 || len(listed[0].SecretHash) != 0 || len(listed[0].SecretCiphertext) != 0 ||
+		len(listed[0].SecretWrappedKey) != 0 || listed[0].SecretKeyID != "" {
 		t.Fatalf("ListSubscriptions = %+v err=%v", listed, err)
 	}
 	var payload []byte
@@ -212,5 +238,148 @@ func TestInt_WebhookSubscriptionDeliveryPersistence(t *testing.T) {
 	if err := sqlDB.QueryRowContext(ctx, `SELECT count(*) FROM webhook_deliveries WHERE subscription_id = $1 AND event_id IN (9003, 9004)`,
 		res.Subscription.ID).Scan(&kept); err != nil || kept != 2 {
 		t.Fatalf("kept delivery rows = %d err=%v, want 2", kept, err)
+	}
+}
+
+func TestInt_WebhookSecretRotationAndDecryptFailureAudit(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	pool, sqlDB := openEventsTestPool(t)
+	// ReencryptSecrets scans every subscription in the database; start from a
+	// clean webhook table so a shared TEST_DATABASE_URL run is deterministic.
+	if _, err := sqlDB.ExecContext(ctx, `TRUNCATE webhook_deliveries, webhook_subscriptions`); err != nil {
+		t.Fatalf("truncate webhook tables: %v", err)
+	}
+
+	suffix := time.Now().UnixNano()
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	userID := fmt.Sprintf("u_whrot_%d", suffix)
+	walletID := fmt.Sprintf("w_whrot_%d", suffix)
+	agentID := fmt.Sprintf("ag_whrot_%d", suffix)
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO users (id, created_at) VALUES ($1, now())`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'cn-gd', 'CNY', 0, 0)`, walletID, userID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'rotation agent', $3, 'ed25519:00000010', 'active', now())`, agentID, walletID, []byte{10}); err != nil {
+		t.Fatal(err)
+	}
+
+	id1 := secretenc.KeyID{ID: "whk", Version: 1}
+	id2 := secretenc.KeyID{ID: "whk", Version: 2}
+	key1 := bytes.Repeat([]byte{0x31}, secretenc.KeySize)
+	key2 := bytes.Repeat([]byte{0x32}, secretenc.KeySize)
+	oldCipher, err := secretenc.NewLocalKeyCipherFromRing(id1, map[secretenc.KeyID][]byte{id1: key1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	newCipher, err := secretenc.NewLocalKeyCipherFromRing(id2, map[secretenc.KeyID][]byte{id1: key1, id2: key2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	resolver := intResolver{}
+	oldSvc, err := events.NewWebhookService(db.NewStore(pool), events.WebhookConfig{
+		Now: func() time.Time { return now }, Resolver: resolver,
+		Encrypter: oldCipher, Decrypter: oldCipher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	good, err := oldSvc.CreateSubscription(ctx, events.CreateSubscriptionInput{
+		WalletID: walletID, AgentID: agentID,
+		URL: "https://hooks.example.com/good", EventGlobs: []string{"lease.*"},
+	})
+	if err != nil {
+		t.Fatalf("create good subscription: %v", err)
+	}
+	bad, err := oldSvc.CreateSubscription(ctx, events.CreateSubscriptionInput{
+		WalletID: walletID, AgentID: agentID,
+		URL: "https://hooks.example.com/bad", EventGlobs: []string{"lease.*"},
+	})
+	if err != nil {
+		t.Fatalf("create bad subscription: %v", err)
+	}
+	// Corrupt the second row's envelope so it fails to decrypt/authenticate.
+	if _, err := sqlDB.ExecContext(ctx, `UPDATE webhook_subscriptions
+		SET secret_ciphertext = decode(repeat('ff', 32), 'hex')
+		WHERE id = $1`, bad.Subscription.ID); err != nil {
+		t.Fatalf("corrupt envelope: %v", err)
+	}
+	insertEvent(t, ctx, sqlDB, walletID, agentID, "lease.signed", `{"lease_id":"ls_rot"}`, now)
+
+	var calls int
+	client := &http.Client{Transport: intRoundTrip(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("ok"))}, nil
+	})}
+	newSvc, err := events.NewWebhookService(db.NewStore(pool), events.WebhookConfig{
+		Now: func() time.Time { return now }, Resolver: resolver, HTTPClient: client,
+		Encrypter: newCipher, Decrypter: newCipher,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rot, err := newSvc.ReencryptSecrets(ctx)
+	if err != nil {
+		t.Fatalf("ReencryptSecrets: %v", err)
+	}
+	if rot.Scanned != 2 || rot.Reencrypted != 1 || rot.Failed != 1 {
+		t.Fatalf("reencrypt = %+v, want scanned 2 reencrypted 1 failed 1", rot)
+	}
+	var keyID string
+	var keyVersion int
+	var ciphertext, wrapped []byte
+	if err := sqlDB.QueryRowContext(ctx, `SELECT secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version
+		FROM webhook_subscriptions WHERE id = $1`, good.Subscription.ID).Scan(&ciphertext, &wrapped, &keyID, &keyVersion); err != nil {
+		t.Fatal(err)
+	}
+	if keyID != id2.ID || keyVersion != id2.Version {
+		t.Fatalf("good row key after rotation = %s/%d, want %s", keyID, keyVersion, id2)
+	}
+	plain, err := newCipher.Decrypt(ctx, secretenc.Encrypted{Ciphertext: ciphertext, WrappedKey: wrapped, KeyID: keyID, KeyVersion: keyVersion})
+	if err != nil || string(plain) != good.Secret {
+		t.Fatalf("rotated envelope decrypt = %q err=%v", plain, err)
+	}
+	clear(plain)
+	// The audit row records the decrypt failure with reason only.
+	var auditReason string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT result FROM audit_log
+		WHERE agent_id = $1 AND action = 'webhook.secret_decrypt_failed' ORDER BY created_at DESC, id DESC LIMIT 1`, agentID).Scan(&auditReason); err != nil {
+		t.Fatalf("query decrypt failure audit: %v", err)
+	}
+	if auditReason != "decrypt_failed" {
+		t.Fatalf("decrypt failure audit result = %q, want decrypt_failed", auditReason)
+	}
+
+	// Delivery of the good row succeeds; the corrupt row fails closed without
+	// any outbound HTTP and is audited again.
+	run, err := newSvc.RunDeliveries(ctx)
+	if err != nil {
+		t.Fatalf("RunDeliveries: %v", err)
+	}
+	if run.Delivered != 1 || run.Failed != 1 || calls != 1 {
+		t.Fatalf("delivery run = %+v calls=%d, want delivered 1 failed 1 calls 1", run, calls)
+	}
+	var failedStatus string
+	if err := sqlDB.QueryRowContext(ctx, `SELECT status FROM webhook_deliveries WHERE subscription_id = $1`, bad.Subscription.ID).Scan(&failedStatus); err != nil {
+		t.Fatalf("query bad delivery: %v", err)
+	}
+	if failedStatus != events.WebhookDeliveryFailed {
+		t.Fatalf("bad delivery status = %q, want failed", failedStatus)
+	}
+	var auditCount int
+	if err := sqlDB.QueryRowContext(ctx, `SELECT count(*) FROM audit_log
+		WHERE agent_id = $1 AND action = 'webhook.secret_decrypt_failed' AND result = 'decrypt_failed'`, agentID).Scan(&auditCount); err != nil {
+		t.Fatalf("count decrypt failure audit rows: %v", err)
+	}
+	if auditCount != 2 {
+		t.Fatalf("decrypt failure audit rows = %d, want 2", auditCount)
 	}
 }

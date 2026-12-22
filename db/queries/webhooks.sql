@@ -2,10 +2,11 @@
 
 -- name: InsertWebhookSubscription :exec
 INSERT INTO webhook_subscriptions (
-    id, wallet_id, agent_id, url, secret_hash, secret_key,
+    id, wallet_id, agent_id, url, secret_hash,
+    secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version,
     event_globs, status, after_event_id, created_at
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13
 );
 
 -- name: MaxEventID :one
@@ -29,6 +30,9 @@ FROM webhook_subscriptions
 WHERE id = $1 AND wallet_id = $2
 FOR UPDATE;
 
+-- name: GetWebhookSubscriptionAgentID :one
+SELECT agent_id FROM webhook_subscriptions WHERE id = $1;
+
 -- name: RevokeWebhookSubscription :execrows
 UPDATE webhook_subscriptions
 SET status = 'revoked'
@@ -44,10 +48,29 @@ DELETE FROM webhook_deliveries
 WHERE status IN ('delivered', 'failed') AND created_at < $1;
 
 -- name: ListActiveWebhookSubscriptions :many
-SELECT id, wallet_id, agent_id, url, secret_key, event_globs, status, after_event_id, created_at
+SELECT id, wallet_id, agent_id, url, event_globs, status, after_event_id, created_at
 FROM webhook_subscriptions
 WHERE status = 'active'
 ORDER BY id ASC;
+
+-- name: ListWebhookSubscriptionsNeedingReencrypt :many
+SELECT id, secret_ciphertext, secret_wrapped_key, secret_key_id, secret_key_version
+FROM webhook_subscriptions
+WHERE (secret_key_id <> sqlc.arg(active_key_id)::text
+    OR secret_key_version <> sqlc.arg(active_key_version)::int)
+  AND id > sqlc.arg(after_id)::text
+ORDER BY id ASC
+LIMIT sqlc.arg(row_limit);
+
+-- name: UpdateWebhookSubscriptionSecret :execrows
+UPDATE webhook_subscriptions
+SET secret_ciphertext = sqlc.arg(secret_ciphertext),
+    secret_wrapped_key = sqlc.arg(secret_wrapped_key),
+    secret_key_id = sqlc.arg(secret_key_id)::text,
+    secret_key_version = sqlc.arg(secret_key_version)::int
+WHERE id = sqlc.arg(id)::text
+  AND secret_key_id = sqlc.arg(old_secret_key_id)::text
+  AND secret_key_version = sqlc.arg(old_secret_key_version)::int;
 
 -- name: AdvanceWebhookCursor :execrows
 UPDATE webhook_subscriptions
@@ -68,7 +91,10 @@ SELECT
     d.status,
     d.created_at AS delivery_created_at,
     s.url,
-    s.secret_key,
+    s.secret_ciphertext,
+    s.secret_wrapped_key,
+    s.secret_key_id,
+    s.secret_key_version,
     e.wallet_id,
     e.agent_id,
     e.type,

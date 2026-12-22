@@ -1,11 +1,41 @@
 package main
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/secretenc"
 )
+
+func TestConfigFromEnvWebhookSecretKeyFile(t *testing.T) {
+	t.Setenv("DATABASE_URL", "postgres://lease:lease@localhost:5432/compute_lease")
+	t.Setenv("WEBHOOK_SECRET_KEY_FILE", "")
+	cfg, err := configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv without webhook key: %v", err)
+	}
+	if cfg.WebhookSecretCipher != nil {
+		t.Fatal("WebhookSecretCipher should be nil when WEBHOOK_SECRET_KEY_FILE is unset")
+	}
+	t.Setenv("WEBHOOK_SECRET_KEY_FILE", filepath.Join(t.TempDir(), "missing.json"))
+	if _, err := configFromEnv(); err == nil {
+		t.Fatal("configFromEnv accepted missing WEBHOOK_SECRET_KEY_FILE")
+	}
+	path := filepath.Join(t.TempDir(), "webhook-keys.json")
+	if _, err := secretenc.GenerateLocalKeyFile(path, "whk", 1); err != nil {
+		t.Fatalf("GenerateLocalKeyFile: %v", err)
+	}
+	t.Setenv("WEBHOOK_SECRET_KEY_FILE", path)
+	cfg, err = configFromEnv()
+	if err != nil {
+		t.Fatalf("configFromEnv with webhook key: %v", err)
+	}
+	if cfg.WebhookSecretCipher == nil || cfg.WebhookSecretCipher.CurrentKey().ID != "whk" {
+		t.Fatalf("WebhookSecretCipher = %v", cfg.WebhookSecretCipher)
+	}
+}
 
 func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("DATABASE_URL", "")
@@ -41,6 +71,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("PERF_HEALTH_INTERVAL", "")
 	t.Setenv("PERF_SCORE_INTERVAL", "")
 	t.Setenv("PERF_RETENTION_INTERVAL", "")
+	t.Setenv("WEBHOOK_SECRET_KEY_FILE", "")
 	cfg, err := configFromEnv()
 	if err != nil {
 		t.Fatalf("configFromEnv defaults: %v", err)

@@ -181,7 +181,10 @@ func TestInt_RunEventsRetentionTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 func TestInt_RunWebhookTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 	ctx := context.Background()
 	pool := openWorkerTestPool(t)
-	svc, err := events.NewWebhookService(db.NewStore(pool), events.WebhookConfig{})
+	cipher := testWebhookSecretCipher()
+	svc, err := events.NewWebhookService(db.NewStore(pool), events.WebhookConfig{
+		Encrypter: cipher, Decrypter: cipher,
+	})
 	if err != nil {
 		t.Fatalf("events.NewWebhookService: %v", err)
 	}

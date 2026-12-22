@@ -31,6 +31,7 @@ import (
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/secretenc"
 	"github.com/ql/compute-lease/internal/sla"
 )
 
@@ -150,8 +151,13 @@ type Config struct {
 	// (B1-08). Nil keeps the lease paths working; contract batches fail
 	// closed (DECISIONS B1-08(2)).
 	PlatformSigner contract.Signer
-	Now            func() time.Time
-	Logger         *slog.Logger
+	// WebhookSecretCipher decrypts webhook signing-secret envelopes only in
+	// the delivery worker immediately before HMAC computation (audit M5).
+	// Production must use a KMS-backed provider; WEBHOOK_SECRET_KEY_FILE is
+	// explicitly dev-only.
+	WebhookSecretCipher secretenc.Cipher
+	Now                 func() time.Time
+	Logger              *slog.Logger
 	// RetirementNoticeDays is the node retirement notice period in whole
 	// days (DESIGN §9.3, default 30, env NODE_RETIREMENT_NOTICE_DAYS).
 	RetirementNoticeDays int
@@ -225,6 +231,14 @@ func configFromEnv() (Config, error) {
 			return Config{}, fmt.Errorf("PLATFORM_SIGNING_KEY_FILE: %w", err)
 		}
 		platformSigner = signer
+	}
+	var webhookSecretCipher secretenc.Cipher
+	if keyFile := strings.TrimSpace(os.Getenv("WEBHOOK_SECRET_KEY_FILE")); keyFile != "" {
+		cipher, err := secretenc.NewLocalFileCipher(keyFile)
+		if err != nil {
+			return Config{}, fmt.Errorf("WEBHOOK_SECRET_KEY_FILE: %w", err)
+		}
+		webhookSecretCipher = cipher
 	}
 	appBase := strings.TrimSpace(os.Getenv("APP_BASE_URL"))
 	if appBase == "" {
@@ -367,6 +381,7 @@ func configFromEnv() (Config, error) {
 		AppBaseURL:               appBase,
 		EndpointDomain:           strings.TrimSpace(os.Getenv("ENDPOINT_DOMAIN")),
 		PlatformSigner:           platformSigner,
+		WebhookSecretCipher:      webhookSecretCipher,
 		Interval:                 interval,
 		UsageInterval:            usageInterval,
 		RenewalInterval:          renewalInterval,
@@ -527,7 +542,14 @@ func runLoop(ctx context.Context, cfg Config) error {
 	if err != nil {
 		return err
 	}
-	webhookSvc, err := eventbus.NewWebhookService(store, eventbus.WebhookConfig{Now: cfg.Now, Logger: cfg.Logger})
+	if cfg.WebhookSecretCipher == nil {
+		return errors.New("webhook secret cipher is required: set WEBHOOK_SECRET_KEY_FILE to the dev-only local key file (production KMS is a launch-gate item)")
+	}
+	cfg.Logger.Warn("DEV-only local webhook secret key-file provider is enabled; configure a KMS provider before production")
+	webhookSvc, err := eventbus.NewWebhookService(store, eventbus.WebhookConfig{
+		Now: cfg.Now, Logger: cfg.Logger,
+		Encrypter: cfg.WebhookSecretCipher, Decrypter: cfg.WebhookSecretCipher,
+	})
 	if err != nil {
 		return err
 	}
@@ -1011,6 +1033,20 @@ func runRenewalTick(ctx context.Context, pool *pgxpool.Pool, svc *lease.Service,
 
 func runWebhookTick(ctx context.Context, pool *pgxpool.Pool, svc *eventbus.WebhookService, logger *slog.Logger) error {
 	return runJobWithLock(ctx, pool, webhookJobLockKey, logger, func(ctx context.Context) error {
+		// Key rotation path (audit M5): re-encrypt rows sealed under an older
+		// KEK before delivery. Decrypt failures are audited in the service and
+		// the cursor advances past bad rows so rotation can converge.
+		rot, rotErr := svc.ReencryptSecrets(ctx)
+		if rot.Reencrypted > 0 || rot.Failed > 0 || rotErr != nil {
+			logger.Info("events.webhooks secret reencrypt",
+				"scanned", rot.Scanned,
+				"reencrypted", rot.Reencrypted,
+				"failed", rot.Failed,
+				"error", rotErr)
+		}
+		if rotErr != nil {
+			return rotErr
+		}
 		res, err := svc.RunDeliveries(ctx)
 		if res.Enqueued > 0 || res.Delivered > 0 || res.Retried > 0 || res.Failed > 0 || err != nil {
 			logger.Info("events.webhooks tick",
