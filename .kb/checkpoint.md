@@ -2,57 +2,53 @@
 
 | | |
 | --- | --- |
-| 保存时间 | 2026-12-22T12:10+08:00 |
-| HEAD | 41b6ba6（本文件提交后的 ck-save 提交在其上） |
-| 工作区 | 除本文件外干净；`DEPLOYMENT.md` 是 owner 本人的未提交编辑（勿提交）；32 个 `.go` 是 autocrlf 纯 CRLF 幻影（`git diff --ignore-cr-at-eol` 下无差异） |
-| 单元测试 | `go test -skip '^Test(Int_|Sec_)' ./...` 实跑 → 48 包 ok，0 FAIL（2026-12-22，e168204 树；其后提交均为 docs-only） |
+| 保存时间 | 2026-12-22 16:30+08:00（近似） |
+| HEAD | 9855f97 |
+| 工作区 | `DEPLOYMENT.md` 是 owner 本人的未提交编辑（含本次按裁决加入的 AUTH-X 上线清单第 13 条；勿提交）；32+ 个 `.go` 是 autocrlf 纯 CRLF 幻影（`git diff --ignore-cr-at-eol` 下无差异）；未跟踪 docs/tmp_manualtest 仍存在 |
+| 本地门禁 | 本次各提交前均实跑 gofmt / go vet / staticcheck / unit（跳过 Int/Sec）/ `tests/security` / compile-all 绿 |
 
 ## 1. 手头这一步
 
-- **目标**：无进行中任务。Owner 已裁决全部挂起事项（2026-12-22，DECISIONS.md 新增 4 行），下个会话按下面第 4 节的队列开工，不需要再等决策。
-- **验收（最近的一个）**：2026-12-23 18:00（北京时间）后核验 192.168.3.109 上两份 1 天租约——**修正后的预期（owner 代码审查 + 本会话代码核实）**：两份租约从未开始（0 节点）→ 都停在 `signed`、2 笔 hold open、138 CNY held、钱包 862.00、无 `billing.*` 行（`db/queries/lease.sql:177-192` signed-expired 清扫只覆盖 short slot；`renewal.evaluate` 只列 `active`）。核验后实施 `B5-LEASE-EXPIRE` 规则并部署，worker 应把两份租约解析为 `failed` + hold 全释放 + 钱包回到 1000.00。
+- **目标**：队列第 3→7 项已完成；无进行中任务。
+  - `700ed21` B5-LEASE-EXPIRE（代码完成；**待部署与实库核验**）
+  - `f3e1866` B4-SEC-FIX（修复 B4 安全审查 MEDIUM：所有 agent C-6 benchmark 提交标 `source=owner`，B5-02 过滤排除所有 agent 提交；并记录 B3/B2/B4 整批安全审查）
+  - `9557f76` B5-03-SEC-FIX（修复 B5-03 MEDIUM：流式已解析 usage 帧后非 EOF 结束仍计费；emit 失败记 broken；并记录 B5-03 安全审查）
+  - `0c6a674` B5-11（合同路由轨迹 + 保存选路；迁移 0034；含安全审查修复；记录 B5-06 安全审查）
+  - `9855f97` AUTH-X（丢失 passkey 恢复码流程 + 迁移 0035；security-reviewer PASS WITH FINDINGS 1 LOW 已修；记录审查）
+- **待办（最近）**：`B5-LEASE-EXPIRE` 尚未部署到 192.168.3.109；2026-12-23 18:00 CST 后先核验两份 1 天租约（预期仍 `signed`、2 笔 hold open、138 CNY held、钱包 `w_manual_bd725c47` 862.00、无 `billing.*` 行），**然后部署 `700ed21`（及后续 4 个提交）并观察 worker 把两份租约解析为 `failed` + hold 释放 + 钱包 1000.00**。部署顺序：control-plane 先于 nodeagent，且在任何节点接入前。
+- **CI**：`afe71b8` 的 GitHub Actions run 51040706904 **success**；`c78c4cc` run 51047136219 **success**（已确认队列第 7 项）。本地 5 个新提交 **尚未推送**：`git push origin main` 本机报 DNS/连接重置（`Unable to resolve host` / `Connection was reset`），origin 仍停在 `c78c4cc`；网络恢复后推送会触发最新 CI（含 B5-11/AUTH-X 的 int 测试）。
 
-## 2. 试过并否决的
+## 2. 本次安全审查结论（全部记入 DECISIONS 2026-12-22）
+
+- **B3 整批** (`f453fe4..926ef47`): PASS WITH FINDINGS，1 LOW（`FindReplacementNodeForOutage` 可选到未来退役/自用 drain 节点；记录未修）。
+- **B2 整批** (`26f0f26..f453fe4`): PASS WITH FINDINGS，1 LOW（OpenAPI `TokenContract` 保证期字段仍 `number`/float32；已跟踪 B4-05(3)）+ 1 测试缺口记录。
+- **B4 整批** (`926ef47..e342d92`): PASS WITH FINDINGS，1 MEDIUM（已修 `f3e1866`）+ 2 LOW（422 注释已修；token session DataClass 调用点 pin 记录）。
+- **B5-03** (`0763f5f`+`9512f07`): PASS WITH FINDINGS，1 MEDIUM（已修 `9557f76`）+ 4 LOW（2 个已修/记录；past-window、streaming false-vs-NULL 记录）。
+- **B5-06** (`3798bcb`): PASS WITH FINDINGS，3 LOW（https NodeURL 防御、seed ≥32B、prober 目标过滤）记录未修。
+- **B5-11**: PASS WITH FINDINGS，3 LOW（2 个已修：offer 校验用 variant provider map、locked no-op/stale-version/auto refusal；1 个 down 迁移折叠记录）+ 补测。
+- **AUTH-X**: PASS WITH FINDINGS，4 LOW（并发 regenerate 用户行锁已修 + 并发 consume/隔离测试；失败尝试无 ops 日志、恢复码无过期、持有效码=账号访问 by design 记录）。
+
+## 3. 试过并否决的
 
 | 方案 | 为什么否决 |
 | --- | --- |
-| 给 `lease_app` 补授 `ledger_entries` 的 UPDATE 权限（让 `FOR UPDATE` 能用） | 破坏 0018 迁移的 append-only 姿势与 `tests/migrations_test.go` 的权限 pin；真正的串行器是 `LockLedgerRegion` advisory 事务锁 + `(region_id, seq)` 主键 fail-closed 兜底，行锁本不需要 |
-| `git bundle create` 用短 SHA 或范围 | 本机 git 2.52 一律 "Refusing to create empty bundle"；用分支名 `main` 或 `HEAD` 正常 |
-| 从 bundle `fetch` 直接进已检出分支 | 远端新版 git 拒绝；改 fetch 到临时 ref + `merge --ff-only` |
-| 共享单一远程 DB 跑全量 `make test-int` 作为本地验收门 | 不具备代表性（全局 tick 扫全库互染 fixture；e2e 需 Docker）。本地门 = 每包 fresh DB + 干净 HEAD 基线对照（HEAD 失败集 ⊇ 修复版）；完整套件归 CI |
-| 期望"从未开始的 signed 租约到期后自动结算/转 expiring" | 不成立（代码核实）：只覆盖 short slot 的清扫 + 只列 `active` 的 renewal.evaluate；day-based signed 过期无任何处理路径 → 已转为 `B5-LEASE-EXPIRE` 修复任务 |
+| 给 `lease_app` 补授 `ledger_entries` 的 UPDATE 权限 | 破坏 0018 迁移的 append-only 姿势与 `tests/migrations_test.go` 的权限 pin；已由 `B5-LEDGER-FIX` 改为去掉 `FOR UPDATE` 尾读 |
+| `B5-08` 现在做 7 天私测 | 单 provider 无法验证 5% tie-gap；owner 已搁置，等 ≥2 家竞争 provider |
+| AUTH-X 用 TOTP/密码/邮箱后备 | owner 明确否决；恢复码只授权注册新 passkey，不是第二登录因素 |
+| 把 `route_preferences` 的 offer 校验绑在 router 当前可用 catalog | 会让 lessor 暂停/节点退役后连改 fallback 都被 400 "new contract needed" 拒绝；改为 variant provider map（所有部署） |
+| 迁移测试在共享远端集群上跑完整 down-to-0 | 0018 的 `DROP ROLE lease_app` 受集群级其他库（生产 `compute_lease`）依赖影响；环境限制，CI fresh container 是门 |
 
-## 3. 卡住的决策
+## 4. 下一步（按优先级）
 
-**无**——owner 2026-12-22 已全部裁决（DECISIONS.md 4 行，2026-12-22 日期）：
-
-- **B5-08 搁置**，直到 ≥2 家竞争 provider 服务同一 recipe（单节点测不了 5% tie gap）；之前保持 v2026-12-1（5 %/99 %/15 min）；B5-09 保持 blocked
-- **B5-11 批准提前开工**，但排在安全审查之后（豁免 build file 按序规则，仅此一个任务）
-- **安全审查**：先做，顺序 B3 → B2 → B4，外加 B5-03、B5-06（两者无审查记录），**用强模型**
-- **AUTH-X**：不加 TOTP；passkey 丢失恢复是真实客户上线前的必做项；DEPLOYMENT.md 上线清单加一条（生产 HTTPS + RPID 域名 + Linux 用户配安全密钥）
-
-## 4. 下一步（按此顺序）
-
-```bash
-# 0. 推文档提交（2026-12-22 本机连不上 github.com:443；origin 停在 afe71b8，本地领先 4 个 docs 提交）
-git push origin main
-
-# 1. 明天 18:00（北京时间）后核验两份租约的活库状态（helper ssh_exec.py/ssh_run.py 在 C:\Users\Admin\AppData\Local\Temp\opencode\；隧道先重启：python ...\ssh_tunnel_bg.py；DB: 127.0.0.1:15432, lease_owner, compute_lease）
-SELECT id, state, period_end FROM leases ORDER BY created_at;          -- 预期: 两份 signed
-SELECT id, lease_id, amount, currency, status FROM holds;              -- 预期: 2 笔 open 共 138
-SELECT seq, kind, ref_id FROM ledger_entries ORDER BY seq;             -- 预期: 仍只有 2 条 lease.signed
-SELECT id, balance, held FROM wallets WHERE id='w_manual_bd725c47';    -- 预期: 862.00 / 138.00
-```
-
-2. **`B5-LEASE-EXPIRE`**（PROGRESS 任务行 + DECISIONS 2026-12-22 有完整裁决）：从未开始的 day-based 租约过 `period_end` → `failed (scheduling_fail)` + hold 全释放 + `billing.released` 账本行；仿 `failSignedExpiredSlot`（`internal/lease/renewal.go:1628-1694`）；先写测试（CI-gated int + 纯单测），money 改动 → security-reviewer（强模型）；**在任何节点接入之前**部署到 109，观察 worker 把两份租约解析掉（钱包回 1000.00）。
-3. **安全审查（强模型）**：整批 `security-reviewer`，顺序 **B3 → B2 → B4**，再加 **B5-03**（gateway + 控制通道）、**B5-06**（openapi + session + butler）。发现 HIGH/MEDIUM 先修，结论记 DECISIONS。范围参照各批 PROGRESS 行的 "Concerns" 段（B2-10/B3-10/B4-05 已列明欠账边界）。
-4. **B5-11**（合同审计轨迹 + 保存选路）：按 `docs/PERFORMANCE-BILLBOARD-BUILD.md` §9 B5-11 + §7.1-7.4/7.6/8.1 执行（迁移 0034、`internal/routelog` 合同半、`route_preferences`、3 个路由、SI-44）；审查之后开工。
-5. **AUTH-X 实施项**（上线真实客户前）：passkey 丢失的恢复流程（设计+实现，属人工认证面 → 需要 security-reviewer）；DEPLOYMENT.md 上线清单加 launch-gate 行（生产 HTTPS + RPID 域名 + Linux 安全密钥指引）。
-6. **B5-08 保持搁置**，直到 owner 接入 ≥2 家竞争 provider（同一 recipe）。
-7. 顺手确认 `afe71b8` 的 GitHub Actions CI（完整 `make test-int`，本地无 Docker 跑不了）是否绿。
+1. 网络恢复后 `git push origin main`（本地领先 5 个提交：`700ed21 f3e1866 9557f76 0c6a674 9855f97`）；确认新 CI 绿。若仍失败记录即可。
+2. 2026-12-23 18:00 CST 后按 §1 核验 109 活库两份租约，然后部署 `9855f97` 树到 109（api/worker/prober 重建，保留 .bak 回滚；先不要接节点），观察 `lease.timers` 把两份 signed day lease 解析为 failed + hold 全释放 + 钱包 1000.00。
+3. `B5-08` 保持 blocked；`B5-09` 及依赖任务 blocked。
+4. 后续可选：B5-12（sessions follow choice）需先获 owner 解除 B5-08 hold；B5-13/14/15/16 按 build file。
+5. AUTH-X 记录的 LOW 可选跟进：恢复码过期策略、失败恢复尝试 ops 日志；B5-06 LOW：prober https/enforce seed ≥32B/target filtering；B2/B4/B3 记录的低项。
 
 ## 5. 本次会话未解决的疑问
 
-- GitHub push 失败（本机网络）：origin/main 停在 `afe71b8`；本地领先 4 个提交（e168204 进度文档、d26b4f9 + 41b6ba6 检查点、本 ck-save 提交），全部 docs-only，不影响服务器。
-- 服务器源码 clone 停在 `afe71b8`（docs-only 落后，可不同步；要同步 `git fetch origin && git merge --ff-only`）。
+- `git push` 网络失败（DNS/连接重置），本地 5 提交未上 GitHub，最新 CI 未跑；`afe71b8` 与 `c78c4cc` 已确认绿。
+- `DEPLOYMENT.md` 的 AUTH-X 上线清单第 13 条只存在于 owner 未提交工作副本（按 checkpoint 约定未提交）。
+- `tests/migrations_test.go` 的完整 `TestInt_Migrations0001UpDown` 在共享远端 Postgres 15 因 0018 `DROP ROLE lease_app` 集群角色依赖失败（0034/0035 的 up/down 段本身已通过）；CI fresh container 须确认绿。
 - 192.168.3.109 上 butler 凭据绑在 browser-demo agent（钱包 `w_demo_bd725c48`）——被结算观察的是旧 agent 的 `w_manual_bd725c47`，两者别混。
