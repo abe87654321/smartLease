@@ -109,8 +109,8 @@ func TestBuildHappyPath(t *testing.T) {
 	in := validInput()
 	c := mustBuild(t, in)
 
-	if SpecVersion != "token-contract/1.0" || KindFlow != "flow" || KindPlan != "plan" {
-		t.Fatalf("constants = %q/%q/%q, want token-contract/1.0/flow/plan", SpecVersion, KindFlow, KindPlan)
+	if SpecVersion != "token-contract/2.0" || KindFlow != "flow" || KindPlan != "plan" {
+		t.Fatalf("constants = %q/%q/%q, want token-contract/2.0/flow/plan", SpecVersion, KindFlow, KindPlan)
 	}
 	if c.SpecVersion != SpecVersion {
 		t.Fatalf("spec_version = %q, want %q", c.SpecVersion, SpecVersion)
@@ -255,6 +255,7 @@ func TestValidateRejects(t *testing.T) {
 		mutate func(*TokenContract)
 	}{
 		{"wrong spec_version", func(c *TokenContract) { c.SpecVersion = "token-contract/0.9" }},
+		{"previous 1.0 spec_version", func(c *TokenContract) { c.SpecVersion = "token-contract/1.0" }},
 		{"lease spec_version", func(c *TokenContract) { c.SpecVersion = "lease-contract/1.2" }},
 		{"unknown kind", func(c *TokenContract) { c.Kind = "lease" }},
 		{"empty kind", func(c *TokenContract) { c.Kind = "" }},
@@ -580,7 +581,7 @@ func TestPlanBuildRejectsInvalidInput(t *testing.T) {
 func TestPlanDESIGNExample(t *testing.T) {
 	const example = `{
   "contract_id": "ct-7e19",
-  "spec_version": "token-contract/1.0",
+  "spec_version": "token-contract/2.0",
   "kind": "plan",
   "region": "cn-gd",
   "currency": "CNY",
@@ -615,15 +616,15 @@ func TestPlanDESIGNExample(t *testing.T) {
     "overflow_policy": "flow",
     "throughput_guarantee": {
       "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8",
-      "min_decode_tok_s": 45,
-      "max_ttft_ms": 1800,
+      "min_decode_tok_s": "45",
+      "max_ttft_ms": "1800",
       "window_minutes": 60,
       "credit_tiers": [
-        { "metric": "decode_shortfall_pct", "threshold": 0, "credit_pct": 10 },
-        { "metric": "decode_shortfall_pct", "threshold": 10, "credit_pct": 25 },
-        { "metric": "decode_shortfall_pct", "threshold": 20, "credit_pct": 50 },
-        { "metric": "ttft_ratio", "threshold": 1.1, "credit_pct": 25 },
-        { "metric": "ttft_ratio", "threshold": 1.25, "credit_pct": 50 }
+        { "metric": "decode_shortfall_pct", "threshold": "0", "credit_pct": 10 },
+        { "metric": "decode_shortfall_pct", "threshold": "10", "credit_pct": 25 },
+        { "metric": "decode_shortfall_pct", "threshold": "20", "credit_pct": 50 },
+        { "metric": "ttft_ratio", "threshold": "1.1", "credit_pct": 25 },
+        { "metric": "ttft_ratio", "threshold": "1.25", "credit_pct": 50 }
       ]
     }
   }
@@ -703,8 +704,9 @@ func TestPlanBodyNotationInvariance(t *testing.T) {
 	}
 
 	// Variant A: the ttft_ratio 1.1 tier threshold re-encoded with a
-	// trailing zero. JCS number canonicalization makes it the same number.
-	variant := bytes.Replace(body, []byte(`"threshold":1.1}`), []byte(`"threshold":1.10}`), 1)
+	// trailing zero. Exact decimal strings normalize to the same canonical
+	// decimal form ("1.1") in the struct-based canonical body.
+	variant := bytes.Replace(body, []byte(`"threshold":"1.1"}`), []byte(`"threshold":"1.10"}`), 1)
 	if bytes.Equal(variant, body) {
 		t.Fatal("the 1.1 tier threshold was not found in the canonical body")
 	}

@@ -52,7 +52,7 @@ Tier 2 adds two new contract kinds next to the lease — `flow` (pay per token, 
 
 | # | Area | v1.1 | v1.2 decision |
 |---|---|---|---|
-| Contract kinds | only `lease` contracts | `contract.kind`: `lease` (today) · `flow` (pay per token, no rental, no hold) · `plan` (prepaid quota: recipe, region, in/out/cache tokens, valid days, max concurrency, max context, price, `overflow_policy: flow \| hard_stop`); flow/plan use a new signed spec `token-contract/1.0` with its own body; B1 implements `flow` only, `plan` shipped in B2 (§4.1) |
+| Contract kinds | only `lease` contracts | `contract.kind`: `lease` (today) · `flow` (pay per token, no rental, no hold) · `plan` (prepaid quota: recipe, region, in/out/cache tokens, valid days, max concurrency, max context, price, `overflow_policy: flow \| hard_stop`); flow/plan use a new signed spec `token-contract/2.0` with its own body; B1 implements `flow` only, `plan` shipped in B2 (§4.1) |
 | Pool keys | endpoint key bound to one lease | **Pool key**: endpoint key bound to a signed `flow`/`plan` contract instead of one lease (`endpoint_keys` gains `contract_id` + `scope_kind`); caps and wallet balance bound the worst-case loss; lease keys and hard rule 6 unchanged (§3.5) |
 | Routing (decision R) | fixed per-lease endpoint URL | **Session resolution (owner-confirmed):** the client calls `POST /v1/token/sessions` with the pool key; the platform picks a node and returns a per-session node URL + short-lived `qls_` session key. Traffic stays SNI-passthrough to the node gateway — **hard rule 11 preserved** (the platform never terminates prompt TLS); plain OpenAI clients use a thin shim (butler / MCP / SDK) instead of a single `base_url` (§2.3, §3.5) |
 | Pool nodes | platform nodes serve leases | **Platform pool deployments**: dedicated platform nodes (a node with a lease assignment never serves a pool deployment) pinned to a recipe/model from the catalog serve pool sessions (§4.1) |
@@ -335,12 +335,12 @@ Key points:
 - **`data_residency` is a signed term**, not marketing copy.
 - **`lease-contract/1.2` (v1.2)** adds signed terms: `pricing.billing.downtime` (C-5), `workload.engine_version` + `engine_image` (C-4) and `pricing.retention` (C-1). Existing 1.1 contracts keep their signed meaning; validation and verification accept both versions, and a 1.2 body is rejected without its new terms.
 
-**Token contracts (v1.2 Tier 2).** Flow and plan rentals mint a **TokenContract JSON** under their own signed spec `token-contract/1.0` — distinct from `lease-contract/1.x` (a token contract has no `term`, no `node`, no `sla`, no `data_terms`, and no rental and no `prepay_hold`). `contract.kind` is `lease` (existing body shape), `flow` (B1) or `plan` (B2):
+**Token contracts (v1.2 Tier 2).** Flow and plan rentals mint a **TokenContract JSON** under their own signed spec `token-contract/2.0` — distinct from `lease-contract/1.x` (a token contract has no `term`, no `node`, no `sla`, no `data_terms`, and no rental and no `prepay_hold`). `contract.kind` is `lease` (existing body shape), `flow` (B1) or `plan` (B2):
 
 ```json
 {
   "contract_id": "ct-4f21",
-  "spec_version": "token-contract/1.0",
+  "spec_version": "token-contract/2.0",
   "kind": "flow",
   "region": "cn-gd",
   "currency": "CNY",
@@ -379,7 +379,7 @@ The same spec carries `kind: "plan"` (B2) with an added signed `plan` term (all 
 ```json
 {
   "contract_id": "ct-7e19",
-  "spec_version": "token-contract/1.0",
+  "spec_version": "token-contract/2.0",
   "kind": "plan",
   "region": "cn-gd",
   "currency": "CNY",
@@ -414,15 +414,15 @@ The same spec carries `kind: "plan"` (B2) with an added signed `plan` term (all 
     "overflow_policy": "flow",
     "throughput_guarantee": {
       "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8",
-      "min_decode_tok_s": 45,
-      "max_ttft_ms": 1800,
+      "min_decode_tok_s": "45",
+      "max_ttft_ms": "1800",
       "window_minutes": 60,
       "credit_tiers": [
-        { "metric": "decode_shortfall_pct", "threshold": 0, "credit_pct": 10 },
-        { "metric": "decode_shortfall_pct", "threshold": 10, "credit_pct": 25 },
-        { "metric": "decode_shortfall_pct", "threshold": 20, "credit_pct": 50 },
-        { "metric": "ttft_ratio", "threshold": 1.1, "credit_pct": 25 },
-        { "metric": "ttft_ratio", "threshold": 1.25, "credit_pct": 50 }
+        { "metric": "decode_shortfall_pct", "threshold": "0", "credit_pct": 10 },
+        { "metric": "decode_shortfall_pct", "threshold": "10", "credit_pct": 25 },
+        { "metric": "decode_shortfall_pct", "threshold": "20", "credit_pct": 50 },
+        { "metric": "ttft_ratio", "threshold": "1.1", "credit_pct": 25 },
+        { "metric": "ttft_ratio", "threshold": "1.25", "credit_pct": 50 }
       ]
     }
   },
@@ -435,9 +435,10 @@ The same spec carries `kind: "plan"` (B2) with an added signed `plan` term (all 
 ```
 
 Token-contract key points:
+- **Spec version 2.0 (owner ruling 2026-12-22, scheme C)**: the signed throughput-guarantee floors (`min_decode_tok_s`, `max_ttft_ms`) and credit-tier thresholds (`credit_tiers[].threshold`) are **exact decimal strings**, never JSON numbers, so no generated float32 client can round them; the OpenAPI and generated Go types match (`string`). `token-contract/1.0` is intentionally not accepted (pre-launch clean break with no customers; the A0 response-shape freeze is waived for these three fields). All other TokenContract fields are unchanged from 1.0.
 - **Same trust layer**: JCS-canonical body (signatures excluded), Ed25519 lessee/lessor signatures over the 32-byte body hash, appended to the region ledger; `authorization` links the agent's signature to a human-approved policy version exactly as for leases.
-- **Flow (B1)**: pay per token — **no rental, no hold, no term**. `pricing.usage` pins a versioned `usage_prices` ref (`unit: per_1M_tokens`). The workload (model, recipe, engine image + version, context) and region are signed in, so a session can never drift to another model/region/price. B1 implemented `flow` only (a `token-contract/1.0` body with `kind: "plan"` was rejected at that stage; B2 lifts the rejection with the full `plan` term below).
-- **Plan (B2)**: a `token-contract/1.0` body with `kind: "plan"` adds the signed `plan` term: `quota: {in, out, cache}` (token counts, ≥ 0 each, in/out > 0), `valid_days` (≥ 1), `max_concurrency` (≥ 1), `max_context` (≥ 1, ≤ the workload's `ctx_in`), `price: {amount, currency}` typed Money — **computed by the server** as the exact sum `quota_in/1M × per_1m_in + quota_out/1M × per_1m_out + quota_cache/1M × per_1m_cache` from the contract's `usage.price_ref` (the client can never set the price; it is signed in, so tampering fails verification), no discount in B2, `overflow_policy: "flow" | "hard_stop"`, and `throughput_guarantee: {benchmark_id, min_decode_tok_s, max_ttft_ms, window_minutes (default 60), credit_tiers}` with the floors copied from the pinned benchmark (the same benchmark cited by `workload.benchmark_id`, so the floor never exceeds quoted performance — §4.5). `pricing.usage.price_ref` stays in the body: it is the price at which **overflow** tokens are charged under `overflow_policy: "flow"`.
+- **Flow (B1)**: pay per token — **no rental, no hold, no term**. `pricing.usage` pins a versioned `usage_prices` ref (`unit: per_1M_tokens`). The workload (model, recipe, engine image + version, context) and region are signed in, so a session can never drift to another model/region/price. B1 implemented `flow` only (a `token-contract/2.0` body with `kind: "plan"` was rejected at that stage; B2 lifts the rejection with the full `plan` term below).
+- **Plan (B2)**: a `token-contract/2.0` body with `kind: "plan"` adds the signed `plan` term: `quota: {in, out, cache}` (token counts, ≥ 0 each, in/out > 0), `valid_days` (≥ 1), `max_concurrency` (≥ 1), `max_context` (≥ 1, ≤ the workload's `ctx_in`), `price: {amount, currency}` typed Money — **computed by the server** as the exact sum `quota_in/1M × per_1m_in + quota_out/1M × per_1m_out + quota_cache/1M × per_1m_cache` from the contract's `usage.price_ref` (the client can never set the price; it is signed in, so tampering fails verification), no discount in B2, `overflow_policy: "flow" | "hard_stop"`, and `throughput_guarantee: {benchmark_id, min_decode_tok_s, max_ttft_ms, window_minutes (default 60), credit_tiers}` with the floors and tier thresholds encoded as exact decimal strings and copied from the pinned benchmark (the same benchmark cited by `workload.benchmark_id`, so the floor never exceeds quoted performance — §4.5). `pricing.usage.price_ref` stays in the body: it is the price at which **overflow** tokens are charged under `overflow_policy: "flow"`.
   - **Purchase at Sign, no hold**: `draft ──sign──▶ signed` atomically with the wallet locked — the policy caps are re-checked for the purchase (the price counts against `spend_per_lease_max` and the agent's monthly spend cap, which includes plan purchases), the wallet is debited by `price`, a `plan_purchase` charge + ledger `billing.plan_purchase` are written, the `plan_quotas` row is inserted (totals = quota, `valid_until = sign time + valid_days`, guarantee fields from the signed term) and the contract signatures + ledger anchor are attached (events `plan.signed` + `token_contract.signed`). Over cap or insufficient balance **fails closed with an error** (`OVER_PER_LEASE_CAP` / `OVER_MONTHLY_CAP` / `INSUFFICIENT_BALANCE`) — no `pending_confirmation` in B2; caps are never silently exceeded (§5.2).
   - **Quota drawdown**: every metered usage batch of the plan is ingested in the **same transaction** — the in/out/cache counters are drawn down up to the remaining per bucket, and **tokens within the quota are never charged** (prepaid; no double charge). Overflow under `flow` is priced at `usage.price_ref` with exact decimals and charged `min(priced, monthly headroom, wallet available)` (overage above cap/balance absorbed, same ≤ 60 s rule; the wallet never goes negative). Overflow under `hard_stop` is **absorbed, not charged**; when the total remaining quota reaches zero the plan is marked `throttled` (events `plan.quota_exhausted` / `plan.throttled`, deduped) and the gateway serves `429 { code: "CAP_REACHED" }` to the plan's sessions from the pushed desired state, before upstream and metering; the throttle does not clear in B2 (no top-up — the plan ends at expiry, which settles it).
   - **Expiry + pro-rata refund**: the worker `plan.expire` settles every plan past `valid_until` (24 h is the SLO bound; the worker settles EVERY overdue plan — the one-shot `refunded_at` guard, not a time bound, is what makes a long-overdue settlement safe — DECISIONS B2-06(8)): `refund = price × remaining_weighted / total_weighted`, where the weights are the per-1M usage prices per bucket (in/out/cache) from the contract's `usage.price_ref` — exact decimals, rounded half-away-from-zero to currency minor units, 0 when nothing remains, capped at `price`. The refund is credited to the wallet balance with a `refund` charge row + ledger `billing.plan_refund`; the plan gets `refunded_at` / `refund_amount`; the plan's pool keys and live sessions are revoked in the same transaction (events `plan.expired`, `plan.refunded`, `token_session.revoked` reason `plan_expired`). Idempotent — no double refund; a fully used plan refunds 0.00 but is still settled.
@@ -755,7 +756,7 @@ anytime                   → butler audit --since 7d   (every action: agent, pa
 ```
 user: "give me on-demand tokens for DeepSeek-V4.1-Flash in cn-gd"
 agent → butler token contract create --region cn-gd --recipe rc-12 --model DeepSeek-V4.1-Flash
-      → 201 draft token-contract/1.0 (usage price pinned; no rental, no hold)
+      → 201 draft token-contract/2.0 (usage price pinned; no rental, no hold)
 agent → butler token contract sign ct-4f21        (agent signs contract hash; platform signs lessor)
       → token_contract.signed (ledger + event)
 agent → butler token key create ct-4f21
@@ -777,7 +778,7 @@ user: "buy me 200M in / 10M out tokens for DSV4.1-Flash in cn-gd, 30 days, overf
 agent → butler token contract create --kind plan --region cn-gd --recipe rc-12 --model DeepSeek-V4.1-Flash \
         --quota-in 200000000 --quota-out 10000000 --quota-cache 40000000 --valid-days 30 \
         --max-concurrency 4 --max-context 32768 --overflow-policy flow
-      → 201 draft token-contract/1.0 (price server-computed from the catalog usage prices — e.g. 130.00 CNY;
+      → 201 draft token-contract/2.0 (price server-computed from the catalog usage prices — e.g. 130.00 CNY;
         no wallet debit yet)
 agent → butler token contract sign ct-7e19   (agent signs the contract hash; platform signs lessor)
       → plan.signed: wallet −130.00, plan_purchase charge, ledger billing.plan_purchase,

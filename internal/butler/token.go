@@ -82,9 +82,9 @@ func (c *Client) CreateTokenContract(ctx context.Context, req api.TokenContractC
 
 // GetTokenContract calls GET /v1/token-contracts/{id}. Besides the typed
 // response it returns the exact JSON bytes of the response's "contract"
-// field: a plan contract's signed term carries exact decimals (SI-1) that
-// the generated API struct stores as binary floats, so the CLI recomputes
-// the body hash over the raw bytes instead of a re-marshalled typed view.
+// field: a plan contract's signed term carries exact decimals (SI-1), and
+// the CLI recomputes the body hash over the raw bytes instead of a
+// re-marshalled typed view.
 func (c *Client) GetTokenContract(ctx context.Context, contractID string) (*api.TokenContractResponse, []byte, error) {
 	creds, err := c.loadCredentials()
 	if err != nil {
@@ -119,8 +119,8 @@ func (c *Client) GetTokenContract(ctx context.Context, contractID string) (*api.
 // verifies the signature, signs as lessor and anchors the contract in the
 // region ledger. The hash covers the full body including the signed plan
 // term (B2); the raw fetched bytes decode directly into the signing type so
-// the exact-decimal plan fields (SI-1) never round-trip through the
-// generated API struct's float fields.
+// the exact-decimal plan fields (SI-1) never depend on the generated API
+// view assembly.
 func (c *Client) SignTokenContract(ctx context.Context, contractID string) (*api.TokenContractResponse, error) {
 	detail, rawContract, err := c.GetTokenContract(ctx, contractID)
 	if err != nil {
@@ -709,8 +709,7 @@ func writePlanTermMD(b *strings.Builder, r *api.TokenContractResponse) {
 		p.Quota.In, p.Quota.Out, p.Quota.Cache, p.ValidDays, p.MaxConcurrency, p.MaxContext, mdCell(string(p.OverflowPolicy)))
 	fmt.Fprintf(b, "- Throughput guarantee: window %d min, benchmark %s (min decode %s tok/s, max TTFT %s ms)\n",
 		p.ThroughputGuarantee.WindowMinutes, mdCell(p.ThroughputGuarantee.BenchmarkId),
-		strconv.FormatFloat(float64(p.ThroughputGuarantee.MinDecodeTokS), 'f', -1, 32),
-		strconv.FormatFloat(float64(p.ThroughputGuarantee.MaxTtftMs), 'f', -1, 32))
+		mdCell(p.ThroughputGuarantee.MinDecodeTokS), mdCell(p.ThroughputGuarantee.MaxTtftMs))
 }
 
 // writePlanStateMD renders the purchased plan state of a signed kind-plan

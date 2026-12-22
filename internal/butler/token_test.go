@@ -33,7 +33,7 @@ const tokenTestToken = "qla_token_cli_access_token"
 const fakeWorkloadBenchmark = "bm-2026-12-dgxspark-dsv41f-fp8"
 
 // fakeBuildInput is the server-side build input the fake uses for both flow
-// and plan creates (the same valid token-contract/1.0 context).
+// and plan creates (the same valid token-contract/2.0 context).
 func (f *fakeTokenAPI) fakeBuildInput(model, recipeID string) tokencontract.BuildInput {
 	return tokencontract.BuildInput{
 		ContractID: "ct_test01",
@@ -69,7 +69,7 @@ type tokenRequest struct {
 
 // fakeTokenAPI is a signed control-plane fake for the token flow routes:
 // it verifies X-QL-Agent-Sig on every request (like the real middleware),
-// builds a genuinely valid token-contract/1.0 body via tokencontract.Build
+// builds a genuinely valid token-contract/2.0 body via tokencontract.Build
 // and verifies the lessee Ed25519 signature over the JCS body hash on sign.
 type fakeTokenAPI struct {
 	t      *testing.T

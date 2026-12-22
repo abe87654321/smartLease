@@ -1,6 +1,6 @@
 // Package tokencontract builds, canonicalises, signs and verifies the
 // machine-readable TokenContract defined in DESIGN.md §4.1 under the signed
-// spec token-contract/1.0. Flow token contracts pay per token: the body has
+// spec token-contract/2.0. Flow token contracts pay per token: the body has
 // no term, no node, no SLA and no data terms, and no rental and no prepay
 // hold (unlike lease-contract/1.x). Plan token contracts are prepaid quotas:
 // the same body plus the signed plan term (quota, valid days, limits,
@@ -31,7 +31,11 @@ import (
 
 const (
 	// SpecVersion is the token contract schema version (DESIGN.md §4.1).
-	SpecVersion = "token-contract/1.0"
+	// 2.0 encodes the signed throughput-guarantee decimals (floors and credit
+	// tier thresholds) as exact decimal strings, never JSON numbers, so no
+	// generated float32 client can round them. 1.0 is intentionally not
+	// accepted (pre-launch clean break).
+	SpecVersion = "token-contract/2.0"
 	// KindFlow is a pay-per-token contract: no rental, no hold, no term (B1).
 	KindFlow = "flow"
 	// KindPlan is a prepaid-quota contract carrying the signed plan term
@@ -169,6 +173,40 @@ type CreditTier struct {
 	CreditPct int              `json:"credit_pct"`
 }
 
+// MarshalJSON encodes the threshold as an exact decimal JSON string
+// (token-contract/2.0).
+func (t CreditTier) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		Metric    string `json:"metric"`
+		Threshold string `json:"threshold"`
+		CreditPct int    `json:"credit_pct"`
+	}{Metric: t.Metric, Threshold: t.Threshold.String(), CreditPct: t.CreditPct})
+}
+
+// UnmarshalJSON requires a quoted exact decimal string for the threshold;
+// JSON numbers (the old token-contract/1.0 float32 trap) are rejected.
+func (t *CreditTier) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Metric    string  `json:"metric"`
+		Threshold *string `json:"threshold"`
+		CreditPct int     `json:"credit_pct"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("%w: credit tier: %v", ErrInvalidContract, err)
+	}
+	if raw.Threshold == nil {
+		return fmt.Errorf("%w: credit_tiers[].threshold must be an exact decimal string", ErrInvalidContract)
+	}
+	th, err := contract.DecimalFromStringPlain(*raw.Threshold)
+	if err != nil {
+		return fmt.Errorf("%w: credit_tiers[].threshold: %v", ErrInvalidContract, err)
+	}
+	t.Metric = raw.Metric
+	t.Threshold = th
+	t.CreditPct = raw.CreditPct
+	return nil
+}
+
 // StandardCreditTiers is the exact decision-A tier set signed into every plan
 // — server-populated, never client-set: decode shortfall any → 10 %, ≥ 10 %
 // → 25 %, ≥ 20 % → 50 %; TTFT ratio > 1.1× → 25 %, > 1.25× → 50 % (DESIGN.md
@@ -191,6 +229,60 @@ type ThroughputGuarantee struct {
 	MaxTTFTMs     contract.Decimal `json:"max_ttft_ms"`
 	WindowMinutes int              `json:"window_minutes"`
 	CreditTiers   []CreditTier     `json:"credit_tiers"`
+}
+
+// MarshalJSON encodes the guarantee floors as exact decimal JSON strings
+// (token-contract/2.0); credit tiers carry string thresholds via their own
+// MarshalJSON.
+func (g ThroughputGuarantee) MarshalJSON() ([]byte, error) {
+	return json.Marshal(struct {
+		BenchmarkID   string       `json:"benchmark_id"`
+		MinDecodeTokS string       `json:"min_decode_tok_s"`
+		MaxTTFTMs     string       `json:"max_ttft_ms"`
+		WindowMinutes int          `json:"window_minutes"`
+		CreditTiers   []CreditTier `json:"credit_tiers"`
+	}{
+		BenchmarkID:   g.BenchmarkID,
+		MinDecodeTokS: g.MinDecodeTokS.String(),
+		MaxTTFTMs:     g.MaxTTFTMs.String(),
+		WindowMinutes: g.WindowMinutes,
+		CreditTiers:   g.CreditTiers,
+	})
+}
+
+// UnmarshalJSON requires quoted exact decimal strings for the floors and
+// rejects numeric fields fail-closed.
+func (g *ThroughputGuarantee) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		BenchmarkID   string       `json:"benchmark_id"`
+		MinDecodeTokS *string      `json:"min_decode_tok_s"`
+		MaxTTFTMs     *string      `json:"max_ttft_ms"`
+		WindowMinutes int          `json:"window_minutes"`
+		CreditTiers   []CreditTier `json:"credit_tiers"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return fmt.Errorf("%w: throughput_guarantee: %v", ErrInvalidContract, err)
+	}
+	if raw.MinDecodeTokS == nil {
+		return fmt.Errorf("%w: plan.throughput_guarantee.min_decode_tok_s must be an exact decimal string", ErrInvalidContract)
+	}
+	if raw.MaxTTFTMs == nil {
+		return fmt.Errorf("%w: plan.throughput_guarantee.max_ttft_ms must be an exact decimal string", ErrInvalidContract)
+	}
+	minDecode, err := contract.DecimalFromStringPlain(*raw.MinDecodeTokS)
+	if err != nil {
+		return fmt.Errorf("%w: plan.throughput_guarantee.min_decode_tok_s: %v", ErrInvalidContract, err)
+	}
+	maxTTFT, err := contract.DecimalFromStringPlain(*raw.MaxTTFTMs)
+	if err != nil {
+		return fmt.Errorf("%w: plan.throughput_guarantee.max_ttft_ms: %v", ErrInvalidContract, err)
+	}
+	g.BenchmarkID = raw.BenchmarkID
+	g.MinDecodeTokS = minDecode
+	g.MaxTTFTMs = maxTTFT
+	g.WindowMinutes = raw.WindowMinutes
+	g.CreditTiers = raw.CreditTiers
+	return nil
 }
 
 // Plan is the signed plan term of a kind-plan token contract (DESIGN.md

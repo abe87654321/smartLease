@@ -1259,7 +1259,7 @@ paths:
       operationId: createTokenContract
       summary: Create a flow or plan token contract draft
       description: |
-        Builds a token-contract/1.0 contract draft: pins the wallet's
+        Builds a token-contract/2.0 contract draft: pins the wallet's
         approved policy reference, the validated model recipe, engine image
         and version, the benchmark citation and a versioned per-1M-token
         usage price into the signed body. Flow contracts pay per token and
@@ -4782,7 +4782,7 @@ components:
     TokenContract:
       type: object
       additionalProperties: false
-      description: Token contract JSON per DESIGN section 4.1 (spec_version token-contract/1.0). A flow contract has no term, node, SLA, data terms or prepay hold.
+      description: Token contract JSON per DESIGN section 4.1 (spec_version token-contract/2.0). A flow contract has no term, node, SLA, data terms or prepay hold. token-contract/2.0 encodes the throughput-guarantee floors and credit-tier thresholds as exact decimal strings.
       required: [contract_id, spec_version, kind, region, currency, parties, authorization, workload, pricing]
       properties:
         contract_id:
@@ -4914,11 +4914,13 @@ components:
                   type: string
                   description: Must equal workload.benchmark_id; the floors are copied from it so the floor never exceeds quoted performance.
                 min_decode_tok_s:
-                  type: number
-                  exclusiveMinimum: 0
+                  type: string
+                  pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
+                  description: Exact decimal string (SI-1), positive; floor copied from the pinned benchmark at sign time. Never a floating-point number.
                 max_ttft_ms:
-                  type: number
-                  exclusiveMinimum: 0
+                  type: string
+                  pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
+                  description: Exact decimal string (SI-1), positive; floor copied from the pinned benchmark at sign time. Never a floating-point number.
                 window_minutes:
                   type: integer
                   minimum: 1
@@ -4934,7 +4936,9 @@ components:
                         type: string
                         enum: [decode_shortfall_pct, ttft_ratio]
                       threshold:
-                        type: number
+                        type: string
+                        pattern: '^-?[0-9]+(?:\.[0-9]{1,6})?$'
+                        description: Exact decimal string (SI-1) threshold for the metric. Never a floating-point number.
                       credit_pct:
                         type: integer
                         minimum: 0

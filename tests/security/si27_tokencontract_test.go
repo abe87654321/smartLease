@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,7 @@ import (
 	"github.com/ql/compute-lease/internal/tokencontract"
 )
 
-// si27TokenContractFixture builds the pinned token-contract/1.0 flow body.
+// si27TokenContractFixture builds the pinned token-contract/2.0 flow body.
 func si27TokenContractFixture(t *testing.T) tokencontract.TokenContract {
 	t.Helper()
 	c, err := tokencontract.Build(tokencontract.BuildInput{
@@ -57,7 +58,7 @@ func si27TokenContractFixture(t *testing.T) tokencontract.TokenContract {
 	return c
 }
 
-// SI-27: token contracts (token-contract/1.0) hash and sign over RFC 8785 JCS
+// SI-27: token contracts (token-contract/2.0) hash and sign over RFC 8785 JCS
 // of the body without signatures with deterministic canonical bytes, the
 // body carries no rental/hold/term/node/SLA fields, and any body change
 // invalidates both signatures.
@@ -68,7 +69,7 @@ func TestSec_SI27_TokenContractJCSHashAndSignatureTamper(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantHash := [32]byte{}
-	hexBytes, err := hex.DecodeString("a5c3a463579522f3bb9924b486c061a1941fd625621be56228e802965b3094b1")
+	hexBytes, err := hex.DecodeString("7b35780b942ff0d0a2ebfa67680abb1ea57bbc2164870b26c37a68a6205fe035")
 	if err != nil || len(hexBytes) != 32 {
 		t.Fatalf("bad pinned hash literal: %v", err)
 	}
@@ -81,7 +82,7 @@ func TestSec_SI27_TokenContractJCSHashAndSignatureTamper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantCanonical = `{"authorization":{"approved_by":"human_token (passkey) 2026-12-20T09:00:00+08:00","policy_hash":"sha256:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c","policy_ref":"pol-ag_sec","policy_version":1},"contract_id":"ct_sec0270","currency":"CNY","kind":"flow","parties":{"agent":"ag_sec","agent_key_fp":"ed25519:12345678","platform":"ql","wallet":"w_sec"},"pricing":{"usage":{"enabled":true,"price_ref":"usage-cn-gd-2026-12","unit":"per_1M_tokens"}},"region":"cn-gd","spec_version":"token-contract/1.0","workload":{"benchmark_id":"bm-2026-12-dgxspark-dsv41f-fp8","ctx_in":300000,"ctx_out":32768,"engine":"vllm","engine_image":"vllm/vllm-openai","engine_version":"0.11.0","model":"DeepSeek-V4.1-Flash","quant":"fp8","recipe_id":"rc-12"}}`
+	const wantCanonical = `{"authorization":{"approved_by":"human_token (passkey) 2026-12-20T09:00:00+08:00","policy_hash":"sha256:0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c","policy_ref":"pol-ag_sec","policy_version":1},"contract_id":"ct_sec0270","currency":"CNY","kind":"flow","parties":{"agent":"ag_sec","agent_key_fp":"ed25519:12345678","platform":"ql","wallet":"w_sec"},"pricing":{"usage":{"enabled":true,"price_ref":"usage-cn-gd-2026-12","unit":"per_1M_tokens"}},"region":"cn-gd","spec_version":"token-contract/2.0","workload":{"benchmark_id":"bm-2026-12-dgxspark-dsv41f-fp8","ctx_in":300000,"ctx_out":32768,"engine":"vllm","engine_image":"vllm/vllm-openai","engine_version":"0.11.0","model":"DeepSeek-V4.1-Flash","quant":"fp8","recipe_id":"rc-12"}}`
 	if string(body) != wantCanonical {
 		t.Fatalf("canonical body changed:\ngot  %s\nwant %s", body, wantCanonical)
 	}
@@ -235,6 +236,7 @@ func TestSec_SI27_TokenContractSpecAndKindGuards(t *testing.T) {
 		"flow kind, plan term": func(c *tokencontract.TokenContract) { c.Plan = planTerm },
 		"lease spec version":   func(c *tokencontract.TokenContract) { c.SpecVersion = "lease-contract/1.2" },
 		"old spec version":     func(c *tokencontract.TokenContract) { c.SpecVersion = "token-contract/0.9" },
+		"previous 1.0 spec":    func(c *tokencontract.TokenContract) { c.SpecVersion = "token-contract/1.0" },
 		"currency swapped":     func(c *tokencontract.TokenContract) { c.Currency = "USD" },
 		"usage disabled":       func(c *tokencontract.TokenContract) { c.Pricing.Usage.Enabled = false },
 		"price ref stripped": func(c *tokencontract.TokenContract) {
@@ -250,7 +252,7 @@ func TestSec_SI27_TokenContractSpecAndKindGuards(t *testing.T) {
 	}
 }
 
-// si27PlanFixture builds the pinned token-contract/1.0 kind-plan body (B2)
+// si27PlanFixture builds the pinned token-contract/2.0 kind-plan body (B2)
 // with the full signed plan term per DESIGN.md §4.1.
 func si27PlanFixture(t *testing.T) tokencontract.TokenContract {
 	t.Helper()
@@ -304,7 +306,7 @@ func si27PlanFixture(t *testing.T) tokencontract.TokenContract {
 	return c
 }
 
-// SI-27 (B2): the B1 plan rejection is lifted — a token-contract/1.0 body
+// SI-27 (B2): the B1 plan rejection is lifted — a token-contract/2.0 body
 // with kind "plan" validates only with the full signed plan term (DESIGN.md
 // §4.1): exact plan keys, positive in/out quota (cache >= 0, each <= 10^12),
 // valid_days 1..365, max_concurrency 1..1024, max_context <= workload ctx_in,
@@ -335,7 +337,7 @@ func TestSec_SI27_TokenContractPlanTerms(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const wantCanonical = `{"authorization":{"approved_by":"human_token (passkey) 2026-12-20T14:00:00+08:00","policy_hash":"sha256:0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e","policy_ref":"pol-ag_sec","policy_version":1},"contract_id":"ct_sec0272","currency":"CNY","kind":"plan","parties":{"agent":"ag_sec","agent_key_fp":"ed25519:12345678","platform":"ql","wallet":"w_sec"},"plan":{"max_concurrency":4,"max_context":32768,"overflow_policy":"flow","price":{"amount":"130.00","currency":"CNY"},"quota":{"cache":40000000,"in":200000000,"out":10000000},"throughput_guarantee":{"benchmark_id":"bm-2026-12-dgxspark-dsv41f-fp8","credit_tiers":[{"credit_pct":10,"metric":"decode_shortfall_pct","threshold":0},{"credit_pct":25,"metric":"decode_shortfall_pct","threshold":10},{"credit_pct":50,"metric":"decode_shortfall_pct","threshold":20},{"credit_pct":25,"metric":"ttft_ratio","threshold":1.1},{"credit_pct":50,"metric":"ttft_ratio","threshold":1.25}],"max_ttft_ms":1800,"min_decode_tok_s":45,"window_minutes":60},"valid_days":30},"pricing":{"usage":{"enabled":true,"price_ref":"usage-cn-gd-2026-12","unit":"per_1M_tokens"}},"region":"cn-gd","spec_version":"token-contract/1.0","workload":{"benchmark_id":"bm-2026-12-dgxspark-dsv41f-fp8","ctx_in":300000,"ctx_out":32768,"engine":"vllm","engine_image":"vllm/vllm-openai","engine_version":"0.11.0","model":"DeepSeek-V4.1-Flash","quant":"fp8","recipe_id":"rc-12"}}`
+	const wantCanonical = `{"authorization":{"approved_by":"human_token (passkey) 2026-12-20T14:00:00+08:00","policy_hash":"sha256:0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e0e","policy_ref":"pol-ag_sec","policy_version":1},"contract_id":"ct_sec0272","currency":"CNY","kind":"plan","parties":{"agent":"ag_sec","agent_key_fp":"ed25519:12345678","platform":"ql","wallet":"w_sec"},"plan":{"max_concurrency":4,"max_context":32768,"overflow_policy":"flow","price":{"amount":"130.00","currency":"CNY"},"quota":{"cache":40000000,"in":200000000,"out":10000000},"throughput_guarantee":{"benchmark_id":"bm-2026-12-dgxspark-dsv41f-fp8","credit_tiers":[{"credit_pct":10,"metric":"decode_shortfall_pct","threshold":"0"},{"credit_pct":25,"metric":"decode_shortfall_pct","threshold":"10"},{"credit_pct":50,"metric":"decode_shortfall_pct","threshold":"20"},{"credit_pct":25,"metric":"ttft_ratio","threshold":"1.1"},{"credit_pct":50,"metric":"ttft_ratio","threshold":"1.25"}],"max_ttft_ms":"1800","min_decode_tok_s":"45","window_minutes":60},"valid_days":30},"pricing":{"usage":{"enabled":true,"price_ref":"usage-cn-gd-2026-12","unit":"per_1M_tokens"}},"region":"cn-gd","spec_version":"token-contract/2.0","workload":{"benchmark_id":"bm-2026-12-dgxspark-dsv41f-fp8","ctx_in":300000,"ctx_out":32768,"engine":"vllm","engine_image":"vllm/vllm-openai","engine_version":"0.11.0","model":"DeepSeek-V4.1-Flash","quant":"fp8","recipe_id":"rc-12"}}`
 	if string(body) != wantCanonical {
 		t.Fatalf("canonical plan body changed:\ngot  %s\nwant %s", body, wantCanonical)
 	}
@@ -344,7 +346,7 @@ func TestSec_SI27_TokenContractPlanTerms(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantHash := [32]byte{}
-	hexBytes, err := hex.DecodeString("bc0be78362f345d992dda559f5bebe4d4a72f0e5e2199ea93c26a6880165084f")
+	hexBytes, err := hex.DecodeString("94b154af70984e2a65c9c64d45739bfc8a8ae805107321490b0e6c9b8953949c")
 	if err != nil || len(hexBytes) != 32 {
 		t.Fatalf("bad pinned hash literal: %v", err)
 	}
@@ -520,6 +522,68 @@ func TestSec_SI27_TokenContractPlanSignatureTamper(t *testing.T) {
 		t.Fatal("flow-contract signatures verified against a plan-contract body")
 	} else if !errors.Is(err, tokencontract.ErrSignatureInvalid) {
 		t.Fatalf("flow-sig-on-plan verify = %v, want ErrSignatureInvalid", err)
+	}
+}
+
+// SI-27 (B2 follow-up, scheme C): token-contract/2.0 guarantee decimals are
+// exact decimal strings end to end: the signed reader/writer marshals them as
+// JSON strings, the OpenAPI schema + generated Go types are strings (no
+// float32 in the TokenContract plan term), and numeric guarantee fields are
+// rejected fail-closed.
+func TestSec_SI27_TokenContract20StringFields(t *testing.T) {
+	src := readSource(t, "internal/tokencontract/tokencontract.go")
+	for _, fragment := range []string{
+		`SpecVersion = "token-contract/2.0"`,
+		`func (t CreditTier) MarshalJSON()`,
+		`func (t *CreditTier) UnmarshalJSON(`,
+		`func (g ThroughputGuarantee) MarshalJSON()`,
+		`func (g *ThroughputGuarantee) UnmarshalJSON(`,
+		`contract.DecimalFromStringPlain`,
+	} {
+		if !strings.Contains(src, fragment) {
+			t.Errorf("tokencontract.go lost the 2.0 string-decimal pin %q", fragment)
+		}
+	}
+	openapi := readSource(t, "api/openapi.yaml")
+	start := strings.Index(openapi, "            throughput_guarantee:")
+	if start < 0 {
+		t.Fatal("openapi.yaml: throughput_guarantee missing")
+	}
+	end := strings.Index(openapi[start:], "\n        signatures:")
+	if end < 0 {
+		t.Fatal("openapi.yaml: throughput_guarantee boundary unreadable")
+	}
+	section := openapi[start : start+end]
+	for _, field := range []string{"min_decode_tok_s", "max_ttft_ms", "threshold"} {
+		re := regexp.MustCompile(`(?m)^\s*` + field + `:\s*\n\s*type: string\s*$`)
+		if !re.MatchString(section) {
+			t.Errorf("openapi.yaml throughput_guarantee.%s is not type string:\n%s", field, section)
+		}
+	}
+	if strings.Contains(section, "type: number") {
+		t.Errorf("openapi.yaml throughput_guarantee still declares a number field:\n%s", section)
+	}
+	gen := readSource(t, "api/api.gen.go")
+	for _, want := range []string{
+		"MinDecodeTokS string `json:\"min_decode_tok_s\"`",
+		"MaxTtftMs string `json:\"max_ttft_ms\"`",
+		"Threshold string `json:\"threshold\"`",
+	} {
+		if !strings.Contains(gen, want) {
+			t.Errorf("api.gen.go TokenContract plan term lost exact string field %q", want)
+		}
+	}
+	// The TokenContract plan struct must not carry a float32 guarantee field.
+	planStart := strings.Index(gen, "ThroughputGuarantee struct {")
+	if planStart < 0 {
+		t.Fatal("api.gen.go: ThroughputGuarantee struct missing")
+	}
+	planEnd := strings.Index(gen[planStart:], "\n\t\t}")
+	if planEnd < 0 {
+		t.Fatal("api.gen.go: ThroughputGuarantee struct unreadable")
+	}
+	if strings.Contains(gen[planStart:planStart+planEnd], "float32") {
+		t.Errorf("api.gen.go ThroughputGuarantee still contains float32:\n%s", gen[planStart:planStart+planEnd])
 	}
 }
 

@@ -84,6 +84,22 @@ type Decimal struct {
 // DecimalFromString parses a plain decimal string (no exponent) within the
 // numeric(20,6) bounds used by the platform.
 func DecimalFromString(s string) (Decimal, error) {
+	d, err := DecimalFromStringPlain(s)
+	if err != nil {
+		return Decimal{}, err
+	}
+	if err := d.validateJCS(); err != nil {
+		return Decimal{}, err
+	}
+	return d, nil
+}
+
+// DecimalFromStringPlain parses a plain decimal string (no exponent) within
+// the numeric(20,6) bounds WITHOUT requiring the value to survive RFC 8785
+// number canonicalization. It is used by specs (token-contract/2.0) that
+// encode exact decimals as JSON strings, where no IEEE-754 round-trip is
+// involved; lease-contract amounts keep using DecimalFromString.
+func DecimalFromStringPlain(s string) (Decimal, error) {
 	if !decimalPattern.MatchString(s) {
 		return Decimal{}, fmt.Errorf("%w: invalid decimal %q", ErrInvalidContract, s)
 	}
@@ -96,11 +112,7 @@ func DecimalFromString(s string) (Decimal, error) {
 	if err != nil {
 		return Decimal{}, fmt.Errorf("%w: invalid decimal %q", ErrInvalidContract, s)
 	}
-	d := Decimal{value: v}
-	if err := d.validateJCS(); err != nil {
-		return Decimal{}, err
-	}
-	return d, nil
+	return Decimal{value: v}, nil
 }
 
 // validateJCS enforces that the exact decimal value is unchanged by RFC 8785
