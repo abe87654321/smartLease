@@ -114,11 +114,11 @@ func newPlanSignFixture(t *testing.T, perLease, monthly, walletBalance, monthlyC
 	if err != nil {
 		t.Fatalf("PlanBenchmark: %v", err)
 	}
-	minDecode, err := contract.DecimalFromString(benchmark.DecodeTokS.String())
+	minDecode, err := contract.DecimalFromStringPlain(benchmark.DecodeTokS.String())
 	if err != nil {
 		t.Fatalf("decode floor: %v", err)
 	}
-	maxTTFT, err := contract.DecimalFromString(benchmark.TtftMs.String())
+	maxTTFT, err := contract.DecimalFromStringPlain(benchmark.TtftMs.String())
 	if err != nil {
 		t.Fatalf("ttft floor: %v", err)
 	}

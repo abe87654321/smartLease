@@ -555,9 +555,9 @@ func TestSec_SI27_TokenContract20StringFields(t *testing.T) {
 	}
 	section := openapi[start : start+end]
 	for _, field := range []string{"min_decode_tok_s", "max_ttft_ms", "threshold"} {
-		re := regexp.MustCompile(`(?m)^\s*` + field + `:\s*\n\s*type: string\s*$`)
+		re := regexp.MustCompile(`(?m)^\s*` + field + `:\s*\n\s*type: string\s*\n\s*pattern: '\^\(0\|\[1-9\]\[0-9\]\*\)\(\?:\\\.\[0-9\]\{1,6\}\)\?\$'\s*$`)
 		if !re.MatchString(section) {
-			t.Errorf("openapi.yaml throughput_guarantee.%s is not type string:\n%s", field, section)
+			t.Errorf("openapi.yaml throughput_guarantee.%s is not a strict positive exact-decimal string:\n%s", field, section)
 		}
 	}
 	if strings.Contains(section, "type: number") {
@@ -584,6 +584,12 @@ func TestSec_SI27_TokenContract20StringFields(t *testing.T) {
 	}
 	if strings.Contains(gen[planStart:planStart+planEnd], "float32") {
 		t.Errorf("api.gen.go ThroughputGuarantee still contains float32:\n%s", gen[planStart:planStart+planEnd])
+	}
+	plans := readSource(t, "internal/tokenflow/plans.go")
+	if strings.Contains(plans, "contract.DecimalFromString(benchmark.") ||
+		!strings.Contains(plans, "contract.DecimalFromStringPlain(benchmark.DecodeTokS.String())") ||
+		!strings.Contains(plans, "contract.DecimalFromStringPlain(benchmark.TtftMs.String())") {
+		t.Error("tokenflow plan build must parse benchmark guarantee floors with DecimalFromStringPlain for token-contract/2.0")
 	}
 }
 

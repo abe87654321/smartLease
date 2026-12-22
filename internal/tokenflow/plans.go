@@ -370,11 +370,11 @@ func (s *Service) CreatePlan(ctx context.Context, in PlanCreateInput) (CreateRes
 	if err != nil {
 		return CreateResult{}, err
 	}
-	minDecode, err := contract.DecimalFromString(benchmark.DecodeTokS.String())
+	minDecode, err := contract.DecimalFromStringPlain(benchmark.DecodeTokS.String())
 	if err != nil {
 		return CreateResult{}, fmt.Errorf("%w: benchmark decode floor: %v", ErrInvalidInput, err)
 	}
-	maxTTFT, err := contract.DecimalFromString(benchmark.TtftMs.String())
+	maxTTFT, err := contract.DecimalFromStringPlain(benchmark.TtftMs.String())
 	if err != nil {
 		return CreateResult{}, fmt.Errorf("%w: benchmark ttft floor: %v", ErrInvalidInput, err)
 	}
