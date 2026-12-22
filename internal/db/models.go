@@ -516,6 +516,14 @@ type Recipe struct {
 	EngineVersion string
 }
 
+type RecoveryCode struct {
+	ID        int64
+	UserID    string
+	CodeHash  []byte
+	UsedAt    pgtype.Timestamptz
+	CreatedAt pgtype.Timestamptz
+}
+
 type RefreshToken struct {
 	TokenHash []byte
 	AgentID   string
@@ -543,6 +551,40 @@ type RequestNonce struct {
 	AgentID string
 	Nonce   string
 	SeenAt  pgtype.Timestamptz
+}
+
+type RouteChange struct {
+	ID              int64
+	ContractID      string
+	WalletID        string
+	RegionID        string
+	Kind            string
+	ActorKind       string
+	ActorID         pgtype.Text
+	FromOfferID     pgtype.Text
+	ToOfferID       pgtype.Text
+	Before          []byte
+	After           []byte
+	ReasonCode      string
+	ReasonText      string
+	ReasonParams    []byte
+	Note            pgtype.Text
+	SessionID       pgtype.Text
+	BoardSnapshotID pgtype.Int8
+	CreatedAt       pgtype.Timestamptz
+}
+
+type RoutePreference struct {
+	ContractID  string
+	Mode        string
+	OfferID     pgtype.Text
+	Fallback    string
+	RequestType string
+	OwnerLocked bool
+	Version     int32
+	SetByKind   string
+	SetByID     string
+	UpdatedAt   pgtype.Timestamptz
 }
 
 type SlaEvaluationState struct {
@@ -586,6 +628,8 @@ type TokenSession struct {
 	Strategy        string
 	ScoreComponents []byte
 	Reasons         []byte
+	OfferID         pgtype.Text
+	BoardSnapshotID pgtype.Int8
 }
 
 type UsageBatch struct {
