@@ -51,7 +51,41 @@ var (
 	ErrInvalidCertificate = errors.New("tunnel: invalid certificate")
 )
 
-var dnsLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+var (
+	dnsLabelRe = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	nodeIDRe   = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,127}$`)
+)
+
+func validateBrokerMetadata(nodeID, token string) error {
+	if nodeID == "" && token == "" {
+		return nil
+	}
+	if nodeID == "" || token == "" {
+		return fmt.Errorf("node_id and node_token must be set together")
+	}
+	if !nodeIDRe.MatchString(nodeID) {
+		return fmt.Errorf("node_id %q is not a valid node id", nodeID)
+	}
+	if err := validateToken(token); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(token, "qft_") {
+		return fmt.Errorf("node_token must start with qft_")
+	}
+	return nil
+}
+
+func validateToken(token string) error {
+	if len(token) < minTokenBytes || len(token) > maxTokenBytes {
+		return fmt.Errorf("token length must be between %d and %d bytes", minTokenBytes, maxTokenBytes)
+	}
+	for _, r := range token {
+		if r < 0x21 || r > 0x7e {
+			return fmt.Errorf("token contains whitespace, control, or non-ASCII characters")
+		}
+	}
+	return nil
+}
 
 // LeaseProxy configures one frpc `https` proxy: a lease's custom domain is
 // routed by SNI (TLS passthrough) to the node gateway on loopback.
@@ -64,13 +98,26 @@ type LeaseProxy struct {
 
 // ClientConfig is the desired frpc configuration for one node.
 type ClientConfig struct {
-	ServerAddr     string
-	ServerPort     int
-	TokenFile      string // per-node credential file referenced by frpc auth.tokenSource
-	TrustedCAFile  string // CA bundle for the frpc <-> frps TLS link
-	UseSystemCA    bool
-	ServerName     string // TLS server name expected on the frps certificate
-	EndpointDomain string // defaults to DefaultEndpointDomain
+	ServerAddr    string
+	ServerPort    int
+	TokenFile     string // dev/shared-token mode: credential file referenced by frpc auth.tokenSource
+	TrustedCAFile string // CA bundle for the frpc <-> frps TLS link
+	UseSystemCA   bool
+	ServerName    string // TLS server name expected on the frps certificate
+	// EndpointDomain defaults to DefaultEndpointDomain.
+	EndpointDomain string
+	// NodeID + NodeToken enable the audit-M4 per-node credential broker mode:
+	// frpc uses an empty auth token (no shared frps secret), mutually
+	// authenticates to frps with ClientCertFile/ClientKeyFile, carries the
+	// per-node credential in metadatas for the frps auth plugin, and sends
+	// heartbeats so the plugin can revoke a live session. Both empty keeps
+	// the dev/shared-token behavior; setting one without the other fails
+	// closed. Broker mode requires ClientCertFile+ClientKeyFile and rejects
+	// TokenFile so a stale shared secret cannot silently remain in use.
+	NodeID         string
+	NodeToken      string
+	ClientCertFile string
+	ClientKeyFile  string
 	Leases         []LeaseProxy
 }
 
@@ -79,13 +126,15 @@ type frpcConfigJSON struct {
 	ServerPort int               `json:"serverPort"`
 	Auth       frpcAuthJSON      `json:"auth"`
 	Transport  frpcTransportJSON `json:"transport"`
+	Metadatas  map[string]string `json:"metadatas,omitempty"`
 	Log        frpcLogJSON       `json:"log"`
 	Proxies    []frpcProxyJSON   `json:"proxies"`
 }
 
 type frpcAuthJSON struct {
-	Method      string              `json:"method"`
-	TokenSource frpcTokenSourceJSON `json:"tokenSource"`
+	Method      string               `json:"method"`
+	Token       string               `json:"token,omitempty"`
+	TokenSource *frpcTokenSourceJSON `json:"tokenSource,omitempty"`
 }
 
 type frpcTokenSourceJSON struct {
@@ -98,7 +147,9 @@ type frpcFileSourceJSON struct {
 }
 
 type frpcTransportJSON struct {
-	TLS frpcTLSJSON `json:"tls"`
+	HeartbeatInterval int         `json:"heartbeatInterval,omitempty"`
+	HeartbeatTimeout  int         `json:"heartbeatTimeout,omitempty"`
+	TLS               frpcTLSJSON `json:"tls"`
 }
 
 type frpcTLSJSON struct {
@@ -106,6 +157,8 @@ type frpcTLSJSON struct {
 	TrustedCAFile string `json:"trustedCaFile,omitempty"`
 	UseSystemCA   bool   `json:"useSystemCa,omitempty"`
 	ServerName    string `json:"serverName,omitempty"`
+	CertFile      string `json:"certFile,omitempty"`
+	KeyFile       string `json:"keyFile,omitempty"`
 }
 
 type frpcLogJSON struct {
@@ -217,18 +270,18 @@ func validateConfigPath(name, path string) error {
 }
 
 // BuildClientConfig validates cfg and returns the deterministic frpc JSON
-// configuration. The per-node credential is never embedded: frpc loads it from
-// TokenFile via auth.tokenSource. Every proxy is TLS-passthrough `https` with
-// no plugin, and the frpc <-> frps link always has TLS enabled and verified
-// against TrustedCAFile or the system CA pool.
+// configuration. In dev mode the shared token is read from TokenFile via
+// auth.tokenSource and never embedded. In broker mode the per-node credential
+// is carried in frpc metadatas (the config file is written 0600), frpc uses an
+// empty auth token, and the frpc <-> frps link is mutually authenticated with
+// ClientCertFile/ClientKeyFile. Every proxy is TLS-passthrough `https` with no
+// plugin, and the link always has TLS enabled and verified against
+// TrustedCAFile or the system CA pool.
 func BuildClientConfig(cfg ClientConfig) ([]byte, error) {
 	if err := validateServerAddr(cfg.ServerAddr); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	if err := validatePort("server port", cfg.ServerPort); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
-	}
-	if err := validateConfigPath("token file", cfg.TokenFile); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	if cfg.TrustedCAFile == "" && !cfg.UseSystemCA {
@@ -243,6 +296,28 @@ func BuildClientConfig(cfg ClientConfig) ([]byte, error) {
 	if serverName != "" {
 		if err := validateDNSName(strings.ToLower(serverName)); err != nil {
 			return nil, fmt.Errorf("%w: server name: %v", ErrInvalidConfig, err)
+		}
+	}
+	if err := validateBrokerMetadata(cfg.NodeID, cfg.NodeToken); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	broker := cfg.NodeID != "" || cfg.NodeToken != ""
+	if broker {
+		if cfg.TokenFile != "" {
+			return nil, fmt.Errorf("%w: token file must not be set in per-node credential broker mode", ErrInvalidConfig)
+		}
+		if err := validateConfigPath("client certificate file", cfg.ClientCertFile); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+		if err := validateConfigPath("client key file", cfg.ClientKeyFile); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+	} else {
+		if err := validateConfigPath("token file", cfg.TokenFile); err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+		}
+		if cfg.ClientCertFile != "" || cfg.ClientKeyFile != "" {
+			return nil, fmt.Errorf("%w: client certificate files require broker metadata", ErrInvalidConfig)
 		}
 	}
 
@@ -284,30 +359,47 @@ func BuildClientConfig(cfg ClientConfig) ([]byte, error) {
 		})
 	}
 
+	tlsConfig := frpcTLSJSON{
+		Enable:        true,
+		TrustedCAFile: cfg.TrustedCAFile,
+		UseSystemCA:   cfg.UseSystemCA,
+		ServerName:    serverName,
+	}
+	auth := frpcAuthJSON{Method: "token"}
+	transport := frpcTransportJSON{TLS: tlsConfig}
+	if broker {
+		// Empty frps auth token: no shared frpc secret. Transport identity is
+		// the node mTLS certificate and the plugin validates metadatas token.
+		tlsConfig.CertFile = cfg.ClientCertFile
+		tlsConfig.KeyFile = cfg.ClientKeyFile
+		transport.TLS = tlsConfig
+		// Heartbeats let the plugin re-validate the credential and drop a
+		// live session shortly after revocation/rotation.
+		transport.HeartbeatInterval = 15
+		transport.HeartbeatTimeout = 45
+	} else {
+		auth.TokenSource = &frpcTokenSourceJSON{
+			Type: "file",
+			File: frpcFileSourceJSON{Path: cfg.TokenFile},
+		}
+	}
 	doc := frpcConfigJSON{
 		ServerAddr: cfg.ServerAddr,
 		ServerPort: cfg.ServerPort,
-		Auth: frpcAuthJSON{
-			Method: "token",
-			TokenSource: frpcTokenSourceJSON{
-				Type: "file",
-				File: frpcFileSourceJSON{Path: cfg.TokenFile},
-			},
-		},
-		Transport: frpcTransportJSON{
-			TLS: frpcTLSJSON{
-				Enable:        true,
-				TrustedCAFile: cfg.TrustedCAFile,
-				UseSystemCA:   cfg.UseSystemCA,
-				ServerName:    serverName,
-			},
-		},
+		Auth:       auth,
+		Transport:  transport,
 		Log: frpcLogJSON{
 			To:                "console",
 			Level:             "info",
 			DisablePrintColor: true,
 		},
 		Proxies: proxies,
+	}
+	if broker {
+		doc.Metadatas = map[string]string{
+			"ql_node_id":    cfg.NodeID,
+			"ql_node_token": cfg.NodeToken,
+		}
 	}
 	raw, err := json.MarshalIndent(doc, "", "  ")
 	if err != nil {
@@ -340,13 +432,8 @@ func WriteTokenFile(path, token string) error {
 	if path == "" || path != strings.TrimSpace(path) || strings.ContainsRune(path, 0) {
 		return fmt.Errorf("%w: token file path is required", ErrInvalidConfig)
 	}
-	if len(token) < minTokenBytes || len(token) > maxTokenBytes {
-		return fmt.Errorf("%w: token length must be between %d and %d bytes", ErrInvalidConfig, minTokenBytes, maxTokenBytes)
-	}
-	for _, r := range token {
-		if r < 0x21 || r > 0x7e {
-			return fmt.Errorf("%w: token contains whitespace, control, or non-ASCII characters", ErrInvalidConfig)
-		}
+	if err := validateToken(token); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -372,6 +459,22 @@ func WriteTokenFile(path, token string) error {
 		return fmt.Errorf("%w: close token file: %v", ErrInvalidConfig, err)
 	}
 	cleanup = false
+	return nil
+}
+
+// WriteTokenFileReplacing atomically replaces path with a new 0600 token
+// file. Used by the audit-M4 node credential broker on rotation; the old
+// credential is removed by the atomic rename.
+func WriteTokenFileReplacing(path, token string) error {
+	if path == "" || path != strings.TrimSpace(path) || strings.ContainsRune(path, 0) {
+		return fmt.Errorf("%w: token file path is required", ErrInvalidConfig)
+	}
+	if err := validateToken(token); err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidConfig, err)
+	}
+	if err := atomicWriteSecure(path, []byte(token)); err != nil {
+		return fmt.Errorf("%w: write token file: %v", ErrInvalidConfig, err)
+	}
 	return nil
 }
 

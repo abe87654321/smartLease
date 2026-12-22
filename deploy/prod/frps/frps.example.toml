@@ -1,0 +1,40 @@
+# Production frps example (audit M4 code path).
+#
+# This example uses:
+#   - empty token auth (no shared frps secret) — both sides still encrypt the
+#     control channel with the (empty) token inside TLS,
+#   - mutual TLS on the frpc <-> frps link (transport.tls.trustedCaFile
+#     requires a node client certificate),
+#   - the audit-M4 authorization plugin (Login/NewProxy/Ping) on loopback.
+#
+# Launch gates still owned outside this file: >=2 frps instances per region
+# behind DNS failover, a stable CA-issued frps server certificate and
+# node-certificate lifecycle, running cmd/frps-plugin with a read-only DB
+# role, and real frps/frpc e2e. Never reuse the dev shared token here.
+bindAddr = "0.0.0.0"
+bindPort = 7000
+proxyBindAddr = "0.0.0.0"
+
+# HTTPS vhost port: frps routes by TLS SNI only, no TLS termination and no
+# plaintext vhostHTTPPort (DESIGN.md §2.3).
+vhostHTTPSPort = 8443
+
+auth.method = "token"
+auth.token = ""
+
+transport.tls.force = true
+transport.tls.certFile = "/etc/frp/tls/frps.crt"
+transport.tls.keyFile = "/etc/frp/tls/frps.key"
+# Require and verify the node's mTLS client certificate (CA shared with the
+# control-plane node CA, or NODE_TUNNEL_CLIENT_CERT_FILE/KEY_FILE).
+transport.tls.trustedCaFile = "/etc/frp/tls/node-ca.pem"
+
+[[httpPlugins]]
+name = "ql-node-auth"
+addr = "http://127.0.0.1:9001"
+path = "/handler"
+ops = ["Login", "NewProxy", "Ping"]
+
+log.to = "console"
+log.level = "info"
+log.disablePrintColor = true

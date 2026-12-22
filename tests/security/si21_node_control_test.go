@@ -97,6 +97,12 @@ func (b *secNodeBackend) IssueClaimCode(_ context.Context, nodeID string) (nodes
 	return nodes.ClaimCodeResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, ClaimCode: "qnc_si21"}, nil
 }
 
+func (b *secNodeBackend) IssueTunnelCredential(_ context.Context, nodeID string) (nodes.TunnelCredentialResult, error) {
+	b.calls++
+	b.lastNode = nodeID
+	return nodes.TunnelCredentialResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, Token: "qft_si21_token", Version: 1}, nil
+}
+
 func secTestCert(t *testing.T, commonName string) *x509.Certificate {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)

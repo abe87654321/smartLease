@@ -144,6 +144,45 @@ func decodeEndpointKeyHashes(raw []string) ([][]byte, error) {
 	return out, nil
 }
 
+// buildTunnelClientConfig resolves the frpc client configuration. In
+// audit-M4 broker mode it requests a fresh per-node credential over the mTLS
+// control channel before frpc starts; the plaintext token is written only to
+// the 0600 frpc metadata config and never logged. The broker rotates on every
+// call, so nodeagent restart issues a new credential version.
+func buildTunnelClientConfig(ctx context.Context, cfg Config, control *nodes.FakeNode) (tunnel.ClientConfig, error) {
+	clientCfg := tunnel.ClientConfig{
+		ServerAddr:     cfg.TunnelServerAddr,
+		ServerPort:     cfg.TunnelServerPort,
+		TokenFile:      cfg.TunnelTokenFile,
+		TrustedCAFile:  cfg.TunnelTrustedCA,
+		UseSystemCA:    cfg.TunnelUseSystemCA,
+		ServerName:     cfg.TunnelServerName,
+		EndpointDomain: cfg.EndpointDomain,
+	}
+	if !cfg.TunnelCredentialBroker {
+		return clientCfg, nil
+	}
+	credCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := control.IssueTunnelCredential(credCtx)
+	if err != nil {
+		return tunnel.ClientConfig{}, fmt.Errorf("nodeagent: request tunnel credential: %w", err)
+	}
+	if strings.TrimSpace(res.NodeID) == "" || !strings.HasPrefix(res.Token, nodes.TunnelCredentialPrefix) {
+		return tunnel.ClientConfig{}, errors.New("nodeagent: tunnel credential response is invalid")
+	}
+	clientCfg.TokenFile = ""
+	clientCfg.NodeID = res.NodeID
+	clientCfg.NodeToken = res.Token
+	clientCfg.ClientCertFile = cfg.TunnelClientCertFile
+	clientCfg.ClientKeyFile = cfg.TunnelClientKeyFile
+	if cfg.Logger != nil {
+		cfg.Logger.Info("nodeagent tunnel credential issued",
+			"node_id", res.NodeID, "credential_version", res.Version, "issued_at", res.IssuedAt)
+	}
+	return clientCfg, nil
+}
+
 // runRealNode wires the control channel, supervisor, gateway and tunnel
 // supervisor together (audit H3). Per-lease certificates are loaded from
 // NODE_LEASE_CERT_DIR using the pluggable filesystem provider; platform
@@ -197,20 +236,17 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 	if launcher == nil {
 		launcher = tunnel.ExecLauncher{Output: os.Stderr}
 	}
+	clientCfg, err := buildTunnelClientConfig(ctx, cfg, control)
+	if err != nil {
+		_ = gwLn.Close()
+		return err
+	}
 	tunnelSup, err := tunnel.NewSupervisor(tunnel.SupervisorConfig{
 		Binary:     cfg.FRPCBinary,
 		ConfigPath: cfg.TunnelConfigPath,
-		Client: tunnel.ClientConfig{
-			ServerAddr:     cfg.TunnelServerAddr,
-			ServerPort:     cfg.TunnelServerPort,
-			TokenFile:      cfg.TunnelTokenFile,
-			TrustedCAFile:  cfg.TunnelTrustedCA,
-			UseSystemCA:    cfg.TunnelUseSystemCA,
-			ServerName:     cfg.TunnelServerName,
-			EndpointDomain: cfg.EndpointDomain,
-		},
-		Launcher: launcher,
-		Logger:   cfg.Logger,
+		Client:     clientCfg,
+		Launcher:   launcher,
+		Logger:     cfg.Logger,
 	})
 	if err != nil {
 		_ = gwLn.Close()

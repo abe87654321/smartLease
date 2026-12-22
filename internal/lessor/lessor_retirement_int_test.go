@@ -331,6 +331,12 @@ func TestInt_RetirementEffective(t *testing.T) {
 	if _, err := svc.RequestRetirement(ctx, f.agentID, nodeID); err != nil {
 		t.Fatalf("RequestRetirement: %v", err)
 	}
+	// Active M4 frpc credential: the effective-time fan-out must revoke it.
+	credHash := sha256.Sum256([]byte("qft_retirement_credential_" + suffix))
+	if _, err := pool.Exec(ctx, `INSERT INTO node_tunnel_credentials (node_id, token_hash, credential_version, issued_at)
+		VALUES ($1, $2, 1, $3)`, nodeID, credHash[:], now); err != nil {
+		t.Fatalf("seed tunnel credential: %v", err)
+	}
 	effective := now.Add(lessor.DefaultRetirementNotice)
 
 	// The shared fixture's own retiring node falls due at the same time: keep
@@ -394,6 +400,13 @@ func TestInt_RetirementEffective(t *testing.T) {
 	}
 	if st := nodeStatus(t, pool, nodeID); st != "disabled" {
 		t.Fatalf("node status = %q, want disabled", st)
+	}
+	var credRevoked *time.Time
+	if err := pool.QueryRow(ctx, `SELECT revoked_at FROM node_tunnel_credentials WHERE node_id = $1`, nodeID).Scan(&credRevoked); err != nil {
+		t.Fatalf("read tunnel credential: %v", err)
+	}
+	if credRevoked == nil || !credRevoked.Equal(at) {
+		t.Fatalf("tunnel credential revoked_at = %v, want %v", credRevoked, at)
 	}
 	var leaseState string
 	var leaseVersion int32

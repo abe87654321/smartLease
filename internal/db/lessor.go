@@ -1596,8 +1596,8 @@ func (s *Store) RetireNode(ctx context.Context, nodeID string, now time.Time) (l
 
 	// 2. Disable the node: the control channel (registry Authenticate +
 	// heartbeat) rejects disabled nodes — the platform-side revocation of
-	// the node's credentials (the per-node frpc credential broker is the M4
-	// launch gate, DECISIONS B3-07).
+	// the node's control-plane credentials. The per-node frpc credential is
+	// revoked below in the same transaction (audit M4).
 	if node.Status != "disabled" {
 		rows, err := q.SetNodeStatus(ctx, SetNodeStatusParams{
 			ID: node.ID, Status: node.Status, Status_2: "disabled",
@@ -1608,6 +1608,13 @@ func (s *Store) RetireNode(ctx context.Context, nodeID string, now time.Time) (l
 		if rows != 1 {
 			return res, false, fmt.Errorf("db: disable retiring node %s: guarded update affected %d rows", nodeID, rows)
 		}
+	}
+	// 2b. Revoke the node's per-node frpc credential (audit M4) in the same
+	// transaction: the frps auth plugin rejects the revoked token immediately.
+	if _, err := q.RevokeNodeTunnelCredential(ctx, RevokeNodeTunnelCredentialParams{
+		NodeID: nodeID, RevokedAt: ts(now),
+	}); err != nil {
+		return res, false, err
 	}
 
 	// 3. Disable the node's live pool deployment (the B1-06 healthcheck-fail

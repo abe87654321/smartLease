@@ -15,8 +15,8 @@ func TestRedactPatterns(t *testing.T) {
 	}{
 		{
 			name: "token prefixes",
-			in:   "token qla_ACCESS_SECRET_123 and qlr_REFRESH_SECRET_456 and qlk_cn-gd_ENDPOINT_SECRET_789 and qht_HUMAN_SECRET_012 and whsec_WEBHOOK_SECRET_345 and qls_SESSION_SECRET_678 and qnc_CLAIM_SECRET_901",
-			want: "token qla_[REDACTED] and qlr_[REDACTED] and qlk_[REDACTED] and qht_[REDACTED] and whsec_[REDACTED] and qls_[REDACTED] and qnc_[REDACTED]",
+			in:   "token qla_ACCESS_SECRET_123 and qlr_REFRESH_SECRET_456 and qlk_cn-gd_ENDPOINT_SECRET_789 and qht_HUMAN_SECRET_012 and whsec_WEBHOOK_SECRET_345 and qls_SESSION_SECRET_678 and qnc_CLAIM_SECRET_901 and qft_TUNNEL_SECRET_234",
+			want: "token qla_[REDACTED] and qlr_[REDACTED] and qlk_[REDACTED] and qht_[REDACTED] and whsec_[REDACTED] and qls_[REDACTED] and qnc_[REDACTED] and qft_[REDACTED]",
 		},
 		{
 			name: "private key pem block",

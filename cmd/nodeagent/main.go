@@ -69,7 +69,13 @@ type Config struct {
 	TunnelTrustedCA    string
 	TunnelUseSystemCA  bool
 	TunnelServerName   string
-	FRPCBinary         string
+	// TunnelCredentialBroker enables the audit-M4 per-node frpc credential
+	// broker mode: no shared frps token file, mTLS node certificate on the
+	// frpc link, and the broker-issued credential carried in frpc metadata.
+	TunnelCredentialBroker bool
+	TunnelClientCertFile   string
+	TunnelClientKeyFile    string
+	FRPCBinary             string
 	// HealthPollInterval and HealthPollTimeout bound the post-start
 	// healthcheck poll on every deploy (v1.2 B0-07 fix round 3, N2): a cold
 	// container can take minutes to load weights before /health answers, so
@@ -186,30 +192,41 @@ func configFromEnv() (Config, error) {
 	if mode != "fake" && mode != "real" {
 		return Config{}, errors.New("NODE_MODE must be fake or real")
 	}
+	credentialBroker := false
+	if raw := strings.TrimSpace(os.Getenv("NODE_TUNNEL_CREDENTIAL_BROKER")); raw != "" {
+		v, err := strconv.ParseBool(raw)
+		if err != nil {
+			return Config{}, errors.New("NODE_TUNNEL_CREDENTIAL_BROKER must be true or false")
+		}
+		credentialBroker = v
+	}
 	cfg := Config{
-		APIURL:             apiURL,
-		CertFile:           certFile,
-		KeyFile:            keyFile,
-		CAFile:             caFile,
-		ServerName:         strings.TrimSpace(os.Getenv("NODE_SERVER_NAME")),
-		HeartbeatInterval:  interval,
-		Runtime:            runtimeName,
-		VLLMImage:          vllmImage,
-		DockerBinary:       dockerBinary,
-		Mode:               mode,
-		NodeID:             strings.TrimSpace(os.Getenv("NODE_ID")),
-		GatewayAddr:        strings.TrimSpace(os.Getenv("NODE_GATEWAY_ADDR")),
-		GatewayUpstreamURL: strings.TrimSpace(os.Getenv("NODE_GATEWAY_UPSTREAM_URL")),
-		EndpointDomain:     strings.TrimSpace(os.Getenv("NODE_ENDPOINT_DOMAIN")),
-		LeaseCertDir:       strings.TrimSpace(os.Getenv("NODE_LEASE_CERT_DIR")),
-		TunnelConfigPath:   strings.TrimSpace(os.Getenv("NODE_TUNNEL_CONFIG")),
-		TunnelTokenFile:    strings.TrimSpace(os.Getenv("NODE_TUNNEL_TOKEN_FILE")),
-		TunnelServerAddr:   strings.TrimSpace(os.Getenv("NODE_TUNNEL_SERVER_ADDR")),
-		TunnelTrustedCA:    strings.TrimSpace(os.Getenv("NODE_TUNNEL_CA_FILE")),
-		TunnelServerName:   strings.TrimSpace(os.Getenv("NODE_TUNNEL_SERVER_NAME")),
-		FRPCBinary:         strings.TrimSpace(os.Getenv("NODE_FRPC_BIN")),
-		Now:                time.Now,
-		Logger:             slog.Default(),
+		APIURL:                 apiURL,
+		CertFile:               certFile,
+		KeyFile:                keyFile,
+		CAFile:                 caFile,
+		ServerName:             strings.TrimSpace(os.Getenv("NODE_SERVER_NAME")),
+		HeartbeatInterval:      interval,
+		Runtime:                runtimeName,
+		VLLMImage:              vllmImage,
+		DockerBinary:           dockerBinary,
+		Mode:                   mode,
+		NodeID:                 strings.TrimSpace(os.Getenv("NODE_ID")),
+		GatewayAddr:            strings.TrimSpace(os.Getenv("NODE_GATEWAY_ADDR")),
+		GatewayUpstreamURL:     strings.TrimSpace(os.Getenv("NODE_GATEWAY_UPSTREAM_URL")),
+		EndpointDomain:         strings.TrimSpace(os.Getenv("NODE_ENDPOINT_DOMAIN")),
+		LeaseCertDir:           strings.TrimSpace(os.Getenv("NODE_LEASE_CERT_DIR")),
+		TunnelConfigPath:       strings.TrimSpace(os.Getenv("NODE_TUNNEL_CONFIG")),
+		TunnelTokenFile:        strings.TrimSpace(os.Getenv("NODE_TUNNEL_TOKEN_FILE")),
+		TunnelServerAddr:       strings.TrimSpace(os.Getenv("NODE_TUNNEL_SERVER_ADDR")),
+		TunnelTrustedCA:        strings.TrimSpace(os.Getenv("NODE_TUNNEL_CA_FILE")),
+		TunnelServerName:       strings.TrimSpace(os.Getenv("NODE_TUNNEL_SERVER_NAME")),
+		TunnelCredentialBroker: credentialBroker,
+		TunnelClientCertFile:   strings.TrimSpace(os.Getenv("NODE_TUNNEL_CLIENT_CERT_FILE")),
+		TunnelClientKeyFile:    strings.TrimSpace(os.Getenv("NODE_TUNNEL_CLIENT_KEY_FILE")),
+		FRPCBinary:             strings.TrimSpace(os.Getenv("NODE_FRPC_BIN")),
+		Now:                    time.Now,
+		Logger:                 slog.Default(),
 	}
 	if cfg.NodeID == "" {
 		cfg.NodeID = defaultNodeID
@@ -233,11 +250,35 @@ func configFromEnv() (Config, error) {
 		if !filepath.IsAbs(cfg.LeaseCertDir) {
 			return Config{}, errors.New("NODE_LEASE_CERT_DIR must be an absolute path")
 		}
-		if cfg.TunnelConfigPath == "" || cfg.TunnelTokenFile == "" {
-			return Config{}, errors.New("NODE_TUNNEL_CONFIG and NODE_TUNNEL_TOKEN_FILE are required when NODE_MODE=real")
+		if cfg.TunnelConfigPath == "" {
+			return Config{}, errors.New("NODE_TUNNEL_CONFIG is required when NODE_MODE=real")
 		}
-		if !filepath.IsAbs(cfg.TunnelConfigPath) || !filepath.IsAbs(cfg.TunnelTokenFile) {
-			return Config{}, errors.New("NODE_TUNNEL_CONFIG and NODE_TUNNEL_TOKEN_FILE must be absolute paths")
+		if !filepath.IsAbs(cfg.TunnelConfigPath) {
+			return Config{}, errors.New("NODE_TUNNEL_CONFIG must be an absolute path")
+		}
+		if cfg.TunnelCredentialBroker {
+			if cfg.TunnelTokenFile != "" {
+				return Config{}, errors.New("NODE_TUNNEL_TOKEN_FILE must not be set when NODE_TUNNEL_CREDENTIAL_BROKER=true")
+			}
+			if cfg.TunnelClientCertFile == "" {
+				cfg.TunnelClientCertFile = cfg.CertFile
+			}
+			if cfg.TunnelClientKeyFile == "" {
+				cfg.TunnelClientKeyFile = cfg.KeyFile
+			}
+			if !filepath.IsAbs(cfg.TunnelClientCertFile) || !filepath.IsAbs(cfg.TunnelClientKeyFile) {
+				return Config{}, errors.New("NODE_TUNNEL_CLIENT_CERT_FILE and NODE_TUNNEL_CLIENT_KEY_FILE (or NODE_CERT_FILE/NODE_KEY_FILE) must be absolute paths in broker mode")
+			}
+		} else {
+			if cfg.TunnelTokenFile == "" {
+				return Config{}, errors.New("NODE_TUNNEL_TOKEN_FILE is required when NODE_MODE=real and NODE_TUNNEL_CREDENTIAL_BROKER is not enabled")
+			}
+			if !filepath.IsAbs(cfg.TunnelTokenFile) {
+				return Config{}, errors.New("NODE_TUNNEL_TOKEN_FILE must be an absolute path")
+			}
+			if cfg.TunnelClientCertFile != "" || cfg.TunnelClientKeyFile != "" {
+				return Config{}, errors.New("NODE_TUNNEL_CLIENT_CERT_FILE/NODE_TUNNEL_CLIENT_KEY_FILE require NODE_TUNNEL_CREDENTIAL_BROKER=true")
+			}
 		}
 		if cfg.TunnelServerAddr == "" {
 			return Config{}, errors.New("NODE_TUNNEL_SERVER_ADDR is required when NODE_MODE=real")

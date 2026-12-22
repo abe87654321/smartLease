@@ -115,6 +115,16 @@ func (f *FakeNode) RequestClaimCode(ctx context.Context) (ClaimCodeResult, error
 	return res, nil
 }
 
+// IssueTunnelCredential requests this node's per-node frpc credential from
+// the control channel (audit M4). The plaintext token is returned once.
+func (f *FakeNode) IssueTunnelCredential(ctx context.Context) (TunnelCredentialResult, error) {
+	var res TunnelCredentialResult
+	if err := f.doJSON(ctx, http.MethodPost, "/node/v1/tunnel-credential", map[string]any{}, &res); err != nil {
+		return TunnelCredentialResult{}, err
+	}
+	return res, nil
+}
+
 // FakeNodeStep is the result of one fake node poll/healthcheck cycle.
 type FakeNodeStep struct {
 	State                   NodeState

@@ -16,7 +16,7 @@ import (
 )
 
 var (
-	si10TokenPattern     = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qls_|qht_|qnc_|whsec_)[A-Za-z0-9_-]{4,}`)
+	si10TokenPattern     = regexp.MustCompile(`\b(?:qla_|qlr_|qlk_|qls_|qht_|qnc_|qft_|whsec_)[A-Za-z0-9_-]{4,}`)
 	si10HumanTokenPat    = regexp.MustCompile(`(?i)human_token["'\s:=]+[A-Za-z0-9._~+/=-]{8,}`)
 	si10KeySecretPat     = regexp.MustCompile(`(?i)(?:[a-z0-9]+[_-])*(?:token|password|passwd|secret|cookie|sig|apikey)["']?\s*[:=]\s*["']?[A-Za-z0-9._~+/=-]{8,}`)
 	si10PEMPattern       = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
@@ -57,10 +57,11 @@ func TestSec_SI10_NoSecretsInLogs(t *testing.T) {
 		webhookSecret      = "whsec_WEBHOOK_SECRET_123456"
 		dbPasswordSecret   = "DBPASSWORD_SECRET_123456"
 		sessionKeySecret   = "qls_cn-gd_SESSION_SECRET_123456"
+		tunnelCredSecret   = "qft_TUNNEL_CREDENTIAL_SECRET_123456"
 	)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		logger.InfoContext(r.Context(), "handler s "+msgTokenSecret+" bare "+humanTokenBare+" hook "+webhookSecret+" session "+sessionKeySecret,
+		logger.InfoContext(r.Context(), "handler s "+msgTokenSecret+" bare "+humanTokenBare+" hook "+webhookSecret+" session "+sessionKeySecret+" tunnel "+tunnelCredSecret,
 			"authorization", "Bearer "+headerTokenSecret,
 			"access_token", accessSecret,
 			"refresh_token", refreshSecret,
@@ -111,7 +112,7 @@ func TestSec_SI10_NoSecretsInLogs(t *testing.T) {
 		accessSecret, refreshSecret, endpointSecret, msgTokenSecret, headerTokenSecret,
 		queryTokenSecret, pemBodySecret, passkeyClientData, passkeyAttestation, passkeyAuthData,
 		"passkey-cookie-secret", humanTokenSecret, humanTokenBare, webhookSecret, dbPasswordSecret,
-		sessionKeySecret,
+		sessionKeySecret, tunnelCredSecret,
 	} {
 		if strings.Contains(logs, raw) {
 			t.Errorf("SI-10 raw secret %q present in logs", raw)
@@ -129,6 +130,7 @@ func TestSec_SI10_ScannerDetectsSecrets(t *testing.T) {
 		"session qls_cn-gd_ABCDEFGH12345678",
 		"human qht_ABCDEFGH1234567890",
 		"claim qnc_ABCDEFGH1234567890",
+		"tunnel qft_ABCDEFGH1234567890",
 		"human_token=RAWHUMANTOKEN123456",
 		"db_password=hunter2secret",
 		"session_cookie=abcsecret123",
@@ -140,8 +142,8 @@ func TestSec_SI10_ScannerDetectsSecrets(t *testing.T) {
 		`{"prompt":"GENERATED_PROMPT_SENTINEL"}`,
 	}, "\n")
 	findings := scanLogsForSecrets(bad)
-	if len(findings) < 15 {
-		t.Fatalf("scanner findings = %v, want at least 15 (one per secret class + prompt)", findings)
+	if len(findings) < 16 {
+		t.Fatalf("scanner findings = %v, want at least 16 (one per secret class + prompt)", findings)
 	}
 
 	clean := `{"msg":"http_request","method":"POST","path":"/v1/oauth/token","status":200,"request_id":"abc"}` +

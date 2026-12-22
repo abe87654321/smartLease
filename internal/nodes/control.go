@@ -28,6 +28,7 @@ type ControlBackend interface {
 	ReportRequestOutcomes(ctx context.Context, nodeID string, batch RequestOutcomeInput) (RequestOutcomeResult, error)
 	ReportDrainComplete(ctx context.Context, nodeID string) (DrainCompleteResult, error)
 	IssueClaimCode(ctx context.Context, nodeID string) (ClaimCodeResult, error)
+	IssueTunnelCredential(ctx context.Context, nodeID string) (TunnelCredentialResult, error)
 }
 
 type nodeContextKey struct{}
@@ -301,6 +302,35 @@ func NewControlHandler(backend ControlBackend) (http.Handler, error) {
 			}
 		}
 		res, err := backend.IssueClaimCode(r.Context(), node.ID)
+		if err != nil {
+			writeControlError(w, mapControlError(err))
+			return
+		}
+		res.SpecVersion = SpecVersion
+		w.Header().Set("Cache-Control", "no-store")
+		writeControlJSON(w, http.StatusCreated, res)
+	})
+	mux.HandleFunc("POST /node/v1/tunnel-credential", func(w http.ResponseWriter, r *http.Request) {
+		node, ok := NodeFromContext(r.Context())
+		if !ok {
+			writeControlError(w, apierr.New(apierr.CodeUnauthenticated, "node certificate required"))
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, maxControlBodyBytes)
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeControlError(w, badControlRequest("invalid request body"))
+			return
+		}
+		// No body fields: the node identity comes from the verified client
+		// certificate, so a node can never request another node's credential.
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if err := decodeControlJSON(raw, &struct{}{}); err != nil {
+				writeControlError(w, badControlRequest("tunnel-credential takes no body fields"))
+				return
+			}
+		}
+		res, err := backend.IssueTunnelCredential(r.Context(), node.ID)
 		if err != nil {
 			writeControlError(w, mapControlError(err))
 			return

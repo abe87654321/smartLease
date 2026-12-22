@@ -101,20 +101,21 @@ type fakeControlBackend struct {
 	poolHealth   func(context.Context, string, string, bool) (nodes.PoolHealthcheckResult, error)
 	deployStage  func(context.Context, string, string, string) (nodes.DeployStageResult, error)
 
-	lastNodeID     string
-	lastWait       time.Duration
-	lastLease      string
-	lastStage      string
-	lastPassed     bool
-	healthCalls    int
-	usageBatch     func(nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error)
-	requestOutcome func(nodeID string, batch nodes.RequestOutcomeInput) (nodes.RequestOutcomeResult, error)
-	outcomeCalls   int
-	lastOutcome    nodes.RequestOutcomeInput
-	drain          func(context.Context, string) (nodes.DrainCompleteResult, error)
-	drainCalls     int
-	claimCode      func(ctx context.Context, nodeID string) (nodes.ClaimCodeResult, error)
-	claimCodeCalls int
+	lastNodeID       string
+	lastWait         time.Duration
+	lastLease        string
+	lastStage        string
+	lastPassed       bool
+	healthCalls      int
+	usageBatch       func(nodeID string, batch nodes.UsageBatchInput) (nodes.UsageBatchResult, error)
+	requestOutcome   func(nodeID string, batch nodes.RequestOutcomeInput) (nodes.RequestOutcomeResult, error)
+	outcomeCalls     int
+	lastOutcome      nodes.RequestOutcomeInput
+	drain            func(context.Context, string) (nodes.DrainCompleteResult, error)
+	drainCalls       int
+	claimCode        func(ctx context.Context, nodeID string) (nodes.ClaimCodeResult, error)
+	claimCodeCalls   int
+	tunnelCredential func(ctx context.Context, nodeID string) (nodes.TunnelCredentialResult, error)
 }
 
 func (f *fakeControlBackend) Authenticate(ctx context.Context, certFp string) (nodes.Node, error) {
@@ -208,6 +209,14 @@ func (f *fakeControlBackend) IssueClaimCode(ctx context.Context, nodeID string) 
 		return f.claimCode(ctx, nodeID)
 	}
 	return nodes.ClaimCodeResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, ClaimCode: "qnc_test"}, nil
+}
+
+func (f *fakeControlBackend) IssueTunnelCredential(ctx context.Context, nodeID string) (nodes.TunnelCredentialResult, error) {
+	f.lastNodeID = nodeID
+	if f.tunnelCredential != nil {
+		return f.tunnelCredential(ctx, nodeID)
+	}
+	return nodes.TunnelCredentialResult{SpecVersion: nodes.SpecVersion, NodeID: nodeID, Token: "qft_test", Version: 1}, nil
 }
 
 type testCA struct {
@@ -556,6 +565,68 @@ func TestControlPoolHealthcheckUsesCertIdentity(t *testing.T) {
 		[]byte(`{"deployment_id":"pd_missing","passed":true}`), known, true))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("pool-healthcheck unknown deployment status=%d body=%s, want 404", rec.Code, rec.Body.String())
+	}
+}
+
+func TestControlTunnelCredentialUsesCertIdentityAndNoBody(t *testing.T) {
+	ca := newTestCA(t)
+	known := ca.issue(t, "known-node", true)
+	var gotNodeID string
+	backend := &fakeControlBackend{
+		authenticate: func(_ context.Context, fp string) (nodes.Node, error) {
+			if fp != nodes.CertFingerprint(known) {
+				return nodes.Node{}, nodes.ErrNodeNotFound
+			}
+			return nodes.Node{ID: "nd_known", CertFp: fp, Status: nodes.NodeStatusAvailable}, nil
+		},
+		tunnelCredential: func(_ context.Context, nodeID string) (nodes.TunnelCredentialResult, error) {
+			gotNodeID = nodeID
+			return nodes.TunnelCredentialResult{
+				SpecVersion: nodes.SpecVersion, NodeID: nodeID, Token: "qft_control_test_0123456789",
+				Version: 2, IssuedAt: time.Date(2026, 12, 22, 1, 2, 3, 0, time.UTC),
+			}, nil
+		},
+	}
+	h, err := nodes.NewControlHandler(backend)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/tunnel-credential", []byte(`{}`), known, true))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("tunnel-credential status=%d body=%s, want 201", rec.Code, rec.Body.String())
+	}
+	if gotNodeID != "nd_known" {
+		t.Fatalf("backend node id = %q, want nd_known from certificate", gotNodeID)
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+	var res nodes.TunnelCredentialResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatalf("decode tunnel-credential response: %v", err)
+	}
+	if res.SpecVersion != nodes.SpecVersion || res.NodeID != "nd_known" || res.Token != "qft_control_test_0123456789" ||
+		res.Version != 2 || !res.IssuedAt.Equal(time.Date(2026, 12, 22, 1, 2, 3, 0, time.UTC)) {
+		t.Fatalf("tunnel-credential response = %+v", res)
+	}
+
+	// Body-supplied identity / extra fields are rejected, never trusted.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, verifiedTLSRequest(http.MethodPost, "/node/v1/tunnel-credential",
+		[]byte(`{"node_id":"nd_other"}`), known, true))
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("tunnel-credential with body field status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	// No certificate fails closed before touching the backend.
+	gotNodeID = ""
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/node/v1/tunnel-credential", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("tunnel-credential without cert status=%d body=%s, want 401", rec.Code, rec.Body.String())
+	}
+	if gotNodeID != "" {
+		t.Fatalf("unauthenticated request reached backend for %q", gotNodeID)
 	}
 }
 
