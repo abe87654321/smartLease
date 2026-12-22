@@ -56,7 +56,8 @@ WHERE l.state = 'signed'
   AND (c.body->'parties'->'lessor'->>'node_class')::text = $2::text
   AND (c.body->'parties'->'lessor'->>'node_trust')::text = $3::text
   AND (c.body->'node'->>'location_class')::text = $4::text
-  AND ($5::text[] IS NULL OR l.id <> ALL ($5::text[]))
+  AND (l.period_hours IS NOT NULL OR l.period_end > $5::timestamptz)
+  AND ($6::text[] IS NULL OR l.id <> ALL ($6::text[]))
 ORDER BY l.created_at ASC, l.id ASC
 LIMIT 1
 FOR UPDATE OF l SKIP LOCKED
@@ -67,6 +68,7 @@ type FindSignedLeaseExcludingForUpdateParams struct {
 	NodeClass     string
 	NodeTrust     string
 	LocationClass string
+	Now           pgtype.Timestamptz
 	ExcludeIds    []string
 }
 
@@ -94,12 +96,17 @@ type FindSignedLeaseExcludingForUpdateRow struct {
 // and the query re-runs until an admitted lease (or none) is found. The
 // growing exclusion set keeps the retry order deterministic across ticks.
 // A nil array means "no exclusion" (first call of the scan).
+// B5-LEASE-EXPIRE: a signed DAY-BASED lease whose period has ended
+// (period_end <= now) is never picked up — the lease timer fails it and
+// releases the hold; a late pickup BEFORE period_end remains valid. Slots
+// (period_hours IS NOT NULL) keep their own period_start skip gate.
 func (q *Queries) FindSignedLeaseExcludingForUpdate(ctx context.Context, arg FindSignedLeaseExcludingForUpdateParams) (FindSignedLeaseExcludingForUpdateRow, error) {
 	row := q.db.QueryRow(ctx, findSignedLeaseExcludingForUpdate,
 		arg.RegionID,
 		arg.NodeClass,
 		arg.NodeTrust,
 		arg.LocationClass,
+		arg.Now,
 		arg.ExcludeIds,
 	)
 	var i FindSignedLeaseExcludingForUpdateRow
@@ -135,6 +142,7 @@ WHERE l.state = 'signed'
   AND (c.body->'parties'->'lessor'->>'node_class')::text = $2::text
   AND (c.body->'parties'->'lessor'->>'node_trust')::text = $3::text
   AND (c.body->'node'->>'location_class')::text = $4::text
+  AND (l.period_hours IS NOT NULL OR l.period_end > $5::timestamptz)
 ORDER BY l.created_at ASC, l.id ASC
 LIMIT 1
 FOR UPDATE OF l SKIP LOCKED
@@ -145,6 +153,7 @@ type FindSignedLeaseForNodeForUpdateParams struct {
 	NodeClass     string
 	NodeTrust     string
 	LocationClass string
+	Now           pgtype.Timestamptz
 }
 
 type FindSignedLeaseForNodeForUpdateRow struct {
@@ -171,6 +180,7 @@ func (q *Queries) FindSignedLeaseForNodeForUpdate(ctx context.Context, arg FindS
 		arg.NodeClass,
 		arg.NodeTrust,
 		arg.LocationClass,
+		arg.Now,
 	)
 	var i FindSignedLeaseForNodeForUpdateRow
 	err := row.Scan(

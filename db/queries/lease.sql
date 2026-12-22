@@ -181,7 +181,8 @@ ORDER BY id;
 -- resolution they would sit signed forever with an OPEN prepay hold (frozen
 -- wallet.held + cap headroom). The lease timer resolves them: signed ->
 -- failed (scheduling_fail) with the hold released in full. Day-based signed
--- leases are NOT listed: a late pickup of a day-based lease is still valid.
+-- leases are NOT listed here: a late pickup before period_end is still valid;
+-- once period_end has passed they are listed by ListSignedDayLeasesForTimers.
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
 FROM leases
@@ -189,6 +190,24 @@ WHERE state = 'signed'
   AND period_hours IS NOT NULL
   AND node_id IS NULL
   AND period_start <= sqlc.arg(now)::timestamptz
+ORDER BY id;
+
+-- name: ListSignedDayLeasesForTimers :many
+-- B5-LEASE-EXPIRE (owner money rule 2026-12-22): a signed DAY-BASED lease
+-- that never started (node_id IS NULL) whose period has ended
+-- (period_end <= now) can no longer be picked up (the heartbeat pickup
+-- excludes it at the period_end boundary) and has no cancel route; the lease
+-- timer resolves it: signed -> failed (scheduling_fail) with the prepay hold
+-- released in full. The boundary is period_end, not period_start — a late
+-- pickup before period_end remains valid.
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
+FROM leases
+WHERE state = 'signed'
+  AND period_hours IS NULL
+  AND node_id IS NULL
+  AND period_end IS NOT NULL
+  AND period_end <= sqlc.arg(now)::timestamptz
 ORDER BY id;
 
 -- name: UpdateLeaseRenewed :execrows

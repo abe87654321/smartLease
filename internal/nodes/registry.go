@@ -497,6 +497,7 @@ func (s *Service) heartbeatOnce(ctx context.Context, nodeID string, now time.Tim
 			NodeClass:     node.NodeClass,
 			NodeTrust:     string(node.Trust),
 			LocationClass: string(node.LocationClass),
+			Now:           ts(now),
 			ExcludeIds:    excluded,
 		})
 		if err != nil {

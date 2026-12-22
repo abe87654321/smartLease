@@ -365,9 +365,9 @@ func TestSec_SI37_SignRefusesStartedSlot(t *testing.T) {
 // whose window has elapsed is resolved by the lease timer — signed -> failed
 // (scheduling_fail, allow-listed reason SCHEDULING_FAILED) with the prepay
 // hold released in full (NO charge: the lease never activated) in one
-// transaction, written once, idempotent. Only SLOTS are swept (a late
-// day-based pickup is still valid), only unassigned, and only once the
-// window has started.
+// transaction, written once, idempotent. The short-slot query lists only
+// unassigned slots once the window has started; signed day-based leases have
+// their own period_end sweep (B5-LEASE-EXPIRE, see b5_lease_expire_test.go).
 func TestSec_SI37_ExpiredSignedSlotSweep(t *testing.T) {
 	leaseSQL, err := os.ReadFile(filepath.Join("..", "..", "db", "queries", "lease.sql"))
 	if err != nil {

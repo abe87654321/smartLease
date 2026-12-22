@@ -848,6 +848,79 @@ func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentPa
 	return items, nil
 }
 
+const listSignedDayLeasesForTimers = `-- name: ListSignedDayLeasesForTimers :many
+SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
+       period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
+FROM leases
+WHERE state = 'signed'
+  AND period_hours IS NULL
+  AND node_id IS NULL
+  AND period_end IS NOT NULL
+  AND period_end <= $1::timestamptz
+ORDER BY id
+`
+
+type ListSignedDayLeasesForTimersRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+	PeriodHours    pgtype.Int4
+}
+
+// B5-LEASE-EXPIRE (owner money rule 2026-12-22): a signed DAY-BASED lease
+// that never started (node_id IS NULL) whose period has ended
+// (period_end <= now) can no longer be picked up (the heartbeat pickup
+// excludes it at the period_end boundary) and has no cancel route; the lease
+// timer resolves it: signed -> failed (scheduling_fail) with the prepay hold
+// released in full. The boundary is period_end, not period_start — a late
+// pickup before period_end remains valid.
+func (q *Queries) ListSignedDayLeasesForTimers(ctx context.Context, now pgtype.Timestamptz) ([]ListSignedDayLeasesForTimersRow, error) {
+	rows, err := q.db.Query(ctx, listSignedDayLeasesForTimers, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListSignedDayLeasesForTimersRow{}
+	for rows.Next() {
+		var i ListSignedDayLeasesForTimersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.NodeID,
+			&i.ContractID,
+			&i.State,
+			&i.SlaStatus,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Version,
+			&i.ConfirmationID,
+			&i.CreatedAt,
+			&i.PeriodDays,
+			&i.PeriodHours,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSignedSlotLeasesForTimers = `-- name: ListSignedSlotLeasesForTimers :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days, period_hours
@@ -883,7 +956,8 @@ type ListSignedSlotLeasesForTimersRow struct {
 // resolution they would sit signed forever with an OPEN prepay hold (frozen
 // wallet.held + cap headroom). The lease timer resolves them: signed ->
 // failed (scheduling_fail) with the hold released in full. Day-based signed
-// leases are NOT listed: a late pickup of a day-based lease is still valid.
+// leases are NOT listed here: a late pickup before period_end is still valid;
+// once period_end has passed they are listed by ListSignedDayLeasesForTimers.
 func (q *Queries) ListSignedSlotLeasesForTimers(ctx context.Context, now pgtype.Timestamptz) ([]ListSignedSlotLeasesForTimersRow, error) {
 	rows, err := q.db.Query(ctx, listSignedSlotLeasesForTimers, now)
 	if err != nil {

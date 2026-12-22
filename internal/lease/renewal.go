@@ -1602,12 +1602,26 @@ func (s *Service) Renew(ctx context.Context, in RenewInput) (RenewalResult, erro
 	return res, nil
 }
 
+// signedLeaseExpiredForTimers is the pure expiry predicate for the
+// signed-expired lease sweep (B5-LEASE-EXPIRE): short slots (period_hours > 0)
+// expire at period_start (B3-05 fix round 1 — the window has started so a
+// never-picked-up slot can no longer schedule), while day-based leases
+// (period_hours NULL/0) expire only at period_end, so a late pickup BEFORE
+// period_end remains valid. A missing period_end fails closed (not swept).
+func signedLeaseExpiredForTimers(periodHours int32, periodStart, periodEnd, now time.Time) bool {
+	if periodHours > 0 {
+		return !now.Before(periodStart)
+	}
+	return !periodEnd.IsZero() && !now.Before(periodEnd)
+}
+
 // RunLeaseTimers terminates expiring leases whose grace period after
 // period_end has elapsed (DESIGN.md §4.2), releases suspended leases whose
-// suspend_release_at has been reached (v1.2 C-1, DESIGN.md §4.3) and
-// resolves signed short slots whose window started before pickup (B3-05 fix
-// round 1: signed -> failed with the prepay hold released in full — no
-// charge, the lease never activated).
+// suspend_release_at has been reached (v1.2 C-1, DESIGN.md §4.3), and
+// resolves signed leases that never started before pickup — short slots
+// whose window started (B3-05 fix round 1) and day-based leases whose
+// period ended (B5-LEASE-EXPIRE) — signed -> failed with the prepay hold
+// released in full (no charge: the lease never activated).
 func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error) {
 	now := s.now().UTC()
 	tx, err := s.db.Begin(ctx)
@@ -1626,9 +1640,14 @@ func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error
 		return nil, fmt.Errorf("lease: list suspended leases for release: %w", err)
 	}
 	expiredSlots, err := q.ListSignedSlotLeasesForTimers(ctx, ts(now))
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, fmt.Errorf("lease: list signed expired slots for timers: %w", err)
+	}
+	expiredDays, err := q.ListSignedDayLeasesForTimers(ctx, ts(now))
 	_ = tx.Rollback(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("lease: list signed expired slots for timers: %w", err)
+		return nil, fmt.Errorf("lease: list signed expired day leases for timers: %w", err)
 	}
 	results := make([]TransitionResult, 0)
 	var skipped []error
@@ -1677,20 +1696,35 @@ func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error
 		}
 		results = append(results, tr)
 	}
+	for _, lease := range expiredDays {
+		tr, err := s.failSignedExpiredSlot(ctx, lease.ID, now)
+		if err != nil {
+			if isSkippableLeaseJobError(err) {
+				skipped = append(skipped, fmt.Errorf("lease %s: %w", lease.ID, err))
+				continue
+			}
+			return results, err
+		}
+		results = append(results, tr)
+	}
 	return results, errors.Join(skipped...)
 }
 
-// failSignedExpiredSlot resolves a signed short-slot lease whose window has
-// started (period_start <= now) and which was never picked up: the heartbeat
-// skips elapsed slot windows deterministically, so without this the lease
-// would stay signed forever with an OPEN prepay hold (frozen wallet.held +
-// cap headroom — B3-05 fix round 1). It settles the hold with NO charge
-// (the lease never activated — the full hold is released to the wallet
-// balance) and transitions signed -> failed (scheduling_fail, reason
+// failSignedExpiredSlot resolves a signed lease that was never picked up
+// before its scheduling window closed: a short slot whose window started
+// (period_start <= now, B3-05 fix round 1) or a day-based lease whose period
+// ended (period_end <= now, B5-LEASE-EXPIRE). The heartbeat skips/treats
+// these deterministically, and there is no cancel route for signed leases,
+// so without this the lease would stay signed forever with an OPEN prepay
+// hold (frozen wallet.held + cap headroom). It settles the hold with NO
+// charge (the lease never activated — the full hold is released to the
+// wallet balance) and transitions signed -> failed (scheduling_fail, reason
 // SCHEDULING_FAILED with the server-allow-listed remediations) in ONE
 // transaction: the state change, the hold release, the ledger entries, the
 // events and the audit rows commit atomically, each written at most once.
 // Idempotent by the state guard: a rerun finds no signed lease to resolve.
+// The in-tx expiry guard rolls back any settlement if the lease is not yet
+// at its boundary (late pickup before period_end remains valid).
 func (s *Service) failSignedExpiredSlot(ctx context.Context, leaseID string, now time.Time) (TransitionResult, error) {
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
@@ -1710,6 +1744,13 @@ func (s *Service) failSignedExpiredSlot(ctx context.Context, leaseID string, now
 		return TransitionResult{}, err
 	}
 	if leaseRow.State != StateSigned {
+		return TransitionResult{}, ErrInvalidStateTransition
+	}
+	periodHours := int32(0)
+	if leaseRow.PeriodHours.Valid {
+		periodHours = leaseRow.PeriodHours.Int32
+	}
+	if !signedLeaseExpiredForTimers(periodHours, timeFrom(leaseRow.PeriodStart), timeFrom(leaseRow.PeriodEnd), now) {
 		return TransitionResult{}, ErrInvalidStateTransition
 	}
 	tr, err := transitionLocked(ctx, tx, leaseRow, TriggerSchedulingFail, "SCHEDULING_FAILED",

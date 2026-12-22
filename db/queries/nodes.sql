@@ -63,6 +63,7 @@ WHERE l.state = 'signed'
   AND (c.body->'parties'->'lessor'->>'node_class')::text = sqlc.arg(node_class)::text
   AND (c.body->'parties'->'lessor'->>'node_trust')::text = sqlc.arg(node_trust)::text
   AND (c.body->'node'->>'location_class')::text = sqlc.arg(location_class)::text
+  AND (l.period_hours IS NOT NULL OR l.period_end > sqlc.arg(now)::timestamptz)
 ORDER BY l.created_at ASC, l.id ASC
 LIMIT 1
 FOR UPDATE OF l SKIP LOCKED;
@@ -74,6 +75,10 @@ FOR UPDATE OF l SKIP LOCKED;
 -- and the query re-runs until an admitted lease (or none) is found. The
 -- growing exclusion set keeps the retry order deterministic across ticks.
 -- A nil array means "no exclusion" (first call of the scan).
+-- B5-LEASE-EXPIRE: a signed DAY-BASED lease whose period has ended
+-- (period_end <= now) is never picked up — the lease timer fails it and
+-- releases the hold; a late pickup BEFORE period_end remains valid. Slots
+-- (period_hours IS NOT NULL) keep their own period_start skip gate.
 SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id,
        l.state, l.sla_status, l.period_start, l.period_end, l.version,
        l.confirmation_id, l.created_at, l.period_days, l.period_hours
@@ -85,6 +90,7 @@ WHERE l.state = 'signed'
   AND (c.body->'parties'->'lessor'->>'node_class')::text = sqlc.arg(node_class)::text
   AND (c.body->'parties'->'lessor'->>'node_trust')::text = sqlc.arg(node_trust)::text
   AND (c.body->'node'->>'location_class')::text = sqlc.arg(location_class)::text
+  AND (l.period_hours IS NOT NULL OR l.period_end > sqlc.arg(now)::timestamptz)
   AND (sqlc.narg('exclude_ids')::text[] IS NULL OR l.id <> ALL (sqlc.narg('exclude_ids')::text[]))
 ORDER BY l.created_at ASC, l.id ASC
 LIMIT 1
