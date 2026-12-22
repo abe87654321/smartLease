@@ -191,7 +191,7 @@ func TestPolicyGetEndpoint(t *testing.T) {
 	}
 	if resp.SpecVersion != api.N11 || resp.Policy.Agent != "ag_policy" || resp.Policy.Version != 1 ||
 		resp.Policy.Currency != "CNY" || resp.Policy.Caps.SpendPerLeaseMax.Amount != "200.00" ||
-		resp.Policy.Caps.SpendPerLeaseMax.Currency != "CNY" || resp.Policy.Renewal.Mode != api.Ask ||
+		resp.Policy.Caps.SpendPerLeaseMax.Currency != "CNY" || resp.Policy.Renewal.Mode != api.PolicyRenewalModeAsk ||
 		resp.Policy.Renewal.MaxCostPerRenewal.Amount != "80.00" {
 		t.Fatalf("policy response = %+v", resp)
 	}

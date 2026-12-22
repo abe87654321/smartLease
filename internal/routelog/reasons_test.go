@@ -34,6 +34,36 @@ func TestRenderReasonBoardCodesGolden(t *testing.T) {
 	}
 }
 
+func TestRenderReasonRouteCodesGolden(t *testing.T) {
+	cases := []struct {
+		kind, code string
+		params     map[string]string
+		want       string
+	}{
+		{"preference_changed", "pinned_by_request", map[string]string{"to": "Lessor B", "to_rank_text": "ranked 2 of 3"}, "Choice changed to always use Lessor B. At that time it was ranked 2 of 3."},
+		{"preference_changed", "auto_by_request", map[string]string{"request_type": "chat"}, "Choice changed to always use the best provider for chat."},
+		{"lock_changed", "locked_by_owner", map[string]string{}, "The owner locked this choice. Agents can no longer change it."},
+		{"lock_changed", "unlocked_by_owner", map[string]string{}, "The owner unlocked this choice. Agents can change it again."},
+		{"provider_selected", "first_session", map[string]string{"to": "Lessor A", "strategy": "cheapest"}, `First session for this contract. Lessor A was selected by the rule "cheapest".`},
+		{"provider_changed", "requested", map[string]string{"from": "Lessor A", "to": "Lessor B"}, "Changed from Lessor A to Lessor B because this session asked for Lessor B."},
+		{"provider_changed", "choice_applied", map[string]string{"from": "Lessor A", "to": "Lessor B"}, "Changed from Lessor A to Lessor B because the saved choice is Lessor B."},
+		{"provider_changed", "previous_down", map[string]string{"from": "Lessor A", "to": "Lessor B", "since": "06:04 UTC"}, "Changed from Lessor A to Lessor B because Lessor A was down since 06:04 UTC."},
+		{"provider_changed", "previous_unavailable", map[string]string{"from": "Lessor A", "to": "Lessor B"}, "Changed from Lessor A to Lessor B because Lessor A could not accept this session."},
+		{"provider_changed", "previous_failing", map[string]string{"from": "Lessor A", "to": "Lessor B", "failures": "7", "checks": "288"}, "Changed from Lessor A to Lessor B because Lessor A failed 7 of 288 checks."},
+		{"provider_changed", "better_provider", map[string]string{"from": "Lessor A", "to": "Lessor B", "request_type": "chat", "to_seconds": "7.9", "from_seconds": "9.2", "rounds": "288"}, "Changed from Lessor A to Lessor B. Lessor B finished a typical chat answer in 7.9 s, against 9.2 s, over 288 shared checks."},
+		{"provider_changed", "better_tie_break", map[string]string{"from": "Lessor A", "to": "Lessor B", "tie_break": "lower price"}, "Changed from Lessor A to Lessor B. Answer times were too close to call. Lessor B had the lower price."},
+		{"provider_changed", "strategy_order", map[string]string{"from": "Lessor A", "to": "Lessor B", "strategy": "strongest"}, `Changed from Lessor A to Lessor B by the rule "strongest".`},
+		{"switch_refused", "choice_locked", map[string]string{"to": "Lessor B"}, "A change to Lessor B was refused because the owner locked the choice."},
+		{"switch_refused", "pinned_unavailable", map[string]string{"to": "Lessor B"}, "No session was opened. Lessor B could not accept it, and the saved choice says to stop."},
+	}
+	for _, tc := range cases {
+		got, err := RenderReason(tc.kind, tc.code, tc.params)
+		if err != nil || got != tc.want {
+			t.Errorf("%s/%s = %q, %v; want %q", tc.kind, tc.code, got, err, tc.want)
+		}
+	}
+}
+
 func TestRenderReasonStrict(t *testing.T) {
 	if _, err := RenderReason("leader_changed", "bogus", map[string]string{"to": "A"}); err == nil {
 		t.Fatal("unknown code accepted")

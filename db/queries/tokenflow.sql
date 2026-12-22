@@ -94,6 +94,45 @@ INSERT INTO token_sessions (
     $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
 );
 
+-- name: GetRoutePreference :one
+-- B5-11: the saved route choice for one token contract (no row = default
+-- behaviour; the service maps ErrNoRows to mode "default").
+SELECT contract_id, mode, offer_id, fallback, request_type, owner_locked,
+       version, set_by_kind, set_by_id, updated_at
+FROM route_preferences
+WHERE contract_id = $1;
+
+-- name: InsertRoutePreference :one
+-- B5-11: first saved choice for a contract. version starts at 1; owner_locked
+-- is always false here (only the owner web page can lock, B5-14).
+INSERT INTO route_preferences (
+    contract_id, mode, offer_id, fallback, request_type, owner_locked,
+    version, set_by_kind, set_by_id, updated_at
+) VALUES (
+    sqlc.arg(contract_id), sqlc.arg(mode), sqlc.narg(offer_id), sqlc.arg(fallback),
+    sqlc.arg(request_type), false, 1, sqlc.arg(set_by_kind), sqlc.arg(set_by_id),
+    sqlc.arg(updated_at)
+)
+RETURNING contract_id, mode, offer_id, fallback, request_type, owner_locked,
+          version, set_by_kind, set_by_id, updated_at;
+
+-- name: UpdateRoutePreference :one
+-- B5-11: optimistic guarded update (expected_version). owner_locked is never
+-- changed here (agents cannot lock or unlock); zero rows = version conflict.
+UPDATE route_preferences
+SET mode = sqlc.arg(mode),
+    offer_id = sqlc.narg(offer_id),
+    fallback = sqlc.arg(fallback),
+    request_type = sqlc.arg(request_type),
+    version = version + 1,
+    set_by_kind = sqlc.arg(set_by_kind),
+    set_by_id = sqlc.arg(set_by_id),
+    updated_at = sqlc.arg(updated_at)
+WHERE contract_id = sqlc.arg(contract_id)
+  AND version = sqlc.arg(expected_version)
+RETURNING contract_id, mode, offer_id, fallback, request_type, owner_locked,
+          version, set_by_kind, set_by_id, updated_at;
+
 -- name: InsertPlanQuotas :exec
 -- B2-04 purchase at Sign: one plan_quotas row per signed plan contract,
 -- written in the sign transaction with the wallet debit, the plan_purchase

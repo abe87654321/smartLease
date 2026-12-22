@@ -133,7 +133,11 @@ func TestDeleteOldBoardSnapshotsKeepsTrailReferenced(t *testing.T) {
 		t.Fatal("DeleteOldBoardSnapshots query missing")
 	}
 	q := sql[idx:]
-	for _, frag := range []string{"snapshot_before = b.id", "snapshot_after = b.id", "computed_at < sqlc.arg(before)"} {
+	for _, frag := range []string{
+		"snapshot_before = b.id", "snapshot_after = b.id", "computed_at < sqlc.arg(before)",
+		"route_changes r WHERE r.board_snapshot_id = b.id",
+		"token_sessions s WHERE s.board_snapshot_id = b.id",
+	} {
 		if !strings.Contains(q[:strings.Index(q, ";")], frag) {
 			t.Fatalf("DeleteOldBoardSnapshots missing %q", frag)
 		}

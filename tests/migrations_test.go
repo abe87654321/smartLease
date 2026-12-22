@@ -105,6 +105,8 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"board_snapshots",
 		"board_state",
 		"board_changes",
+		"route_preferences",
+		"route_changes",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -919,9 +921,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	// Back to head so the full rollback below exercises the whole chain.
 	if err := goose.UpContext(ctx, db, dir); err != nil {
-		t.Fatalf("goose up to head (33): %v", err)
+		t.Fatalf("goose up to head (34): %v", err)
 	}
-	assertGooseVersion(t, ctx, db, 33)
+	assertGooseVersion(t, ctx, db, 34)
 
 	// 0030: node claim codes. Only a 32-byte hash fits the column.
 	if _, err := db.ExecContext(ctx, `INSERT INTO node_claim_codes (node_id, code_hash, created_at, expires_at)
@@ -967,6 +969,98 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if _, err := db.ExecContext(ctx, `UPDATE board_snapshots SET model = 'x' WHERE id = $1`, snapshotID); err == nil {
 		t.Fatal("UPDATE board_snapshots accepted, want append-only trigger rejection")
 	}
+
+	// 0034: saved route choice + contract route trail (B5-11). route_preferences
+	// validates mode/offer pairing; route_changes is append-only; token_sessions
+	// gains offer_id/board_snapshot_id and the two new strategies (fastest,
+	// pinned).
+	mustExec(t, ctx, db, `INSERT INTO route_preferences
+		(contract_id, mode, offer_id, fallback, request_type, owner_locked, version, set_by_kind, set_by_id, updated_at)
+		VALUES ('ct_flow', 'pinned', 'of_34', 'stop', 'coding', false, 1, 'agent', 'ag_1', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO route_preferences
+		(contract_id, mode, offer_id, fallback, request_type, owner_locked, version, set_by_kind, set_by_id, updated_at)
+		VALUES ('ct_flow_ls', 'pinned', NULL, 'next_best', 'chat', false, 1, 'agent', 'ag_1', now())`); err == nil {
+		t.Fatal("route_preferences accepted mode=pinned without offer_id, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO route_preferences
+		(contract_id, mode, offer_id, fallback, request_type, owner_locked, version, set_by_kind, set_by_id, updated_at)
+		VALUES ('ct_flow_ls', 'auto', 'of_x', 'next_best', 'chat', false, 1, 'agent', 'ag_1', now())`); err == nil {
+		t.Fatal("route_preferences accepted mode=auto with offer_id, want CHECK violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO route_changes
+		(contract_id, wallet_id, region_id, kind, actor_kind, actor_id, from_offer_id, to_offer_id,
+		 before, after, reason_code, reason_text, reason_params, note, board_snapshot_id, created_at)
+		VALUES ('ct_flow', 'w_1', 'cn-gd', 'preference_changed', 'agent', 'ag_1', 'of_1', 'of_34',
+		 '{"mode":"pinned","offer_id":"of_1","fallback":"next_best","request_type":"chat","owner_locked":false}',
+		 '{"mode":"pinned","offer_id":"of_34","fallback":"stop","request_type":"coding","owner_locked":false}',
+		 'pinned_by_request', 'Choice changed to always use A.', '{"to":"A","to_rank_text":"not ranked"}',
+		 'my note', $1, now())`, snapshotID)
+	// A system actor needs no actor_id; an agent actor does.
+	mustExec(t, ctx, db, `INSERT INTO route_changes
+		(contract_id, wallet_id, region_id, kind, actor_kind, reason_code, reason_text, reason_params, created_at)
+		VALUES ('ct_flow', 'w_1', 'cn-gd', 'provider_changed', 'system', 'strategy_order',
+		 'Changed by rule', '{"from":"A","to":"B","strategy":"fastest"}', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO route_changes
+		(contract_id, wallet_id, region_id, kind, actor_kind, reason_code, reason_text, reason_params, created_at)
+		VALUES ('ct_flow', 'w_1', 'cn-gd', 'provider_changed', 'agent', 'strategy_order',
+		 'Changed by rule', '{"from":"A","to":"B","strategy":"fastest"}', now())`); err == nil {
+		t.Fatal("route_changes accepted actor_kind=agent without actor_id, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO route_changes
+		(contract_id, wallet_id, region_id, kind, actor_kind, actor_id, reason_code, reason_text, reason_params, note, created_at)
+		VALUES ('ct_flow', 'w_1', 'cn-gd', 'bogus', 'agent', 'ag_1', 'x', 'x', '{}', repeat('x', 301), now())`); err == nil {
+		t.Fatal("route_changes accepted kind=bogus / 301-char note, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO route_changes
+		(contract_id, wallet_id, region_id, kind, actor_kind, actor_id, reason_code, reason_text, reason_params, note, created_at)
+		VALUES ('ct_flow', 'w_1', 'cn-gd', 'preference_changed', 'agent', 'ag_1', 'pinned_by_request', 'x', '{}', repeat('x', 301), now())`); err == nil {
+		t.Fatal("route_changes accepted a 301-character note, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE route_changes SET reason_text = 'x' WHERE contract_id = 'ct_flow'`); err == nil {
+		t.Fatal("UPDATE route_changes accepted, want append-only trigger rejection")
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM route_changes WHERE contract_id = 'ct_flow'`); err == nil {
+		t.Fatal("DELETE route_changes accepted, want append-only trigger rejection")
+	}
+	if _, err := db.ExecContext(ctx, `TRUNCATE route_changes`); err == nil {
+		t.Fatal("TRUNCATE route_changes accepted, want append-only trigger rejection")
+	}
+	mustExec(t, ctx, db, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at, strategy, offer_id, board_snapshot_id)
+		VALUES ('ts_34', 'ct_flow', 'ek_flow', 'pd_1', '\x34', 'wxyz', 'cn-gd', now(), now() + interval '1 hour', 'fastest', 'of_34', $1)`, snapshotID)
+	if _, err := db.ExecContext(ctx, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at, strategy)
+		VALUES ('ts_34x', 'ct_flow', 'ek_flow', 'pd_1', '\x44', 'wxyz', 'cn-gd', now(), now() + interval '1 hour', 'bogus')`); err == nil {
+		t.Fatal("token session strategy 'bogus' accepted after 0034, want CHECK violation")
+	}
+	// 0034 down: route tables dropped, the new session columns dropped, and
+	// the two new strategies folded back to cheapest under the old CHECK.
+	if err := goose.DownToContext(ctx, db, dir, 33); err != nil {
+		t.Fatalf("goose down to 33: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 33)
+	assertTableExists(t, ctx, db, "route_preferences", false)
+	assertTableExists(t, ctx, db, "route_changes", false)
+	var hasOfferID, hasBoardSnapshot bool
+	if err := db.QueryRowContext(ctx, `SELECT
+		EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='token_sessions' AND column_name='offer_id'),
+		EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='token_sessions' AND column_name='board_snapshot_id')`).Scan(&hasOfferID, &hasBoardSnapshot); err != nil {
+		t.Fatalf("query token_sessions 0034 columns: %v", err)
+	}
+	if hasOfferID || hasBoardSnapshot {
+		t.Fatalf("token_sessions columns after 0034 down: offer_id=%v board_snapshot_id=%v, want false/false", hasOfferID, hasBoardSnapshot)
+	}
+	var folded string
+	if err := db.QueryRowContext(ctx, `SELECT strategy FROM token_sessions WHERE id = 'ts_34'`).Scan(&folded); err != nil || folded != "cheapest" {
+		t.Fatalf("ts_34 strategy after 0034 down = %q err=%v, want cheapest", folded, err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at, strategy)
+		VALUES ('ts_34y', 'ct_flow', 'ek_flow', 'pd_1', '\x45', 'wxyz', 'cn-gd', now(), now() + interval '1 hour', 'fastest')`); err == nil {
+		t.Fatal("token session strategy 'fastest' accepted after 0034 down, want old CHECK violation")
+	}
+	// Back to head so the full rollback below exercises the whole chain.
+	if err := goose.UpContext(ctx, db, dir); err != nil {
+		t.Fatalf("goose up to head after 0034 down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 34)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {

@@ -16,10 +16,12 @@ DELETE FROM board_snapshots b
 WHERE b.computed_at < $1
   AND NOT EXISTS (SELECT 1 FROM board_changes c WHERE c.snapshot_before = b.id)
   AND NOT EXISTS (SELECT 1 FROM board_changes c WHERE c.snapshot_after = b.id)
+  AND NOT EXISTS (SELECT 1 FROM route_changes r WHERE r.board_snapshot_id = b.id)
+  AND NOT EXISTS (SELECT 1 FROM token_sessions s WHERE s.board_snapshot_id = b.id)
 `
 
-// A snapshot named by an audit trail row is evidence: keep it. (B5-11 adds
-// the route_changes and token_sessions references when those columns exist.)
+// A snapshot named by an audit trail row or a session is evidence: keep it.
+// B5-11 adds the route_changes and token_sessions references.
 func (q *Queries) DeleteOldBoardSnapshots(ctx context.Context, before pgtype.Timestamptz) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteOldBoardSnapshots, before)
 	if err != nil {
@@ -392,6 +394,51 @@ func (q *Queries) ListOfferDeployments(ctx context.Context, now pgtype.Timestamp
 			&i.HealthChangedAt,
 			&i.HealthCheckedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOfferProvidersForVariant = `-- name: ListOfferProvidersForVariant :many
+SELECT DISTINCT n.owner_id, COALESCE(lp.display_name, '')::text AS display_name
+FROM pool_deployments pd
+JOIN nodes n ON n.id = pd.node_id
+LEFT JOIN lessor_profiles lp ON lp.user_id = n.owner_id
+WHERE pd.region_id = $1
+  AND pd.recipe_id = $2
+ORDER BY n.owner_id
+`
+
+type ListOfferProvidersForVariantParams struct {
+	RegionID string
+	RecipeID string
+}
+
+type ListOfferProvidersForVariantRow struct {
+	OwnerID     pgtype.Text
+	DisplayName string
+}
+
+// B5-11 route trail read support: resolve an offer id (computed in Go from
+// region + recipe + owner, perf.OfferID) to the provider display name. All
+// deployments of the variant (including disabled ones) are considered so an
+// old trail row keeps its provider name; lessor display names are third-party
+// text (untrusted: true in every API response).
+func (q *Queries) ListOfferProvidersForVariant(ctx context.Context, arg ListOfferProvidersForVariantParams) ([]ListOfferProvidersForVariantRow, error) {
+	rows, err := q.db.Query(ctx, listOfferProvidersForVariant, arg.RegionID, arg.RecipeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOfferProvidersForVariantRow{}
+	for rows.Next() {
+		var i ListOfferProvidersForVariantRow
+		if err := rows.Scan(&i.OwnerID, &i.DisplayName); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

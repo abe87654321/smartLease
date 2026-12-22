@@ -237,6 +237,33 @@ func (q *Queries) GetPlanQuotasForUpdate(ctx context.Context, contractID string)
 	return i, err
 }
 
+const getRoutePreference = `-- name: GetRoutePreference :one
+SELECT contract_id, mode, offer_id, fallback, request_type, owner_locked,
+       version, set_by_kind, set_by_id, updated_at
+FROM route_preferences
+WHERE contract_id = $1
+`
+
+// B5-11: the saved route choice for one token contract (no row = default
+// behaviour; the service maps ErrNoRows to mode "default").
+func (q *Queries) GetRoutePreference(ctx context.Context, contractID string) (RoutePreference, error) {
+	row := q.db.QueryRow(ctx, getRoutePreference, contractID)
+	var i RoutePreference
+	err := row.Scan(
+		&i.ContractID,
+		&i.Mode,
+		&i.OfferID,
+		&i.Fallback,
+		&i.RequestType,
+		&i.OwnerLocked,
+		&i.Version,
+		&i.SetByKind,
+		&i.SetByID,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getTokenContract = `-- name: GetTokenContract :one
 SELECT id, kind, lease_id, wallet_id, agent_id, region_id, body, body_hash, lessee_sig, lessor_sig, ledger_seq
 FROM contracts
@@ -547,6 +574,59 @@ func (q *Queries) InsertPlanQuotas(ctx context.Context, arg InsertPlanQuotasPara
 		arg.GuaranteeMaxTtftMs,
 	)
 	return err
+}
+
+const insertRoutePreference = `-- name: InsertRoutePreference :one
+INSERT INTO route_preferences (
+    contract_id, mode, offer_id, fallback, request_type, owner_locked,
+    version, set_by_kind, set_by_id, updated_at
+) VALUES (
+    $1, $2, $3, $4,
+    $5, false, 1, $6, $7,
+    $8
+)
+RETURNING contract_id, mode, offer_id, fallback, request_type, owner_locked,
+          version, set_by_kind, set_by_id, updated_at
+`
+
+type InsertRoutePreferenceParams struct {
+	ContractID  string
+	Mode        string
+	OfferID     pgtype.Text
+	Fallback    string
+	RequestType string
+	SetByKind   string
+	SetByID     string
+	UpdatedAt   pgtype.Timestamptz
+}
+
+// B5-11: first saved choice for a contract. version starts at 1; owner_locked
+// is always false here (only the owner web page can lock, B5-14).
+func (q *Queries) InsertRoutePreference(ctx context.Context, arg InsertRoutePreferenceParams) (RoutePreference, error) {
+	row := q.db.QueryRow(ctx, insertRoutePreference,
+		arg.ContractID,
+		arg.Mode,
+		arg.OfferID,
+		arg.Fallback,
+		arg.RequestType,
+		arg.SetByKind,
+		arg.SetByID,
+		arg.UpdatedAt,
+	)
+	var i RoutePreference
+	err := row.Scan(
+		&i.ContractID,
+		&i.Mode,
+		&i.OfferID,
+		&i.Fallback,
+		&i.RequestType,
+		&i.OwnerLocked,
+		&i.Version,
+		&i.SetByKind,
+		&i.SetByID,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const insertTokenSession = `-- name: InsertTokenSession :exec
@@ -864,6 +944,64 @@ func (q *Queries) UpdatePlanQuotasDrawdown(ctx context.Context, arg UpdatePlanQu
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const updateRoutePreference = `-- name: UpdateRoutePreference :one
+UPDATE route_preferences
+SET mode = $1,
+    offer_id = $2,
+    fallback = $3,
+    request_type = $4,
+    version = version + 1,
+    set_by_kind = $5,
+    set_by_id = $6,
+    updated_at = $7
+WHERE contract_id = $8
+  AND version = $9
+RETURNING contract_id, mode, offer_id, fallback, request_type, owner_locked,
+          version, set_by_kind, set_by_id, updated_at
+`
+
+type UpdateRoutePreferenceParams struct {
+	Mode            string
+	OfferID         pgtype.Text
+	Fallback        string
+	RequestType     string
+	SetByKind       string
+	SetByID         string
+	UpdatedAt       pgtype.Timestamptz
+	ContractID      string
+	ExpectedVersion int32
+}
+
+// B5-11: optimistic guarded update (expected_version). owner_locked is never
+// changed here (agents cannot lock or unlock); zero rows = version conflict.
+func (q *Queries) UpdateRoutePreference(ctx context.Context, arg UpdateRoutePreferenceParams) (RoutePreference, error) {
+	row := q.db.QueryRow(ctx, updateRoutePreference,
+		arg.Mode,
+		arg.OfferID,
+		arg.Fallback,
+		arg.RequestType,
+		arg.SetByKind,
+		arg.SetByID,
+		arg.UpdatedAt,
+		arg.ContractID,
+		arg.ExpectedVersion,
+	)
+	var i RoutePreference
+	err := row.Scan(
+		&i.ContractID,
+		&i.Mode,
+		&i.OfferID,
+		&i.Fallback,
+		&i.RequestType,
+		&i.OwnerLocked,
+		&i.Version,
+		&i.SetByKind,
+		&i.SetByID,
+		&i.UpdatedAt,
+	)
+	return i, err
 }
 
 const updateTokenContractSigned = `-- name: UpdateTokenContractSigned :execrows

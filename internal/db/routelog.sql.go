@@ -11,6 +11,27 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const getPreviousSessionOffer = `-- name: GetPreviousSessionOffer :one
+SELECT ts.offer_id, ts.deployment_id
+FROM token_sessions ts
+WHERE ts.contract_id = $1 AND ts.offer_id IS NOT NULL
+ORDER BY ts.created_at DESC, ts.id DESC
+LIMIT 1
+`
+
+type GetPreviousSessionOfferRow struct {
+	OfferID      pgtype.Text
+	DeploymentID string
+}
+
+// Call it inside the session transaction, after LockTokenContractForSession.
+func (q *Queries) GetPreviousSessionOffer(ctx context.Context, contractID string) (GetPreviousSessionOfferRow, error) {
+	row := q.db.QueryRow(ctx, getPreviousSessionOffer, contractID)
+	var i GetPreviousSessionOfferRow
+	err := row.Scan(&i.OfferID, &i.DeploymentID)
+	return i, err
+}
+
 const insertBoardChange = `-- name: InsertBoardChange :one
 
 INSERT INTO board_changes (
@@ -67,6 +88,66 @@ func (q *Queries) InsertBoardChange(ctx context.Context, arg InsertBoardChangePa
 	return id, err
 }
 
+const insertRouteChange = `-- name: InsertRouteChange :one
+INSERT INTO route_changes (
+  contract_id, wallet_id, region_id, kind, actor_kind, actor_id,
+  from_offer_id, to_offer_id, before, after,
+  reason_code, reason_text, reason_params, note, session_id, board_snapshot_id, created_at
+) VALUES (
+  $1, $2, $3, $4,
+  $5, $6, $7, $8,
+  $9, $10, $11, $12,
+  $13, $14, $15, $16,
+  $17
+)
+RETURNING id
+`
+
+type InsertRouteChangeParams struct {
+	ContractID      string
+	WalletID        string
+	RegionID        string
+	Kind            string
+	ActorKind       string
+	ActorID         pgtype.Text
+	FromOfferID     pgtype.Text
+	ToOfferID       pgtype.Text
+	Before          []byte
+	After           []byte
+	ReasonCode      string
+	ReasonText      string
+	ReasonParams    []byte
+	Note            pgtype.Text
+	SessionID       pgtype.Text
+	BoardSnapshotID pgtype.Int8
+	CreatedAt       pgtype.Timestamptz
+}
+
+func (q *Queries) InsertRouteChange(ctx context.Context, arg InsertRouteChangeParams) (int64, error) {
+	row := q.db.QueryRow(ctx, insertRouteChange,
+		arg.ContractID,
+		arg.WalletID,
+		arg.RegionID,
+		arg.Kind,
+		arg.ActorKind,
+		arg.ActorID,
+		arg.FromOfferID,
+		arg.ToOfferID,
+		arg.Before,
+		arg.After,
+		arg.ReasonCode,
+		arg.ReasonText,
+		arg.ReasonParams,
+		arg.Note,
+		arg.SessionID,
+		arg.BoardSnapshotID,
+		arg.CreatedAt,
+	)
+	var id int64
+	err := row.Scan(&id)
+	return id, err
+}
+
 const listBoardChanges = `-- name: ListBoardChanges :many
 SELECT id, region_id, recipe_id, model, request_type, kind, offer_id, from_value, to_value, reason_code, reason_text, reason_params, snapshot_before, snapshot_after, created_at FROM board_changes
 WHERE region_id = $1
@@ -115,6 +196,68 @@ func (q *Queries) ListBoardChanges(ctx context.Context, arg ListBoardChangesPara
 			&i.ReasonParams,
 			&i.SnapshotBefore,
 			&i.SnapshotAfter,
+			&i.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listRouteChanges = `-- name: ListRouteChanges :many
+SELECT id, contract_id, wallet_id, region_id, kind, actor_kind, actor_id, from_offer_id, to_offer_id, before, after, reason_code, reason_text, reason_params, note, session_id, board_snapshot_id, created_at FROM route_changes
+WHERE wallet_id = $1
+  AND contract_id = $2
+  AND ($3::bigint = 0 OR id < $3::bigint)
+ORDER BY id DESC
+LIMIT $4
+`
+
+type ListRouteChangesParams struct {
+	WalletID   string
+	ContractID string
+	BeforeID   int64
+	FetchLimit int32
+}
+
+// Newest first. wallet_id is always filtered, so another wallet's contract
+// returns no rows.
+func (q *Queries) ListRouteChanges(ctx context.Context, arg ListRouteChangesParams) ([]RouteChange, error) {
+	rows, err := q.db.Query(ctx, listRouteChanges,
+		arg.WalletID,
+		arg.ContractID,
+		arg.BeforeID,
+		arg.FetchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []RouteChange{}
+	for rows.Next() {
+		var i RouteChange
+		if err := rows.Scan(
+			&i.ID,
+			&i.ContractID,
+			&i.WalletID,
+			&i.RegionID,
+			&i.Kind,
+			&i.ActorKind,
+			&i.ActorID,
+			&i.FromOfferID,
+			&i.ToOfferID,
+			&i.Before,
+			&i.After,
+			&i.ReasonCode,
+			&i.ReasonText,
+			&i.ReasonParams,
+			&i.Note,
+			&i.SessionID,
+			&i.BoardSnapshotID,
 			&i.CreatedAt,
 		); err != nil {
 			return nil, err

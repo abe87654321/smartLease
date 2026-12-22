@@ -247,7 +247,7 @@ func fakePolicy() api.Policy {
 			SpendPerLeaseMax: money("200.00"), SpendPerMonthMax: money("3000.00"),
 			UsagePerLeasePerDayMax: money("50.00"), MaxConcurrentLeases: 2,
 		},
-		Renewal: api.PolicyRenewal{Mode: api.Auto, RenewPeriodDays: 1, MaxCostPerRenewal: money("80.00")},
+		Renewal: api.PolicyRenewal{Mode: api.PolicyRenewalModeAuto, RenewPeriodDays: 1, MaxCostPerRenewal: money("80.00")},
 		Topup:   &api.PolicyTopup{Enabled: true, IfBalanceBelow: money("100.00"), MaxTopup: money("500.00")},
 	}
 }

@@ -1541,6 +1541,149 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/token-contracts/{id}/route-preference:
+    get:
+      tags: [tokencontract]
+      operationId: getRoutePreference
+      summary: Get a token contract's saved route choice
+      description: |
+        Returns the saved route choice for a token contract scoped to the
+        calling agent and wallet. When no choice has been saved the response
+        mode is "default" with version 0 (today's behaviour). Cross-agent and
+        unknown contracts return 404 (no existence oracle).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Token contract identifier (ct_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+      responses:
+        '200':
+          description: Saved route choice (or default)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoutePreferenceResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      tags: [tokencontract]
+      operationId: putRoutePreference
+      summary: Save a token contract's route choice
+      description: |
+        One transaction: lock the contract row, verify ownership, check the
+        owner lock, validate the offer belongs to this contract's region and
+        recipe, write the route_preferences row with optimistic
+        expected_version, and append the route_changes trail row plus its
+        audit_log row. Agents cannot lock or unlock a choice (any lock field
+        is rejected with 400). Locked choice -> 403 HUMAN_APPROVAL_REQUIRED
+        and a switch_refused trail row. Expected version mismatch -> 409
+        INVALID_STATE_TRANSITION. Saving the same choice again changes
+        nothing and logs nothing.
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Token contract identifier (ct_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RoutePreferenceUpdateRequest'
+      responses:
+        '200':
+          description: Saved route choice
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RoutePreferenceResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/token-contracts/{id}/route-changes:
+    get:
+      tags: [tokencontract]
+      operationId: listRouteChanges
+      summary: List a token contract's route trail (newest first)
+      description: |
+        Returns the append-only route_changes trail of one token contract
+        scoped to the calling agent and wallet, newest first. Provider names
+        are third-party text (untrusted); caller notes are always untrusted.
+        Cross-wallet and unknown contracts return 404 (no existence oracle).
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Token contract identifier (ct_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 128
+        - name: before
+          in: query
+          required: false
+          description: Return rows with id strictly less than this cursor (0 = newest).
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+        - name: limit
+          in: query
+          required: false
+          description: Page size (default 50, max 100).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+      responses:
+        '200':
+          description: Route trail page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RouteChangesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/token/sessions:
     post:
       tags: [tokencontract]
@@ -5685,3 +5828,172 @@ components:
           format: date-time
         note:
           $ref: '#/components/schemas/Note'
+    RoutePreferenceUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: [mode, expected_version]
+      properties:
+        mode:
+          type: string
+          enum: [auto, pinned]
+          description: auto = always use the best; pinned = use offer_id.
+        offer_id:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Required when mode=pinned; forbidden when mode=auto.
+        fallback:
+          type: string
+          enum: [next_best, stop]
+          description: What a pinned choice does when the offer cannot accept a session (default next_best).
+        request_type:
+          type: string
+          enum: [chat, coding, long_doc]
+          description: Board request type used by auto mode (default chat).
+        note:
+          type: string
+          maxLength: 300
+          description: Optional caller note stored on the trail, always returned untrusted.
+        expected_version:
+          type: integer
+          minimum: 0
+          description: 0 when no choice exists yet; otherwise the current version.
+    RoutePreference:
+      type: object
+      additionalProperties: false
+      required: [mode, fallback, request_type, owner_locked]
+      properties:
+        mode:
+          type: string
+          enum: [auto, pinned]
+        offer_id:
+          type: string
+        fallback:
+          type: string
+          enum: [next_best, stop]
+        request_type:
+          type: string
+          enum: [chat, coding, long_doc]
+        owner_locked:
+          type: boolean
+    RoutePreferenceResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, contract_id, mode, fallback, request_type, owner_locked, version]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        contract_id:
+          type: string
+        mode:
+          type: string
+          enum: [default, auto, pinned]
+        offer_id:
+          type: string
+        fallback:
+          type: string
+          enum: [next_best, stop]
+        request_type:
+          type: string
+          enum: [chat, coding, long_doc]
+        owner_locked:
+          type: boolean
+        version:
+          type: integer
+          minimum: 0
+        set_by_kind:
+          type: string
+          enum: [user, agent]
+        set_by_id:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+    RouteOfferRef:
+      type: object
+      additionalProperties: false
+      required: [offer_id]
+      properties:
+        offer_id:
+          type: string
+        provider:
+          $ref: '#/components/schemas/Note'
+    RouteActor:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [user, agent, system]
+        id:
+          type: string
+    RouteReason:
+      type: object
+      additionalProperties: false
+      required: [code, text, params, untrusted]
+      properties:
+        code:
+          type: string
+        text:
+          type: string
+        params:
+          type: object
+          additionalProperties:
+            type: string
+        untrusted:
+          type: boolean
+    RouteChange:
+      type: object
+      additionalProperties: false
+      required: [id, at, kind, actor, reason]
+      properties:
+        id:
+          type: string
+          description: Route change identifier (rc_<id>).
+        at:
+          type: string
+          format: date-time
+        kind:
+          type: string
+        actor:
+          $ref: '#/components/schemas/RouteActor'
+        from:
+          $ref: '#/components/schemas/RouteOfferRef'
+        to:
+          $ref: '#/components/schemas/RouteOfferRef'
+        before:
+          $ref: '#/components/schemas/RoutePreference'
+        after:
+          $ref: '#/components/schemas/RoutePreference'
+        reason:
+          $ref: '#/components/schemas/RouteReason'
+        note:
+          oneOf:
+            - $ref: '#/components/schemas/Note'
+            - type: 'null'
+        session_id:
+          type: string
+        board_snapshot_id:
+          type: integer
+          format: int64
+    RouteChangesResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, contract_id, changes, next_before, has_more]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        contract_id:
+          type: string
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/RouteChange'
+        next_before:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Cursor to pass as before on the next page (0 when no more).
+        has_more:
+          type: boolean

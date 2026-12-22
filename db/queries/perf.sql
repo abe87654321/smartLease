@@ -86,12 +86,28 @@ ON CONFLICT (region_id, recipe_id, request_type) DO UPDATE SET
 DELETE FROM perf_samples WHERE round_at < sqlc.arg(before);
 
 -- name: DeleteOldBoardSnapshots :execrows
--- A snapshot named by an audit trail row is evidence: keep it. (B5-11 adds
--- the route_changes and token_sessions references when those columns exist.)
+-- A snapshot named by an audit trail row or a session is evidence: keep it.
+-- B5-11 adds the route_changes and token_sessions references.
 DELETE FROM board_snapshots b
 WHERE b.computed_at < sqlc.arg(before)
   AND NOT EXISTS (SELECT 1 FROM board_changes c WHERE c.snapshot_before = b.id)
-  AND NOT EXISTS (SELECT 1 FROM board_changes c WHERE c.snapshot_after = b.id);
+  AND NOT EXISTS (SELECT 1 FROM board_changes c WHERE c.snapshot_after = b.id)
+  AND NOT EXISTS (SELECT 1 FROM route_changes r WHERE r.board_snapshot_id = b.id)
+  AND NOT EXISTS (SELECT 1 FROM token_sessions s WHERE s.board_snapshot_id = b.id);
+
+-- name: ListOfferProvidersForVariant :many
+-- B5-11 route trail read support: resolve an offer id (computed in Go from
+-- region + recipe + owner, perf.OfferID) to the provider display name. All
+-- deployments of the variant (including disabled ones) are considered so an
+-- old trail row keeps its provider name; lessor display names are third-party
+-- text (untrusted: true in every API response).
+SELECT DISTINCT n.owner_id, COALESCE(lp.display_name, '')::text AS display_name
+FROM pool_deployments pd
+JOIN nodes n ON n.id = pd.node_id
+LEFT JOIN lessor_profiles lp ON lp.user_id = n.owner_id
+WHERE pd.region_id = sqlc.arg(region_id)
+  AND pd.recipe_id = sqlc.arg(recipe_id)
+ORDER BY n.owner_id;
 
 -- name: ListDeploymentsForPerfHealth :many
 -- Active pool deployments with present health and the latest chat failure

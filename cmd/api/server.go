@@ -117,6 +117,9 @@ type Config struct {
 	// with deployment_id on POST /v1/token/sessions (B5-06, env
 	// PERF_PROBE_AGENT_IDS). Empty = nobody can aim sessions.
 	PerfProbeAgentIDs map[string]struct{}
+	// routeChoice is the B5-11 contract route-choice / trail service
+	// (satisfied by *tokenflow.Service; wired in NewHandler).
+	routeChoice routeChoiceService
 
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
@@ -228,6 +231,7 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	norm.tokenService = tokenSvc
+	norm.routeChoice = tokenSvc
 	eventSvc, err := eventbus.NewService(store, eventbus.NewPGSubscriber(pool), eventbus.Config{Now: norm.Now})
 	if err != nil {
 		return nil, err
@@ -449,6 +453,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		policies:          policySvc,
 		leases:            leaseSvc,
 		tokenflow:         cfg.tokenService,
+		routeChoice:       cfg.routeChoice,
 		nodes:             cfg.nodeRegistry,
 		endpoints:         cfg.endpointService,
 		poolkeys:          cfg.poolKeyService,
@@ -499,6 +504,7 @@ type apiServer struct {
 	policies          *policy.Service
 	leases            leaseService
 	tokenflow         tokenflowService
+	routeChoice       routeChoiceService
 	nodes             freeCountProvider
 	endpoints         endpointService
 	poolkeys          poolKeyService

@@ -35,6 +35,26 @@ var boardReasons = []reasonTemplate{
 	{"settings_changed", "new_settings", "Ranking settings changed from version {from} to {to}."},
 }
 
+var routeReasons = []reasonTemplate{
+	{"preference_changed", "pinned_by_request", "Choice changed to always use {to}. At that time it was {to_rank_text}."},
+	{"preference_changed", "auto_by_request", "Choice changed to always use the best provider for {request_type}."},
+	{"lock_changed", "locked_by_owner", "The owner locked this choice. Agents can no longer change it."},
+	{"lock_changed", "unlocked_by_owner", "The owner unlocked this choice. Agents can change it again."},
+	{"provider_selected", "first_session", `First session for this contract. {to} was selected by the rule "{strategy}".`},
+	{"provider_changed", "requested", "Changed from {from} to {to} because this session asked for {to}."},
+	{"provider_changed", "choice_applied", "Changed from {from} to {to} because the saved choice is {to}."},
+	{"provider_changed", "previous_down", "Changed from {from} to {to} because {from} was down since {since}."},
+	{"provider_changed", "previous_unavailable", "Changed from {from} to {to} because {from} could not accept this session."},
+	{"provider_changed", "previous_failing", "Changed from {from} to {to} because {from} failed {failures} of {checks} checks."},
+	{"provider_changed", "better_provider", "Changed from {from} to {to}. {to} finished a typical {request_type} answer in {to_seconds} s, against {from_seconds} s, over {rounds} shared checks."},
+	{"provider_changed", "better_tie_break", "Changed from {from} to {to}. Answer times were too close to call. {to} had the {tie_break}."},
+	{"provider_changed", "strategy_order", `Changed from {from} to {to} by the rule "{strategy}".`},
+	{"switch_refused", "choice_locked", "A change to {to} was refused because the owner locked the choice."},
+	{"switch_refused", "pinned_unavailable", "No session was opened. {to} could not accept it, and the saved choice says to stop."},
+}
+
+var allReasons = append(append([]reasonTemplate{}, boardReasons...), routeReasons...)
+
 var reasonPlaceholder = regexp.MustCompile(`\{([a-z0-9_]+)\}`)
 
 // RenderReason builds the server reason text from the strict kind/code
@@ -43,7 +63,7 @@ var reasonPlaceholder = regexp.MustCompile(`\{([a-z0-9_]+)\}`)
 func RenderReason(kind, code string, params map[string]string) (string, error) {
 	var tmpl string
 	found := false
-	for _, r := range boardReasons {
+	for _, r := range allReasons {
 		if r.kind == kind && r.code == code {
 			tmpl = r.template
 			found = true

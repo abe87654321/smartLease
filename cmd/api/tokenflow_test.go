@@ -51,6 +51,18 @@ type fakeTokenflowService struct {
 	sessionInputs []tokenflow.SessionInput
 	sessionResult tokenflow.SessionResult
 	sessionErr    error
+
+	prefGetInputs []tokenflow.GetInput
+	prefGetResult tokenflow.PreferenceView
+	prefGetErr    error
+
+	prefSetInputs []tokenflow.SetPreferenceInput
+	prefSetResult tokenflow.PreferenceView
+	prefSetErr    error
+
+	changesInputs []tokenflow.RouteChangesInput
+	changesResult tokenflow.RouteChangesResult
+	changesErr    error
 }
 
 func (f *fakeTokenflowService) CreateFlow(_ context.Context, in tokenflow.CreateInput) (tokenflow.CreateResult, error) {
@@ -72,6 +84,21 @@ func (f *fakeTokenflowService) Get(_ context.Context, in tokenflow.GetInput) (to
 func (f *fakeTokenflowService) CreateSession(_ context.Context, in tokenflow.SessionInput) (tokenflow.SessionResult, error) {
 	f.sessionInputs = append(f.sessionInputs, in)
 	return f.sessionResult, f.sessionErr
+}
+
+func (f *fakeTokenflowService) GetRoutePreference(_ context.Context, in tokenflow.GetInput) (tokenflow.PreferenceView, error) {
+	f.prefGetInputs = append(f.prefGetInputs, in)
+	return f.prefGetResult, f.prefGetErr
+}
+
+func (f *fakeTokenflowService) SetRoutePreference(_ context.Context, in tokenflow.SetPreferenceInput) (tokenflow.PreferenceView, error) {
+	f.prefSetInputs = append(f.prefSetInputs, in)
+	return f.prefSetResult, f.prefSetErr
+}
+
+func (f *fakeTokenflowService) ListRouteChanges(_ context.Context, in tokenflow.RouteChangesInput) (tokenflow.RouteChangesResult, error) {
+	f.changesInputs = append(f.changesInputs, in)
+	return f.changesResult, f.changesErr
 }
 
 type tokenFlowTestEnv struct {
@@ -108,6 +135,7 @@ func newTokenFlowTestEnv(t *testing.T, scopes ...string) *tokenFlowTestEnv {
 		Logger:        redact.NewLogger(io.Discard, nil),
 	}
 	cfg.tokenService = svc
+	cfg.routeChoice = svc
 	h, err := newHandler(store, stubApprovalStore{}, stubPolicyStore{}, store, store, cfg)
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
