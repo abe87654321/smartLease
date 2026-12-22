@@ -27,6 +27,7 @@ import (
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/marketdata"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/perfstore"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/region"
@@ -47,6 +48,7 @@ const (
 	defaultLedgerVerifyInterval    = time.Hour
 	defaultPlanExpireInterval      = 5 * time.Minute
 	defaultPlanGuaranteeInterval   = 5 * time.Minute
+	defaultPerfHealthInterval      = 30 * time.Second
 	nonceRetention                 = 10 * time.Minute
 	idempotencyRetention           = 24 * time.Hour
 	gcJobLockKey                   = "worker:auth.gc"
@@ -63,6 +65,7 @@ const (
 	planExpireJobLockKey           = "worker:plan.expire"
 	planGuaranteeJobLockKey        = "worker:plan.guarantee"
 	calendarDrainJobLockKey        = "worker:calendar.drain"
+	perfHealthJobLockKey           = "worker:perf.health"
 	// lessorReputationJobLockKey guards the lessor.reputation job (B3-06):
 	// every lessor profile is recomputed from scratch over the trailing
 	// 30-day window under one advisory lock (IMPLEMENTATION §6.15).
@@ -161,6 +164,12 @@ type Config struct {
 	// MarketDataImportInterval is the marketdata.import tick cadence (env
 	// MARKETDATA_IMPORT_INTERVAL, default 1 h).
 	MarketDataImportInterval time.Duration
+	// PerfEnabled gates all provider-performance jobs (B5-05): env
+	// PERF_ENABLED=on|off, DEFAULT OFF.
+	PerfEnabled bool
+	// PerfHealthInterval is the perf.health tick cadence (env
+	// PERF_HEALTH_INTERVAL, default 30 s).
+	PerfHealthInterval time.Duration
 }
 
 func main() {
@@ -320,6 +329,21 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	// PERF_ENABLED (B5-05): all provider-performance jobs are OFF by default.
+	perfEnabled := false
+	if raw := strings.TrimSpace(os.Getenv("PERF_ENABLED")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "on", "true", "1":
+			perfEnabled = true
+		case "off", "false", "0":
+		default:
+			return Config{}, errors.New("PERF_ENABLED must be on or off")
+		}
+	}
+	perfHealthInterval, err := parsePositiveDuration("PERF_HEALTH_INTERVAL", os.Getenv("PERF_HEALTH_INTERVAL"), defaultPerfHealthInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	return Config{
 		DatabaseURL:              dsn,
 		AppBaseURL:               appBase,
@@ -346,6 +370,8 @@ func configFromEnv() (Config, error) {
 		OwnerRevenueShareBPS:     ownerRevenueShareBPS,
 		MarketDataImport:         marketDataImport,
 		MarketDataImportInterval: marketDataImportInterval,
+		PerfEnabled:              perfEnabled,
+		PerfHealthInterval:       perfHealthInterval,
 		Now:                      time.Now,
 		Logger:                   slog.Default(),
 	}, nil
@@ -417,6 +443,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.MarketDataImportInterval <= 0 {
 		cfg.MarketDataImportInterval = defaultMarketDataImportInterval
+	}
+	if cfg.PerfHealthInterval <= 0 {
+		cfg.PerfHealthInterval = defaultPerfHealthInterval
 	}
 	poolCfg, err := pgxpool.ParseConfig(cfg.DatabaseURL)
 	if err != nil {
@@ -498,7 +527,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"calendar_drain_interval", cfg.CalendarDrainInterval.String(),
 		"calendar_drain_lead", cfg.CalendarDrainLead.String(),
 		"lessor_reputation_interval", cfg.LessorReputationInterval.String(),
-		"node_retire_interval", cfg.NodeRetireInterval.String())
+		"node_retire_interval", cfg.NodeRetireInterval.String(),
+		"perf_enabled", cfg.PerfEnabled,
+		"perf_health_interval", cfg.PerfHealthInterval.String())
 	runAll := func() {
 		if err := runBillingTick(ctx, pool, billingSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("billing.hourly failed", "error", err)
@@ -553,6 +584,11 @@ func runLoop(ctx context.Context, cfg Config) error {
 				cfg.Logger.Error("marketdata.import failed", "error", err)
 			}
 		}
+		if cfg.PerfEnabled {
+			if err := runPerfHealthTick(ctx, pool, cfg.EndpointDomain, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("perf.health failed", "error", err)
+			}
+		}
 	}
 	runAll()
 	billingTicker := time.NewTicker(cfg.Interval)
@@ -596,6 +632,14 @@ func runLoop(ctx context.Context, cfg Config) error {
 		marketDataTicker := time.NewTicker(cfg.MarketDataImportInterval)
 		defer marketDataTicker.Stop()
 		marketDataTick = marketDataTicker.C
+	}
+	// All perf jobs are gated OFF by default (PERF_ENABLED=on turns them on);
+	// the perf.health ticker exists only when the gate is on.
+	var perfHealthTick <-chan time.Time
+	if cfg.PerfEnabled {
+		perfHealthTicker := time.NewTicker(cfg.PerfHealthInterval)
+		defer perfHealthTicker.Stop()
+		perfHealthTick = perfHealthTicker.C
 	}
 	for {
 		select {
@@ -669,8 +713,37 @@ func runLoop(ctx context.Context, cfg Config) error {
 			if err := runMarketDataImportTick(ctx, pool, store, cfg.Now, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("marketdata.import failed", "error", err)
 			}
+		case <-perfHealthTick:
+			if err := runPerfHealthTick(ctx, pool, cfg.EndpointDomain, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("perf.health failed", "error", err)
+			}
 		}
 	}
+}
+
+// runPerfHealthTick runs the 'perf.health' worker (B5-05) under the
+// worker:perf.health advisory lock: every active pool deployment gets an
+// HTTP /health probe (any answer below 500 is good), perf.NextHealth applies
+// the 2-miss / 2-good / two-failed-chat rules and deployment_health is
+// updated. All-failed ticks over at least three deployments write nothing.
+func runPerfHealthTick(ctx context.Context, pool *pgxpool.Pool, endpointDomain string, now time.Time, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, perfHealthJobLockKey, logger, func(ctx context.Context) error {
+		res, err := perfstore.RunHealthTick(ctx, perfstore.New(pool), &sla.HTTPProber{Timeout: 5 * time.Second}, endpointDomain, now, logger)
+		if err != nil {
+			return err
+		}
+		if res.SkippedAllFailed {
+			return nil
+		}
+		if res.Written > 0 {
+			logger.Info("perf.health tick",
+				"checked", res.Checked,
+				"written", res.Written,
+				"up", res.Up,
+				"down", res.Down)
+		}
+		return nil
+	})
 }
 
 // runLedgerVerifyTick re-verifies every region's hash chain and logs an

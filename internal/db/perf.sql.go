@@ -108,6 +108,86 @@ func (q *Queries) InsertPerfSample(ctx context.Context, arg InsertPerfSamplePara
 	return result.RowsAffected(), nil
 }
 
+const listDeploymentsForPerfHealth = `-- name: ListDeploymentsForPerfHealth :many
+SELECT pd.id AS deployment_id, pd.node_id, pd.region_id, pd.recipe_id, pd.model,
+       (dh.deployment_id IS NOT NULL)::boolean AS health_known,
+       dh.up, dh.misses, dh.hits, dh.changed_at, dh.checked_at,
+       COALESCE((
+         SELECT ps.outcome IN ('http_5xx','timeout','broken_stream','connect_error')
+         FROM perf_samples ps
+         WHERE ps.deployment_id = pd.id AND ps.request_type = 'chat'
+         ORDER BY ps.round_at DESC, ps.id DESC
+         LIMIT 1
+       ), false)::boolean AS last_chat_failed,
+       COALESCE((
+         SELECT bool_and(ps.outcome IN ('http_5xx','timeout','broken_stream','connect_error'))
+         FROM (
+           SELECT outcome FROM perf_samples
+           WHERE deployment_id = pd.id AND request_type = 'chat'
+           ORDER BY round_at DESC, id DESC
+           LIMIT 2
+         ) ps
+         HAVING count(*) = 2
+       ), false)::boolean AS last_two_chat_failed
+FROM pool_deployments pd
+LEFT JOIN deployment_health dh ON dh.deployment_id = pd.id
+WHERE pd.status = 'active'
+ORDER BY pd.id
+`
+
+type ListDeploymentsForPerfHealthRow struct {
+	DeploymentID      string
+	NodeID            string
+	RegionID          string
+	RecipeID          string
+	Model             string
+	HealthKnown       bool
+	Up                pgtype.Bool
+	Misses            pgtype.Int4
+	Hits              pgtype.Int4
+	ChangedAt         pgtype.Timestamptz
+	CheckedAt         pgtype.Timestamptz
+	LastChatFailed    bool
+	LastTwoChatFailed bool
+}
+
+// Active pool deployments with present health and the latest chat failure
+// signals needed by perf.NextHealth (§5.5). health_known=false means there is
+// no deployment_health row yet (unknown: treated as up, not ranked).
+func (q *Queries) ListDeploymentsForPerfHealth(ctx context.Context) ([]ListDeploymentsForPerfHealthRow, error) {
+	rows, err := q.db.Query(ctx, listDeploymentsForPerfHealth)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDeploymentsForPerfHealthRow{}
+	for rows.Next() {
+		var i ListDeploymentsForPerfHealthRow
+		if err := rows.Scan(
+			&i.DeploymentID,
+			&i.NodeID,
+			&i.RegionID,
+			&i.RecipeID,
+			&i.Model,
+			&i.HealthKnown,
+			&i.Up,
+			&i.Misses,
+			&i.Hits,
+			&i.ChangedAt,
+			&i.CheckedAt,
+			&i.LastChatFailed,
+			&i.LastTwoChatFailed,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOfferDeployments = `-- name: ListOfferDeployments :many
 SELECT pd.id AS deployment_id, pd.node_id, pd.node_class, pd.region_id, pd.recipe_id, pd.model,
        n.owner_id, lp.display_name,

@@ -45,6 +45,35 @@ ORDER BY round_at, deployment_id;
 -- name: DeleteOldPerfSamples :execrows
 DELETE FROM perf_samples WHERE round_at < sqlc.arg(before);
 
+-- name: ListDeploymentsForPerfHealth :many
+-- Active pool deployments with present health and the latest chat failure
+-- signals needed by perf.NextHealth (§5.5). health_known=false means there is
+-- no deployment_health row yet (unknown: treated as up, not ranked).
+SELECT pd.id AS deployment_id, pd.node_id, pd.region_id, pd.recipe_id, pd.model,
+       (dh.deployment_id IS NOT NULL)::boolean AS health_known,
+       dh.up, dh.misses, dh.hits, dh.changed_at, dh.checked_at,
+       COALESCE((
+         SELECT ps.outcome IN ('http_5xx','timeout','broken_stream','connect_error')
+         FROM perf_samples ps
+         WHERE ps.deployment_id = pd.id AND ps.request_type = 'chat'
+         ORDER BY ps.round_at DESC, ps.id DESC
+         LIMIT 1
+       ), false)::boolean AS last_chat_failed,
+       COALESCE((
+         SELECT bool_and(ps.outcome IN ('http_5xx','timeout','broken_stream','connect_error'))
+         FROM (
+           SELECT outcome FROM perf_samples
+           WHERE deployment_id = pd.id AND request_type = 'chat'
+           ORDER BY round_at DESC, id DESC
+           LIMIT 2
+         ) ps
+         HAVING count(*) = 2
+       ), false)::boolean AS last_two_chat_failed
+FROM pool_deployments pd
+LEFT JOIN deployment_health dh ON dh.deployment_id = pd.id
+WHERE pd.status = 'active'
+ORDER BY pd.id;
+
 -- name: GetDeploymentHealth :one
 SELECT deployment_id, up, misses, hits, changed_at, checked_at
 FROM deployment_health
