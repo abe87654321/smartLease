@@ -175,14 +175,14 @@ func TestInt_PlanUsageNoOverflowNoCharge(t *testing.T) {
 	if n := countContractUsageLedger(t, ctx, pool, planID); n != 0 {
 		t.Fatalf("billing.usage ledger entries = %d, want 0", n)
 	}
-	var ingested, chargeID string
-	var absorbed string
+	var ingested bool
+	var chargeID, absorbed string
 	if err := pool.QueryRow(ctx, `SELECT ingested_at IS NOT NULL, coalesce(charge_id,''), absorbed_amount::text
 		FROM usage_batches WHERE node_id = 'nd_plan' AND batch_id = 'ub_a1'`).Scan(&ingested, &chargeID, &absorbed); err != nil {
 		t.Fatal(err)
 	}
-	if ingested != "true" || chargeID != "" || absorbed != "0.000000" {
-		t.Fatalf("batch row ingested=%s charge=%q absorbed=%s", ingested, chargeID, absorbed)
+	if !ingested || chargeID != "" || absorbed != "0.000000" {
+		t.Fatalf("batch row ingested=%t charge=%q absorbed=%s", ingested, chargeID, absorbed)
 	}
 	assertPlanQuotas(t, ctx, pool, planID, 60_000_000, 5_000_000, 10_000_000, false)
 
@@ -234,7 +234,7 @@ func TestInt_PlanUsageFlowOverflowCharges(t *testing.T) {
 
 	assertFlowWallet(t, ctx, pool, f.walletID, "56.500000", "0.000000")
 	assertNoHolds(t, ctx, pool, f.walletID)
-	assertContractCharges(t, ctx, pool, planID, 1, "14.500000") // usage only; purchase excluded
+	assertContractCharges(t, ctx, pool, planID, 2, "43.500000") // purchase 29.00 + usage 14.50
 	var kind, leaseID, contractRef, amount string
 	var seq int64
 	if err := pool.QueryRow(ctx, `SELECT kind, coalesce(lease_id,''), coalesce(contract_id,''), amount::text, ledger_seq
@@ -292,7 +292,7 @@ func TestInt_PlanUsageFlowOverflowCapClamps(t *testing.T) {
 		t.Fatalf("result = %+v, want priced 14.50 charged 11.00 absorbed 3.50", r)
 	}
 	assertFlowWallet(t, ctx, pool, f.walletID, "60.000000", "0.000000")
-	assertContractCharges(t, ctx, pool, planID, 1, "11.000000")
+	assertContractCharges(t, ctx, pool, planID, 2, "40.000000") // purchase 29.00 + usage 11.00
 	// The purchase (29.00) + charge (11.00) land exactly on the 40.00 cap:
 	// both the 80% warning and the 100% reached event fire once, on the
 	// shared scope (no lease/flow charges exist for this agent-month).
@@ -348,7 +348,7 @@ func TestInt_PlanUsageFlowOverflowWalletFloor(t *testing.T) {
 	if len(r.Events) != 0 {
 		t.Fatalf("events = %v, want none (10.00 is 0.3%% of the monthly cap)", r.Events)
 	}
-	assertContractCharges(t, ctx, pool, planID, 1, "10.000000")
+	assertContractCharges(t, ctx, pool, planID, 2, "100.000000") // purchase 90.00 + usage 10.00
 	assertPlanQuotas(t, ctx, pool, planID, 0, 0, 0, false)
 }
 
@@ -502,7 +502,7 @@ func TestInt_PlanUsageFailsClosed(t *testing.T) {
 		if err == nil {
 			t.Fatal("ingest of a batch for a tampered plan succeeded")
 		}
-		assertNoMoney(f, planID, "ub_fc_tampered", "70.000000")
+		assertNoMoney(f, planID, "ub_fc_tampered", "72.000000") // 100.00 - 28.00 purchase
 		assertPlanQuotas(t, ctx, pool, planID, 10_000_000, 1_000_000, 0, false)
 		removePendingBatch(t, ctx, pool, "nd_plan", "ub_fc_tampered")
 	})
@@ -558,7 +558,7 @@ func TestInt_PlanUsageFailsClosed(t *testing.T) {
 		if err == nil {
 			t.Fatal("ingest of a batch for an unresolvable price ref succeeded")
 		}
-		assertNoMoney(f, planID, "ub_fc_priceref", "70.000000")
+		assertNoMoney(f, planID, "ub_fc_priceref", "72.000000")
 		assertPlanQuotas(t, ctx, pool, planID, 10_000_000, 1_000_000, 0, false)
 		removePendingBatch(t, ctx, pool, "nd_plan", "ub_fc_priceref")
 	})
@@ -572,7 +572,7 @@ func TestInt_PlanUsageFailsClosed(t *testing.T) {
 		if err == nil {
 			t.Fatal("ingest without a platform signer succeeded")
 		}
-		assertNoMoney(f, planID, "ub_fc_nilsigner", "70.000000")
+		assertNoMoney(f, planID, "ub_fc_nilsigner", "72.000000")
 		assertPlanQuotas(t, ctx, pool, planID, 10_000_000, 1_000_000, 0, false)
 		removePendingBatch(t, ctx, pool, "nd_plan", "ub_fc_nilsigner")
 	})
@@ -587,7 +587,7 @@ func TestInt_PlanUsageFailsClosed(t *testing.T) {
 		if err == nil {
 			t.Fatal("ingest of a batch with a foreign session succeeded")
 		}
-		assertNoMoney(f, planID, "ub_fc_session", "70.000000")
+		assertNoMoney(f, planID, "ub_fc_session", "72.000000")
 		assertPlanQuotas(t, ctx, pool, planID, 10_000_000, 1_000_000, 0, false)
 		removePendingBatch(t, ctx, pool, "nd_plan", "ub_fc_session")
 	})

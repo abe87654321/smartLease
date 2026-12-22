@@ -130,12 +130,12 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	if err := goose.UpContext(ctx, db, dir); err != nil {
 		t.Fatalf("goose up: %v", err)
 	}
-	var backfilled []string
-	if err := db.QueryRowContext(ctx, `SELECT scopes FROM refresh_tokens WHERE token_hash = '\x0b'`).Scan(&backfilled); err != nil {
+	var backfilledText string
+	if err := db.QueryRowContext(ctx, `SELECT array_to_string(scopes, ',') FROM refresh_tokens WHERE token_hash = '\x0b'`).Scan(&backfilledText); err != nil {
 		t.Fatalf("query backfilled refresh scopes: %v", err)
 	}
-	if len(backfilled) != 2 || backfilled[0] != "read" || backfilled[1] != "lease" {
-		t.Fatalf("backfilled refresh scopes = %v, want [read lease]", backfilled)
+	if backfilledText != "read,lease" {
+		t.Fatalf("backfilled refresh scopes = %q, want read,lease", backfilledText)
 	}
 	for _, table := range expectedTables {
 		assertTableExists(t, ctx, db, table, true)
@@ -168,11 +168,11 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatal("invalid agent status was accepted, want CHECK violation")
 	}
 	mustExec(t, ctx, db, `INSERT INTO refresh_tokens (token_hash, agent_id, family_id, expires_at) VALUES ('\x01', 'ag_1', 'rf_1', now())`)
-	var refreshScopes []string
-	if err := db.QueryRowContext(ctx, `SELECT scopes FROM refresh_tokens WHERE token_hash = '\x01'`).Scan(&refreshScopes); err != nil {
+	var refreshScopes string
+	if err := db.QueryRowContext(ctx, `SELECT array_to_string(scopes, ',') FROM refresh_tokens WHERE token_hash = '\x01'`).Scan(&refreshScopes); err != nil {
 		t.Fatalf("query refresh scopes: %v", err)
 	}
-	if len(refreshScopes) != 1 || refreshScopes[0] != "read" {
+	if refreshScopes != "read" {
 		t.Fatalf("refresh scopes default = %v, want [read]", refreshScopes)
 	}
 	mustExec(t, ctx, db, `INSERT INTO events (wallet_id, agent_id, type, payload, created_at) VALUES ('w_1', 'ag_1', 'agent.frozen', '{"reason":"REFRESH_REUSE"}', now())`)
@@ -219,7 +219,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatalf("recipe engine defaults = %q/%q, want vllm/vllm-openai/0.11.0", defImage, defVersion)
 	}
 	mustExec(t, ctx, db, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_1', 'dgx-spark-128g', 'rc_1', '0.11.0', 'vllm-bench-serving', 300000, 52, 1500, now())`)
-	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_dup', 'dgx-spark-128g', 'rc_1', '0.11.0', 'vllm-bench-serving', 300000, 52, 1500, now())`); err == nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_1', 'dgx-spark-128g', 'rc_1', '0.11.0', 'vllm-bench-serving', 300000, 52, 1500, now())`); err == nil {
 		t.Fatal("duplicate benchmark id was accepted, want PRIMARY KEY violation")
 	}
 	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_version, ctx_in, decode_tok_s, ttft_ms, measured_at) VALUES ('bm_nomethod', 'dgx-spark-128g', 'rc_1', '0.11.0', 300000, 52, 1500, now())`); err == nil {
@@ -283,11 +283,11 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatal("maintenance window with ends_at <= starts_at was accepted, want CHECK violation")
 	}
 	mustExec(t, ctx, db, `INSERT INTO region_maintenance_blackouts (region_id, date, reason) VALUES ('cn-gd', '2026-12-24', 'holiday')`)
-	mustExec(t, ctx, db, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, currency, settled_at) VALUES ('ls_1', now(), now() + interval '1 day', 'CNY', now())`)
-	if _, err := db.ExecContext(ctx, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, credit_amount, currency, settled_at) VALUES ('ls_1', now(), now() + interval '1 day', -1, 'CNY', now())`); err == nil {
+	mustExec(t, ctx, db, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, currency, settled_at) VALUES ('ls_1', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', 'CNY', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, credit_amount, currency, settled_at) VALUES ('ls_1', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', -1, 'CNY', now())`); err == nil {
 		t.Fatal("negative SLA credit amount was accepted, want CHECK violation")
 	}
-	if _, err := db.ExecContext(ctx, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, currency, settled_at) VALUES ('ls_1', now(), now() + interval '1 day', 'CNY', now())`); err == nil {
+	if _, err := db.ExecContext(ctx, `INSERT INTO sla_period_settlements (lease_id, period_start, period_end, currency, settled_at) VALUES ('ls_1', '2026-12-01T00:00:00Z', '2026-12-02T00:00:00Z', 'CNY', now())`); err == nil {
 		t.Fatal("duplicate SLA period settlement was accepted, want PRIMARY KEY violation")
 	}
 	mustExec(t, ctx, db, `INSERT INTO migration_offers (id, lease_id, node_id, outage_started_at, target_node_id, reason, offered_at)
@@ -468,7 +468,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		if err := db.QueryRowContext(ctx, `SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' AND indexname = $1`, name).Scan(&indexDef); err != nil {
 			t.Fatalf("query 0023 index %s: %v", name, err)
 		}
-		if !strings.Contains(indexDef, "WHERE refunded_at IS NULL") {
+		if !strings.Contains(indexDef, "WHERE (refunded_at IS NULL)") {
 			t.Fatalf("index %s missing the refunded_at IS NULL predicate: %s", name, indexDef)
 		}
 	}
@@ -657,7 +657,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 
 	// 0025: the confirmations kind CHECK is widened with lessor_onboarding;
 	// the down restores the five-kind CHECK only when no such rows exist.
-	if err := goose.UpContext(ctx, db, dir); err != nil {
+	if err := goose.UpToContext(ctx, db, dir, 25); err != nil {
 		t.Fatalf("goose up to 25: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 25)
@@ -686,7 +686,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	// Remove the row, re-apply, then down again: the guard must now restore
 	// the 0005 five-kind CHECK and reject lessor_onboarding.
 	mustExec(t, ctx, db, `DELETE FROM confirmations WHERE id = 'cf_lessor'`)
-	if err := goose.UpContext(ctx, db, dir); err != nil {
+	if err := goose.UpToContext(ctx, db, dir, 25); err != nil {
 		t.Fatalf("goose up to 25 again: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 25)
@@ -700,7 +700,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatal("lessor_onboarding confirmation accepted after five-kind restore, want CHECK violation")
 	}
 	// Back to head so the full rollback below exercises the whole chain.
-	if err := goose.UpContext(ctx, db, dir); err != nil {
+	if err := goose.UpToContext(ctx, db, dir, 25); err != nil {
 		t.Fatalf("goose up to head: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 25)
@@ -708,7 +708,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	// 0026: leases gains the nullable period_hours column (B3-05 short
 	// slots); the CHECK pins NULL (day-based) or >= 1, and the down drops
 	// the column.
-	if err := goose.UpContext(ctx, db, dir); err != nil {
+	if err := goose.UpToContext(ctx, db, dir, 26); err != nil {
 		t.Fatalf("goose up to 26: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 26)
@@ -728,7 +728,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	assertGooseVersion(t, ctx, db, 25)
 	assertLeasePeriodHoursColumn(t, ctx, db, false)
 	// Re-apply: the column and CHECK come back.
-	if err := goose.UpContext(ctx, db, dir); err != nil {
+	if err := goose.UpToContext(ctx, db, dir, 26); err != nil {
 		t.Fatalf("goose up to 26 again: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 26)
@@ -740,7 +740,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	// dedupes to the recorded row; NULL keys stay distinct), and
 	// lessor_profiles.status gains 'rejected' (the admin deny closes the
 	// application so the owner may re-apply).
-	if err := goose.UpContext(ctx, db, dir); err != nil {
+	if err := goose.UpToContext(ctx, db, dir, 27); err != nil {
 		t.Fatalf("goose up to 27: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 27)
@@ -791,7 +791,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	// Remove the row, re-apply, then down again: the guard must now RESTORE
 	// the 0024 three-value CHECK (rejecting 'rejected').
 	mustExec(t, ctx, db, `DELETE FROM lessor_profiles WHERE user_id = 'u_27r'`)
-	if err := goose.UpContext(ctx, db, dir); err != nil {
+	if err := goose.UpToContext(ctx, db, dir, 27); err != nil {
 		t.Fatalf("goose up to 27 again: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 27)
@@ -873,7 +873,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	// how old sessions were routed). The snapshot carries no key material
 	// (hard rule 6): deployment ids, exact decimal strings, server
 	// templates only.
-	if err := goose.UpContext(ctx, db, dir); err != nil {
+	if err := goose.UpToContext(ctx, db, dir, 29); err != nil {
 		t.Fatalf("goose up to 29: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 29)
@@ -1061,7 +1061,7 @@ func assertLessorSupplyColumns(t *testing.T, ctx context.Context, db *sql.DB, wa
 func assertLeasePeriodHoursColumn(t *testing.T, ctx context.Context, db *sql.DB, want bool) {
 	t.Helper()
 	var col sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT column_name FROM information_schema.columns
+	if err := db.QueryRowContext(ctx, `SELECT max(column_name) FROM information_schema.columns
 		WHERE table_schema = 'public' AND table_name = 'leases' AND column_name = 'period_hours'`).Scan(&col); err != nil {
 		t.Fatalf("query leases.period_hours: %v", err)
 	}
@@ -1076,7 +1076,7 @@ func assertLeasePeriodHoursColumn(t *testing.T, ctx context.Context, db *sql.DB,
 		WHERE conrelid = 'public.leases'::regclass AND conname = 'leases_period_hours_check'`).Scan(&def); err != nil {
 		t.Fatalf("leases_period_hours_check missing: %v", err)
 	}
-	if !strings.Contains(def, "IS NULL OR") || !strings.Contains(def, ">= 1") {
+	if !strings.Contains(def, "(period_hours IS NULL) OR") || !strings.Contains(def, ">= 1") {
 		t.Fatalf("leases_period_hours_check def = %q, want a nullable CHECK (>= 1)", def)
 	}
 }
@@ -1091,7 +1091,7 @@ func assertLeasePeriodHoursColumn(t *testing.T, ctx context.Context, db *sql.DB,
 func assertLessorConsoleSchema(t *testing.T, ctx context.Context, db *sql.DB, wantDedupe, wantRejected bool) {
 	t.Helper()
 	var col sql.NullString
-	if err := db.QueryRowContext(ctx, `SELECT column_name FROM information_schema.columns
+	if err := db.QueryRowContext(ctx, `SELECT max(column_name) FROM information_schema.columns
 		WHERE table_schema = 'public' AND table_name = 'payouts' AND column_name = 'idempotency_key'`).Scan(&col); err != nil {
 		t.Fatalf("query payouts.idempotency_key: %v", err)
 	}

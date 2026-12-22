@@ -971,8 +971,8 @@ func TestInt_LessorNodeClaimAndList(t *testing.T) {
 	if len(pub.Price) != 1 || pub.Price[0].NodeClass != "dgx-spark-128g" || pub.Price[0].RatePerDay.ValueString() != "69.00" || pub.Price[0].RatePerDay.Currency() != "CNY" {
 		t.Fatalf("derived price = %+v, want one dgx-spark-128g 69.00 CNY entry", pub.Price)
 	}
-	if pub.TOUScheduleRef != "" {
-		t.Fatalf("cn-gd has no TOU schedule in the catalog; ref = %q", pub.TOUScheduleRef)
+	if pub.TOUScheduleRef != "tou-cn-gd-2026" {
+		t.Fatalf("tou schedule ref = %q, want the catalog's tou-cn-gd-2026", pub.TOUScheduleRef)
 	}
 }
 
@@ -1008,7 +1008,7 @@ func TestInt_LessorOwnerRevenueRead(t *testing.T) {
 	seedEntry := func(seq int64, kind string, amount string, at time.Time) {
 		t.Helper()
 		if _, err := pool.Exec(ctx, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id)
-			VALUES ('cn-gd', $1, $2, 'rev_'+$3::text, $4::jsonb, '\x00', '\x00', $5, $6)`,
+			VALUES ('cn-gd', $1, $2, 'rev_' || $3::text, $4::jsonb, '\x00', '\x00', $5, $6)`,
 			seq, kind, suffix, fmt.Sprintf(`{"owner_amount": %q}`, amount), at, f.userID); err != nil {
 			t.Fatalf("seed ledger entry %s: %v", kind, err)
 		}
@@ -1268,13 +1268,15 @@ func TestInt_CalendarLifecycle(t *testing.T) {
 	}
 	// The weekly window (next occurrence 3.75 days out, 24 h lead) is still
 	// cancellable and records its wallet-scoped event + audit.
+	eventsBefore := countEvents(f.walletID, "lessor.calendar.cancelled")
+	auditBefore := countAudit(f.userID, "lessor.calendar.cancelled")
 	if _, err := svc.CancelCalendarWindow(ctx, f.agentID, wk.ID); err != nil {
 		t.Fatalf("weekly cancel: %v", err)
 	}
 	if windowStatus(wk.ID) != lessor.CalendarStatusCancelled {
 		t.Fatal("weekly window must be cancelled")
 	}
-	if countEvents(f.walletID, "lessor.calendar.cancelled") != 1 || countAudit(f.userID, "lessor.calendar.cancelled") != 1 {
+	if countEvents(f.walletID, "lessor.calendar.cancelled") != eventsBefore+1 || countAudit(f.userID, "lessor.calendar.cancelled") != auditBefore+1 {
 		t.Fatal("weekly cancel must write exactly one wallet event + audit row")
 	}
 

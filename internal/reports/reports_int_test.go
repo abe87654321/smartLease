@@ -105,7 +105,7 @@ func TestInt_ReportsWalletScopingAndFigures(t *testing.T) {
 			VALUES ($1, $2, $3, 'cn-gd', $4, $5, $6, $7, $8, $7)`,
 			id, wallet, agent, contractID, state, slaStatus, periodStart, periodEnd)
 		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, sha256($5::bytea))`, contractID, id, wallet, agent, contractBody(contractID, model, recipe, bench))
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::text::jsonb, sha256(convert_to($5::text, 'UTF8')))`, contractID, id, wallet, agent, contractBody(contractID, model, recipe, bench))
 	}
 	insertLease(ls1, w1, ag1, "active", "ok", "ct_r1_"+suffix, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8")
 	insertLease(ls2, w1, ag1, "expiring", "ok", "ct_r2_"+suffix, "Qwen3-32B", "rc-20", "bm-2026-12-dgxspark-qwen3-32b-fp8")
@@ -165,14 +165,14 @@ func TestInt_ReportsWalletScopingAndFigures(t *testing.T) {
 	keyTime := time.Date(2026, 12, 3, 0, 0, 0, 0, time.UTC)
 	for i := 0; i < 3; i++ {
 		mustExec(t, pool, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at)
-			VALUES ($1, $2, sha256($1::bytea), 'abcd', $3)`, fmt.Sprintf("ek_r1_%d_%s", i, suffix), ls1, keyTime)
+			VALUES ($1, $2, sha256(convert_to($1::text, 'UTF8')), 'abcd', $3)`, fmt.Sprintf("ek_r1_%d_%s", i, suffix), ls1, keyTime)
 	}
 	mustExec(t, pool, `INSERT INTO endpoint_keys (id, lease_id, key_hash, last4, created_at)
-		VALUES ($1, $2, sha256($1::bytea), 'abcd', $3)`, "ek_ro_"+suffix, lsOther, keyTime)
+		VALUES ($1, $2, sha256(convert_to($1::text, 'UTF8')), 'abcd', $3)`, "ek_ro_"+suffix, lsOther, keyTime)
 
 	cat := pricing.DefaultCatalog()
 	clock := now
-	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }})
+	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }, MarketDataMaxAgeDays: 90})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -274,7 +274,12 @@ func TestInt_ReportsWalletScopingAndFigures(t *testing.T) {
 	assertInt(t, w2Summary.Data, "active_leases", 1)
 	assertMoney(t, w2Summary.Data, "month_to_date/rental", "999.00", "CNY")
 	w2Anom := gen(TypeAnomalies, w2)
-	assertInt(t, w2Anom.Data, "count", 0)
+	assertInt(t, w2Anom.Data, "count", 1) // its own expired renewal confirmation
+	for _, raw := range findSlice(t, w2Anom.Data, "items") {
+		if m := raw.(map[string]any); m["confirmation_id"] != "cf_ro_"+suffix {
+			t.Fatalf("wallet 2 anomaly = %v, want only its own confirmation", m)
+		}
+	}
 
 	// ETag stable across generated_at ticks when data is unchanged.
 	etag1 := summary.ETag("json")
@@ -334,7 +339,7 @@ func TestInt_ReportsFlowContractInclusion(t *testing.T) {
 		VALUES ($1, $2, $3, 'cn-gd', $4, 'active', 'ok', $5, $6, $5)`,
 		ls1, w1, ag1, "ctfl1_"+suffix, periodStart, periodStart.AddDate(1, 0, 0))
 	mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, sha256($5::bytea))`,
+		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::text::jsonb, sha256(convert_to($5::text, 'UTF8')))`,
 		"ctfl1_"+suffix, ls1, w1, ag1, contractBody("ctfl1_"+suffix, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8"))
 
 	// Flow side: a contract-owned charge + token rows for w1 and, in w2, an
@@ -342,7 +347,7 @@ func TestInt_ReportsFlowContractInclusion(t *testing.T) {
 	flowContract := func(id, wallet, agent, model string) {
 		body := fmt.Sprintf(`{"workload": {"model": %q, "recipe_id": "rc-20", "benchmark_id": "bm-x"}}`, model)
 		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-			VALUES ($1, NULL, 'flow', $2, $3, 'cn-gd', $4::jsonb, sha256($4::bytea))`, id, wallet, agent, body)
+			VALUES ($1, NULL, 'flow', $2, $3, 'cn-gd', $4::text::jsonb, sha256(convert_to($4::text, 'UTF8')))`, id, wallet, agent, body)
 	}
 	flowContract(ct1, w1, ag1, "Qwen3-32B")
 	flowContract(ctOther, w2, ag2, "Qwen3-32B")
@@ -385,7 +390,7 @@ func TestInt_ReportsFlowContractInclusion(t *testing.T) {
 
 	cat := pricing.DefaultCatalog()
 	clock := now
-	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }})
+	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }, MarketDataMaxAgeDays: 90})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -531,7 +536,7 @@ func TestInt_ReportsPlanContractInclusion(t *testing.T) {
 		body := fmt.Sprintf(`{"workload": {"model": %q, "recipe_id": "rc-12", "benchmark_id": "bm-2026-12-dgxspark-dsv41f-fp8"},
 			"plan": {"quota": {"in": 200000000, "out": 10000000, "cache": 40000000}}}`, model)
 		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-			VALUES ($1, NULL, 'plan', $2, $3, 'cn-gd', $4::jsonb, sha256($4::bytea))`, id, wallet, agent, body)
+			VALUES ($1, NULL, 'plan', $2, $3, 'cn-gd', $4::text::jsonb, sha256(convert_to($4::text, 'UTF8')))`, id, wallet, agent, body)
 	}
 	planContract(ct1, w1, ag1, "DeepSeek-V4.1-Flash")
 	planContract(ctOther, w2, ag2, "DeepSeek-V4.1-Flash")
@@ -562,7 +567,7 @@ func TestInt_ReportsPlanContractInclusion(t *testing.T) {
 
 	cat := pricing.DefaultCatalog()
 	clock := now
-	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }})
+	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return clock }, MarketDataMaxAgeDays: 90})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -695,12 +700,12 @@ func TestInt_ReportsComparison(t *testing.T) {
 		VALUES ($1, $2, 'cmp agent', '\x21', 'ed25519:0000', 'active', now())`, ag1, w1)
 	// One platform + one lessor-owned node with an active profile.
 	mustExec(t, pool, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
-		VALUES ('nd_c1_'+$1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-cmp-1', 'active', NULL),
-		       ('nd_c2_'+$1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-cmp-2', 'active', $2)`,
+		VALUES ('nd_c1_' || $1::text, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-cmp-1', 'active', NULL),
+		       ('nd_c2_' || $1::text, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-cmp-2', 'active', $2)`,
 		suffix, u2)
 	mustExec(t, pool, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
-		VALUES ('pd_c1_'+$1, 'nd_c1_'+$1, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now()),
-		       ('pd_c2_'+$1, 'nd_c2_'+$1, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now())`,
+		VALUES ('pd_c1_' || $1::text, 'nd_c1_' || $1::text, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now()),
+		       ('pd_c2_' || $1::text, 'nd_c2_' || $1::text, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now())`,
 		suffix)
 	mustExec(t, pool, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, reputation_score, uptime_pct, created_at, updated_at)
 		VALUES ($1, 'Acme GPUs', 'cn-gd', 'active', 87.50, 99.10, now(), now())`, u2)
@@ -713,15 +718,15 @@ func TestInt_ReportsComparison(t *testing.T) {
 	// so the NOT EXISTS exclusion never fired.
 	mustExec(t, pool, `INSERT INTO users (id, created_at) VALUES ($1, now())`, "u_c3_"+suffix)
 	mustExec(t, pool, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
-		VALUES ('nd_c3_'+$1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-cmp-3', 'active', NULL),
-		       ('nd_c4_'+$1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-cmp-4', 'active', $2)`,
+		VALUES ('nd_c3_' || $1::text, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', 'cert-cmp-3', 'active', NULL),
+		       ('nd_c4_' || $1::text, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'cert-cmp-4', 'active', $2)`,
 		suffix, "u_c3_"+suffix)
 	mustExec(t, pool, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
-		VALUES ('pd_c3_'+$1, 'nd_c3_'+$1, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now()),
-		       ('pd_c4_'+$1, 'nd_c4_'+$1, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now())`,
+		VALUES ('pd_c3_' || $1::text, 'nd_c3_' || $1::text, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now()),
+		       ('pd_c4_' || $1::text, 'nd_c4_' || $1::text, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', now(), now())`,
 		suffix)
 	mustExec(t, pool, `INSERT INTO node_retirements (node_id, announced_at, effective_at, status, created_at, updated_at)
-		VALUES ('nd_c3_'+$1, '2026-12-01T00:00:00Z', '2027-01-01T00:00:00Z', 'notice', now(), now())`,
+		VALUES ('nd_c3_' || $1::text, '2026-12-01T00:00:00Z', '2027-01-01T00:00:00Z', 'notice', now(), now())`,
 		suffix)
 	mustExec(t, pool, `INSERT INTO lessor_profiles (user_id, display_name, region_id, status, reputation_score, uptime_pct, created_at, updated_at)
 		VALUES ($1, 'Suspended GPUs', 'cn-gd', 'suspended', 50.00, 90.00, now(), now())`, "u_c3_"+suffix)
@@ -731,15 +736,15 @@ func TestInt_ReportsComparison(t *testing.T) {
 	body := fmt.Sprintf(`{"contract_id": %q, "workload": {"model": "DeepSeek-V4.1-Flash", "recipe_id": "rc-12"},
 		"pricing": {"usage": {"enabled": true, "price_ref": "usage-cn-gd-dsv41f-2026-12"}}}`, ctID)
 	mustExec(t, pool, `INSERT INTO contracts (id, kind, wallet_id, agent_id, region_id, body, body_hash, lessee_sig, lessor_sig)
-		VALUES ($1, 'flow', $2, $3, 'cn-gd', $4::jsonb, sha256($4::bytea), '\xaa', '\xbb')`,
+		VALUES ($1, 'flow', $2, $3, 'cn-gd', $4::text::jsonb, sha256(convert_to($4::text, 'UTF8')), '\xaa', '\xbb')`,
 		ctID, w1, ag1, body)
 	// Model-scoped month figures: one usage charge + one usage batch.
 	inWindow := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
 	mustExec(t, pool, `INSERT INTO charges (id, contract_id, kind, amount, currency, window_start, window_end, ledger_seq)
-		VALUES ($1, $2, 'usage', 10.00, 'CNY', $3, $3 + interval '1 hour', 50)`,
+		VALUES ($1, $2, 'usage', 10.00, 'CNY', $3, $3::timestamptz + interval '1 hour', 50)`,
 		"ch_c1_"+suffix, ctID, inWindow)
 	mustExec(t, pool, `INSERT INTO usage_batches (node_id, batch_id, contract_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, ingested_at)
-		VALUES ('nd_c1_'+$1, 'b_c1', $2, 1000, 2000, 0, $3, $3 + interval '1 minute', now())`,
+		VALUES ('nd_c1_' || $1::text, 'b_c1', $2, 1000, 2000, 0, $3, $3::timestamptz + interval '1 minute', now())`,
 		suffix, ctID, inWindow)
 	// C-7 market data: a FRESH DSV41F entry (as-of 2026-12-08 — 10 days
 	// before the pinned clock) and a STALE Qwen3-32B entry (as-of

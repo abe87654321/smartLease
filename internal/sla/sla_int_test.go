@@ -370,6 +370,7 @@ func TestInt_SLACreditBaseIncludesBilledDownHoursForV11Contract(t *testing.T) {
 		t.Fatalf("decode contract: %v", err)
 	}
 	c.SpecVersion = contract.SpecVersionV11
+	c.Pricing.Retention = nil // a v1.2 term
 	c.Pricing.Billing.Downtime = ""
 	c.Workload.EngineVersion = ""
 	c.Workload.EngineImage = ""
@@ -972,7 +973,7 @@ func TestInt_SLASettlementCreditsTiersMaintenanceAndIdempotency(t *testing.T) {
 		t.Fatalf("ledger entry = %q err=%v, want sla.credit", ledgerKind, err)
 	}
 	var creditEvents, breachEvents int
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla.credit' AND payload->>'reason' = 'sla_credit' AND payload->>'lease_id' = $1 AND (payload->>'credit_amount'->>'amount') = '25.00'`, leaseA.leaseID).Scan(&creditEvents); err != nil || creditEvents != 1 {
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events WHERE type = 'sla.credit' AND payload->>'reason' = 'sla_credit' AND payload->>'lease_id' = $1 AND (payload->'credit_amount'->>'amount') = '25.00'`, leaseA.leaseID).Scan(&creditEvents); err != nil || creditEvents != 1 {
 		t.Fatalf("credit events = %d err=%v", creditEvents, err)
 	}
 	// Lease A never had a status flip during the period; settlement must not

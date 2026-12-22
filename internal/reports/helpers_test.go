@@ -133,6 +133,49 @@ func TestReportETag(t *testing.T) {
 	}
 }
 
+func TestReportETagIgnoresClockBounds(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	etagAt := func(typ Type, at time.Time, from, to string) string {
+		t.Helper()
+		w, err := resolveWindow(typ, at, loc, from, to)
+		if err != nil {
+			t.Fatalf("resolveWindow: %v", err)
+		}
+		return Report{
+			Type: typ, Region: "cn-gd", Currency: "CNY", GeneratedAt: at,
+			Data:        map[string]any{"active_leases": int64(2), "window": windowMap(w)},
+			SourceRefs:  map[string]string{"active_leases": metricRef("leases", w.From, w.To)},
+			clockBounds: clockBoundsFor(typ, w, from, to),
+		}.ETag("json")
+	}
+	tests := []struct {
+		name       string
+		typ        Type
+		from, to   string
+		elapsed    time.Duration
+		wantStable bool
+	}{
+		{"month to date", TypeSummary, "", "", time.Hour, true},
+		{"trailing default", TypeSLA, "", "", time.Hour, true},
+		{"relative from", TypeUsage, "24h", "", time.Hour, true},
+		{"explicit from", TypeUsage, "2026-12-05T00:00:00Z", "", time.Hour, true},
+		{"explicit window", TypeUsage, "2026-12-05T00:00:00Z", "2026-12-06T00:00:00Z", time.Hour, true},
+		{"new local month", TypeSummary, "", "", 20 * 24 * time.Hour, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			before, after := etagAt(tt.typ, now, tt.from, tt.to), etagAt(tt.typ, now.Add(tt.elapsed), tt.from, tt.to)
+			if (before == after) != tt.wantStable {
+				t.Errorf("ETag stable = %t, want %t", before == after, tt.wantStable)
+			}
+		})
+	}
+	if etagAt(TypeUsage, now, "2026-12-05T00:00:00Z", "2026-12-06T00:00:00Z") == etagAt(TypeUsage, now, "2026-12-05T00:00:00Z", "2026-12-07T00:00:00Z") {
+		t.Error("ETag must differ between explicit windows")
+	}
+}
+
 func TestPercentile95(t *testing.T) {
 	cases := []struct {
 		name string

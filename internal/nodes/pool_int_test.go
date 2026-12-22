@@ -272,11 +272,12 @@ func TestInt_PoolDeploymentCreateValidationAndConflicts(t *testing.T) {
 	// Community trust is rejected.
 	commID := "nd_comm_" + suffix
 	commCert := ca.issue(t, commID, true)
-	if _, err := svc.Register(ctx, nodes.RegisterInput{
-		ID: commID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
-		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustCommunity, CertFp: nodes.CertFingerprint(commCert),
-	}); err != nil {
-		t.Fatalf("register community node: %v", err)
+	// Register already refuses community trust for this class; insert the row
+	// directly so CreatePoolDeployment's own check is what gets exercised.
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', $2, 'available')`,
+		commID, nodes.CertFingerprint(commCert)); err != nil {
+		t.Fatalf("seed community node: %v", err)
 	}
 	if _, err := svc.CreatePoolDeployment(ctx, nodes.CreatePoolDeploymentInput{
 		NodeID: commID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
@@ -552,7 +553,7 @@ func TestInt_PoolDesiredStateHashesOnly(t *testing.T) {
 
 	// The heartbeat long-poll stops immediately once a pool deployment is
 	// present (mirrors the lease-assignment stop condition).
-	state, err := svc.Heartbeat(ctx, nodeID, 30*time.Second)
+	state, err := svc.Heartbeat(ctx, nodeID, nodes.MaxHeartbeatWait)
 	if err != nil {
 		t.Fatalf("Heartbeat: %v", err)
 	}
@@ -669,7 +670,7 @@ func TestInt_PoolDesiredStateCarriesPlanThrottle(t *testing.T) {
 	seedTokenSession(t, ctx, pool, "ts_pthr_plan_"+suffix, planContractID, planKeyID, dep.ID, now, now.Add(time.Hour), false)
 	seedTokenSession(t, ctx, pool, "ts_pthr_flow_"+suffix, flowContractID, flowKeyID, dep.ID, now, now.Add(time.Hour), false)
 
-	state, err := svc.Heartbeat(ctx, nodeID, 30*time.Second)
+	state, err := svc.Heartbeat(ctx, nodeID, nodes.MaxHeartbeatWait)
 	if err != nil {
 		t.Fatalf("Heartbeat: %v", err)
 	}

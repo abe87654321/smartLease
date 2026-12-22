@@ -494,7 +494,7 @@ func TestInt_RenewalAskModeAndCapsFallbacks(t *testing.T) {
 		if _, err := pool.Exec(ctx, `INSERT INTO confirmations (
 			id, agent_id, kind, subject, subject_hash, status, deadline, created_at
 		) VALUES ($1, $2, 'renew',
-			'{"lease_id":"' || $3 || '","current_period_end":"' || $4 || '"}'::jsonb,
+			jsonb_build_object('lease_id', $3::text, 'current_period_end', $4::text),
 			$5, 'pending', $6, $7)`,
 			"cf_dedup_"+suffix, due.agentID, due.leaseID,
 			due.periodEnd.UTC().Format(time.RFC3339), make([]byte, 32), due.periodEnd, clockNow); err != nil {
@@ -646,6 +646,75 @@ func TestInt_RenewalEvaluatorResilienceCorruptLeaseDoesNotBlockHealthy(t *testin
 	assertRenewalLease(t, ctx, pool, corrupt.leaseID, lease.StateActive, 3, corrupt.periodEnd, 1)
 }
 
+// A lease the evaluator reaches only after billing has settled its ended period
+// (for example after a worker outage) must end instead of staying active and
+// unbilled, whatever its renewal mode.
+func TestInt_RenewalEndsLeaseSettledBeforeEvaluation(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	for _, mode := range []string{"off", "ask", "auto"} {
+		t.Run(mode, func(t *testing.T) {
+			pol := leaseTestPolicy()
+			pol.Renewal.Mode = mode
+			f := seedActiveRenewalLease(t, ctx, pool, fmt.Sprintf("late%s%d", mode, time.Now().UnixNano()), "1000.00", pol, start, 1)
+			clockNow := f.periodEnd.Add(5 * time.Minute)
+			now := func() time.Time { return clockNow }
+			billingSvc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: now})
+			if err != nil {
+				t.Fatalf("billing.NewService: %v", err)
+			}
+			svc := newRenewalService(t, pool, now)
+			moneyState := func() string {
+				t.Helper()
+				var s string
+				if err := pool.QueryRow(ctx, `SELECT w.balance::text || '/' || w.held::text || '/' ||
+					(SELECT count(*) FROM charges WHERE lease_id = $2) || '/' ||
+					(SELECT count(*) FROM holds WHERE lease_id = $2 AND status = 'open')
+					FROM wallets w WHERE w.id = $1`, f.walletID, f.leaseID).Scan(&s); err != nil {
+					t.Fatalf("query money state: %v", err)
+				}
+				return s
+			}
+
+			settled, err := billingSvc.RunHourly(ctx)
+			if err != nil || len(settled) != 1 || !settled[0].PeriodClosed {
+				t.Fatalf("RunHourly = %+v err=%v, want the period closed", settled, err)
+			}
+			before := moneyState()
+
+			results, err := svc.RunRenewalEvaluation(ctx)
+			if err != nil || len(results) != 1 || results[0].LeaseID != f.leaseID ||
+				results[0].Action != "expiring" || results[0].ReasonCode != lease.ReasonPeriodEnded {
+				t.Fatalf("RunRenewalEvaluation = %+v err=%v, want expiring/%s", results, err, lease.ReasonPeriodEnded)
+			}
+			if results, err := svc.RunRenewalEvaluation(ctx); err != nil || len(results) != 0 {
+				t.Fatalf("second RunRenewalEvaluation = %+v err=%v, want none", results, err)
+			}
+			if trs, err := svc.RunLeaseTimers(ctx); err != nil || len(trs) != 0 {
+				t.Fatalf("RunLeaseTimers in grace = %+v err=%v, want none", trs, err)
+			}
+			clockNow = f.periodEnd.Add(lease.GracePeriod)
+			trs, err := svc.RunLeaseTimers(ctx)
+			if err != nil || len(trs) != 1 || trs[0].LeaseID != f.leaseID || trs[0].To != lease.StateTerminated {
+				t.Fatalf("RunLeaseTimers after grace = %+v err=%v, want terminated", trs, err)
+			}
+			// Ending the lease moves no money and creates no confirmation.
+			if after := moneyState(); after != before {
+				t.Fatalf("balance/held/charges/open holds = %s, want unchanged %s", after, before)
+			}
+			var confirmations int
+			if err := pool.QueryRow(ctx, `SELECT count(*) FROM confirmations WHERE subject->>'lease_id' = $1`, f.leaseID).Scan(&confirmations); err != nil || confirmations != 0 {
+				t.Fatalf("confirmations = %d err=%v, want 0", confirmations, err)
+			}
+		})
+	}
+}
+
 func TestInt_RenewalRenewRejectsPolicyChange(t *testing.T) {
 	ctx := context.Background()
 	pool := openLeaseTestPool(t)
@@ -759,7 +828,7 @@ func TestInt_RenewalEvaluateVsHourlyBillingRace(t *testing.T) {
 	}
 	var newHoldID string
 	if err := pool.QueryRow(ctx, `SELECT id FROM holds WHERE lease_id = $1 AND period_start = $2`,
-		due.leaseID, newPeriodEnd).Scan(&newHoldID); err != nil {
+		due.leaseID, due.periodEnd).Scan(&newHoldID); err != nil {
 		t.Fatalf("query new renewal hold: %v", err)
 	}
 	assertRenewalHold(t, ctx, pool, newHoldID, "open", "69.000000", "0.000000")
@@ -793,6 +862,7 @@ func TestInt_RenewalCostWindowUsesPreviousHoldPeriodDays(t *testing.T) {
 	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
 	suffix := fmt.Sprintf("renewprevdays%d", time.Now().UnixNano())
 	polV1 := leaseTestPolicy()
+	polV1.Caps.SpendPerLeaseMax = "500.00" // 7 x 69.00 = 483.00 prepay
 	polV1.Renewal.RenewPeriodDays = 7
 	polV1.Renewal.IfLastPeriodActualCostPerDayLe = "60.00"
 	base := seedActiveRenewalLease(t, ctx, pool, suffix, "1000.00", polV1, start, 7)
@@ -1176,7 +1246,7 @@ func TestInt_LeaseTimersAutoReleaseSuspendedLeaseBeforePeriodEnd(t *testing.T) {
 	assertWallet(t, ctx, pool, f.walletID, "2969.260000", "0.000000")
 	// The closed hold no longer counts against the agent's open-hold cap.
 	var openHolds string
-	if err := pool.QueryRow(ctx, `SELECT COALESCE(SUM(h.amount - h.captured), 0)::text
+	if err := pool.QueryRow(ctx, `SELECT COALESCE(SUM(h.amount - h.captured), 0)::numeric(20,6)::text
 		FROM holds h JOIN leases l ON l.id = h.lease_id
 		WHERE l.agent_id = $1 AND h.currency = 'CNY' AND h.status = 'open'`, f.agentID).Scan(&openHolds); err != nil {
 		t.Fatal(err)

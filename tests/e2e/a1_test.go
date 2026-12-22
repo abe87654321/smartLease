@@ -468,7 +468,7 @@ func TestInt_A118RentDeployKeyRenewalPerMode(t *testing.T) {
 		t.Fatalf("ask renewal = %+v", renewed)
 	}
 	var askRowStatus string
-	if err := sqlDB.QueryRowContext(ctx, `SELECT status FROM leases WHERE id = $1`, askLease.LeaseId).Scan(&askRowStatus); err != nil || askRowStatus != lease.StateActive {
+	if err := sqlDB.QueryRowContext(ctx, `SELECT state FROM leases WHERE id = $1`, askLease.LeaseId).Scan(&askRowStatus); err != nil || askRowStatus != lease.StateActive {
 		t.Fatalf("ask lease after renewal = %q err=%v", askRowStatus, err)
 	}
 	if err := sqlDB.QueryRowContext(ctx, `SELECT status FROM confirmations WHERE id = $1`, pending.ConfirmationId).Scan(&confStatus); err != nil || confStatus != "consumed" {
@@ -737,8 +737,11 @@ func a118ApproveRenewalConfirmation(t *testing.T, ctx context.Context, sqlDB *sq
 
 func a118StartAPI(t *testing.T, parent context.Context, apiBin, dsn string, extraEnv []string) (string, *apiProcess) {
 	t.Helper()
-	addr := "127.0.0.1:" + freePort(t)
-	apiURL := "http://" + addr
+	// The WebAuthn RP ID is derived from APP_BASE_URL and must be a domain,
+	// never an IP address, so clients address the loopback API as localhost.
+	port := freePort(t)
+	addr := "127.0.0.1:" + port
+	apiURL := "http://localhost:" + port
 	env := append(os.Environ(),
 		"DATABASE_URL="+dsn,
 		"ADDR="+addr,

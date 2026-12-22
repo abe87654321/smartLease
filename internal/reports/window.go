@@ -16,6 +16,28 @@ type window struct {
 	Loc  *time.Location
 }
 
+// clockBounds holds the window bounds that follow the clock; a zero time marks
+// a bound that is fixed (given by the caller, or a local month start).
+type clockBounds struct {
+	From time.Time
+	To   time.Time
+}
+
+// clockBoundsFor reports which bounds of w, resolved from the same raw values,
+// follow the clock: to when it was omitted, and from when it is relative to
+// such a to.
+func clockBoundsFor(typ Type, w window, fromRaw, toRaw string) clockBounds {
+	if strings.TrimSpace(toRaw) != "" {
+		return clockBounds{}
+	}
+	b := clockBounds{To: w.To}
+	fromRaw = strings.TrimSpace(fromRaw)
+	if relativeDurationPattern.MatchString(fromRaw) || (fromRaw == "" && isTrailingType(typ)) {
+		b.From = w.From
+	}
+	return b
+}
+
 // resolveWindow parses optional from/to values into a UTC-bounded window shown
 // in the wallet's local timezone. Empty values apply report-type defaults:
 // month-to-date for summary/usage/cost and trailing 7 days for

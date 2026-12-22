@@ -202,7 +202,7 @@ func TestInt_A302AskCLIRowIsolation(t *testing.T) {
 			t.Fatalf("insert lease %s: %v", id, err)
 		}
 		if _, err := sqlDB.ExecContext(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, sha256($5::bytea))`, contractID, id, walletID, agentID, body); err != nil {
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::text::jsonb, sha256(convert_to($5::text, 'UTF8')))`, contractID, id, walletID, agentID, body); err != nil {
 			t.Fatalf("insert contract %s: %v", contractID, err)
 		}
 	}

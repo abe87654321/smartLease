@@ -602,8 +602,8 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 		}
 		b, _ := io.ReadAll(r.Body)
 		r.Body.Close()
-		if r.StatusCode != http.StatusNotImplemented {
-			t.Fatalf("per-agent nonce status=%d body=%s (want 501 after auth)", r.StatusCode, b)
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("per-agent nonce status=%d body=%s (want 200)", r.StatusCode, b)
 		}
 	}
 

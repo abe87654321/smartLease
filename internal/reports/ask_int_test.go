@@ -57,7 +57,7 @@ func TestInt_AskReportsRowIsolation(t *testing.T) {
 			VALUES ($1, $2, $3, 'cn-gd', $4, 'active', 'ok', $5, $6, $5)`,
 			id, wallet, agent, contractID, periodStart, periodEnd)
 		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, sha256($5::bytea))`,
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::text::jsonb, sha256(convert_to($5::text, 'UTF8')))`,
 			contractID, id, wallet, agent, contractBody(contractID, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8"))
 	}
 	insertLease(ls1, w1, ag1, "ct_ask1_"+suffix)
@@ -76,11 +76,11 @@ func TestInt_AskReportsRowIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	svc, err := NewService(pool, catalog, Config{Now: func() time.Time { return now }})
+	svc, err := NewService(pool, catalog, Config{Now: func() time.Time { return now }, MarketDataMaxAgeDays: 90})
 	if err != nil {
 		t.Fatal(err)
 	}
-	askSvc, err := NewAskService(svc, LocalAskModel{}, Config{Now: func() time.Time { return now }})
+	askSvc, err := NewAskService(svc, LocalAskModel{}, Config{Now: func() time.Time { return now }, MarketDataMaxAgeDays: 90})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +122,7 @@ func TestInt_AskReportsRowIsolation(t *testing.T) {
 	// Every read-only report tool called by a model is scoped to the principal
 	// wallet: none of the six reports returned to the model contain w2's lease.
 	model := &askAllReportsModel{}
-	allSvc, err := NewAskService(svc, model, Config{Now: func() time.Time { return now }})
+	allSvc, err := NewAskService(svc, model, Config{Now: func() time.Time { return now }, MarketDataMaxAgeDays: 90})
 	if err != nil {
 		t.Fatal(err)
 	}

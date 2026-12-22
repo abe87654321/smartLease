@@ -161,8 +161,9 @@ func TestGatewayMeasuresDurationAndTTFTStreaming(t *testing.T) {
 // line is READ from upstream, before the gateway writes it to the client.
 // A slow client backpressures the client write, but must not delay the
 // stamp — the stamp measures the upstream, not the client. The upstream
-// sends one oversized first content line (4 MiB, far beyond the socket
-// buffers, so the gateway's write to a non-reading client blocks), then the
+// sends one oversized first content line (32 MiB: CI runners' loopback socket
+// buffers can swallow 4 MiB whole, and the write to a non-reading client must
+// block; the gateway caps a response at 64 MiB), then the
 // usage chunk; the client sleeps 1 s before reading anything. The stamped
 // ttft is therefore near zero (read time), while the duration spans the
 // whole (client-slow) delivery. On the real clock, the regression (stamp
@@ -176,7 +177,7 @@ func TestGatewayTTFTUnaffectedByClientBackpressure(t *testing.T) {
 			t.Error("no flusher")
 			return
 		}
-		payload := strings.Repeat("x", 4<<20)
+		payload := strings.Repeat("x", 32<<20)
 		_, _ = fmt.Fprintf(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":%q}}]}\n\n", payload)
 		flusher.Flush()
 		// The usage chunk + terminal marker land only after the client

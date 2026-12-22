@@ -235,6 +235,7 @@ func TestInt_PlanCreateSignPurchaseLifecycle(t *testing.T) {
 		res.ContractID).Scan(&entryKind, &entryBody); err != nil || entryKind != tokenflow.LedgerPlanPurchase {
 		t.Fatalf("ledger entry = %q err=%v, want %s", entryKind, err, tokenflow.LedgerPlanPurchase)
 	}
+	entryBody = strings.ReplaceAll(entryBody, `": `, `":`) // jsonb prints a space after each key
 	for _, frag := range []string{
 		`"contract_id":"` + res.ContractID + `"`, `"kind":"plan_purchase"`,
 		`"amount":"500.00"`, `"currency":"CNY"`,

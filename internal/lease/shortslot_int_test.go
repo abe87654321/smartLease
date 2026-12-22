@@ -119,12 +119,13 @@ func TestInt_ShortSlotLifecycleAndCancelProration(t *testing.T) {
 	// contract body carries the 1.3 slot term, and the hold is the pro-rated
 	// list rate — never two days.
 	assertLeaseSlotRow(t, ctx, pool, draft.LeaseID, lease.StateSigned, 1, 4, "")
-	var bodyText, holdStatus, holdAmount, holdCaptured string
-	if err := pool.QueryRow(ctx, `SELECT body::text FROM contracts WHERE lease_id = $1`, draft.LeaseID).Scan(&bodyText); err != nil {
+	var specVersion, periodHours, holdStatus, holdAmount, holdCaptured string
+	if err := pool.QueryRow(ctx, `SELECT body->>'spec_version', body->'term'->>'period_hours'
+		FROM contracts WHERE lease_id = $1`, draft.LeaseID).Scan(&specVersion, &periodHours); err != nil {
 		t.Fatalf("query contract: %v", err)
 	}
-	if !strings.Contains(bodyText, `"spec_version":"lease-contract/1.3"`) || !strings.Contains(bodyText, `"period_hours":4`) {
-		t.Fatalf("contract body missing the 1.3 slot term: %s", bodyText)
+	if specVersion != "lease-contract/1.3" || periodHours != "4" {
+		t.Fatalf("stored contract spec_version=%q period_hours=%q, want the 1.3 slot term", specVersion, periodHours)
 	}
 	if err := pool.QueryRow(ctx, `SELECT status, amount::text, captured::text FROM holds WHERE id = $1`, signed.HoldID).
 		Scan(&holdStatus, &holdAmount, &holdCaptured); err != nil {

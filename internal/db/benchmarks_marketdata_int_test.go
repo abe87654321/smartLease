@@ -425,7 +425,7 @@ func TestInt_MarketDataImportVersioning(t *testing.T) {
 		m1.Source != "official-api-prices-2026-12" || !m1.AsOf.Equal(asOf) {
 		t.Fatalf("cn-gd %s = %+v, want version 2 with the exact decimals + citation", model1, m1)
 	}
-	if m2.Version != 2 || m2.PriceIn1K != "0" || m2.PriceOut1K != "0.002200" {
+	if m2.Version != 2 || m2.PriceIn1K != "0.000000" || m2.PriceOut1K != "0.002200" {
 		t.Fatalf("cn-gd %s = %+v, want version 2 (the legal zero price, exact string)", model2, m2)
 	}
 	refs, err = store.ListLatestForRegion(ctx, "us-east")
@@ -451,6 +451,16 @@ func TestInt_MarketDataImportVersioning(t *testing.T) {
 		mu       sync.Mutex
 		ok, fail int
 	)
+	// Hold a lock that lets both imports read MAX(version) but blocks their
+	// inserts, so the two really overlap instead of running back to back.
+	gate, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin gate tx: %v", err)
+	}
+	defer func() { _ = gate.Rollback(ctx) }()
+	if _, err := gate.Exec(ctx, `LOCK TABLE market_price_refs IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+		t.Fatalf("lock market_price_refs: %v", err)
+	}
 	for i := 0; i < 2; i++ {
 		wg.Add(1)
 		go func(i int) {
@@ -465,7 +475,20 @@ func TestInt_MarketDataImportVersioning(t *testing.T) {
 			}
 		}(i)
 	}
+	waiting := 0
+	for deadline := time.Now().Add(15 * time.Second); waiting != 2 && time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_locks
+			WHERE relation = 'market_price_refs'::regclass AND NOT granted`).Scan(&waiting); err != nil {
+			t.Fatalf("query waiting imports: %v", err)
+		}
+	}
+	if err := gate.Rollback(ctx); err != nil {
+		t.Fatalf("release gate: %v", err)
+	}
 	wg.Wait()
+	if waiting != 2 {
+		t.Fatalf("imports waiting on the gate = %d, want 2", waiting)
+	}
 	if ok != 1 || fail != 1 {
 		t.Fatalf("concurrent imports ok=%d fail=%d, want exactly one winner (the UNIQUE constraint)", ok, fail)
 	}

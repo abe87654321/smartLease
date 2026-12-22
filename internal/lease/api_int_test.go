@@ -112,7 +112,8 @@ func TestInt_A117LeaseReadContractCancelDeployAndMigrate(t *testing.T) {
 		t.Fatalf("Cancel: %v", err)
 	}
 	if cancel.State != lease.StateTerminated || !cancel.Captured.IsPositive() || !cancel.Released.IsPositive() ||
-		cancel.Version != mig.Version+1 || cancel.LedgerSeq == 0 {
+		cancel.Version != mig.Version+2 || // active -> terminating -> terminated
+		cancel.LedgerSeq == 0 {
 		t.Fatalf("cancel = %+v", cancel)
 	}
 	var balance, held string

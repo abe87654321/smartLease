@@ -297,11 +297,9 @@ func TestInt_FakeNodeGoesProvisioningToActive(t *testing.T) {
 	if !step.ReportedHealthcheck || step.State.Assignment == nil || step.State.Assignment.LeaseID != leaseID {
 		t.Fatalf("step 1 = %+v", step)
 	}
-	assertLeaseNodeState(t, ctx, pool, leaseID, lease.StateProvisioning, 2, "nd_fake_"+suffix)
+	// Step both picks the lease up and reports its healthcheck, so the
+	// provisioning phase is only visible in the rows it wrote.
 	var nodeStatus string
-	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, "nd_fake_"+suffix).Scan(&nodeStatus); err != nil || nodeStatus != nodes.NodeStatusAssigned {
-		t.Fatalf("node status after scheduling = %q err=%v, want assigned", nodeStatus, err)
-	}
 	var provLedger, provEvents, provAudits int
 	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1 AND kind = 'lease.provisioning'`, leaseID).Scan(&provLedger); err != nil || provLedger != 1 {
 		t.Fatalf("lease.provisioning ledger rows = %d err=%v", provLedger, err)
@@ -792,6 +790,10 @@ func TestInt_DeployStageAuthorizationAndRace(t *testing.T) {
 		if _, err := svc.ReportDeployStage(ctx, nodeA, leaseID, "healthcheck"); !errors.Is(err, region.ErrRegionMismatch) {
 			t.Fatalf("region mismatch deploy stage err = %v, want ErrRegionMismatch", err)
 		}
+		// Back in the lease's region: only the lease state is wrong now.
+		if _, err := pool.Exec(ctx, `UPDATE nodes SET region_id = 'cn-gd' WHERE id = $1`, nodeA); err != nil {
+			t.Fatal(err)
+		}
 		if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'failed' WHERE id = $1`, leaseID); err != nil {
 			t.Fatal(err)
 		}
@@ -1044,8 +1046,8 @@ func TestInt_HeartbeatCalendarSkipLoopPicksAdmittedAndStaysBounded(t *testing.T)
 		}
 		hash := make([]byte, 32)
 		copy(hash, []byte(id))
-		if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, body, body_hash)
-			VALUES ($1, $2, $3::jsonb, $4)`, "ct_"+id, id, body, hash); err != nil {
+		if _, err := pool.Exec(ctx, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`, "ct_"+id, id, f.walletID, f.agentID, body, hash); err != nil {
 			t.Fatalf("seed contract for %s: %v", id, err)
 		}
 	}

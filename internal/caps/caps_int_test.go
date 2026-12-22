@@ -216,7 +216,7 @@ func TestInt_CapsCheckLocalMonthAndCounts(t *testing.T) {
 		t.Fatalf("seed USD charge: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO holds (id, lease_id, wallet_id, amount, currency, period_start, period_end, status)
-		VALUES ($1, $2, $3, 1000, 'USD', $4, $5, 'open')`, fmt.Sprintf("hd_usd_%d", suffix), leaseID, walletID, now, now.Add(time.Hour)); err != nil {
+		VALUES ($1, $2, $3, 1000, 'USD', $4, $5, 'open')`, fmt.Sprintf("hd_usd_%d", suffix), leaseID, walletID, now.Add(-time.Hour), now); err != nil {
 		t.Fatalf("seed USD hold: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq)
@@ -293,7 +293,9 @@ func TestInt_CapsCheckLocalMonthAndCounts(t *testing.T) {
 	}); !errors.Is(err, caps.ErrOverPerLeaseCap) {
 		t.Fatalf("Check over per-lease err = %v, want ErrOverPerLeaseCap", err)
 	}
-	if _, err := pool.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end)
+	// Seed inside tx: Check holds the wallet row lock there, so an insert on
+	// another connection would wait for it forever.
+	if _, err := tx.Exec(ctx, `INSERT INTO leases (id, wallet_id, agent_id, region_id, state, period_start, period_end)
 		VALUES ($1, $2, $3, 'cn-gd', 'signed', $4, $5)`, fmt.Sprintf("ls_caps_second_%d", suffix), walletID, agentID, now, now.Add(time.Hour)); err != nil {
 		t.Fatalf("seed second active lease: %v", err)
 	}
@@ -483,7 +485,7 @@ func TestInt_CapsSuspendedLeaseCountsTowardConcurrency(t *testing.T) {
 			t.Fatalf("seed lease %s: %v", leaseID, err)
 		}
 		if state == "suspended" {
-			if _, err := pool.Exec(ctx, `UPDATE leases SET suspended_at = $2, suspend_release_at = $2 + 48 * interval '1 hour' WHERE id = $1`,
+			if _, err := pool.Exec(ctx, `UPDATE leases SET suspended_at = $2, suspend_release_at = $2::timestamptz + 48 * interval '1 hour' WHERE id = $1`,
 				leaseID, now); err != nil {
 				t.Fatalf("seed suspension window %s: %v", leaseID, err)
 			}

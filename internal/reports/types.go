@@ -97,4 +97,9 @@ type Report struct {
 	GeneratedAt time.Time
 	Data        map[string]any
 	SourceRefs  map[string]string
+
+	// clockBounds are the window bounds that were derived from the clock
+	// rather than given by the caller. They move on every request, so ETag
+	// leaves them out like GeneratedAt.
+	clockBounds clockBounds
 }

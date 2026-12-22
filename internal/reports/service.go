@@ -149,6 +149,7 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 		if err := tx.Commit(ctx); err != nil {
 			return Report{}, fmt.Errorf("reports: commit read tx: %w", err)
 		}
+		report.clockBounds = clockBoundsFor(q.Type, w, "", "")
 		return report, nil
 	}
 	w, err := resolveWindow(q.Type, now, loc, q.From, q.To)
@@ -190,6 +191,7 @@ func (s *Service) Generate(ctx context.Context, q Query) (Report, error) {
 	if err := tx.Commit(ctx); err != nil {
 		return Report{}, fmt.Errorf("reports: commit read tx: %w", err)
 	}
+	report.clockBounds = clockBoundsFor(q.Type, w, q.From, q.To)
 	return report, nil
 }
 

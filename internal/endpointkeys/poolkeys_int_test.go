@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -227,14 +228,14 @@ func assertNoPoolPlaintext(t *testing.T, ctx context.Context, pool *pgxpool.Pool
 	for _, query := range []string{
 		`SELECT count(*) FROM endpoint_keys WHERE row_to_json(endpoint_keys)::text LIKE '%' || $1 || '%'`,
 		`SELECT count(*) FROM events WHERE wallet_id = $2 AND payload::text LIKE '%' || $1 || '%'`,
-		`SELECT count(*) FROM audit_log WHERE agent_id = $3 AND (coalesce(result,'') LIKE '%' || $1 || '%' OR coalesce(encode(params_digest,'hex'),'') LIKE '%' || $1 || '%')`,
+		`SELECT count(*) FROM audit_log WHERE agent_id = $2 AND (coalesce(result,'') LIKE '%' || $1 || '%' OR coalesce(encode(params_digest,'hex'),'') LIKE '%' || $1 || '%')`,
 	} {
 		var leaks int
 		args := []any{plaintext}
-		if strings.Contains(query, "$2") {
+		switch {
+		case strings.Contains(query, "wallet_id = $2"):
 			args = append(args, walletID)
-		}
-		if strings.Contains(query, "$3") {
+		case strings.Contains(query, "agent_id = $2"):
 			args = append(args, agentID)
 		}
 		if err := pool.QueryRow(ctx, query, args...).Scan(&leaks); err != nil {
@@ -352,9 +353,12 @@ func TestInt_PoolKeysCreateRotateListRevoke(t *testing.T) {
 
 	// Zero overlap expires every other active pool key immediately, including
 	// the one shortened by the previous rotation.
+	now = now.Add(time.Minute)
 	zero := time.Duration(0)
 	third := create(&zero)
-	if len(third.RotatedKeyIDs) != 2 || third.RotatedKeyIDs[0] != first.KeyID || third.RotatedKeyIDs[1] != second.KeyID {
+	wantRotated := []string{first.KeyID, second.KeyID}
+	sort.Strings(wantRotated) // rotated ids are returned sorted, not in creation order
+	if len(third.RotatedKeyIDs) != 2 || third.RotatedKeyIDs[0] != wantRotated[0] || third.RotatedKeyIDs[1] != wantRotated[1] {
 		t.Fatalf("zero-overlap rotation = %+v", third)
 	}
 
@@ -1085,11 +1089,11 @@ func TestInt_PoolKeyEventsHaveNoSecretAndHexMaterial(t *testing.T) {
 	}
 	// The key hash itself must never appear in events or audit rows.
 	for _, query := range []string{
-		`SELECT count(*) FROM events WHERE payload::text LIKE '%' || $2 || '%'`,
-		`SELECT count(*) FROM audit_log WHERE encode(coalesce(params_digest, '\x'::bytea), 'hex') LIKE '%' || $2 || '%' AND result LIKE 'ek_%'`,
+		`SELECT count(*) FROM events WHERE payload::text LIKE '%' || $1 || '%'`,
+		`SELECT count(*) FROM audit_log WHERE encode(coalesce(params_digest, '\x'::bytea), 'hex') LIKE '%' || $1 || '%' AND result LIKE 'ek_%'`,
 	} {
 		var leaks int
-		if err := pool.QueryRow(ctx, query, f.walletID, hashHex).Scan(&leaks); err != nil {
+		if err := pool.QueryRow(ctx, query, hashHex).Scan(&leaks); err != nil {
 			t.Fatal(err)
 		}
 		if leaks != 0 {

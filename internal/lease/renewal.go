@@ -57,6 +57,10 @@ const (
 	// period. It rides the RenewalResult; the transition ledger payload
 	// carries only the server-owned trigger (renewal_off_or_denied).
 	ReasonRenewalCalendarBlocked = "RENEWAL_CALENDAR_BLOCKED"
+	// ReasonPeriodEnded marks a lease the evaluator reached only after its
+	// period had ended and billing had closed the period's hold (for example
+	// after a worker outage): it is not renewed late, it moves to expiring.
+	ReasonPeriodEnded = "PERIOD_ENDED"
 )
 
 // ErrRenewalCalendarBlocked is returned from the EXPLICIT Renew path when
@@ -1146,6 +1150,13 @@ func (s *Service) evaluateRenewalLease(ctx context.Context, leaseID string, now 
 	if leaseRow.RegionID != walletRow.RegionID {
 		return RenewalResult{}, &region.RegionMismatchError{Expected: walletRow.RegionID, Got: leaseRow.RegionID}
 	}
+	settled, err := periodSettled(ctx, q, leaseRow, now)
+	if err != nil {
+		return RenewalResult{}, err
+	}
+	if settled {
+		return periodEndedExpiring(ctx, tx, leaseRow, now)
+	}
 	comp, err := s.computeRenewalState(ctx, tx, leaseRow, walletRow, agent.Status == "active", now)
 	if err != nil {
 		return RenewalResult{}, err
@@ -1168,6 +1179,49 @@ func (s *Service) evaluateRenewalLease(ctx context.Context, leaseID string, now 
 	// applyRenewalDecision — it covers the NEW period, which only exists
 	// if the lease is actually being renewed.
 	return s.applyRenewalDecision(ctx, tx, q, leaseRow, walletRow, comp, now)
+}
+
+// periodSettled reports whether the lease's current period is over and billing
+// has already closed its hold. The caller holds the lease row lock. A missing
+// hold is not "settled": that is corrupt data, and computeRenewalState reports
+// it as billing.ErrNoOpenHold.
+func periodSettled(ctx context.Context, q *db.Queries, leaseRow db.Lease, now time.Time) (bool, error) {
+	periodEnd := timeFrom(leaseRow.PeriodEnd)
+	if periodEnd.IsZero() || now.Before(periodEnd) {
+		return false, nil
+	}
+	hold, err := q.GetPreviousHoldForLease(ctx, db.GetPreviousHoldForLeaseParams{
+		LeaseID: leaseRow.ID, PeriodEnd: leaseRow.PeriodEnd,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return hold.Status != "open", nil
+}
+
+// periodEndedExpiring moves an active lease whose period is already settled to
+// expiring, whatever its renewal mode. Without a hold it can be neither billed
+// nor renewed, so it would otherwise stay active and unbilled forever. The
+// grace timer (RunLeaseTimers) terminates it at period_end + GracePeriod, which
+// is the next timer tick when that has already passed.
+func periodEndedExpiring(ctx context.Context, tx pgx.Tx, leaseRow db.Lease, now time.Time) (RenewalResult, error) {
+	tr, err := transitionLocked(ctx, tx, leaseRow, TriggerRenewalOffOrDenied, "", nil, now)
+	if err != nil {
+		return RenewalResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return RenewalResult{}, err
+	}
+	return RenewalResult{
+		LeaseID:    leaseRow.ID,
+		Action:     "expiring",
+		ReasonCode: ReasonPeriodEnded,
+		Note:       "lease not renewed: its period ended and was settled before the renewal evaluation ran",
+		LedgerSeq:  tr.LedgerSeq,
+	}, nil
 }
 
 // renewalCalendarGate runs the §6.15 admission over the NEW period under

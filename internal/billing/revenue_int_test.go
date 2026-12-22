@@ -145,8 +145,8 @@ func TestInt_OwnerRevenueAccrualOnOwnedNode(t *testing.T) {
 		ownerID, billing.LedgerOwnerRevenueAccrual).Scan(&accrued); err != nil {
 		t.Fatal(err)
 	}
-	if accrued != "3.630000" {
-		t.Fatalf("owner revenue read = %s, want 3.630000", accrued)
+	if accrued != "3.63" {
+		t.Fatalf("owner revenue read = %s, want 3.63", accrued)
 	}
 
 	balance, rows := lessorAccountBalance(t, ctx, pool, ownerID)

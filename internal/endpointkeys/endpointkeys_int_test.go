@@ -140,14 +140,14 @@ func TestInt_SI09_EndpointKeyPlaintextNeverStored(t *testing.T) {
 	for _, query := range []string{
 		`SELECT count(*) FROM endpoint_keys WHERE row_to_json(endpoint_keys)::text LIKE '%' || $1 || '%'`,
 		`SELECT count(*) FROM events WHERE wallet_id = $2 AND payload::text LIKE '%' || $1 || '%'`,
-		`SELECT count(*) FROM audit_log WHERE agent_id = $3 AND (coalesce(result,'') LIKE '%' || $1 || '%' OR coalesce(encode(params_digest,'hex'),'') LIKE '%' || $1 || '%')`,
+		`SELECT count(*) FROM audit_log WHERE agent_id = $2 AND (coalesce(result,'') LIKE '%' || $1 || '%' OR coalesce(encode(params_digest,'hex'),'') LIKE '%' || $1 || '%')`,
 	} {
 		var leaks int
 		args := []any{res.APIKey}
-		if strings.Contains(query, "$2") {
+		switch {
+		case strings.Contains(query, "wallet_id = $2"):
 			args = append(args, f.walletID)
-		}
-		if strings.Contains(query, "$3") {
+		case strings.Contains(query, "agent_id = $2"):
 			args = append(args, f.agentID)
 		}
 		if err := pool.QueryRow(ctx, query, args...).Scan(&leaks); err != nil {
@@ -429,7 +429,7 @@ func TestInt_EndpointStatusSuspendedListsKeysUntilRelease(t *testing.T) {
 
 	// Suspend the lease (B0-06 writes the window in the same transition).
 	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'suspended',
-		suspended_at = $2, suspend_release_at = $2 + 48 * interval '1 hour', version = version + 1
+		suspended_at = $2, suspend_release_at = $2::timestamptz + 48 * interval '1 hour', version = version + 1
 		WHERE id = $1`, f.leaseID, now); err != nil {
 		t.Fatalf("suspend lease: %v", err)
 	}

@@ -497,7 +497,7 @@ func TestInt_OverCapConfirmationRetrySucceedsOnce(t *testing.T) {
 	if subject.Action != "create_lease" || subject.AgentID != f.agentID || subject.WalletID != f.walletID ||
 		subject.Region != "cn-gd" || subject.Currency != "CNY" || subject.NodeClass != "dgx-spark-128g" ||
 		subject.Model != "DeepSeek-V4.1-Flash" || subject.RecipeID != "rc-12" || subject.PeriodDays != "1" ||
-		subject.Amount != "69" || subject.MonthToDateAfter != "69" || !strings.HasPrefix(subject.ContractID, "ct_") ||
+		subject.Amount != "69.00" || subject.MonthToDateAfter != "69.00" || !strings.HasPrefix(subject.ContractID, "ct_") ||
 		!strings.HasPrefix(subject.ContractHash, "sha256:") || !strings.HasPrefix(subject.ContractHashPrefix, "sha256:") ||
 		subject.PolicyID != f.policyID || subject.PolicyVersion != 1 ||
 		!strings.HasPrefix(subject.PolicyHash, "sha256:") || subject.TermStart != "2026-12-18T10:00:00+08:00" ||
@@ -710,8 +710,8 @@ func TestInt_ConfirmationMismatchExpiryHumanTokenAndInsufficientBalance(t *testi
 		f := seedLeaseFixture(t, ctx, pool, suffix, "10.00", leaseTestPolicy(), now)
 		clockNow := now
 		svc, _ := newLeaseService(t, pool, func() time.Time { return clockNow })
-		if _, err := svc.Create(ctx, leaseCreateInput(f)); !errors.Is(err, lease.ErrInsufficientBalance) {
-			t.Fatalf("Create low balance err = %v, want ErrInsufficientBalance", err)
+		if _, err := svc.Create(ctx, leaseCreateInput(f)); !errors.Is(err, caps.ErrInsufficientBalance) {
+			t.Fatalf("Create low balance err = %v, want caps.ErrInsufficientBalance", err)
 		}
 		var confirmations, leases int
 		if err := pool.QueryRow(ctx, `SELECT count(*) FROM confirmations WHERE agent_id = $1`, f.agentID).Scan(&confirmations); err != nil || confirmations != 0 {
@@ -955,7 +955,7 @@ func TestInt_LeaseAgentStatusRegionAndHumanTokenBranches(t *testing.T) {
 			if _, err := pool.Exec(ctx, `UPDATE confirmations SET status = 'approved', approved_at = $2 WHERE id = $1`, pending.ConfirmationID, now); err != nil {
 				t.Fatal(err)
 			}
-			const token = "qht_state_branch_token_1234567890"
+			token := "qht_state_branch_" + suffix // token_hash is the primary key
 			tokenHash := sha256.Sum256([]byte(token))
 			usedAt := pgtype.Timestamptz{}
 			if tc.used {

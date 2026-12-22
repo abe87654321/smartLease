@@ -121,8 +121,8 @@ func TestInt_A207NightlySummaryAndSLABreachCredit(t *testing.T) {
 		t.Fatalf("seed user: %v", err)
 	}
 	// 500 CNY: signing holds 69 (balance 431, held 69); the worker captures
-	// 58.72 rental for a full cn-gd day and releases 10.28 (balance 441.28,
-	// held 0); the 50% SLA credit is 29.36 (balance 470.64).
+	// 56.99 rental for a full cn-gd day and releases 12.01 (balance 443.01,
+	// held 0); the 50% SLA credit is 28.50 (balance 471.51).
 	if _, err := sqlDB.ExecContext(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
 		VALUES ($1, $2, 'cn-gd', 'CNY', 500, 0)`, walletID, userID); err != nil {
 		t.Fatalf("seed wallet: %v", err)
@@ -307,10 +307,10 @@ func TestInt_A207NightlySummaryAndSLABreachCredit(t *testing.T) {
 	}
 
 	// --- Run the real worker once (all jobs run immediately at startup):
-	// billing.hourly charges the 24-hour day and closes the hold;
-	// renewal.evaluate (off) moves the lease to expiring; sla.probe observes
-	// the 90% period uptime and flips sla_status to breached (+sla_breach);
-	// sla.settle applies the 50% credit (29.36) and ledger/event/audit. ---
+	// billing.hourly charges the 23 billable hours of the day and closes the
+	// hold; renewal.evaluate then moves the already-settled lease to expiring;
+	// sla.probe observes the 90% period uptime and flips sla_status to breached (+sla_breach);
+	// sla.settle applies the 50% credit (28.50) and ledger/event/audit. ---
 	workerEnv := append(os.Environ(),
 		"DATABASE_URL="+dsn,
 		"APP_BASE_URL="+apiURL,
@@ -351,26 +351,26 @@ func TestInt_A207NightlySummaryAndSLABreachCredit(t *testing.T) {
 	})
 	workerProc.stop()
 
-	// --- Ground truth: 24 rental hours (58.72), 50% credit (29.36), wallet 470.64 ---
+	// --- Ground truth: 23 rental hours (the hour with platform-down samples is not billed, C-5) (56.99), 50% credit (28.50), wallet 471.51 ---
 	var rentalOK, holdOK, walletOK, settlementOK bool
-	if err := sqlDB.QueryRowContext(ctx, `SELECT count(*) = 24 AND COALESCE(SUM(amount), 0) = 58.72
+	if err := sqlDB.QueryRowContext(ctx, `SELECT count(*) = 23 AND COALESCE(SUM(amount), 0) = 56.99
 		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, leaseID).Scan(&rentalOK); err != nil || !rentalOK {
-		t.Fatalf("rental charges check = %v err=%v, want 24 hours summing 58.72", rentalOK, err)
+		t.Fatalf("rental charges check = %v err=%v, want 23 hours summing 56.99", rentalOK, err)
 	}
-	if err := sqlDB.QueryRowContext(ctx, `SELECT status = 'released' AND captured = 58.72
+	if err := sqlDB.QueryRowContext(ctx, `SELECT status = 'released' AND captured = 56.99
 		FROM holds WHERE id = $1`, holdID).Scan(&holdOK); err != nil || !holdOK {
-		t.Fatalf("hold check = %v err=%v, want released/captured 58.72", holdOK, err)
+		t.Fatalf("hold check = %v err=%v, want released/captured 56.99", holdOK, err)
 	}
-	if err := sqlDB.QueryRowContext(ctx, `SELECT balance = 470.64 AND held = 0 FROM wallets WHERE id = $1`, walletID).Scan(&walletOK); err != nil || !walletOK {
-		t.Fatalf("wallet balance check = %v err=%v, want balance 470.64 held 0", walletOK, err)
+	if err := sqlDB.QueryRowContext(ctx, `SELECT balance = 471.51 AND held = 0 FROM wallets WHERE id = $1`, walletID).Scan(&walletOK); err != nil || !walletOK {
+		t.Fatalf("wallet balance check = %v err=%v, want balance 471.51 held 0", walletOK, err)
 	}
 	var creditChargeID string
 	var settlementLedgerSeq int64
-	if err := sqlDB.QueryRowContext(ctx, `SELECT credit_percent = 0.50 AND rental_amount = 58.72 AND credit_amount = 29.36
+	if err := sqlDB.QueryRowContext(ctx, `SELECT credit_percent = 0.50 AND rental_amount = 56.99 AND credit_amount = 28.50
 		AND currency = 'CNY' AND uptime = 0.90 AND charge_id IS NOT NULL AND ledger_seq IS NOT NULL
 		FROM sla_period_settlements WHERE lease_id = $1 AND period_start = $2 AND period_end = $3`,
 		leaseID, periodStart, periodEnd).Scan(&settlementOK); err != nil || !settlementOK {
-		t.Fatalf("settlement check = %v err=%v, want 50%% credit 29.36 on 58.72 rental", settlementOK, err)
+		t.Fatalf("settlement check = %v err=%v, want 50%% credit 28.50 on 56.99 rental", settlementOK, err)
 	}
 	if err := sqlDB.QueryRowContext(ctx, `SELECT charge_id, ledger_seq FROM sla_period_settlements
 		WHERE lease_id = $1 AND period_start = $2 AND period_end = $3`, leaseID, periodStart, periodEnd).
@@ -390,7 +390,7 @@ func TestInt_A207NightlySummaryAndSLABreachCredit(t *testing.T) {
 	}
 	if err := sqlDB.QueryRowContext(ctx, `SELECT EXISTS(
 		SELECT 1 FROM events WHERE type = 'sla.credit' AND payload->>'lease_id' = $1
-		  AND payload->>'reason' = 'sla_credit' AND payload->'credit_amount'->>'amount' = '29.36'
+		  AND payload->>'reason' = 'sla_credit' AND payload->'credit_amount'->>'amount' = '28.50'
 		  AND payload->'credit_amount'->>'currency' = 'CNY' AND (payload->>'ledger_seq')::bigint = $2)`,
 		leaseID, settlementLedgerSeq).Scan(&creditEventOK); err != nil || !creditEventOK {
 		t.Fatalf("sla.credit event check = %v err=%v", creditEventOK, err)
@@ -436,7 +436,7 @@ func TestInt_A207NightlySummaryAndSLABreachCredit(t *testing.T) {
 	}
 	monthStart := time.Date(nowLocal.Year(), nowLocal.Month(), 1, 0, 0, 0, 0, loc).UTC()
 	if !periodStart.Before(monthStart) {
-		for _, want := range []string{"rental 58.72 CNY", "credits 29.36 CNY", "- Month-to-date net: 29.36 CNY"} {
+		for _, want := range []string{"rental 56.99 CNY", "credits 28.50 CNY", "- Month-to-date net: 28.49 CNY"} {
 			if !strings.Contains(summaryMD, want) {
 				t.Errorf("nightly summary md missing month-to-date figure %q:\n%s", want, summaryMD)
 			}
@@ -459,10 +459,10 @@ func TestInt_A207NightlySummaryAndSLABreachCredit(t *testing.T) {
 		"## Breaches",
 		leaseID,
 		"## Credits",
-		"- Total: 29.36 CNY",
+		"- Total: 28.50 CNY",
 		"- Entries: 1",
 		creditChargeID,
-		"29.36 CNY",
+		"28.50 CNY",
 		ledgerSource,
 	}
 	for _, want := range wantSLA {

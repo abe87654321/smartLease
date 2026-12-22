@@ -158,6 +158,15 @@ func TestPlanRefundExactProRata(t *testing.T) {
 			want: "200",
 		},
 		{
+			// Zero-decimal rounding: remaining 123,456 in + 50,000 out =
+			// 2.46912 + 4.0 = 6.46912 JPY -> 6 whole JPY.
+			name: "jpy_rounds_to_whole_yen", price: money.MustParse("140", "JPY"),
+			perIn: money.MustParse("20", "JPY"), perOut: money.MustParse("80", "JPY"), perCache: money.MustParse("5", "JPY"),
+			remIn: 123_456, remOut: 50_000, remCache: 0,
+			totalIn: 3_000_000, totalOut: 1_000_000, totalCache: 0,
+			want: "6",
+		},
+		{
 			// A plan whose full quota prices to zero cannot be settled
 			// pro-rata: fail closed (data drift), never a silent 0.00.
 			name: "zero_total_weighted_fails", price: money.MustParse("0.00", "CNY"),

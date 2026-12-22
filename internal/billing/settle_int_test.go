@@ -76,7 +76,7 @@ func seedSettleFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool, su
 		agentID:     "ag_" + suffix,
 		policyID:    "pol_" + suffix,
 		leaseID:     "ls_" + suffix,
-		contractID:  "ct-" + suffix,
+		contractID:  "ct-" + strings.ReplaceAll(suffix, "_", ""), // ids allow no underscore after the prefix
 		holdID:      "hd_" + suffix,
 		periodStart: start.UTC(),
 		periodEnd:   start.In(loc).AddDate(0, 0, 1).UTC(),
@@ -555,17 +555,18 @@ func TestInt_SettleCancelMinimumBillableHourAndRefund(t *testing.T) {
 		t.Fatalf("cancel settlement = %+v", res)
 	}
 	var chargeCount int
-	var chargeSum, chargeWindow string
+	var chargeSum string
+	var chargeWindow time.Time
 	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text,
-		MIN(window_start)::text FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`,
+		MIN(window_start) FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`,
 		f.leaseID).Scan(&chargeCount, &chargeSum, &chargeWindow); err != nil {
 		t.Fatal(err)
 	}
 	if chargeCount != 1 || chargeSum != "1.730000" {
 		t.Fatalf("cancel charges count=%d sum=%s, want 1 / 1.730000", chargeCount, chargeSum)
 	}
-	if parsed, err := time.Parse(time.RFC3339Nano, chargeWindow); err != nil || !parsed.Equal(f.periodStart) {
-		t.Fatalf("cancel charge window start = %s, want %v", chargeWindow, f.periodStart)
+	if !chargeWindow.Equal(f.periodStart) {
+		t.Fatalf("cancel charge window start = %v, want %v", chargeWindow, f.periodStart)
 	}
 	assertSettleHold(t, ctx, pool, f.holdID, "released", "1.730000")
 	assertSettleWallet(t, ctx, pool, f.walletID, "998.270000", "0.000000")
@@ -773,7 +774,7 @@ func TestInt_HourlyBillingClampsChargeToRemainingHold(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunHourly clamp: %v", err)
 	}
-	if len(results) != 1 || results[0].ChargedHours != 2 || results[0].Charged.ValueString() != "1.00" ||
+	if len(results) != 1 || results[0].ChargedHours != 1 || results[0].Charged.ValueString() != "1.00" ||
 		results[0].Captured.ValueString() != "1.00" || results[0].PeriodClosed || !results[0].Released.IsZero() {
 		t.Fatalf("clamped result = %+v", results)
 	}
@@ -792,15 +793,17 @@ func TestInt_HourlyBillingClampsChargeToRemainingHold(t *testing.T) {
 	}
 	assertSettleHold(t, ctx, pool, f.holdID, "captured", "1.000000")
 	assertSettleWallet(t, ctx, pool, f.walletID, "999.000000", "0.000000")
-	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 3)
+	// One clamped charge + the period close: hours after the hold is used up
+	// write no zero-amount rows (DECISIONS A1-09).
+	assertSettleLedgerRange(t, ctx, pool, f.leaseID, 2)
 	var chargeCount int
 	var chargeSum string
 	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
 		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, f.leaseID).Scan(&chargeCount, &chargeSum); err != nil {
 		t.Fatal(err)
 	}
-	if chargeCount != 2 || chargeSum != "1.000000" {
-		t.Fatalf("clamped charges count=%d sum=%s, want 2 / 1.000000", chargeCount, chargeSum)
+	if chargeCount != 1 || chargeSum != "1.000000" {
+		t.Fatalf("clamped charges count=%d sum=%s, want 1 / 1.000000", chargeCount, chargeSum)
 	}
 }
 
@@ -858,6 +861,13 @@ func TestInt_HourlyBillingRejectsContractMismatches(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			suffix := fmt.Sprintf("%d%d", time.Now().UnixNano(), i)
 			f := seedSettleFixture(t, ctx, pool, suffix, start)
+			// RunHourly sweeps every billable lease: retire this broken one so
+			// it cannot fail the next case.
+			t.Cleanup(func() {
+				if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'failed' WHERE id = $1`, f.leaseID); err != nil {
+					t.Errorf("retire lease: %v", err)
+				}
+			})
 			tc.mutate(t, f)
 			svc, err := billing.NewService(pool, pricing.DefaultCatalog(), billing.Config{Now: func() time.Time { return clockNow }})
 			if err != nil {
@@ -1095,7 +1105,7 @@ func assertRentalCharges(t *testing.T, ctx context.Context, pool *pgxpool.Pool, 
 	t.Helper()
 	var count int
 	var sum string
-	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::text
+	if err := pool.QueryRow(ctx, `SELECT count(*), COALESCE(SUM(amount), 0)::numeric(20,6)::text
 		FROM charges WHERE lease_id = $1 AND kind = 'rental_hour'`, leaseID).Scan(&count, &sum); err != nil {
 		t.Fatalf("query rental charges: %v", err)
 	}
@@ -1239,6 +1249,7 @@ func TestInt_SettleDowntimeSkipGatedOnContractVersion(t *testing.T) {
 	fA := seedSettleFixture(t, ctx, pool, base+"a", start)
 	updateFixtureContract(t, ctx, pool, fA, func(c *contract.Contract) {
 		c.SpecVersion = contract.SpecVersionV11
+		c.Pricing.Retention = nil // a v1.2 term
 		c.Pricing.Billing.Downtime = ""
 		c.Workload.EngineVersion = ""
 		c.Workload.EngineImage = ""
@@ -1459,6 +1470,7 @@ func TestInt_SettleCancelV11ContractChargesDownFirstHour(t *testing.T) {
 	f := seedSettleFixture(t, ctx, pool, suffix, start)
 	updateFixtureContract(t, ctx, pool, f, func(c *contract.Contract) {
 		c.SpecVersion = contract.SpecVersionV11
+		c.Pricing.Retention = nil // a v1.2 term
 		c.Pricing.Billing.Downtime = ""
 		c.Workload.EngineVersion = ""
 		c.Workload.EngineImage = ""
@@ -1507,7 +1519,7 @@ func TestInt_SuspendedLeaseBillsRetentionRateNotTOU(t *testing.T) {
 	// those hours at the retention rate, not the TOU list rate.
 	suspendedAt := start.Add(2 * time.Hour)
 	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'suspended',
-		suspended_at = $2, suspend_release_at = $2 + 48 * interval '1 hour', version = version + 1
+		suspended_at = $2, suspend_release_at = $2::timestamptz + 48 * interval '1 hour', version = version + 1
 		WHERE id = $1`, fS.leaseID, suspendedAt); err != nil {
 		t.Fatalf("suspend lease: %v", err)
 	}
@@ -1628,6 +1640,7 @@ func TestInt_SuspendedLeaseMissingRetentionTermFailsClosed(t *testing.T) {
 	// consistent body + hash).
 	updateFixtureContract(t, ctx, pool, fS, func(c *contract.Contract) {
 		c.SpecVersion = contract.SpecVersionV11
+		c.Pricing.Retention = nil // a v1.2 term
 		c.Pricing.Billing.Downtime = ""
 		c.Workload.EngineVersion = ""
 		c.Workload.EngineImage = ""
@@ -1637,7 +1650,7 @@ func TestInt_SuspendedLeaseMissingRetentionTermFailsClosed(t *testing.T) {
 	fH := seedSettleFixture(t, ctx, pool, base+"h", start)
 
 	if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'suspended',
-		suspended_at = $2, suspend_release_at = $2 + 48 * interval '1 hour', version = version + 1
+		suspended_at = $2, suspend_release_at = $2::timestamptz + 48 * interval '1 hour', version = version + 1
 		WHERE id = $1`, fS.leaseID, start); err != nil {
 		t.Fatalf("suspend lease: %v", err)
 	}

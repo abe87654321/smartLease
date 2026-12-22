@@ -677,7 +677,7 @@ func TestInt_TokenSessionOwnedNodeLessorAdmission(t *testing.T) {
 		t.Fatalf("seed lessor profile: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
-		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'fp_own_'+$2, 'active', $3)`,
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', 'fp_own_' || $2::text, 'active', $3)`,
 		nodeID, suffix, owner); err != nil {
 		t.Fatalf("seed owned node: %v", err)
 	}
@@ -685,6 +685,13 @@ func TestInt_TokenSessionOwnedNodeLessorAdmission(t *testing.T) {
 		VALUES ($1, $2, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', $3, $3)`,
 		depID, nodeID, now); err != nil {
 		t.Fatalf("seed pool deployment: %v", err)
+	}
+	// An owned node only admits work inside a declared sellable window; now is
+	// Sunday 13:00 in the node's region.
+	if _, err := pool.Exec(ctx, `INSERT INTO node_availability (id, node_id, owner_id, kind, weekday, start_local, end_local, status, min_lead_hours, created_at, updated_at)
+		VALUES ('na_own_' || $1::text, $2, $3, 'weekly', 0, '08:00', '20:00', 'declared', 0, $4, $4)`,
+		suffix, nodeID, owner, now); err != nil {
+		t.Fatalf("seed availability window: %v", err)
 	}
 
 	sessionCount := func() int {

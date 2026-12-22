@@ -371,8 +371,8 @@ func TestInt_PlanGuaranteeTwoWindowsExactShortfallTiers(t *testing.T) {
 		total = addMoneyString(t, total, r.Credit.ValueString())
 	}
 	assertFlowWallet(t, ctx, pool, f.walletID, "72.020000", "0.000000")
-	if total != "0.02" {
-		t.Fatalf("total credit = %s, want 0.02", total)
+	if total != "0.020000" {
+		t.Fatalf("total credit = %s, want 0.020000", total)
 	}
 	if n := countPlanGuaranteeCredits(t, ctx, pool, planID); n != 2 {
 		t.Fatalf("credit rows = %d, want 2", n)
@@ -649,14 +649,7 @@ func addMoneyString(t *testing.T, a, b string) string {
 		return wholeV*1_000_000 + fracV
 	}
 	sum := p(a) + p(b)
-	whole := sum / 1_000_000
-	frac := sum % 1_000_000
-	out := fmt.Sprintf("%d.", whole)
-	for i := 5; i >= 0; i-- {
-		out += string(rune('0' + frac%10))
-		frac /= 10
-	}
-	return out
+	return fmt.Sprintf("%d.%06d", sum/1_000_000, sum%1_000_000)
 }
 
 func indexByte(s string, b byte) int {

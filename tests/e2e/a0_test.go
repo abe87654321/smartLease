@@ -497,7 +497,12 @@ func TestInt_A015FreshAgentCLI(t *testing.T) {
 		AccessToken  string `json:"access_token"`
 		RefreshToken string `json:"refresh_token"`
 	}
-	if err := json.Unmarshal(credData, &creds); err != nil {
+	// The file store maps account -> secret; "current" names the active agent.
+	var accounts map[string]string
+	if err := json.Unmarshal(credData, &accounts); err != nil {
+		t.Fatalf("decode credentials file: %v", err)
+	}
+	if err := json.Unmarshal([]byte(accounts["agent:"+accounts["current"]]), &creds); err != nil {
 		t.Fatalf("decode credentials: %v", err)
 	}
 	if creds.AccessToken == "" || creds.RefreshToken == "" {
@@ -569,8 +574,11 @@ func startAPI(t *testing.T, parent context.Context, apiBin, dsn string) (string,
 	t.Helper()
 	apiCtx, cancel := context.WithCancel(parent)
 	cmd := exec.CommandContext(apiCtx, apiBin)
-	addr := "127.0.0.1:" + freePort(t)
-	apiURL := "http://" + addr
+	// The WebAuthn RP ID is derived from APP_BASE_URL and must be a domain,
+	// never an IP address, so clients address the loopback API as localhost.
+	port := freePort(t)
+	addr := "127.0.0.1:" + port
+	apiURL := "http://localhost:" + port
 	logs := &syncBuffer{}
 	cmd.Stdout = logs
 	cmd.Stderr = logs

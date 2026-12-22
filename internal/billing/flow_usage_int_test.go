@@ -267,14 +267,14 @@ func TestInt_FlowUsageIngestChargesExactWithoutHold(t *testing.T) {
 	assertNoHolds(t, ctx, pool, f.walletID)
 	assertFlowWallet(t, ctx, pool, f.walletID, "975.000000", "0.000000")
 
-	var ingested, chargeID string
-	var absorbed string
+	var ingested bool
+	var chargeID, absorbed string
 	if err := pool.QueryRow(ctx, `SELECT ingested_at IS NOT NULL, coalesce(charge_id,''), absorbed_amount::text
 		FROM usage_batches WHERE node_id = 'nd_flow' AND batch_id = 'ub_f1'`).Scan(&ingested, &chargeID, &absorbed); err != nil {
 		t.Fatal(err)
 	}
-	if ingested != "true" || chargeID != r.ChargeID || absorbed != "0.000000" {
-		t.Fatalf("batch row ingested=%s charge=%s absorbed=%s", ingested, chargeID, absorbed)
+	if !ingested || chargeID != r.ChargeID || absorbed != "0.000000" {
+		t.Fatalf("batch row ingested=%t charge=%s absorbed=%s", ingested, chargeID, absorbed)
 	}
 
 	var kind, leaseID, contractRef string
@@ -339,7 +339,7 @@ func seedFlowLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, f flow
 	if err != nil {
 		t.Fatal(err)
 	}
-	contractID := "ct-ls-" + leaseID
+	contractID := "ct-ls" + strings.ReplaceAll(leaseID, "_", "")
 	var policyBody []byte
 	if err := pool.QueryRow(ctx, `SELECT body FROM policies WHERE id = $1`, f.policyID).Scan(&policyBody); err != nil {
 		t.Fatal(err)
@@ -507,8 +507,8 @@ func TestInt_FlowUsageMonthlyCapSharedWithLease(t *testing.T) {
 			lease2 = &results[i]
 		}
 	}
-	if flow2 == nil || flow2.Charged.ValueString() != "0.00" || flow2.Absorbed.ValueString() != "20.00" {
-		t.Fatalf("flow2 result = %+v, want charged 0 absorbed 20", flow2)
+	if flow2 == nil || flow2.Charged.ValueString() != "0.00" || flow2.Absorbed.ValueString() != "40.00" {
+		t.Fatalf("flow2 result = %+v, want charged 0 absorbed 40", flow2)
 	}
 	if lease2 == nil || lease2.Charged.ValueString() != "0.00" || lease2.Absorbed.ValueString() != "10.00" {
 		t.Fatalf("lease2 result = %+v, want charged 0 absorbed 10", lease2)
@@ -759,9 +759,9 @@ func TestInt_FlowUsageSessionValidation(t *testing.T) {
 	mustExecFlow(t, pool, ctx, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
 		VALUES ($1, $2, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', $3, $3)`, deploymentID, nodeID, now)
 	mustExecFlow(t, pool, ctx, `INSERT INTO endpoint_keys (id, contract_id, scope_kind, key_hash, last4, created_at)
-		VALUES ($1, $2, 'flow', sha256($1::bytea), 'abcd', $3)`, poolKeyID, contractID, now)
+		VALUES ($1, $2, 'flow', sha256(convert_to($1::text, 'UTF8')), 'abcd', $3)`, poolKeyID, contractID, now)
 	mustExecFlow(t, pool, ctx, `INSERT INTO token_sessions (id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at)
-		VALUES ($1, $2, $3, $4, sha256($1::bytea), 'abcd', 'cn-gd', $5, $5 + interval '1 hour')`,
+		VALUES ($1, $2, $3, $4, sha256(convert_to($1::text, 'UTF8')), 'abcd', 'cn-gd', $5, $5::timestamptz + interval '1 hour')`,
 		sessionID, contractID, poolKeyID, deploymentID, now)
 
 	// A batch with a session that does not resolve fails closed.

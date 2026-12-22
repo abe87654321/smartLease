@@ -57,7 +57,7 @@ func TestInt_ReportsGroupByLessor(t *testing.T) {
 			VALUES ($1, $2, $3, 'cn-gd', $4, $5, 'active', 'ok', $6, $7, $6)`,
 			id, wallet, agent, nodeID, contractID, periodStart, periodEnd)
 		mustExec(t, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, sha256($5::bytea))`,
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::text::jsonb, sha256(convert_to($5::text, 'UTF8')))`,
 			contractID, id, wallet, agent, contractBody(contractID, "DeepSeek-V4.1-Flash", "rc-12", "bm-2026-12-dgxspark-dsv41f-fp8"))
 	}
 	insertLease(ls1, w1, ag1, ndOwn, "ct_l1_"+suffix)
@@ -65,20 +65,24 @@ func TestInt_ReportsGroupByLessor(t *testing.T) {
 
 	winStart := time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC)
 	mustExec(t, pool, `INSERT INTO charges (id, lease_id, kind, amount, currency, window_start, window_end, ledger_seq) VALUES
-		($1, $2, 'rental_hour', 40.00, 'CNY', $3, $3 + interval '1 hour', 1),
-		($4, $2, 'usage', 10.00, 'CNY', $3, $3 + interval '1 hour', 2),
-		($5, $6, 'rental_hour', 20.00, 'CNY', $3, $3 + interval '1 hour', 3)`,
+		($1, $2, 'rental_hour', 40.00, 'CNY', $3, $3::timestamptz + interval '1 hour', 1),
+		($4, $2, 'usage', 10.00, 'CNY', $3, $3::timestamptz + interval '1 hour', 2),
+		($5, $6, 'rental_hour', 20.00, 'CNY', $3, $3::timestamptz + interval '1 hour', 3)`,
 		"ch_l1_rent_"+suffix, ls1, winStart, "ch_l1_use_"+suffix, "ch_l2_rent_"+suffix, ls2)
+	// The per-lease owner line comes from the owner's revenue accruals.
+	mustExec(t, pool, `INSERT INTO ledger_entries (region_id, seq, kind, ref_id, body, prev_hash, hash, created_at, owner_id)
+		VALUES ('cn-gd', 1, 'owner.revenue_accrual', $1, '{}', '\x00', '\x01', $2, $3)`,
+		"ch_l1_rent_"+suffix, winStart.Add(time.Hour), ownerID)
 	ingested := winStart.Add(time.Hour)
 	mustExec(t, pool, `INSERT INTO usage_batches
 		(node_id, batch_id, lease_id, tokens_in, tokens_out, tokens_cache, window_start, window_end, ingested_at) VALUES
-		($1, $2, $3, 1000, 500, 200, $4, $4 + interval '1 minute', $5),
-		($1, $6, $3, 100, 50, 0, $4, $4 + interval '1 minute', NULL),
-		($7, $8, $9, 400, 300, 0, $4, $4 + interval '1 minute', $5)`,
+		($1, $2, $3, 1000, 500, 200, $4, $4::timestamptz + interval '1 minute', $5),
+		($1, $6, $3, 100, 50, 0, $4, $4::timestamptz + interval '1 minute', NULL),
+		($7, $8, $9, 400, 300, 0, $4, $4::timestamptz + interval '1 minute', $5)`,
 		ndOwn, "b_l1_"+suffix, ls1, winStart, ingested, "b_l1p_"+suffix, ndPlat, "b_l2_"+suffix, ls2)
 
 	cat := pricing.DefaultCatalog()
-	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return now }})
+	svc, err := NewService(pool, cat, Config{Now: func() time.Time { return now }, MarketDataMaxAgeDays: 90})
 	if err != nil {
 		t.Fatalf("NewService: %v", err)
 	}
@@ -102,10 +106,10 @@ func TestInt_ReportsGroupByLessor(t *testing.T) {
 		t.Fatalf("usage group_by=lessor: %v", err)
 	}
 	base := "by_lessor/" + ownerID
-	assertInt(t, withGroup.Data, base+"/tokens_in", 1000)
-	assertInt(t, withGroup.Data, base+"/tokens_out", 500)
+	assertInt(t, withGroup.Data, base+"/tokens_in", 1100)
+	assertInt(t, withGroup.Data, base+"/tokens_out", 550)
 	assertInt(t, withGroup.Data, base+"/tokens_cache", 200)
-	assertInt(t, withGroup.Data, base+"/batches", 1)
+	assertInt(t, withGroup.Data, base+"/batches", 2)
 	assertInt(t, withGroup.Data, base+"/pending_batches", 1)
 	assertString(t, withGroup.Data, base+"/display_name/text", "Owner Alice")
 	if v, ok := lookup(withGroup.Data, base+"/display_name/untrusted"); !ok || v != true {

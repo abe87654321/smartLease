@@ -191,14 +191,14 @@ func TestInt_UsageIngestChargesWarnsAndThrottlesGatewayAt100Percent(t *testing.T
 		t.Fatalf("batch1 events = %v, want [cap.warning]", r1.Events)
 	}
 	assertSettleWallet(t, ctx, pool, f.walletID, "891.000000", "69.000000")
-	var ingested, chargeID string
-	var absorbed string
+	var ingested bool
+	var chargeID, absorbed string
 	if err := pool.QueryRow(ctx, `SELECT ingested_at IS NOT NULL, coalesce(charge_id,''), absorbed_amount::text
 		FROM usage_batches WHERE node_id = 'nd_usage' AND batch_id = 'ub_1'`).Scan(&ingested, &chargeID, &absorbed); err != nil {
 		t.Fatal(err)
 	}
-	if ingested != "true" || chargeID != r1.ChargeID || absorbed != "0.000000" {
-		t.Fatalf("batch1 row ingested=%s charge=%s absorbed=%s", ingested, chargeID, absorbed)
+	if !ingested || chargeID != r1.ChargeID || absorbed != "0.000000" {
+		t.Fatalf("batch1 row ingested=%t charge=%s absorbed=%s", ingested, chargeID, absorbed)
 	}
 	var chargeKind, chargeAmount string
 	var chargeSeq int64

@@ -455,7 +455,9 @@ func TestInt_A301MCPStdioAndHTTPFlow(t *testing.T) {
 
 	// Reports, events and audit over MCP.
 	_, summary := a301CallTool(t, cs, "reports.summary", nil)
-	if summary["report_type"] != "summary" || !strings.Contains(fmt.Sprint(summary), leaseID) {
+	// The summary aggregates leases and carries no lease ids (DESIGN.md §6.1).
+	summaryData, _ := summary["data"].(map[string]any)
+	if summary["report_type"] != "summary" || fmt.Sprint(summaryData["active_leases"]) != "1" {
 		t.Fatalf("reports.summary = %v", summary)
 	}
 	_, anomalies := a301CallTool(t, cs, "reports.query", map[string]any{"report_type": "anomalies"})

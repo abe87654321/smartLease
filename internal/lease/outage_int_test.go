@@ -2,6 +2,7 @@ package lease_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -135,7 +136,7 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 		seedNodeFull(id, regionID, nodeClass, "same_city", "platform", status, certFp, hb)
 	}
 	hbDown := t0
-	hbFresh := t0.Add(58 * time.Minute)
+	hbFresh := t0.Add(59 * time.Minute) // still inside the 2-minute liveness window at the 60m sweep
 	ndDown, ndDownL40 := "nd_down_"+suffix, "nd_down_l40_"+suffix
 	ndUp, ndOtherRegion := "nd_up_"+suffix, "aa_us_east_"+suffix
 	seedNode(ndDown, "cn-gd", "dgx-spark-128g", "active", fp(1), &hbDown)
@@ -157,13 +158,13 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 
 	seedLease := func(leaseID, contractID, nodeID, state string, migrateAfterMin int) {
 		body, hash := outageContract(t, walletID, agentID, contractID, map[bool]string{true: "l40s-48g", false: "dgx-spark-128g"}[nodeID == ndDownL40], t0, migrateAfterMin)
-		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`,
-			contractID, leaseID, walletID, agentID, string(body), hash)
 		outageExec(t, ctx, pool, `INSERT INTO leases
 			(id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status, period_start, period_end, version, created_at)
 			VALUES ($1, $2, $3, 'cn-gd', $4, $5, $6, 'ok', $7, $8, 0, $7)`,
 			leaseID, walletID, agentID, nodeID, contractID, state, t0, t0.Add(24*time.Hour))
+		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`,
+			contractID, leaseID, walletID, agentID, string(body), hash)
 	}
 	lsA := "ls_a_" + suffix // active on down dgx node (60m threshold)
 	lsB := "ls_b_" + suffix // active on down l40 node, no replacement capacity (60m)
@@ -374,13 +375,13 @@ func TestInt_SiteOutageOfferIsolatesInvalidContractsAndConcurrentSweeps(t *testi
 		nodeID, fmt.Sprintf("sha256:%064x", 11), t0)
 
 	seedLeaseContract := func(leaseID, contractID string, body, hash []byte) {
-		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
-			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`,
-			contractID, leaseID, walletID, agentID, string(body), hash)
 		outageExec(t, ctx, pool, `INSERT INTO leases
 			(id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status, period_start, period_end, version, created_at)
 			VALUES ($1, $2, $3, 'cn-gd', $4, $5, 'active', 'ok', $6, $7, 0, $6)`,
 			leaseID, walletID, agentID, nodeID, contractID, t0, t0.Add(24*time.Hour))
+		outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+			VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`,
+			contractID, leaseID, walletID, agentID, string(body), hash)
 	}
 	lsGood, lsBadHash, lsBadSameRegion := "ls_good_"+suffix, "ls_badhash_"+suffix, "ls_badregion_"+suffix
 	goodBody, goodHash := outageContract(t, walletID, agentID, "ct_good"+suffix, "dgx-spark-128g", t0, 0)
@@ -401,15 +402,8 @@ func TestInt_SiteOutageOfferIsolatesInvalidContractsAndConcurrentSweeps(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	var tamperedContract contract.Contract
-	if err := json.Unmarshal(tamperedBody, &tamperedContract); err != nil {
-		t.Fatal(err)
-	}
-	tamperedContract.Signatures = nil
-	tamperedHash, err := contract.Hash(tamperedContract)
-	if err != nil {
-		t.Fatal(err)
-	}
+	// contract.Hash refuses an invalid contract, so hash the stored body directly.
+	tamperedHash := sha256.Sum256(tamperedBody)
 	seedLeaseContract(lsBadSameRegion, "ct_badregion"+suffix, tamperedBody, tamperedHash[:])
 
 	svc, err := lease.NewRenewalService(pool, pricing.DefaultCatalog(), lease.Config{
