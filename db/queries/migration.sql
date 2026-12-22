@@ -50,6 +50,11 @@ INSERT INTO migration_offers (
 ON CONFLICT (lease_id, node_id, outage_started_at) DO NOTHING;
 
 -- name: FindReplacementNodeForOutage :one
+-- Same-region replacement candidate. B3-SEC-FIX: a node under an active
+-- retirement notice/retiring row is already excluded from admission (B3-07)
+-- and a node in a self-use drain (draining/drained/active window) is not
+-- sellable capacity; neither may be named as a migration target. Both
+-- predicates mirror the shared B3-04/B3-07 admission rules.
 SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
 WHERE region_id = sqlc.arg(region_id)::text
@@ -60,5 +65,17 @@ WHERE region_id = sqlc.arg(region_id)::text
   AND status = 'available'
   AND last_heartbeat IS NOT NULL
   AND last_heartbeat > sqlc.arg(now)::timestamptz - interval '2 minutes'
+  AND NOT EXISTS (
+      SELECT 1 FROM node_retirements r
+      WHERE r.node_id = nodes.id
+        AND r.status IN ('notice', 'retiring')
+        AND r.effective_at > sqlc.arg(now)::timestamptz
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM node_availability w
+      WHERE w.node_id = nodes.id
+        AND w.kind = 'self_use'
+        AND w.status IN ('draining', 'drained', 'active')
+  )
 ORDER BY id ASC
 LIMIT 1;

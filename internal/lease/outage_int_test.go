@@ -153,6 +153,23 @@ func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 	seedNode(ndStaleAssigned, "cn-gd", "dgx-spark-128g", "assigned", fp(6), &hbDown)
 	seedNodeFull(ndWrongTrust, "cn-gd", "dgx-spark-128g", "same_city", "community", "available", fp(7), &hbFresh)
 	seedNodeFull(ndWrongLoc, "cn-gd", "dgx-spark-128g", "same_region", "platform", "available", fp(8), &hbFresh)
+	// B3-SEC-FIX: healthy-looking available nodes that sort before ndUp but
+	// are under a retirement notice (effective in the future) or are in a
+	// self-use drain must not be named as migration targets.
+	ndRetiring, ndDraining := "aa_retiring_"+suffix, "aa_draining_"+suffix
+	seedNode(ndRetiring, "cn-gd", "dgx-spark-128g", "available", fp(11), &hbFresh)
+	outageExec(t, ctx, pool, `INSERT INTO node_retirements
+		(node_id, announced_at, effective_at, status, created_at, updated_at)
+		VALUES ($1, $2, $3, 'notice', $2, $2)`,
+		ndRetiring, t0, t0.Add(30*24*time.Hour))
+	outageExec(t, ctx, pool, `INSERT INTO nodes
+		(id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'available', $3, $4)`,
+		ndDraining, fp(12), hbFresh, userID)
+	outageExec(t, ctx, pool, `INSERT INTO node_availability
+		(id, node_id, owner_id, kind, starts_at, ends_at, status, min_lead_hours, created_at, updated_at)
+		VALUES ($1, $2, $3, 'self_use', $4, $5, 'active', 24, $4, $4)`,
+		"na_"+ndDraining, ndDraining, userID, t0.Add(30*time.Minute), t0.Add(4*time.Hour))
 	seedNodeFull(ndOffEmpty, "cn-gd", "l40s-48g", "same_city", "platform", "offline", fp(9), &hbDown)
 	seedNodeFull(ndOffProv, "cn-gd", "l40s-48g", "same_city", "platform", "offline", fp(10), &hbDown)
 

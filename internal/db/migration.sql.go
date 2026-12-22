@@ -22,6 +22,18 @@ WHERE region_id = $1::text
   AND status = 'available'
   AND last_heartbeat IS NOT NULL
   AND last_heartbeat > $6::timestamptz - interval '2 minutes'
+  AND NOT EXISTS (
+      SELECT 1 FROM node_retirements r
+      WHERE r.node_id = nodes.id
+        AND r.status IN ('notice', 'retiring')
+        AND r.effective_at > $6::timestamptz
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM node_availability w
+      WHERE w.node_id = nodes.id
+        AND w.kind = 'self_use'
+        AND w.status IN ('draining', 'drained', 'active')
+  )
 ORDER BY id ASC
 LIMIT 1
 `
@@ -35,6 +47,11 @@ type FindReplacementNodeForOutageParams struct {
 	Now           pgtype.Timestamptz
 }
 
+// Same-region replacement candidate. B3-SEC-FIX: a node under an active
+// retirement notice/retiring row is already excluded from admission (B3-07)
+// and a node in a self-use drain (draining/drained/active window) is not
+// sellable capacity; neither may be named as a migration target. Both
+// predicates mirror the shared B3-04/B3-07 admission rules.
 func (q *Queries) FindReplacementNodeForOutage(ctx context.Context, arg FindReplacementNodeForOutageParams) (Node, error) {
 	row := q.db.QueryRow(ctx, findReplacementNodeForOutage,
 		arg.RegionID,
