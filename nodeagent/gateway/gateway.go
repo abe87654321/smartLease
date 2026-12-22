@@ -1108,11 +1108,24 @@ func (g *Gateway) proxyStream(w http.ResponseWriter, r *http.Request, resp *http
 			ttftMS = durationMS
 		}
 	}
-	if !endedEarly && hasUsage && tokensIn+tokensOut+tokensCache > 0 {
+	// Once the complete usage chunk has been parsed it is the authoritative
+	// metering statement for the request: a later read error (upstream reset
+	// after the final chunk, truncation at the size cap) must NOT drop the
+	// metered tokens or sticky-block the session. The outcome still records
+	// the abnormal stream end (broken), while a clean end is ok. An emit
+	// failure means the parsed usage could not be stored: fail closed with
+	// the sticky flag and a broken outcome (symmetric with non-streaming).
+	if hasUsage && tokensIn+tokensOut+tokensCache > 0 {
 		if err := g.emitUsage(r, auth, tokensIn, tokensOut, tokensCache, durationMS, ttftMS, start, end, true); err != nil {
 			g.flagMeteringFailure(auth)
+			g.recordPoolOutcomeIf(auth, outcomeBroken, end)
+			return
 		}
-		g.recordPoolOutcomeIf(auth, outcomeOK, end)
+		if endedEarly {
+			g.recordPoolOutcomeIf(auth, outcomeBroken, end)
+		} else {
+			g.recordPoolOutcomeIf(auth, outcomeOK, end)
+		}
 		return
 	}
 	// A 2xx streamed response with no usage chunk (or an all-zero usage

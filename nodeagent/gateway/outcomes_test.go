@@ -6,6 +6,7 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -237,6 +238,90 @@ func TestGatewayOutcomesBrokenStream(t *testing.T) {
 	outcomes := collectOutcomes(t, env.gw, fixed)
 	if len(outcomes) != 1 || outcomes[0].BrokenCount != 1 || outcomes[0].OKCount != 0 {
 		t.Fatalf("broken outcome = %+v, want one broken", outcomes)
+	}
+}
+
+// TestGatewayOutcomesStreamReadErrorAfterUsageStillMeters pins the B5-03
+// security-review MEDIUM fix: a stream that delivers a complete usage chunk
+// and then ends with a non-EOF read error (e.g. upstream reset) MUST still
+// meter the parsed tokens (the usage chunk is the authoritative statement)
+// and MUST NOT sticky-flag the session; the outcome is broken (the stream
+// ended abnormally) while metering succeeded.
+func TestGatewayOutcomesStreamReadErrorAfterUsageStillMeters(t *testing.T) {
+	fixed := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	upstream := func(w http.ResponseWriter, _ *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("upstream ResponseWriter is not a Hijacker")
+			return
+		}
+		conn, buf, err := hj.Hijack()
+		if err != nil {
+			t.Errorf("Hijack: %v", err)
+			return
+		}
+		_, _ = fmt.Fprintf(buf, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		payload := "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n" +
+			"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n"
+		_, _ = fmt.Fprintf(buf, "%x\r\n%s\r\n", len(payload), payload)
+		_ = buf.Flush()
+		// Close WITHOUT the terminating zero-length chunk: the gateway's
+		// next body read fails with a non-EOF error after the usage line.
+		_ = conn.Close()
+	}
+	env := startOutcomeGateway(t, func() time.Time { return fixed }, upstream, nil)
+	resp, _ := env.request(t, http.MethodPost, "/v1/chat/completions", poolKey, `{"model":"m","stream":true}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (stream headers already sent)", resp.StatusCode)
+	}
+	batches := env.sink.snapshot()
+	if len(batches) != 1 {
+		t.Fatalf("usage batches after early stream end with a parsed usage chunk = %d, want 1", len(batches))
+	}
+	b := batches[0]
+	if b.TokensIn != 9 || b.TokensOut != 4 || !b.Streaming {
+		t.Fatalf("metered batch = %+v, want tokens 9/4 streaming=true", b)
+	}
+	outcomes := collectOutcomes(t, env.gw, fixed)
+	if len(outcomes) != 1 || outcomes[0].BrokenCount != 1 || outcomes[0].OKCount != 0 {
+		t.Fatalf("broken-stream outcome = %+v, want one broken (metered but stream aborted)", outcomes)
+	}
+	// The session was NOT sticky-flagged: a second request succeeds and
+	// meters again.
+	resp, _ = env.request(t, http.MethodPost, "/v1/chat/completions", poolKey, `{"model":"m","stream":true}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("second request status = %d, want 200 (usage was metered, no metering-failure flag)", resp.StatusCode)
+	}
+	if n := len(env.sink.snapshot()); n != 2 {
+		t.Fatalf("usage batches after second request = %d, want 2", n)
+	}
+}
+
+// TestGatewayOutcomesStreamEmitFailureIsBroken pins the symmetric
+// classification of a streaming metering emit failure: the parsed usage
+// could not be stored, so the scope is sticky-flagged (fail closed — the
+// next request is 429 CAP_REACHED) and the outcome is broken (not ok).
+func TestGatewayOutcomesStreamEmitFailureIsBroken(t *testing.T) {
+	fixed := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
+	upstream := func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"}}]}\n\n")
+		_, _ = io.WriteString(w, "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4}}\n\n")
+		_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	}
+	env := startOutcomeGateway(t, func() time.Time { return fixed }, upstream, nil)
+	env.sink.err = errors.New("control channel down")
+	resp, _ := env.request(t, http.MethodPost, "/v1/chat/completions", poolKey, `{"model":"m","stream":true}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want 200 (stream headers already sent)", resp.StatusCode)
+	}
+	outcomes := collectOutcomes(t, env.gw, fixed)
+	if len(outcomes) != 1 || outcomes[0].BrokenCount != 1 || outcomes[0].OKCount != 0 {
+		t.Fatalf("stream emit-failure outcome = %+v, want one broken", outcomes)
+	}
+	resp, raw := env.request(t, http.MethodPost, "/v1/chat/completions", poolKey, `{"model":"m","stream":true}`)
+	if resp.StatusCode != http.StatusTooManyRequests || decodeErrorCode(t, raw) != apierr.CodeCapReached {
+		t.Fatalf("follow-up request status=%d body=%s, want 429 CAP_REACHED (sticky metering failure)", resp.StatusCode, raw)
 	}
 }
 
