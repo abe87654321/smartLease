@@ -221,6 +221,7 @@
 {{if .SwitchResult}}
 <div class="switch-result" role="status">
 <p>{{.SwitchResult.Message}}</p>
+{{if .SwitchResult.NamesUntrusted}}<p class="label">Provider names are the providers' own text.</p>{{end}}
 {{if .SwitchResult.CanSwitchBack}}
 <form method="post" action="/market/choice" class="inline-form">
 <input type="hidden" name="_csrf" value="{{.SwitchResult.CSRF}}">

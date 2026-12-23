@@ -393,6 +393,7 @@ type marketSwitchView struct {
 	ExpectedVersion int
 	From            MarketText
 	To              MarketText
+	NamesUntrusted  bool
 }
 
 type marketSnapshotView struct {
@@ -798,6 +799,7 @@ func buildSwitchView(s *Session, res MarketChoiceResult, contractID, requestType
 	sw := &marketSwitchView{
 		CSRF: s.CSRF, ContractID: contractID, From: res.From, To: res.To,
 		ExpectedVersion: res.Current.Version,
+		NamesUntrusted:  res.From.Untrusted || res.To.Untrusted,
 	}
 	if !res.Switched {
 		sw.Message = "This is already your saved choice."

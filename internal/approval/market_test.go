@@ -454,6 +454,38 @@ func TestMarketPinSwitchBackAndLockWriteUserTrailRows(t *testing.T) {
 	}
 }
 
+func TestMarketSwitchResultEscapesAndLabelsProviderNames(t *testing.T) {
+	now := time.Date(2026, 12, 23, 6, 10, 0, 0, time.UTC)
+	malicious := `<script>alert('switch')</script>`
+	md := newFakeMarketData()
+	md.board = marketTestBoard()
+	md.contracts = md.board.Contracts
+	md.prefs["ct_1"] = MarketPreference{
+		ContractID: "ct_1", Mode: "pinned", OfferID: "of_a", Offer: fakeProvider(malicious),
+		Fallback: "next_best", RequestType: "chat", Version: 1,
+	}
+	_, _, b := newMarketTestHandler(t, &now, "u_m", md)
+	pin := url.Values{
+		"_csrf": {b.csrf}, "contract_id": {"ct_1"}, "mode": {"pinned"},
+		"offer_id": {"of_b"}, "fallback": {"next_best"}, "request_type": {"chat"},
+		"expected_version": {"1"},
+	}
+	rec := postForm(t, b, "/market/choice", pin)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST choice status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, malicious) {
+		t.Fatal("provider name in switch result rendered as raw HTML")
+	}
+	if !strings.Contains(body, "&lt;script&gt;alert(&#39;switch&#39;)&lt;/script&gt;") {
+		t.Fatalf("provider name in switch result not escaped:\n%s", body)
+	}
+	if !strings.Contains(body, "Provider names are the providers' own text.") {
+		t.Fatal("provider names in switch result not labelled as the providers' own text")
+	}
+}
+
 func TestMarketHistoryPageAndJSONDownload(t *testing.T) {
 	now := time.Date(2026, 12, 23, 6, 10, 0, 0, time.UTC)
 	md := newFakeMarketData()
