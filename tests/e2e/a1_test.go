@@ -750,6 +750,7 @@ func a118StartAPI(t *testing.T, parent context.Context, apiBin, dsn string, extr
 		"SECURE_COOKIES=false",
 		"DEV_FAKE_PAYMENTS=true",
 		"DEV_EPHEMERAL_PLATFORM_SIGNER=true",
+		"WEBHOOK_SECRET_KEY_FILE="+e2eWebhookKeyFile(t),
 	)
 	env = append(env, extraEnv...)
 	apiCtx, cancel := context.WithCancel(parent)
@@ -811,6 +812,7 @@ func a118StartWorker(t *testing.T, ctx context.Context, workerBin, dsn, apiURL s
 		"USAGE_INTERVAL=1h",
 		"RENEWAL_INTERVAL=1h",
 		"LEASE_TIMER_INTERVAL=1h",
+		"WEBHOOK_SECRET_KEY_FILE="+e2eWebhookKeyFile(t),
 	)
 	return a118StartProcess(t, ctx, workerBin, env, "worker")
 }

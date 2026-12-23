@@ -308,8 +308,9 @@ func TestInt_A301MCPStdioAndHTTPFlow(t *testing.T) {
 	wantTools := []string{
 		"audit.export", "deploy.status", "deploy.trigger", "endpoint.get", "endpoint.key_create",
 		"endpoint.key_revoke", "events.poll", "lease.cancel", "lease.create", "lease.get",
-		"lease.list", "lease.quote", "lease.renew", "lease.search", "policy.get", "policy.propose",
-		"reports.query", "reports.summary", "wallet.get", "wallet.topup_quote",
+		"lease.list", "lease.quote", "lease.renew", "lease.search", "market.board", "market.changes",
+		"policy.get", "policy.propose", "reports.query", "reports.summary", "route.get",
+		"route.history", "route.set", "wallet.get", "wallet.topup_quote",
 	}
 	gotSorted := append([]string(nil), gotTools...)
 	sort.Strings(gotSorted)

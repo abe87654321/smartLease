@@ -324,6 +324,7 @@ func TestInt_A207NightlySummaryAndSLABreachCredit(t *testing.T) {
 		"MIGRATION_OFFER_INTERVAL=1h",
 		"WEBHOOK_INTERVAL=1h",
 		"EVENTS_RETENTION_INTERVAL=1h",
+		"WEBHOOK_SECRET_KEY_FILE="+e2eWebhookKeyFile(t),
 	)
 	workerProc := a118StartProcess(t, ctx, workerBin, workerEnv, "worker")
 	defer workerProc.stop()

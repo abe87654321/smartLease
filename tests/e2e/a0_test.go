@@ -31,6 +31,7 @@ import (
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/policy"
+	"github.com/ql/compute-lease/internal/secretenc"
 )
 
 type syncBuffer struct {
@@ -570,6 +571,17 @@ func (p *apiProcess) stop() {
 	}
 }
 
+// e2eWebhookKeyFile creates a throwaway dev-only webhook secrets key file.
+// The API fails closed at startup without WEBHOOK_SECRET_KEY_FILE.
+func e2eWebhookKeyFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "webhook-secret-keys.json")
+	if _, err := secretenc.GenerateLocalKeyFile(path, "whk-e2e", 1); err != nil {
+		t.Fatalf("generate webhook key file: %v", err)
+	}
+	return path
+}
+
 func startAPI(t *testing.T, parent context.Context, apiBin, dsn string) (string, *apiProcess) {
 	t.Helper()
 	apiCtx, cancel := context.WithCancel(parent)
@@ -590,6 +602,7 @@ func startAPI(t *testing.T, parent context.Context, apiBin, dsn string) (string,
 		"SECURE_COOKIES=false",
 		"DEV_FAKE_PAYMENTS=true",
 		"DEV_EPHEMERAL_PLATFORM_SIGNER=true",
+		"WEBHOOK_SECRET_KEY_FILE="+e2eWebhookKeyFile(t),
 	)
 	if err := cmd.Start(); err != nil {
 		cancel()
