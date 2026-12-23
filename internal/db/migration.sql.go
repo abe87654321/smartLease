@@ -11,6 +11,37 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const findPendingMigrationOfferForLease = `-- name: FindPendingMigrationOfferForLease :one
+SELECT mo.id, mo.lease_id, mo.node_id, mo.outage_started_at, mo.target_node_id,
+       mo.reason, mo.offered_at, mo.accepted_at, mo.placed_at
+FROM migration_offers mo
+JOIN leases l ON l.id = mo.lease_id
+WHERE mo.lease_id = $1
+  AND mo.node_id = l.node_id
+  AND mo.placed_at IS NULL
+ORDER BY mo.offered_at DESC, mo.id DESC
+LIMIT 1
+`
+
+// The latest unplaced offer for the lease's CURRENT source node (offers from
+// an older source node are stale after a previous placement).
+func (q *Queries) FindPendingMigrationOfferForLease(ctx context.Context, leaseID string) (MigrationOffer, error) {
+	row := q.db.QueryRow(ctx, findPendingMigrationOfferForLease, leaseID)
+	var i MigrationOffer
+	err := row.Scan(
+		&i.ID,
+		&i.LeaseID,
+		&i.NodeID,
+		&i.OutageStartedAt,
+		&i.TargetNodeID,
+		&i.Reason,
+		&i.OfferedAt,
+		&i.AcceptedAt,
+		&i.PlacedAt,
+	)
+	return i, err
+}
+
 const findReplacementNodeForOutage = `-- name: FindReplacementNodeForOutage :one
 SELECT id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat, owner_id
 FROM nodes
@@ -72,6 +103,31 @@ func (q *Queries) FindReplacementNodeForOutage(ctx context.Context, arg FindRepl
 		&i.Status,
 		&i.LastHeartbeat,
 		&i.OwnerID,
+	)
+	return i, err
+}
+
+const getMigrationOfferByIDForUpdate = `-- name: GetMigrationOfferByIDForUpdate :one
+SELECT id, lease_id, node_id, outage_started_at, target_node_id,
+       reason, offered_at, accepted_at, placed_at
+FROM migration_offers
+WHERE id = $1
+FOR UPDATE
+`
+
+func (q *Queries) GetMigrationOfferByIDForUpdate(ctx context.Context, id string) (MigrationOffer, error) {
+	row := q.db.QueryRow(ctx, getMigrationOfferByIDForUpdate, id)
+	var i MigrationOffer
+	err := row.Scan(
+		&i.ID,
+		&i.LeaseID,
+		&i.NodeID,
+		&i.OutageStartedAt,
+		&i.TargetNodeID,
+		&i.Reason,
+		&i.OfferedAt,
+		&i.AcceptedAt,
+		&i.PlacedAt,
 	)
 	return i, err
 }
@@ -224,4 +280,95 @@ func (q *Queries) ListStaleNodesForOffline(ctx context.Context, cutoff pgtype.Ti
 		return nil, err
 	}
 	return items, nil
+}
+
+const markMigrationOfferPlaced = `-- name: MarkMigrationOfferPlaced :execrows
+UPDATE migration_offers
+SET accepted_at = $2, placed_at = $2
+WHERE id = $1
+  AND placed_at IS NULL
+`
+
+type MarkMigrationOfferPlacedParams struct {
+	ID         string
+	AcceptedAt pgtype.Timestamptz
+}
+
+func (q *Queries) MarkMigrationOfferPlaced(ctx context.Context, arg MarkMigrationOfferPlacedParams) (int64, error) {
+	result, err := q.db.Exec(ctx, markMigrationOfferPlaced, arg.ID, arg.AcceptedAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const nodeMigrationPlacementBlocked = `-- name: NodeMigrationPlacementBlocked :one
+SELECT (
+    EXISTS (
+        SELECT 1 FROM node_retirements r
+        WHERE r.node_id = $1
+          AND r.status IN ('notice', 'retiring')
+          AND r.effective_at > $2::timestamptz
+    )
+    OR EXISTS (
+        SELECT 1 FROM node_availability w
+        WHERE w.node_id = $1
+          AND w.kind = 'self_use'
+          AND w.status IN ('draining', 'drained', 'active')
+    )
+)
+`
+
+type NodeMigrationPlacementBlockedParams struct {
+	NodeID  string
+	Column2 pgtype.Timestamptz
+}
+
+func (q *Queries) NodeMigrationPlacementBlocked(ctx context.Context, arg NodeMigrationPlacementBlockedParams) (pgtype.Bool, error) {
+	row := q.db.QueryRow(ctx, nodeMigrationPlacementBlocked, arg.NodeID, arg.Column2)
+	var column_1 pgtype.Bool
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
+const reassignLeaseNode = `-- name: ReassignLeaseNode :execrows
+UPDATE leases
+SET node_id = $2,
+    version = version + 1
+WHERE id = $1
+  AND state = 'active'
+  AND node_id = $3
+  AND version = $4
+`
+
+type ReassignLeaseNodeParams struct {
+	ID       string
+	NodeID   pgtype.Text
+	NodeID_2 pgtype.Text
+	Version  int32
+}
+
+func (q *Queries) ReassignLeaseNode(ctx context.Context, arg ReassignLeaseNodeParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reassignLeaseNode,
+		arg.ID,
+		arg.NodeID,
+		arg.NodeID_2,
+		arg.Version,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const releaseMigratedSourceNode = `-- name: ReleaseMigratedSourceNode :exec
+UPDATE nodes
+SET status = 'available'
+WHERE id = $1
+  AND status IN ('assigned', 'active')
+`
+
+func (q *Queries) ReleaseMigratedSourceNode(ctx context.Context, id string) error {
+	_, err := q.db.Exec(ctx, releaseMigratedSourceNode, id)
+	return err
 }

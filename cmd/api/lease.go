@@ -316,6 +316,11 @@ func writeLeaseError(w http.ResponseWriter, err error) {
 			"wait for the self-use window to end or ask the owner to cancel it")
 		e.HTTP = http.StatusConflict
 		apierr.Write(w, e)
+	case errors.Is(err, lease.ErrMigrationPlacementBlocked):
+		e := apierr.New(apierr.CodeNoCapacity, "the offered migration target node is no longer available",
+			"retry the request or wait for a new same-region migration offer")
+		e.HTTP = http.StatusConflict
+		apierr.Write(w, e)
 	case errors.Is(err, lease.ErrSlotNoCapacity):
 		// B3-05 (§6.15, Q2): no owned node admits the short-slot window —
 		// HARD 409, never pending_confirmation, nothing written.

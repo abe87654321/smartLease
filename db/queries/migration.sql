@@ -49,6 +49,63 @@ INSERT INTO migration_offers (
 )
 ON CONFLICT (lease_id, node_id, outage_started_at) DO NOTHING;
 
+-- name: FindPendingMigrationOfferForLease :one
+-- The latest unplaced offer for the lease's CURRENT source node (offers from
+-- an older source node are stale after a previous placement).
+SELECT mo.id, mo.lease_id, mo.node_id, mo.outage_started_at, mo.target_node_id,
+       mo.reason, mo.offered_at, mo.accepted_at, mo.placed_at
+FROM migration_offers mo
+JOIN leases l ON l.id = mo.lease_id
+WHERE mo.lease_id = $1
+  AND mo.node_id = l.node_id
+  AND mo.placed_at IS NULL
+ORDER BY mo.offered_at DESC, mo.id DESC
+LIMIT 1;
+
+-- name: GetMigrationOfferByIDForUpdate :one
+SELECT id, lease_id, node_id, outage_started_at, target_node_id,
+       reason, offered_at, accepted_at, placed_at
+FROM migration_offers
+WHERE id = $1
+FOR UPDATE;
+
+-- name: MarkMigrationOfferPlaced :execrows
+UPDATE migration_offers
+SET accepted_at = $2, placed_at = $2
+WHERE id = $1
+  AND placed_at IS NULL;
+
+-- name: NodeMigrationPlacementBlocked :one
+SELECT (
+    EXISTS (
+        SELECT 1 FROM node_retirements r
+        WHERE r.node_id = $1
+          AND r.status IN ('notice', 'retiring')
+          AND r.effective_at > $2::timestamptz
+    )
+    OR EXISTS (
+        SELECT 1 FROM node_availability w
+        WHERE w.node_id = $1
+          AND w.kind = 'self_use'
+          AND w.status IN ('draining', 'drained', 'active')
+    )
+);
+
+-- name: ReassignLeaseNode :execrows
+UPDATE leases
+SET node_id = $2,
+    version = version + 1
+WHERE id = $1
+  AND state = 'active'
+  AND node_id = $3
+  AND version = $4;
+
+-- name: ReleaseMigratedSourceNode :exec
+UPDATE nodes
+SET status = 'available'
+WHERE id = $1
+  AND status IN ('assigned', 'active');
+
 -- name: FindReplacementNodeForOutage :one
 -- Same-region replacement candidate. B3-SEC-FIX: a node under an active
 -- retirement notice/retiring row is already excluded from admission (B3-07)

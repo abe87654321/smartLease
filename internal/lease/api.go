@@ -454,6 +454,14 @@ func (s *Service) RequestMigration(ctx context.Context, leaseID, agentID string)
 		}
 		return TransitionResult{}, err
 	}
+	if tr, handled, err := s.acceptPendingMigrationOffer(ctx, tx, q, pre, now); err != nil {
+		return TransitionResult{}, err
+	} else if handled {
+		if err := tx.Commit(ctx); err != nil {
+			return TransitionResult{}, err
+		}
+		return tr, nil
+	}
 	if row.State != StateActive {
 		return TransitionResult{}, ErrInvalidStateTransition
 	}

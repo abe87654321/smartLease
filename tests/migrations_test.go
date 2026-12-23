@@ -1243,6 +1243,29 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	assertGooseVersion(t, ctx, db, 40)
 
+	// 0041: migration placement accepted_at/placed_at columns + CHECK.
+	if err := goose.UpToContext(ctx, db, dir, 41); err != nil {
+		t.Fatalf("goose up to 41: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 41)
+	var placementCols int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'migration_offers' AND column_name IN ('accepted_at','placed_at')`).Scan(&placementCols); err != nil || placementCols != 2 {
+		t.Fatalf("0041 placement columns = %d err=%v, want 2", placementCols, err)
+	}
+	if err := goose.DownToContext(ctx, db, dir, 40); err != nil {
+		t.Fatalf("goose down to 40: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 40)
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'migration_offers' AND column_name IN ('accepted_at','placed_at')`).Scan(&placementCols); err != nil || placementCols != 0 {
+		t.Fatalf("0041 down placement columns = %d err=%v, want 0", placementCols, err)
+	}
+	if err := goose.UpToContext(ctx, db, dir, 41); err != nil {
+		t.Fatalf("goose up to 41 after down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 41)
+
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
 		t.Fatalf("goose down to 0: %v", err)
