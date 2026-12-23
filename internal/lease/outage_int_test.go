@@ -109,6 +109,46 @@ func TestOutageContractFixtureBuilds(t *testing.T) {
 	}
 }
 
+func TestInt_NodeOfflineTimeoutConfigurable(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	t0 := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	outageExec(t, ctx, pool, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`)
+	nodeID := "nd_tmo_" + suffix
+	outageExec(t, ctx, pool, `INSERT INTO nodes
+		(id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'available', $3)`,
+		nodeID, fmt.Sprintf("sha256:%064x", time.Now().UnixNano()%1_000_000_000), t0)
+
+	clock := t0.Add(5 * time.Minute)
+	svc, err := lease.NewRenewalService(pool, pricing.DefaultCatalog(), lease.Config{
+		AppBaseURL: "https://app.ql.example",
+		Now:        func() time.Time { return clock },
+		// Configured well above the 2-minute default: 5 minutes without a
+		// heartbeat must not mark the node offline yet.
+		NodeOfflineTimeout: 10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewRenewalService: %v", err)
+	}
+	if _, err := svc.RunOutageMigrationOffers(ctx); err != nil {
+		t.Fatalf("5m sweep: %v", err)
+	}
+	var status string
+	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, nodeID).Scan(&status); err != nil || status != "available" {
+		t.Fatalf("node status at 5m with 10m timeout = %q err=%v, want available", status, err)
+	}
+	clock = t0.Add(10*time.Minute + time.Second)
+	if _, err := svc.RunOutageMigrationOffers(ctx); err != nil {
+		t.Fatalf("10m+1s sweep: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, nodeID).Scan(&status); err != nil || status != "offline" {
+		t.Fatalf("node status at 10m+1s with 10m timeout = %q err=%v, want offline", status, err)
+	}
+}
+
 func TestInt_SiteOutageMigrationOfferSameRegion(t *testing.T) {
 	ctx := context.Background()
 	pool := openLeaseTestPool(t)

@@ -283,6 +283,32 @@ func TestPendingSubjectIncludesCapReasons(t *testing.T) {
 	}
 }
 
+func TestNewServiceNodeOfflineTimeout(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := contract.NewFileSignerFromKey(priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mk := func(cfg Config) *Service {
+		t.Helper()
+		cfg.AppBaseURL = "https://app.ql.example"
+		svc, err := NewService(stubBeginner{}, pricing.DefaultCatalog(), signer, cfg)
+		if err != nil {
+			t.Fatalf("NewService: %v", err)
+		}
+		return svc
+	}
+	if got := mk(Config{}).nodeOfflineTmo; got != NodeOfflineTimeout {
+		t.Fatalf("default nodeOfflineTmo = %v, want %v", got, NodeOfflineTimeout)
+	}
+	if got := mk(Config{NodeOfflineTimeout: 5 * time.Minute}).nodeOfflineTmo; got != 5*time.Minute {
+		t.Fatalf("configured nodeOfflineTmo = %v, want 5m", got)
+	}
+}
+
 func TestNewServiceValidation(t *testing.T) {
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

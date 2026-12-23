@@ -89,7 +89,7 @@ func (s *Service) markStaleNodesOffline(ctx context.Context, now time.Time) erro
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := db.New(tx)
-	stale, err := q.ListStaleNodesForOffline(ctx, ts(now.Add(-NodeOfflineTimeout)))
+	stale, err := q.ListStaleNodesForOffline(ctx, ts(now.Add(-s.nodeOfflineTmo)))
 	if err != nil {
 		return fmt.Errorf("lease: list stale nodes: %w", err)
 	}

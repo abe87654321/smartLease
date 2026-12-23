@@ -114,6 +114,10 @@ type Config struct {
 	// forwarded to the in-transaction settlements the lease service runs
 	// (cancel, renewal ticks, suspended release, scheduling-fail).
 	OwnerRevenueShareBPS int
+	// NodeOfflineTimeout is how long a node may go without a heartbeat before
+	// the outage sweeper marks it offline (default NodeOfflineTimeout, env
+	// NODE_OFFLINE_TIMEOUT). <= 0 uses the default.
+	NodeOfflineTimeout time.Duration
 }
 
 // RenewalOverride optionally overrides the policy renewal snapshot for a lease.
@@ -187,6 +191,7 @@ type Service struct {
 	confirmationTTL time.Duration
 	minSlotHours    int
 	ownerShareBPS   int
+	nodeOfflineTmo  time.Duration
 }
 
 // NewService validates dependencies and builds the lease service.
@@ -226,6 +231,9 @@ func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 	if err := billing.ValidateOwnerRevenueShareBPS(cfg.OwnerRevenueShareBPS); err != nil {
 		return nil, err
 	}
+	if cfg.NodeOfflineTimeout <= 0 {
+		cfg.NodeOfflineTimeout = NodeOfflineTimeout
+	}
 	return &Service{
 		db:              beginner,
 		catalog:         catalog,
@@ -235,6 +243,7 @@ func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 		confirmationTTL: cfg.ConfirmationTTL,
 		minSlotHours:    cfg.MinSlotHours,
 		ownerShareBPS:   cfg.OwnerRevenueShareBPS,
+		nodeOfflineTmo:  cfg.NodeOfflineTimeout,
 	}, nil
 }
 

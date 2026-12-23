@@ -39,6 +39,7 @@ const (
 	defaultBillingInterval         = 5 * time.Minute
 	defaultUsageInterval           = time.Minute
 	defaultConfirmExpireInterval   = time.Minute
+	defaultNodeOfflineTimeout      = 2 * time.Minute
 	defaultRenewalInterval         = 5 * time.Minute
 	defaultLeaseTimerInterval      = time.Minute
 	defaultEventsRetentionInterval = time.Hour
@@ -123,7 +124,11 @@ type Config struct {
 	LeaseTimerInterval time.Duration
 	// ConfirmExpireInterval is the confirmations.expire (IMPLEMENTATION
 	// §4.2) job cadence: expire past-deadline pending confirmations.
-	ConfirmExpireInterval   time.Duration
+	ConfirmExpireInterval time.Duration
+	// NodeOfflineTimeout is how long a node may go without a heartbeat before
+	// the outage sweeper marks it offline (env NODE_OFFLINE_TIMEOUT, default
+	// 2 minutes).
+	NodeOfflineTimeout      time.Duration
 	EventsRetentionInterval time.Duration
 	WebhookInterval         time.Duration
 	SLAProbeInterval        time.Duration
@@ -265,7 +270,11 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	ConfirmExpireInterval, err := parsePositiveDuration("CONFIRMATIONS_EXPIRE_INTERVAL", os.Getenv("CONFIRMATIONS_EXPIRE_INTERVAL"), defaultConfirmExpireInterval)
+	confirmationsExpireInterval, err := parsePositiveDuration("CONFIRMATIONS_EXPIRE_INTERVAL", os.Getenv("CONFIRMATIONS_EXPIRE_INTERVAL"), defaultConfirmExpireInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	nodeOfflineTimeout, err := parsePositiveDuration("NODE_OFFLINE_TIMEOUT", os.Getenv("NODE_OFFLINE_TIMEOUT"), defaultNodeOfflineTimeout)
 	if err != nil {
 		return Config{}, err
 	}
@@ -395,7 +404,8 @@ func configFromEnv() (Config, error) {
 		UsageInterval:            usageInterval,
 		RenewalInterval:          renewalInterval,
 		LeaseTimerInterval:       leaseTimerInterval,
-		ConfirmExpireInterval:    ConfirmExpireInterval,
+		ConfirmExpireInterval:    confirmationsExpireInterval,
+		NodeOfflineTimeout:       nodeOfflineTimeout,
 		EventsRetentionInterval:  eventsRetentionInterval,
 		WebhookInterval:          webhookInterval,
 		SLAProbeInterval:         slaProbeInterval,
@@ -446,6 +456,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.ConfirmExpireInterval <= 0 {
 		cfg.ConfirmExpireInterval = defaultConfirmExpireInterval
+	}
+	if cfg.NodeOfflineTimeout <= 0 {
+		cfg.NodeOfflineTimeout = defaultNodeOfflineTimeout
 	}
 	if cfg.EventsRetentionInterval <= 0 {
 		cfg.EventsRetentionInterval = defaultEventsRetentionInterval
@@ -533,6 +546,7 @@ func runLoop(ctx context.Context, cfg Config) error {
 		// B3-08: renewal-tick / suspended-release / scheduling-fail
 		// settlements attribute owner revenue in the same transaction.
 		OwnerRevenueShareBPS: cfg.OwnerRevenueShareBPS,
+		NodeOfflineTimeout:   cfg.NodeOfflineTimeout,
 	})
 	if err != nil {
 		return err
@@ -577,6 +591,7 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"renewal_interval", cfg.RenewalInterval.String(),
 		"lease_timer_interval", cfg.LeaseTimerInterval.String(),
 		"confirmations_expire_interval", cfg.ConfirmExpireInterval.String(),
+		"node_offline_timeout", cfg.NodeOfflineTimeout.String(),
 		"events_retention_interval", cfg.EventsRetentionInterval.String(),
 		"webhook_interval", cfg.WebhookInterval.String(),
 		"sla_probe_interval", cfg.SLAProbeInterval.String(),

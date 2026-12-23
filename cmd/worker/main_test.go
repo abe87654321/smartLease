@@ -50,6 +50,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("RENEWAL_INTERVAL", "")
 	t.Setenv("LEASE_TIMER_INTERVAL", "")
 	t.Setenv("CONFIRMATIONS_EXPIRE_INTERVAL", "")
+	t.Setenv("NODE_OFFLINE_TIMEOUT", "")
 	t.Setenv("EVENTS_RETENTION_INTERVAL", "")
 	t.Setenv("WEBHOOK_INTERVAL", "")
 	t.Setenv("SLA_PROBE_INTERVAL", "")
@@ -81,6 +82,7 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.RenewalInterval != defaultRenewalInterval ||
 		cfg.LeaseTimerInterval != defaultLeaseTimerInterval ||
 		cfg.ConfirmExpireInterval != defaultConfirmExpireInterval ||
+		cfg.NodeOfflineTimeout != defaultNodeOfflineTimeout ||
 		cfg.EventsRetentionInterval != defaultEventsRetentionInterval ||
 		cfg.WebhookInterval != defaultWebhookInterval ||
 		cfg.SLAProbeInterval != defaultSLAProbeInterval ||
@@ -112,6 +114,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("RENEWAL_INTERVAL", "2m")
 	t.Setenv("LEASE_TIMER_INTERVAL", "15s")
 	t.Setenv("CONFIRMATIONS_EXPIRE_INTERVAL", "25s")
+	t.Setenv("NODE_OFFLINE_TIMEOUT", "3m")
 	t.Setenv("EVENTS_RETENTION_INTERVAL", "10m")
 	t.Setenv("WEBHOOK_INTERVAL", "2s")
 	t.Setenv("SLA_PROBE_INTERVAL", "45s")
@@ -140,7 +143,7 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatalf("configFromEnv custom: %v", err)
 	}
 	if cfg.Interval != 30*time.Second || cfg.UsageInterval != 45*time.Second || cfg.RenewalInterval != 2*time.Minute ||
-		cfg.LeaseTimerInterval != 15*time.Second || cfg.ConfirmExpireInterval != 25*time.Second || cfg.EventsRetentionInterval != 10*time.Minute ||
+		cfg.LeaseTimerInterval != 15*time.Second || cfg.ConfirmExpireInterval != 25*time.Second || cfg.NodeOfflineTimeout != 3*time.Minute || cfg.EventsRetentionInterval != 10*time.Minute ||
 		cfg.WebhookInterval != 2*time.Second ||
 		cfg.SLAProbeInterval != 45*time.Second || cfg.SLASettleInterval != 90*time.Second ||
 		cfg.MigrationOfferInterval != 2*time.Minute ||
@@ -220,13 +223,14 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	t.Setenv("PERF_ENABLED", "")
 
-	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "CONFIRMATIONS_EXPIRE_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL", "MARKETDATA_IMPORT_INTERVAL", "PERF_HEALTH_INTERVAL", "PERF_SCORE_INTERVAL", "PERF_RETENTION_INTERVAL"} {
+	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "CONFIRMATIONS_EXPIRE_INTERVAL", "NODE_OFFLINE_TIMEOUT", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL", "MARKETDATA_IMPORT_INTERVAL", "PERF_HEALTH_INTERVAL", "PERF_SCORE_INTERVAL", "PERF_RETENTION_INTERVAL"} {
 		for _, bad := range []string{"garbage", "0s", "-5s"} {
 			t.Setenv("BILLING_INTERVAL", "")
 			t.Setenv("USAGE_INTERVAL", "")
 			t.Setenv("RENEWAL_INTERVAL", "")
 			t.Setenv("LEASE_TIMER_INTERVAL", "")
 			t.Setenv("CONFIRMATIONS_EXPIRE_INTERVAL", "")
+			t.Setenv("NODE_OFFLINE_TIMEOUT", "")
 			t.Setenv("EVENTS_RETENTION_INTERVAL", "")
 			t.Setenv("WEBHOOK_INTERVAL", "")
 			t.Setenv("SLA_PROBE_INTERVAL", "")
