@@ -31,6 +31,8 @@ type fakeAccountData struct {
 	statementMonths map[string][]string
 	statementErr    func(walletID, month string) error
 	monthsErr       error
+	models          AccountModelsData
+	modelsErr       error
 }
 
 func (f *fakeAccountData) AccountWallets(_ context.Context, userID string) ([]AccountWallet, error) {
@@ -76,6 +78,13 @@ func (f *fakeAccountData) AccountStatementMonths(_ context.Context, _ string, wa
 		return nil, f.monthsErr
 	}
 	return append([]string(nil), f.statementMonths[walletID]...), nil
+}
+
+func (f *fakeAccountData) AccountModels(_ context.Context, _ string) (AccountModelsData, error) {
+	if f.modelsErr != nil {
+		return AccountModelsData{}, f.modelsErr
+	}
+	return f.models, nil
 }
 
 func newAccountTestHandler(t *testing.T, now *time.Time, ad AccountData) (*Handler, *Service, *fakeApprovalStore, *testBrowser) {

@@ -172,6 +172,23 @@ WHERE region_id = sqlc.arg(region_id)
   AND (sqlc.arg(recipe_id)::text = '' OR recipe_id = sqlc.arg(recipe_id)::text)
 ORDER BY recipe_id, id DESC;
 
+-- name: ListAccountProviderHours :many
+-- C3-02 Models page: 24 hourly bars per offer from the board window. Only
+-- the counted outcomes (Appendix B3) are counted; draining/cap_reached/
+-- client_error/platform_error produce no check row.
+SELECT offer_id,
+       floor(extract(epoch FROM round_at - sqlc.arg(since)::timestamptz) / 3600)::int AS hour_index,
+       count(*) FILTER (WHERE outcome IN ('ok','short_output','http_5xx','too_busy','timeout','broken_stream','connect_error'))::int AS checks,
+       count(*) FILTER (WHERE outcome IN ('http_5xx','too_busy','timeout','broken_stream','connect_error'))::int AS failures
+FROM perf_samples
+WHERE region_id = sqlc.arg(region_id)::text
+  AND recipe_id = sqlc.arg(recipe_id)::text
+  AND request_type = 'chat'
+  AND round_at >= sqlc.arg(since)::timestamptz
+  AND round_at < sqlc.arg(since)::timestamptz + interval '24 hours'
+GROUP BY offer_id, hour_index
+ORDER BY offer_id, hour_index;
+
 -- name: ListPerfSamplesForOfferEvidence :many
 -- B5-09 evidence read: checks for one offer inside the board window, oldest
 -- first with an id cursor. Deployment/node ids stay internal for label

@@ -167,6 +167,9 @@ type Config struct {
 	CompanyLegalName string
 	CompanyAddress   string
 	CompanyRegNo     string
+	// AccountShowChecks gates the Models-page provider success/speed table
+	// (env ACCOUNT_SHOW_CHECKS=on|off, default off).
+	AccountShowChecks bool
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -440,14 +443,15 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		return nil, err
 	}
 	linkHandler, err := approval.NewHandler(approval.HandlerConfig{
-		Service:          approvalSvc,
-		Codec:            codec,
-		SecureCookies:    cfg.SecureCookies,
-		CodeLimiter:      codeLimiter,
-		Logger:           cfg.Logger,
-		CompanyLegalName: cfg.CompanyLegalName,
-		CompanyAddress:   cfg.CompanyAddress,
-		CompanyRegNo:     cfg.CompanyRegNo,
+		Service:           approvalSvc,
+		Codec:             codec,
+		SecureCookies:     cfg.SecureCookies,
+		CodeLimiter:       codeLimiter,
+		Logger:            cfg.Logger,
+		CompanyLegalName:  cfg.CompanyLegalName,
+		CompanyAddress:    cfg.CompanyAddress,
+		CompanyRegNo:      cfg.CompanyRegNo,
+		AccountShowChecks: cfg.AccountShowChecks,
 	})
 	if err != nil {
 		return nil, err
@@ -466,11 +470,6 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	if cfg.marketConsole != nil {
 		linkHandler.SetMarketData(cfg.marketConsole)
 	}
-	// Customer account console (C1-01): keep /account routes unregistered in
-	// handler tests that pass a nil approval store; production wires the store.
-	if approvalStore != nil {
-		linkHandler.SetAccountData(accountData{store: approvalStore, svc: cfg.accountService})
-	}
 	limiter, err := ratelimit.New(cfg.RateLimitPerMinute, time.Minute)
 	if err != nil {
 		return nil, err
@@ -478,6 +477,15 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	catalog, err := pricing.NewDefaultCatalog()
 	if err != nil {
 		return nil, fmt.Errorf("catalog seed: %w", err)
+	}
+	// Customer account console (C1-01): keep /account routes unregistered in
+	// handler tests that pass a nil approval store; production wires the store.
+	if approvalStore != nil {
+		data := accountData{store: approvalStore, svc: cfg.accountService, catalog: catalog, now: cfg.Now}
+		if ps, ok := approvalStore.(accountPerfStore); ok {
+			data.perf = ps
+		}
+		linkHandler.SetAccountData(data)
 	}
 	if cfg.ask == nil && cfg.reports != nil {
 		model := cfg.AskModel

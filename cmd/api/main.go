@@ -183,6 +183,17 @@ func configFromEnv() (Config, error) {
 		CompanyAddress:   strings.TrimSpace(os.Getenv("COMPANY_ADDRESS")),
 		CompanyRegNo:     strings.TrimSpace(os.Getenv("COMPANY_REG_NO")),
 	}
+	// ACCOUNT_SHOW_CHECKS (C3-02): provider success/speed on the Models page
+	// is DEFAULT OFF until the owner enables it after the B5-08 private run.
+	if raw := strings.TrimSpace(os.Getenv("ACCOUNT_SHOW_CHECKS")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "on", "true", "1":
+			cfg.AccountShowChecks = true
+		case "off", "false", "0":
+		default:
+			return Config{}, errors.New("ACCOUNT_SHOW_CHECKS must be on or off")
+		}
+	}
 	if rpid := strings.TrimSpace(os.Getenv("WEBAUTHN_RPID")); rpid != "" {
 		cfg.RPID = rpid
 	}

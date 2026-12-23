@@ -8,15 +8,30 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"strings"
+	"time"
 
 	"github.com/ql/compute-lease/internal/account"
 	"github.com/ql/compute-lease/internal/approval"
+	"github.com/ql/compute-lease/internal/db"
+	perfpkg "github.com/ql/compute-lease/internal/perf"
+	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/region"
 )
 
+type accountPerfStore interface {
+	GetAccountLatestBoard(ctx context.Context, regionID, recipeID string) (db.BoardSnapshot, error)
+	ListAccountProviderHours(ctx context.Context, regionID, recipeID string, since time.Time) ([]db.ListAccountProviderHoursRow, error)
+}
+
 type accountData struct {
-	store approval.Store
-	svc   *account.Service
+	store   approval.Store
+	svc     *account.Service
+	catalog *pricing.Catalog
+	perf    accountPerfStore
+	now     func() time.Time
 }
 
 func (a accountData) AccountWallets(ctx context.Context, userID string) ([]approval.AccountWallet, error) {
@@ -105,4 +120,161 @@ func (a accountData) AccountStatementMonths(ctx context.Context, userID, walletI
 		return nil, mapAccountError(err)
 	}
 	return months, nil
+}
+
+func (a accountData) AccountModels(ctx context.Context, userID string) (approval.AccountModelsData, error) {
+	if a.catalog == nil {
+		return approval.AccountModelsData{}, approval.ErrConsoleNotFound
+	}
+	wallets, err := a.store.ListWalletsByUser(ctx, userID)
+	if err != nil {
+		return approval.AccountModelsData{}, err
+	}
+	walletRegions := make(map[string]bool, len(wallets))
+	walletZones := make([]string, 0, len(wallets))
+	seenWalletZone := make(map[string]bool)
+	for _, w := range wallets {
+		walletRegions[w.RegionID] = true
+		if !seenWalletZone[w.RegionID] {
+			seenWalletZone[w.RegionID] = true
+			walletZones = append(walletZones, w.RegionID)
+		}
+	}
+	modelsByID := make(map[string]pricing.Model)
+	for _, m := range a.catalog.Models() {
+		modelsByID[m.Model] = m
+	}
+	regions := a.catalog.Regions()
+	pricesByZone := make(map[string]map[string]pricing.UsagePrice, len(regions))
+	for _, reg := range regions {
+		prices, perr := a.catalog.TokenMarket(reg.ID)
+		if perr != nil {
+			continue
+		}
+		byModel := make(map[string]pricing.UsagePrice, len(prices))
+		for _, p := range prices {
+			byModel[p.Model] = p
+		}
+		pricesByZone[reg.ID] = byModel
+	}
+	priceFor := func(zoneID, model string) approval.AccountZonePrice {
+		zoneName := region.DisplayName(zoneID)
+		reg, _ := region.DefaultRegistry().Get(zoneID)
+		out := approval.AccountZonePrice{ZoneID: zoneID, ZoneName: zoneName, Currency: string(reg.Currency)}
+		p, ok := pricesByZone[zoneID][model]
+		if !ok {
+			return out
+		}
+		out.HasPrice = true
+		out.Currency = string(p.Per1MIn.Currency())
+		out.In = p.Per1MIn.ValueString()
+		out.Out = p.Per1MOut.ValueString()
+		out.Cache = p.Per1MCache.ValueString()
+		return out
+	}
+	data := approval.AccountModelsData{
+		WalletZones: walletZones,
+		Blocks:      make(map[string][]approval.AccountModelBlock, len(regions)),
+	}
+	for _, reg := range regions {
+		data.Zones = append(data.Zones, approval.AccountZone{
+			ID: reg.ID, Name: region.DisplayName(reg.ID), Enabled: reg.Enabled, HasWallet: walletRegions[reg.ID],
+		})
+		recipes, rerr := a.catalog.Recipes(reg.ID)
+		if rerr != nil {
+			continue
+		}
+		blocks := make([]approval.AccountModelBlock, 0, len(recipes))
+		for _, rc := range recipes {
+			model := modelsByID[rc.Model]
+			block := approval.AccountModelBlock{
+				RecipeID: rc.RecipeID, Model: rc.Model, DisplayName: model.DisplayName,
+				Quant: rc.Quant, Description: model.Description, CtxIn: rc.CtxIn, CtxOut: rc.CtxOut,
+				Price: priceFor(reg.ID, rc.Model),
+			}
+			if block.DisplayName == "" {
+				block.DisplayName = rc.Model
+			}
+			for _, other := range regions {
+				if other.ID == reg.ID {
+					continue
+				}
+				block.OtherZones = append(block.OtherZones, priceFor(other.ID, rc.Model))
+			}
+			if a.perf != nil {
+				if snap, serr := a.perf.GetAccountLatestBoard(ctx, reg.ID, rc.RecipeID); serr == nil {
+					a.fillAccountProviders(ctx, reg.ID, rc.RecipeID, snap, &block)
+				}
+			}
+			blocks = append(blocks, block)
+		}
+		data.Blocks[reg.ID] = blocks
+	}
+	return data, nil
+}
+
+func (a accountData) fillAccountProviders(ctx context.Context, regionID, recipeID string, snap db.BoardSnapshot, block *approval.AccountModelBlock) {
+	var board perfpkg.Board
+	if err := json.Unmarshal(snap.Body, &board); err != nil {
+		return
+	}
+	if snap.ComputedAt.Valid {
+		block.BoardUpdatedAt = snap.ComputedAt.Time.UTC()
+		if now := a.now(); !now.IsZero() && now.Sub(snap.ComputedAt.Time) > 15*time.Minute {
+			block.BoardStale = true
+		}
+	}
+	since := time.Time{}
+	if snap.WindowStart.Valid {
+		since = snap.WindowStart.Time.UTC()
+	} else if snap.ComputedAt.Valid {
+		since = snap.ComputedAt.Time.UTC().Add(-24 * time.Hour)
+	}
+	hoursByOffer := map[string][]approval.AccountProviderHour{}
+	for i := range board.Offers {
+		hoursByOffer[board.Offers[i].OfferID] = make([]approval.AccountProviderHour, 24)
+		for h := range hoursByOffer[board.Offers[i].OfferID] {
+			hoursByOffer[board.Offers[i].OfferID][h] = approval.AccountProviderHour{State: "none"}
+		}
+	}
+	if rows, err := a.perf.ListAccountProviderHours(ctx, regionID, recipeID, since); err == nil {
+		for _, h := range rows {
+			if h.HourIndex < 0 || h.HourIndex >= 24 || h.Checks <= 0 {
+				continue
+			}
+			hs := hoursByOffer[h.OfferID]
+			if hs == nil {
+				continue
+			}
+			state := "ok"
+			if h.Failures > 0 {
+				state = "fail"
+			}
+			hs[h.HourIndex] = approval.AccountProviderHour{State: state}
+		}
+	}
+	for _, offer := range board.Offers {
+		name := strings.TrimSpace(offer.ProviderName)
+		untrusted := false
+		if name == "" {
+			name = "Harbor Compute"
+		} else if !offer.Platform {
+			untrusted = true
+		}
+		hours := hoursByOffer[offer.OfferID]
+		if hours == nil {
+			hours = make([]approval.AccountProviderHour, 24)
+			for i := range hours {
+				hours[i] = approval.AccountProviderHour{State: "none"}
+			}
+		}
+		block.Providers = append(block.Providers, approval.AccountProviderRow{
+			Name: name, Untrusted: untrusted,
+			Up:    offer.NodeCount > 0 && offer.NodesUp > 0,
+			Hours: hours, Checks: offer.Checks, Failures: offer.Failures,
+			Rounds: offer.Rounds, SuccessPct: offer.SuccessPct,
+			FirstWordMS: offer.FirstWordMS, TypicalMS: offer.TypicalMS,
+			ButtonLabel: "How to use",
+		})
+	}
 }

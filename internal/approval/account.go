@@ -69,6 +69,72 @@ type AccountStatement struct {
 	Number string
 }
 
+// AccountZone is one region shown on the Models page. Enabled and HasWallet
+// decide visibility (disabled zones appear only when the user has a wallet).
+type AccountZone struct {
+	ID        string
+	Name      string
+	Enabled   bool
+	HasWallet bool
+}
+
+// AccountZonePrice is one zone's per-1M-token price for a recipe's model.
+type AccountZonePrice struct {
+	ZoneID   string
+	ZoneName string
+	Currency string
+	In       string
+	Out      string
+	Cache    string
+	HasPrice bool
+}
+
+// AccountProviderHour is one of the 24 hourly check bars for an offer:
+// State is "ok", "fail" or "none".
+type AccountProviderHour struct {
+	State string
+}
+
+// AccountProviderRow is one provider in a model block's checks table.
+type AccountProviderRow struct {
+	Name        string
+	Untrusted   bool
+	Up          bool
+	Hours       []AccountProviderHour
+	Checks      int
+	Failures    int
+	Rounds      int
+	SuccessPct  string
+	FirstWordMS *int64
+	TypicalMS   *int64
+	ButtonLabel string
+}
+
+// AccountModelBlock is one recipe block on the Models page.
+type AccountModelBlock struct {
+	RecipeID       string
+	Model          string
+	DisplayName    string
+	Quant          string
+	Description    string
+	CtxIn          int
+	CtxOut         int
+	Price          AccountZonePrice
+	OtherZones     []AccountZonePrice
+	Providers      []AccountProviderRow
+	BoardUpdatedAt time.Time
+	BoardStale     bool
+}
+
+// AccountModelsData is the catalog view for the Models page. Blocks are keyed
+// by zone id; the adapter supplies all regions/recipes/prices (finished
+// decimal strings); the approval handler applies visibility/sort rules.
+type AccountModelsData struct {
+	Zones       []AccountZone
+	WalletZones []string
+	Blocks      map[string][]AccountModelBlock
+}
+
 // AccountData is the account console backend boundary. Every method takes the
 // authenticated session user id first; reads/writes must be scoped to that
 // user (hard rule 10). The interface grows as later console tasks land.
@@ -77,6 +143,7 @@ type AccountData interface {
 	AccountBilling(ctx context.Context, userID, walletID, month string) (AccountBilling, error)
 	AccountStatement(ctx context.Context, userID, walletID, month string) (AccountStatement, error)
 	AccountStatementMonths(ctx context.Context, userID, walletID string) ([]string, error)
+	AccountModels(ctx context.Context, userID string) (AccountModelsData, error)
 }
 
 // SetAccountData wires the account console backend. Nil leaves the /account
@@ -239,10 +306,6 @@ func (h *Handler) renderAccountPage(w http.ResponseWriter, r *http.Request, acti
 		return
 	}
 	h.render(w, http.StatusOK, tmpl, accountPageView{CSRF: s.CSRF, Active: active, Wallets: wallets})
-}
-
-func (h *Handler) handleAccountModels(w http.ResponseWriter, r *http.Request) {
-	h.renderAccountPage(w, r, "models", "account_models.html")
 }
 
 func (h *Handler) handleAccountSettings(w http.ResponseWriter, r *http.Request) {

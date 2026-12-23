@@ -37,6 +37,10 @@ type HandlerConfig struct {
 	CompanyLegalName string
 	CompanyAddress   string
 	CompanyRegNo     string
+	// AccountShowChecks gates the Models-page provider success/speed table
+	// (env ACCOUNT_SHOW_CHECKS=on|off, default off until the B5-08 private
+	// run finishes).
+	AccountShowChecks bool
 }
 
 // Handler serves the server-rendered /link approval pages and WebAuthn
@@ -44,17 +48,18 @@ type HandlerConfig struct {
 // B3-09 lessor owner console (/owner…) and the audited admin console
 // (/admin…).
 type Handler struct {
-	svc              *Service
-	codec            *SessionCodec
-	secure           bool
-	codeLimiter      *ratelimit.Limiter
-	logger           *slog.Logger
-	console          ConsoleData
-	market           MarketData
-	account          AccountData
-	companyLegalName string
-	companyAddress   string
-	companyRegNo     string
+	svc               *Service
+	codec             *SessionCodec
+	secure            bool
+	codeLimiter       *ratelimit.Limiter
+	logger            *slog.Logger
+	console           ConsoleData
+	market            MarketData
+	account           AccountData
+	companyLegalName  string
+	companyAddress    string
+	companyRegNo      string
+	showAccountChecks bool
 }
 
 // NewHandler validates config and builds the handler.
@@ -77,6 +82,7 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 	return &Handler{
 		svc: cfg.Service, codec: cfg.Codec, secure: cfg.SecureCookies, codeLimiter: limiter, logger: logger,
 		companyLegalName: cfg.CompanyLegalName, companyAddress: cfg.CompanyAddress, companyRegNo: cfg.CompanyRegNo,
+		showAccountChecks: cfg.AccountShowChecks,
 	}, nil
 }
 

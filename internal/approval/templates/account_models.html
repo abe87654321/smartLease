@@ -10,7 +10,75 @@
 {{template "account_header" .}}
 <main class="account-main">
 <h1>Models</h1>
-{{template "account_no_wallet" .}}
+{{if not .HasWallets}}
+<section class="account-empty" aria-label="No wallet">
+  <p>You have no wallet yet.</p>
+  <p><a href="/link">Connect an agent</a> to create your wallet and passkey.</p>
+</section>
+{{end}}
+{{if .HasZones}}
+<nav class="account-wallets" aria-label="Zones">
+{{range .Zones}}<a href="/account/models?zone={{.ID}}"{{if eq .ID $.SelectedZone}} aria-current="page"{{end}}>{{.Name}}</a>{{end}}
+</nav>
+<p class="filters" aria-label="Sort models">
+  <a href="/account/models?zone={{.SelectedZone}}&amp;sort=success"{{if eq .Sort "success"}} aria-current="page"{{end}}>success</a>
+  <a href="/account/models?zone={{.SelectedZone}}&amp;sort=price"{{if eq .Sort "price"}} aria-current="page"{{end}}>price</a>
+  <a href="/account/models?zone={{.SelectedZone}}&amp;sort=time"{{if eq .Sort "time"}} aria-current="page"{{end}}>time</a>
+</p>
+<p class="muted">{{.SelectedName}}{{if not .WalletInZone}} · prices only (no wallet in this zone){{end}}</p>
+{{range .Blocks}}
+<section class="model-block" aria-labelledby="model-{{.RecipeID}}">
+  <h2 id="model-{{.RecipeID}}">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Model}}{{end}} · {{.Quant}}</h2>
+  {{if .Description}}<p>{{.Description}}</p>{{end}}
+  <p class="muted">Model {{.Model}} · context {{.CtxIn}} in / {{.CtxOut}} out</p>
+  {{if .Price.HasPrice}}
+  <dl class="prices">
+    <dt>Input per 1M</dt><dd>{{.Price.In}} {{.Price.Currency}}</dd>
+    <dt>Output per 1M</dt><dd>{{.Price.Out}} {{.Price.Currency}}</dd>
+    <dt>Cached input per 1M</dt><dd>{{.Price.Cache}} {{.Price.Currency}}</dd>
+  </dl>
+  {{else}}
+  <p><strong>No price</strong></p>
+  {{end}}
+  {{if .OtherZones}}
+  <p class="muted">Output price in other shown zones:</p>
+  <ul class="other-prices">
+  {{range .OtherZones}}<li>{{.ZoneName}}: {{if .HasPrice}}{{.Out}} {{.Currency}}{{else}}No price{{end}}</li>{{end}}
+  </ul>
+  {{end}}
+  {{if .ProviderRows}}
+  {{if .StaleNotice}}<p class="notice">{{.StaleNotice}}</p>{{end}}
+  <div class="table-wrap">
+  <table class="providers">
+    <caption>Providers serving this model ({{$.SelectedName}})</caption>
+    <thead><tr><th>Provider</th><th>Status</th><th>Last 24 hours</th><th>Success</th><th>First word</th><th>Full answer</th><th></th></tr></thead>
+    <tbody>
+    {{range $p := .ProviderRows}}<tr>
+      <td><span class="provider-name">{{$p.Name}}</span>{{if $p.Untrusted}} <span class="label">name chosen by the provider</span>{{end}}</td>
+      <td>{{$p.UpText}}</td>
+      <td>
+        <svg class="hours" width="170" height="24" role="img" aria-label="{{$p.AriaText}}">
+          {{range $p.Hours}}<rect class="{{.Class}}" x="{{.X}}" y="{{if eq .Class "hour-fail"}}8{{else if eq .Class "hour-ok"}}0{{else}}18{{end}}" width="5" height="{{.Height}}"></rect>{{end}}
+        </svg>
+      </td>
+      <td>{{$p.SuccessText}}{{if ne $p.SuccessText "Not enough checks yet"}}<br><span class="muted">{{$p.SuccessCountText}}</span>{{end}}</td>
+      <td>{{$p.FirstWordText}}</td>
+      <td>{{$p.TypicalText}}</td>
+      <td>{{$p.ButtonLabel}}</td>
+    </tr>{{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <p class="muted">Not measured yet.</p>
+  {{end}}
+</section>
+{{else}}
+<p class="muted">No models are offered in this zone.</p>
+{{end}}
+{{else}}
+<p class="muted">No zones are available yet.</p>
+{{end}}
 </main>
 </body>
 </html>

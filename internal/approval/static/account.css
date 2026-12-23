@@ -252,6 +252,22 @@ td {
 .bar-plans {
   fill: var(--link);
 }
+.providers .provider-name {
+  font-weight: 700;
+  overflow-wrap: anywhere;
+}
+.hours {
+  display: block;
+}
+.hour-ok {
+  fill: var(--chart-rental);
+}
+.hour-fail {
+  fill: var(--chart-tokens);
+}
+.hour-none {
+  fill: var(--line);
+}
 @media (max-width: 720px) {
   .boxes {
     grid-template-columns: 1fr;

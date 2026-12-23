@@ -382,6 +382,62 @@ func (q *Queries) InsertPerfSample(ctx context.Context, arg InsertPerfSamplePara
 	return result.RowsAffected(), nil
 }
 
+const listAccountProviderHours = `-- name: ListAccountProviderHours :many
+SELECT offer_id,
+       floor(extract(epoch FROM round_at - $1::timestamptz) / 3600)::int AS hour_index,
+       count(*) FILTER (WHERE outcome IN ('ok','short_output','http_5xx','too_busy','timeout','broken_stream','connect_error'))::int AS checks,
+       count(*) FILTER (WHERE outcome IN ('http_5xx','too_busy','timeout','broken_stream','connect_error'))::int AS failures
+FROM perf_samples
+WHERE region_id = $2::text
+  AND recipe_id = $3::text
+  AND request_type = 'chat'
+  AND round_at >= $1::timestamptz
+  AND round_at < $1::timestamptz + interval '24 hours'
+GROUP BY offer_id, hour_index
+ORDER BY offer_id, hour_index
+`
+
+type ListAccountProviderHoursParams struct {
+	Since    pgtype.Timestamptz
+	RegionID string
+	RecipeID string
+}
+
+type ListAccountProviderHoursRow struct {
+	OfferID   string
+	HourIndex int32
+	Checks    int32
+	Failures  int32
+}
+
+// C3-02 Models page: 24 hourly bars per offer from the board window. Only
+// the counted outcomes (Appendix B3) are counted; draining/cap_reached/
+// client_error/platform_error produce no check row.
+func (q *Queries) ListAccountProviderHours(ctx context.Context, arg ListAccountProviderHoursParams) ([]ListAccountProviderHoursRow, error) {
+	rows, err := q.db.Query(ctx, listAccountProviderHours, arg.Since, arg.RegionID, arg.RecipeID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAccountProviderHoursRow{}
+	for rows.Next() {
+		var i ListAccountProviderHoursRow
+		if err := rows.Scan(
+			&i.OfferID,
+			&i.HourIndex,
+			&i.Checks,
+			&i.Failures,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listBusyDeploymentsForIDs = `-- name: ListBusyDeploymentsForIDs :many
 SELECT DISTINCT deployment_id
 FROM gateway_outcomes
