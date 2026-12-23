@@ -195,6 +195,26 @@ func TestInt_AccountLocalMidnightAndTotalsEqual(t *testing.T) {
 	if stmt.Number != f.region+"/2026-12/"+f.wallet {
 		t.Fatalf("statement number = %q", stmt.Number)
 	}
+	// A completed month statement must use the closing balance at the end of
+	// that month, not the current wallet total (December activity exists).
+	novStmt, err := svc.Statement(ctx, f.user, f.wallet, "2026-11")
+	if err != nil {
+		t.Fatalf("Statement Nov after later activity: %v", err)
+	}
+	if novStmt.OpeningBalance != "1000.00" || novStmt.Charges != "10.00" ||
+		novStmt.Topups != "0.00" || novStmt.Credits != "0.00" || novStmt.ClosingBalance != "990.00" {
+		t.Fatalf("November statement totals = %+v, want opening 1000.00 charge 10.00 closing 990.00", novStmt.Month)
+	}
+	// Manual wallet tamper is still caught for a completed-month statement.
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET balance = balance + 1 WHERE id = $1`, f.wallet); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-11"); !errors.Is(err, account.ErrBalanceMismatch) {
+		t.Fatalf("Statement Nov after manual balance change = %v, want ErrBalanceMismatch", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET balance = balance - 1 WHERE id = $1`, f.wallet); err != nil {
+		t.Fatal(err)
+	}
 
 	// Entries filter: charges only; topups only; credits only.
 	chargesOnly, err := svc.Entries(ctx, f.user, f.wallet, "2026-12", account.WithFilter(account.FilterCharges))
@@ -338,9 +358,13 @@ func TestInt_AccountStatementRefusesWhenWalletBalanceChanged(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Valid before the manual change.
+	// Valid before the manual change (including a completed month with no
+	// movements after the opening row).
 	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-12"); err != nil {
 		t.Fatalf("Statement before tamper: %v", err)
+	}
+	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-11"); err != nil {
+		t.Fatalf("Completed-month Statement before tamper: %v", err)
 	}
 	// Someone edits wallets.balance by hand: balance_now != balance + held.
 	if _, err := pool.Exec(ctx, `UPDATE wallets SET balance = balance + 1 WHERE id = $1`, f.wallet); err != nil {
@@ -348,5 +372,8 @@ func TestInt_AccountStatementRefusesWhenWalletBalanceChanged(t *testing.T) {
 	}
 	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-12"); !errors.Is(err, account.ErrBalanceMismatch) {
 		t.Fatalf("Statement after manual balance change = %v, want ErrBalanceMismatch", err)
+	}
+	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-11"); !errors.Is(err, account.ErrBalanceMismatch) {
+		t.Fatalf("Completed-month Statement after manual balance change = %v, want ErrBalanceMismatch", err)
 	}
 }

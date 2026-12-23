@@ -445,6 +445,8 @@ func (s *Service) load(ctx context.Context, userID, walletID, month string, chec
 		if err != nil {
 			return Month{}, err
 		}
+		// §4.5: the wallet and the ledger must agree right now before any
+		// statement is shown.
 		if cmp, err := walletTotal.Cmp(nowAmt); err != nil || cmp != 0 {
 			return Month{}, ErrBalanceMismatch
 		}
@@ -462,7 +464,15 @@ func (s *Service) load(ctx context.Context, userID, walletID, month string, chec
 		if err != nil {
 			return Month{}, err
 		}
-		if cmp, err := expected.Cmp(walletTotal); err != nil || cmp != 0 {
+		// The statement equation closes against the balance at the END of the
+		// statement month (balTo.BalanceAt), not the current wallet total:
+		// later activity is legitimately in the wallet but belongs to a later
+		// statement.
+		closingAmt, err := money.Parse(closing, currency)
+		if err != nil {
+			return Month{}, err
+		}
+		if cmp, err := expected.Cmp(closingAmt); err != nil || cmp != 0 {
 			return Month{}, ErrBalanceMismatch
 		}
 	}

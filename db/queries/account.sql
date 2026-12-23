@@ -15,7 +15,7 @@ SELECT c.id,
        COALESCE(ct.body->'workload'->>'model', '')::text AS model
 FROM charges c
 LEFT JOIN leases l ON l.id = c.lease_id
-LEFT JOIN contracts ct ON ct.id = c.contract_id OR (ct.lease_id = c.lease_id)
+LEFT JOIN contracts ct ON ct.id = COALESCE(c.contract_id, (SELECT ct_lease.id FROM contracts ct_lease WHERE ct_lease.lease_id = c.lease_id ORDER BY ct_lease.id LIMIT 1))
 JOIN ledger_entries le ON le.region_id = sqlc.arg(region_id)::text AND le.seq = c.ledger_seq
 WHERE COALESCE(l.wallet_id, ct.wallet_id) = sqlc.arg(wallet_id)::text
   AND COALESCE(l.region_id, ct.region_id) = sqlc.arg(region_id)::text
@@ -57,7 +57,7 @@ WITH o AS (
            CASE WHEN c.kind IN ('credit', 'refund') THEN c.amount ELSE -c.amount END AS delta
     FROM charges c
     LEFT JOIN leases l ON l.id = c.lease_id
-    LEFT JOIN contracts ct ON ct.id = c.contract_id OR (ct.lease_id = c.lease_id)
+    LEFT JOIN contracts ct ON ct.id = COALESCE(c.contract_id, (SELECT ct_lease.id FROM contracts ct_lease WHERE ct_lease.lease_id = c.lease_id ORDER BY ct_lease.id LIMIT 1))
     JOIN ledger_entries le ON le.region_id = sqlc.arg(region_id)::text AND le.seq = c.ledger_seq
     WHERE COALESCE(l.wallet_id, ct.wallet_id) = sqlc.arg(wallet_id)::text
       AND COALESCE(l.region_id, ct.region_id) = sqlc.arg(region_id)::text
@@ -86,7 +86,7 @@ SELECT ub.charge_id,
 FROM usage_batches ub
 JOIN charges c ON c.id = ub.charge_id
 LEFT JOIN leases l ON l.id = c.lease_id
-LEFT JOIN contracts ct ON ct.id = c.contract_id OR (ct.lease_id = c.lease_id)
+LEFT JOIN contracts ct ON ct.id = COALESCE(c.contract_id, (SELECT ct_lease.id FROM contracts ct_lease WHERE ct_lease.lease_id = c.lease_id ORDER BY ct_lease.id LIMIT 1))
 JOIN ledger_entries le ON le.region_id = sqlc.arg(region_id)::text AND le.seq = c.ledger_seq
 WHERE COALESCE(l.wallet_id, ct.wallet_id) = sqlc.arg(wallet_id)::text
   AND COALESCE(l.region_id, ct.region_id) = sqlc.arg(region_id)::text
