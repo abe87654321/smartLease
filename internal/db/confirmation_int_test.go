@@ -158,6 +158,70 @@ func TestInt_ExpireDueConfirmationsEventsAuditAndRace(t *testing.T) {
 		t.Fatalf("approve worker-expired confirmation err = %v, want ErrConfirmationExpired", err)
 	}
 
+	// Mid-sweep failure: one row failing its expiry transaction is collected as
+	// an error while the rest of the due rows still commit; the failed row
+	// stays pending and succeeds on the next sweep.
+	cfBlocked := fmt.Sprintf("cf_cfe_blocked_%d", suffix)
+	cfOK := fmt.Sprintf("cf_cfe_ok_%d", suffix)
+	insertConfirmation(cfBlocked, "pending", now.Add(-time.Minute), nil)
+	insertConfirmation(cfOK, "pending", now.Add(-time.Minute), nil)
+	if _, err := pool.Exec(ctx, `CREATE OR REPLACE FUNCTION test_cfe_block_fn() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.id = '`+cfBlocked+`' THEN
+				RAISE EXCEPTION 'test block expiry for %', NEW.id;
+			END IF;
+			RETURN NEW;
+		END;
+		$$ LANGUAGE plpgsql`); err != nil {
+		t.Fatalf("create block function: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TRIGGER IF EXISTS test_cfe_block_trg ON confirmations`); err != nil {
+		t.Fatalf("drop old block trigger: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TRIGGER test_cfe_block_trg BEFORE UPDATE ON confirmations
+		FOR EACH ROW EXECUTE FUNCTION test_cfe_block_fn()`); err != nil {
+		t.Fatalf("create block trigger: %v", err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS test_cfe_block_trg ON confirmations`)
+		_, _ = pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS test_cfe_block_fn()`)
+	})
+	partial, err := store.ExpireDueConfirmations(ctx, now)
+	if err == nil {
+		t.Fatal("ExpireDueConfirmations with blocked row returned nil error")
+	}
+	partialHasOK, partialHasBlocked := false, false
+	for _, item := range partial {
+		switch item.ID {
+		case cfOK:
+			partialHasOK = true
+		case cfBlocked:
+			partialHasBlocked = true
+		}
+	}
+	if !partialHasOK || partialHasBlocked {
+		t.Fatalf("partial sweep expired=%+v, want %s only (not %s)", partial, cfOK, cfBlocked)
+	}
+	var blockedStatus, okStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, cfBlocked).Scan(&blockedStatus); err != nil || blockedStatus != "pending" {
+		t.Fatalf("blocked row status = %q err=%v, want pending", blockedStatus, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, cfOK).Scan(&okStatus); err != nil || okStatus != "expired" {
+		t.Fatalf("ok row status = %q err=%v, want expired", okStatus, err)
+	}
+	if _, err := pool.Exec(ctx, `DROP TRIGGER test_cfe_block_trg ON confirmations`); err != nil {
+		t.Fatalf("drop block trigger: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `DROP FUNCTION test_cfe_block_fn()`); err != nil {
+		t.Fatalf("drop block function: %v", err)
+	}
+	if _, err := store.ExpireDueConfirmations(ctx, now); err != nil {
+		t.Fatalf("retry sweep: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, cfBlocked).Scan(&blockedStatus); err != nil || blockedStatus != "expired" {
+		t.Fatalf("blocked row status after retry = %q err=%v, want expired", blockedStatus, err)
+	}
+
 	// Race: a human approval racing the sweep on a due row has exactly one
 	// winner and exactly one lifecycle event (approved OR expired, never both).
 	insertConfirmation(cfRace, "pending", now.Add(-time.Second), nil)

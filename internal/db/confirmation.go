@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -159,27 +160,31 @@ type ExpiredConfirmation struct {
 // passed (deadline <= now) as expired (IMPLEMENTATION §4.2 confirmations.expire
 // worker). Each confirmation is updated in its own transaction together with
 // its wallet-scoped confirmation.expired outbox event and audit row, so the
-// state change, event and audit commit atomically and one failure cannot block
-// the rest of the sweep. The guarded UPDATE (status = 'pending' AND deadline <=
-// now) is the single winner against a concurrent human approval; a row that was
-// approved/consumed between the scan and the update is skipped without an
-// event. A rerun is idempotent: expired rows are no longer pending.
+// state change, event and audit commit atomically. A failing row is collected
+// and the sweep continues with the remaining due rows; the failed rows stay
+// pending and are retried by the next sweep. The guarded UPDATE (status =
+// 'pending' AND deadline <= now) is the single winner against a concurrent
+// human approval; a row that was approved/consumed between the scan and the
+// update is skipped without an event. A rerun is idempotent: expired rows are
+// no longer pending.
 func (s *Store) ExpireDueConfirmations(ctx context.Context, now time.Time) ([]ExpiredConfirmation, error) {
 	due, err := s.q.ListDueConfirmationsForExpiry(ctx, ts(now))
 	if err != nil {
 		return nil, err
 	}
 	expired := make([]ExpiredConfirmation, 0, len(due))
+	var errs []error
 	for _, row := range due {
 		item, ok, err := s.expireOneConfirmation(ctx, row, now)
 		if err != nil {
-			return expired, err
+			errs = append(errs, fmt.Errorf("confirmation %s: %w", row.ID, err))
+			continue
 		}
 		if ok {
 			expired = append(expired, item)
 		}
 	}
-	return expired, nil
+	return expired, errors.Join(errs...)
 }
 
 func (s *Store) expireOneConfirmation(ctx context.Context, row ListDueConfirmationsForExpiryRow, now time.Time) (ExpiredConfirmation, bool, error) {
@@ -193,8 +198,15 @@ func (s *Store) expireOneConfirmation(ctx context.Context, row ListDueConfirmati
 	updated, err := q.ExpireDueConfirmation(ctx, ExpireDueConfirmationParams{ID: row.ID, Now: ts(now)})
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			// Approved/consumed concurrently: not pending+pending past deadline.
+			// Approved/consumed concurrently: no longer pending past deadline.
 			return ExpiredConfirmation{}, false, nil
+		}
+		return ExpiredConfirmation{}, false, err
+	}
+	agent, err := q.GetAgentPolicyContext(ctx, updated.AgentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ExpiredConfirmation{}, false, fmt.Errorf("agent %s not found", updated.AgentID)
 		}
 		return ExpiredConfirmation{}, false, err
 	}
@@ -206,7 +218,7 @@ func (s *Store) expireOneConfirmation(ctx context.Context, row ListDueConfirmati
 		return ExpiredConfirmation{}, false, err
 	}
 	if err := q.InsertEvent(ctx, InsertEventParams{
-		WalletID:  row.WalletID,
+		WalletID:  agent.WalletID,
 		AgentID:   nullableText(updated.AgentID),
 		Type:      "confirmation.expired",
 		Payload:   payload,
@@ -227,7 +239,7 @@ func (s *Store) expireOneConfirmation(ctx context.Context, row ListDueConfirmati
 	if err := tx.Commit(ctx); err != nil {
 		return ExpiredConfirmation{}, false, err
 	}
-	return ExpiredConfirmation{ID: updated.ID, AgentID: updated.AgentID, WalletID: row.WalletID, Kind: updated.Kind}, true, nil
+	return ExpiredConfirmation{ID: updated.ID, AgentID: updated.AgentID, WalletID: agent.WalletID, Kind: updated.Kind}, true, nil
 }
 
 // ConsumeHumanToken implements approval.Store atomically: it locks the

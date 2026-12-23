@@ -21,10 +21,10 @@ VALUES ($1, $2, $3, $4);
 
 -- name: ListDueConfirmationsForExpiry :many
 -- confirmations.expire worker (IMPLEMENTATION §4.2): pending confirmations
--- whose deadline has passed. Joined to the agent for the wallet-scoped event.
-SELECT c.id, c.agent_id, c.kind, c.deadline, a.wallet_id
+-- whose deadline has passed. The agent wallet for the wallet-scoped event is
+-- read inside each row's expiry transaction (GetAgentPolicyContext).
+SELECT c.id, c.agent_id, c.kind, c.deadline
 FROM confirmations c
-JOIN agents a ON a.id = c.agent_id
 WHERE c.status = 'pending'
   AND c.deadline <= sqlc.arg(now)::timestamptz
 ORDER BY c.id;

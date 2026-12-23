@@ -111,9 +111,8 @@ func (q *Queries) InsertHumanToken(ctx context.Context, arg InsertHumanTokenPara
 }
 
 const listDueConfirmationsForExpiry = `-- name: ListDueConfirmationsForExpiry :many
-SELECT c.id, c.agent_id, c.kind, c.deadline, a.wallet_id
+SELECT c.id, c.agent_id, c.kind, c.deadline
 FROM confirmations c
-JOIN agents a ON a.id = c.agent_id
 WHERE c.status = 'pending'
   AND c.deadline <= $1::timestamptz
 ORDER BY c.id
@@ -124,11 +123,11 @@ type ListDueConfirmationsForExpiryRow struct {
 	AgentID  string
 	Kind     string
 	Deadline pgtype.Timestamptz
-	WalletID string
 }
 
 // confirmations.expire worker (IMPLEMENTATION §4.2): pending confirmations
-// whose deadline has passed. Joined to the agent for the wallet-scoped event.
+// whose deadline has passed. The agent wallet for the wallet-scoped event is
+// read inside each row's expiry transaction (GetAgentPolicyContext).
 func (q *Queries) ListDueConfirmationsForExpiry(ctx context.Context, now pgtype.Timestamptz) ([]ListDueConfirmationsForExpiryRow, error) {
 	rows, err := q.db.Query(ctx, listDueConfirmationsForExpiry, now)
 	if err != nil {
@@ -143,7 +142,6 @@ func (q *Queries) ListDueConfirmationsForExpiry(ctx context.Context, now pgtype.
 			&i.AgentID,
 			&i.Kind,
 			&i.Deadline,
-			&i.WalletID,
 		); err != nil {
 			return nil, err
 		}
