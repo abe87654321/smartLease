@@ -69,6 +69,8 @@
     </tbody>
   </table>
   </div>
+  {{else if .NoGoodProviders}}
+  <p class="muted">No providers at 99% or better.</p>
   {{else}}
   <p class="muted">Not measured yet.</p>
   {{end}}

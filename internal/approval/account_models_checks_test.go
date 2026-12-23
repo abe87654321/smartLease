@@ -127,3 +127,42 @@ func TestAccountModelsChecksOnShowsSuccessSpeedAndHourlyBars(t *testing.T) {
 		t.Error("zone without wallet missing Not measured yet.")
 	}
 }
+
+func TestAccountModelsGoodFilter(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	data := modelsChecksFake()
+	ad := &fakeAccountData{wallets: map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}}, models: data}
+	b := newAccountModelsChecksHandler(t, &now, ad, true)
+	rec := b.request(http.MethodGet, "/account/models?zone=cn-gd&good=1", nil, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("good=1 models status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"Harbor Compute", "Provider Exactly 72"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("good=1 page missing good provider %q", want)
+		}
+	}
+	if strings.Contains(body, "Provider Too Few") {
+		t.Error("good=1 page showed a provider with fewer than 72 rounds")
+	}
+	// Without good=1 all providers remain visible.
+	rec = b.request(http.MethodGet, "/account/models?zone=cn-gd", nil, "", false)
+	if !strings.Contains(rec.Body.String(), "Provider Too Few") {
+		t.Error("default models page hid a provider")
+	}
+	// None at 99% or better: explicit empty-filter message, not "Not measured yet.".
+	blocks := data.Blocks["cn-gd"]
+	blocks[0].Providers = []AccountProviderRow{{
+		Name: "Below", Up: true, Checks: 288, Failures: 10, Rounds: 288, SuccessPct: "96.5", ButtonLabel: "How to use",
+	}}
+	data.Blocks["cn-gd"] = blocks
+	ad.models = data
+	rec = b.request(http.MethodGet, "/account/models?zone=cn-gd&good=1", nil, "", false)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "No providers at 99% or better.") {
+		t.Fatalf("good=1 all filtered page = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "Below") {
+		t.Error("good=1 page showed a below-99% provider")
+	}
+}

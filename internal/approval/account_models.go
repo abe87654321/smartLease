@@ -28,8 +28,9 @@ type accountModelsView struct {
 
 type accountModelBlockView struct {
 	AccountModelBlock
-	ProviderRows []accountProviderView
-	StaleNotice  string
+	ProviderRows    []accountProviderView
+	StaleNotice     string
+	NoGoodProviders bool
 }
 
 type accountProviderView struct {
@@ -126,7 +127,26 @@ func (h *Handler) handleAccountModels(w http.ResponseWriter, r *http.Request) {
 			block.OtherZones = others
 			bv := accountModelBlockView{AccountModelBlock: block}
 			if h.showAccountChecks && view.WalletInZone && len(block.Providers) > 0 {
-				bv.ProviderRows = buildProviderViews(block.Providers)
+				providers := block.Providers
+				if view.Good == 1 {
+					good := make([]AccountProviderRow, 0, len(providers))
+					for _, p := range providers {
+						if p.Rounds < 72 {
+							continue
+						}
+						if parseDecimalAmount(p.SuccessPct).LessThan(parseDecimalAmount("99")) {
+							continue
+						}
+						good = append(good, p)
+					}
+					providers = good
+					if len(good) == 0 {
+						bv.NoGoodProviders = true
+					}
+				}
+				if len(providers) > 0 {
+					bv.ProviderRows = buildProviderViews(providers)
+				}
 				if block.BoardStale && !block.BoardUpdatedAt.IsZero() {
 					bv.StaleNotice = "Last updated " + block.BoardUpdatedAt.UTC().Format(time.RFC3339)
 				}
