@@ -268,20 +268,29 @@ func TestAccountSignOutCSRFAndAgentBearerRejected(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Fatalf("sign-in begin without CSRF = %d, want 403", rec.Code)
 	}
+	rec = b.request(http.MethodPost, "/account/sign-in/finish", nil, "", false)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("sign-in finish without CSRF = %d, want 403", rec.Code)
+	}
 
-	// Sign-out clears the cookie and redirects to sign-in.
+	// Sign-out clears the cookie and redirects to sign-in; the response has
+	// exactly one ql_session Set-Cookie and it is the expired one.
 	form := url.Values{"_csrf": {b.csrf}}
 	rec = b.request(http.MethodPost, "/account/sign-out", strings.NewReader(form.Encode()), "application/x-www-form-urlencoded", false)
 	if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != "/account/sign-in" {
 		t.Fatalf("sign-out = %d loc=%q, want 303 /account/sign-in", rec.Code, rec.Header().Get("Location"))
 	}
-	var cleared *http.Cookie
+	var clearedCookies []*http.Cookie
 	for _, c := range rec.Result().Cookies() {
 		if c.Name == CookieName {
-			cleared = c
+			clearedCookies = append(clearedCookies, c)
 		}
 	}
-	if cleared == nil || (cleared.MaxAge >= 0 && !cleared.Expires.Before(now)) {
+	if len(clearedCookies) != 1 {
+		t.Fatalf("sign-out Set-Cookie ql_session count = %d, want 1: %+v", len(clearedCookies), clearedCookies)
+	}
+	cleared := clearedCookies[0]
+	if cleared.MaxAge >= 0 && !cleared.Expires.Before(now) {
 		t.Fatalf("sign-out did not expire the session cookie: %+v", cleared)
 	}
 
@@ -366,10 +375,23 @@ func TestAccountNoWalletAndNilAccountDataRoutesAbsent(t *testing.T) {
 		{http.MethodGet, "/account/models"},
 		{http.MethodPost, "/account/sign-in/begin"},
 		{http.MethodPost, "/account/sign-out"},
+		{http.MethodGet, "/account/static/account.css"},
+		{http.MethodGet, "/account/static/account.js"},
 	} {
 		rec := nilBrowser.request(tc.method, tc.path, nil, "", false)
 		if rec.Code != http.StatusNotFound {
 			t.Errorf("%s %s with nil AccountData = %d, want 404", tc.method, tc.path, rec.Code)
 		}
+	}
+
+	// Account static assets are served when AccountData is wired, with the
+	// same security headers as the pages.
+	_, _, _, assetBrowser := newAccountTestHandler(t, &now, &fakeAccountData{})
+	for _, path := range []string{"/account/static/account.css", "/account/static/account.js"} {
+		rec := assetBrowser.request(http.MethodGet, path, nil, "", false)
+		if rec.Code != http.StatusOK || rec.Body.Len() == 0 {
+			t.Fatalf("GET %s status=%d len=%d, want 200 non-empty", path, rec.Code, rec.Body.Len())
+		}
+		checkSecurityHeaders(t, rec)
 	}
 }

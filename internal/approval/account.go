@@ -152,8 +152,11 @@ func (h *Handler) handleAccountSignInFinish(w http.ResponseWriter, r *http.Reque
 }
 
 func (h *Handler) handleAccountSignOut(w http.ResponseWriter, r *http.Request) {
-	s, ok := h.accountSignedIn(w, r)
-	if !ok {
+	// Read the session without h.begin/saveSession: sign-out must emit only
+	// the expiry Set-Cookie (never a live cookie followed by the expiry one).
+	s := h.loadSession(r)
+	if s == nil || s.UserID == "" {
+		writeJSONError(w, http.StatusUnauthorized, "sign in required")
 		return
 	}
 	if !consoleFormCSRF(w, r, s) {
