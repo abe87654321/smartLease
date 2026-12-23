@@ -791,8 +791,14 @@ func TestInt_SLAMaintenanceNotices(t *testing.T) {
 	}
 	// Monthly budget: existing 2h + second 2h = 4h ok, third 1h exceeds budget.
 	start2 := time.Date(2026, 12, 23, 2, 0, 0, 0, local)
-	if _, err := svc.ScheduleMaintenance(ctx, MaintenanceInput{RegionID: "cn-gd", StartsAt: start2, EndsAt: start2.Add(2 * time.Hour)}); err != nil {
+	directMW, err := svc.ScheduleMaintenance(ctx, MaintenanceInput{RegionID: "cn-gd", StartsAt: start2, EndsAt: start2.Add(2 * time.Hour)})
+	if err != nil {
 		t.Fatalf("second window: %v", err)
+	}
+	// A direct (no AdminID) schedule records a NULL audit principal (never '').
+	var directAuditNull int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'maintenance.scheduled' AND result = $1 AND user_id IS NULL`, directMW.ID).Scan(&directAuditNull); err != nil || directAuditNull != 1 {
+		t.Fatalf("direct maintenance NULL-principal audit rows = %d err=%v, want 1", directAuditNull, err)
 	}
 	start3 := time.Date(2026, 12, 25, 3, 0, 0, 0, local)
 	if _, err := svc.ScheduleMaintenance(ctx, MaintenanceInput{RegionID: "cn-gd", StartsAt: start3, EndsAt: start3.Add(time.Hour)}); !errors.Is(err, ErrMaintenanceConstraint) {

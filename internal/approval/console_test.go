@@ -459,6 +459,22 @@ func TestAdminConsoleMaintenanceActionValidateAndDispatch(t *testing.T) {
 		t.Fatal("maintenance ran for a non-admin")
 	}
 
+	// A well-authorized admin still needs CSRF for maintenance/begin.
+	adminCD := newFakeConsoleData()
+	adminCD.hasAdmin["u_admin"] = true
+	_, _, adminBrowser := newConsoleTestHandler(t, &now, "u_admin", adminCD)
+	csrfForm := url.Values{
+		"region_id": {"cn-gd"}, "starts_at": {"2026-12-27T18:00:00Z"}, "ends_at": {"2026-12-27T20:00:00Z"},
+	}
+	rec = adminBrowser.request(http.MethodPost, "/admin/maintenance/begin",
+		strings.NewReader(csrfForm.Encode()), "application/x-www-form-urlencoded", false)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("maintenance/begin without CSRF status=%d body=%s, want 403", rec.Code, rec.Body.String())
+	}
+	if adminCD.adminMaintenanceCall[0] != nil {
+		t.Fatal("maintenance ran without CSRF")
+	}
+
 	form := url.Values{
 		"region_id": {"cn-gd"}, "starts_at": {"2026-12-27T18:00:00Z"}, "ends_at": {"2026-12-27T20:00:00Z"},
 	}
@@ -621,5 +637,22 @@ func TestAdminConsoleStepUpRunsBoundAction(t *testing.T) {
 	}
 	if cd.adminDenyCalls[0] != adminID || cd.adminDenyCalls[1] != "cf_1" {
 		t.Fatalf("deny ran with principal=%q target=%q, want the acting admin + bound confirmation", cd.adminDenyCalls[0], cd.adminDenyCalls[1])
+	}
+
+	// Begin a maintenance ceremony then finish a DIFFERENT action: the bound
+	// action mismatch is refused before the assertion/action runs.
+	rec = b.request(http.MethodPost, "/admin/maintenance/begin",
+		strings.NewReader(url.Values{
+			"region_id": {"cn-gd"}, "starts_at": {"2026-12-27T18:00:00Z"}, "ends_at": {"2026-12-27T20:00:00Z"},
+		}.Encode()), "application/x-www-form-urlencoded", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("maintenance/begin status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	rec = b.request(http.MethodPost, "/admin/deny/finish", strings.NewReader("{}"), "application/json", true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("deny/finish with a maintenance ceremony status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	if cd.adminMaintenanceCall[0] != nil || cd.adminDenyCalls[0] != adminID {
+		t.Fatal("a swapped maintenance finish ran an action")
 	}
 }

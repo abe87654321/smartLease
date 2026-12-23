@@ -83,6 +83,16 @@ func TestConsoleAdminScheduleMaintenance(t *testing.T) {
 			t.Fatalf("err = %v, want boom", err)
 		}
 	})
+	t.Run("role-check error fails closed before scheduling", func(t *testing.T) {
+		sched := &fakeMaintenanceScheduler{}
+		ad := consoleData{svc: &fakeLessorService{adminErr: lessor.ErrNotAdmin}, sla: sched}
+		if err := ad.AdminScheduleMaintenance(ctx, "u_admin", "cn-gd", starts, ends); !errors.Is(err, approval.ErrConsoleNotAdmin) {
+			t.Fatalf("role-check error = %v, want ErrConsoleNotAdmin", err)
+		}
+		if len(sched.calls) != 0 {
+			t.Fatalf("scheduler called after role-check error: %+v", sched.calls)
+		}
+	})
 	t.Run("nil scheduler fails closed", func(t *testing.T) {
 		ad := consoleData{svc: &fakeLessorService{adminRole: true}}
 		if err := ad.AdminScheduleMaintenance(ctx, "u_admin", "cn-gd", starts, ends); err == nil {

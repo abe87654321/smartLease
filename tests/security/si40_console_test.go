@@ -156,6 +156,22 @@ func TestSec_SI40_ConsoleRoutesHumanOnly(t *testing.T) {
 		}
 	}
 
+	// The maintenance action target (region + RFC3339 window) is validated at
+	// BEGIN by adminActionTarget BEFORE the passkey step-up starts, so a
+	// malformed window never burns an assertion.
+	begin := si40Flat(si35FuncBody(console, "func (h *Handler) handleAdminActionBegin("))
+	idxTarget := strings.Index(begin, "adminActionTarget(action, r)")
+	idxStart := strings.Index(begin, "h.svc.StartAssertion(")
+	if idxTarget < 0 || idxStart < 0 || idxTarget > idxStart {
+		t.Error("handleAdminActionBegin must validate adminActionTarget before StartAssertion")
+	}
+	target := si40Flat(si35FuncBody(console, "func adminActionTarget("))
+	if !strings.Contains(target, "case ConsoleActionMaintenance:") ||
+		!strings.Contains(target, "time.Parse(time.RFC3339,") ||
+		!strings.Contains(target, "endsAt.After(startsAt)") {
+		t.Error("adminActionTarget must validate the maintenance region and RFC3339 window ordering before the step-up")
+	}
+
 	// Every console POST is CSRF-checked (form field or header).
 	for _, name := range []string{"handleOwnerRetire", "handleOwnerCalendarDeclare", "handleOwnerCalendarCancel", "handleOwnerPayout", "handleAdminActionBegin", "handleAdminActionFinish"} {
 		body := si35FuncBody(console, "func (h *Handler) "+name+"(")
@@ -223,10 +239,26 @@ func TestSec_SI40_AdminFailsClosedBeforeStore(t *testing.T) {
 	// distinct domain audit action.
 	approval := si39Read(t, "internal/approval/console.go")
 	flat := si40Flat(approval)
-	for _, n := range []string{`ConsoleActionDeny = "deny"`, `ConsoleActionSuspend = "suspend"`, `ConsoleActionShorten = "shorten"`, `ConsoleActionDispute = "dispute"`} {
+	for _, n := range []string{`ConsoleActionDeny = "deny"`, `ConsoleActionSuspend = "suspend"`, `ConsoleActionShorten = "shorten"`, `ConsoleActionDispute = "dispute"`, `ConsoleActionMaintenance = "maintenance"`} {
 		if !strings.Contains(flat, n) {
 			t.Errorf("approval/console.go: console action constant %s missing", n)
 		}
+	}
+
+	// The maintenance adapter re-checks the admin role BEFORE scheduling
+	// (fail closed: a lost/revoked admin role never reaches the SLA service).
+	apiConsole := si39Read(t, "cmd/api/console.go")
+	sched := si40Flat(si35FuncBody(apiConsole, "func (c consoleData) AdminScheduleMaintenance("))
+	if sched == "" {
+		t.Fatal("cmd/api/console.go: AdminScheduleMaintenance missing")
+	}
+	idxRole := strings.Index(sched, "c.svc.AdminHasRole(ctx, adminID)")
+	idxSched := strings.Index(sched, "c.sla.ScheduleMaintenance(")
+	if idxRole < 0 || idxSched < 0 || idxRole > idxSched {
+		t.Error("AdminScheduleMaintenance must re-check AdminHasRole before calling ScheduleMaintenance")
+	}
+	if !strings.Contains(sched, "return approval.ErrConsoleNotAdmin") {
+		t.Error("AdminScheduleMaintenance must fail closed with ErrConsoleNotAdmin for a non-admin")
 	}
 }
 
@@ -296,6 +328,21 @@ func TestSec_SI40_AuditPrincipalIsActingAdmin(t *testing.T) {
 	adminDispute := si40Flat(si35FuncBody(svc, "func (s *Service) AdminRecordDispute("))
 	if !strings.Contains(adminDispute, "params.AdminID = strings.TrimSpace(adminID)") {
 		t.Error("AdminRecordDispute must bind the acting admin into DisputeParams.AdminID")
+	}
+
+	// Maintenance scheduling from the admin console records the acting admin
+	// as the audit principal (audit_log.user_id); direct service calls with
+	// no AdminID keep NULL via nullableText, never an empty string.
+	slaSvc := si39Read(t, "internal/sla/service.go")
+	maint := si40Flat(si35FuncBody(slaSvc, "func (s *Service) ScheduleMaintenance("))
+	if maint == "" {
+		t.Fatal("internal/sla/service.go: ScheduleMaintenance missing")
+	}
+	if !strings.Contains(maint, "UserID: nullableText(strings.TrimSpace(in.AdminID))") {
+		t.Error("ScheduleMaintenance audit row must record the acting admin (AdminID) as user_id via nullableText")
+	}
+	if !strings.Contains(maint, `Action: "maintenance.scheduled"`) {
+		t.Error("ScheduleMaintenance audit row must keep the distinct maintenance.scheduled action name")
 	}
 }
 

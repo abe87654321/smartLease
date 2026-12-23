@@ -694,11 +694,11 @@ func adminActionTarget(action string, r *http.Request) (*PendingConsoleAction, e
 		}
 		startsAt, err := time.Parse(time.RFC3339, strings.TrimSpace(r.PostFormValue("starts_at")))
 		if err != nil {
-			return nil, errors.New("starts_at must be RFC3339 UTC")
+			return nil, errors.New("starts_at must be RFC3339")
 		}
 		endsAt, err := time.Parse(time.RFC3339, strings.TrimSpace(r.PostFormValue("ends_at")))
 		if err != nil {
-			return nil, errors.New("ends_at must be RFC3339 UTC")
+			return nil, errors.New("ends_at must be RFC3339")
 		}
 		startsAt, endsAt = startsAt.UTC(), endsAt.UTC()
 		if !endsAt.After(startsAt) {
