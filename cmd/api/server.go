@@ -448,6 +448,11 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	if cfg.marketConsole != nil {
 		linkHandler.SetMarketData(cfg.marketConsole)
 	}
+	// Customer account console (C1-01): keep /account routes unregistered in
+	// handler tests that pass a nil approval store; production wires the store.
+	if approvalStore != nil {
+		linkHandler.SetAccountData(accountData{store: approvalStore})
+	}
 	limiter, err := ratelimit.New(cfg.RateLimitPerMinute, time.Minute)
 	if err != nil {
 		return nil, err

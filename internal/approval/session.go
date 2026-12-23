@@ -42,6 +42,10 @@ const (
 	// shorten). The action's params are carried in the ceremony so the
 	// finish step runs exactly the server-validated begin choice.
 	CeremonyConsoleAction = "console_action"
+	// CeremonyAccountLogin is the customer account console sign-in ceremony
+	// (C1-01): a discoverable passkey assertion that needs no pending device
+	// code and is never interchangeable with the /link login ceremony.
+	CeremonyAccountLogin = "account_login"
 )
 
 // Session is the signed stateless state of the approval web flow.

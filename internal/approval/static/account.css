@@ -1,0 +1,219 @@
+:root {
+  --ink: #0e2b30;
+  --page: #f4fbfa;
+  --card: #ffffff;
+  --tint: #e5f5f2;
+  --line: #a9c7c6;
+  --thin-line: #ddebe9;
+  --quiet: #3f5f63;
+  --link: #0b6e66;
+  --chart-rental: #00866a;
+  --chart-tokens: #d98e00;
+  --button: #ffb000;
+  --button-ink: #0e2b30;
+  --error: #a3260f;
+  --notice: #ffe9b8;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.45;
+  color-scheme: light;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--page);
+  color: var(--ink);
+}
+a {
+  color: var(--link);
+}
+.account-header {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+  max-width: 72rem;
+  margin: 0 auto;
+  padding: 0.75rem 1rem;
+  border-bottom: 1px solid var(--thin-line);
+  background: var(--card);
+}
+.account-logo {
+  font-weight: 700;
+  font-size: 1.1rem;
+  text-decoration: none;
+  color: var(--ink);
+}
+.account-header nav {
+  display: flex;
+  gap: 0.35rem;
+  flex: 1 1 auto;
+  flex-wrap: wrap;
+}
+.account-header nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0 0.75rem;
+  border-radius: 6px;
+  text-decoration: none;
+  font-weight: 600;
+}
+.account-header nav a[aria-current="page"] {
+  background: var(--tint);
+  color: var(--ink);
+}
+.account-signout {
+  margin: 0;
+}
+.account-main {
+  max-width: 72rem;
+  margin: 1rem auto;
+  padding: 1.25rem 1rem 2rem;
+  background: var(--card);
+  border: 1px solid var(--thin-line);
+  border-radius: 10px;
+}
+.account-sign-in {
+  max-width: 34rem;
+  margin-top: 2rem;
+}
+h1 {
+  font-size: 1.5rem;
+  margin-top: 0;
+  margin-bottom: 0.75rem;
+}
+h2 {
+  font-size: 1.15rem;
+  margin-top: 0;
+}
+p {
+  margin: 0.6rem 0;
+}
+button {
+  font: inherit;
+  min-height: 44px;
+  padding: 0.55rem 0.9rem;
+  border: 1px solid var(--ink);
+  border-radius: 6px;
+  background: var(--button);
+  color: var(--button-ink);
+  font-weight: 600;
+  cursor: pointer;
+}
+button.secondary {
+  background: var(--card);
+  border-color: var(--line);
+  color: var(--ink);
+}
+button[disabled] {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+input,
+select {
+  font: inherit;
+  min-height: 44px;
+  padding: 0.45rem 0.6rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--ink);
+  max-width: 100%;
+}
+:focus-visible {
+  outline: 3px solid var(--link);
+  outline-offset: 2px;
+}
+.account-empty {
+  border: 1px solid var(--line);
+  background: var(--tint);
+  border-radius: 8px;
+  padding: 0.75rem 1rem;
+  margin-top: 1rem;
+}
+.notice {
+  border: 1px solid #c27400;
+  background: var(--notice);
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+}
+.error {
+  color: var(--error);
+}
+.muted,
+.label {
+  color: var(--quiet);
+  font-size: 0.9rem;
+}
+.table-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+}
+table {
+  border-collapse: collapse;
+  width: 100%;
+}
+th,
+td {
+  border-bottom: 1px solid var(--thin-line);
+  padding: 0.45rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+.num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+#status {
+  min-height: 1.4em;
+  margin-top: 0.75rem;
+}
+.inline-form {
+  display: inline;
+}
+@media (max-width: 720px) {
+  body {
+    padding: 0;
+  }
+  .account-header {
+    padding: 0.5rem 0.75rem;
+  }
+  .account-header nav {
+    order: 3;
+    flex-basis: 100%;
+  }
+  .account-main {
+    margin: 0.75rem;
+    padding: 1rem 0.9rem 1.5rem;
+  }
+  button {
+    width: 100%;
+  }
+  .account-signout button {
+    width: auto;
+  }
+  .table-wrap {
+    overflow-x: auto;
+  }
+}
+@media print {
+  .account-header,
+  button,
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff;
+    color: #000000;
+  }
+  .account-main {
+    border: 0;
+    margin: 0;
+    padding: 0;
+    max-width: none;
+  }
+}

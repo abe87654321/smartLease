@@ -1,0 +1,23 @@
+{{define "account_header"}}
+<header class="account-header">
+  <a class="account-logo" href="/account/models">smartLease</a>
+  <nav aria-label="Account">
+    <a href="/account/models"{{if eq .Active "models"}} aria-current="page"{{end}}>Models</a>
+    <a href="/account/billing"{{if eq .Active "billing"}} aria-current="page"{{end}}>Billing</a>
+    <a href="/account/settings"{{if eq .Active "settings"}} aria-current="page"{{end}}>Settings</a>
+  </nav>
+  <form method="post" action="/account/sign-out" class="account-signout">
+    <input type="hidden" name="_csrf" value="{{.CSRF}}">
+    <button type="submit">Sign out</button>
+  </form>
+</header>
+{{end}}
+
+{{define "account_no_wallet"}}
+{{if not .Wallets}}
+<section class="account-empty" aria-label="No wallet">
+  <p>You have no wallet yet.</p>
+  <p><a href="/link">Connect an agent</a> to create your wallet and passkey.</p>
+</section>
+{{end}}
+{{end}}

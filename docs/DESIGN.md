@@ -1,6 +1,6 @@
 # smartLease API Design — v1.2
 
-> Core thesis: **Bring Your Own Agent (BYOA).** The user's home agent (Claude Code / Codex / Devin / OpenClaw / opencode / pi / hermes / workbuddy…) **is** the front end. The website is demoted from "experience entrance" to a **headless service + trustworthy contract ledger + reporting surface**.
+> Core thesis: **Bring Your Own Agent (BYOA).** The user's home agent (Claude Code / Codex / Devin / OpenClaw / opencode / pi / hermes / workbuddy…) **is** the front end. The website is demoted from "experience entrance" to a **headless service + trustworthy contract ledger + reporting surface**. The customer account console (`/account`) is a read-and-settings human surface for wallet owners; it does not change this thesis — renting stays with the agent.
 > What we build is four things: **an MCP server, a CLI, a machine-readable lease contract, and a reporting + trust layer.**
 > Design priority order: **security > correctness of money > agent experience > everything else.**
 > Version v1.2 · 2026-12-19 (Tier 1) + 2026-12-20 (Tier 2: token flow and plans; Tier 3: lessor supply) + 2026-12-21 (Tier 4: strategy routing, comparison reports, user benchmarks, market data) · Supersedes v1.1 · Prereading: "Compute Butler — Conversational Design", "qlsoulmate Feature Inventory", "smartLease design v1.2 proposal"

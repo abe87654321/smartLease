@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — smartLease</title>
+<link rel="stylesheet" href="/account/static/account.css">
+<script src="/account/static/account.js" defer></script>
+</head>
+<body data-csrf="{{.CSRF}}">
+<main class="account-main account-sign-in">
+<h1>smartLease</h1>
+<h2>Sign in</h2>
+<button type="button" id="sign-in-btn">Sign in with a passkey</button>
+<p id="status" role="status"></p>
+<p>No account yet? Ask your agent to connect to smartLease. It gives you a code and a link, and you create your passkey there.</p>
+<p><a href="/link/recover">I lost my passkey</a></p>
+</main>
+</body>
+</html>

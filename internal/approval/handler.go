@@ -44,6 +44,7 @@ type Handler struct {
 	logger      *slog.Logger
 	console     ConsoleData
 	market      MarketData
+	account     AccountData
 }
 
 // NewHandler validates config and builds the handler.
@@ -121,6 +122,22 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		mux.HandleFunc("GET /owner/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
 		mux.HandleFunc("GET /admin/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
 		mux.HandleFunc("GET /admin/static/console.js", h.wrap(h.handleStatic("static/console.js", "application/javascript; charset=utf-8")))
+	}
+
+	// Customer account console (docs/CUSTOMER-CONSOLE-BUILD.md, C1-01):
+	// registered only when the composition root wired an AccountData backend;
+	// the human passkey session cookie is the only credential accepted here.
+	if h.account != nil {
+		mux.HandleFunc("GET /account", h.wrap(h.handleAccountHome))
+		mux.HandleFunc("GET /account/sign-in", h.wrap(h.handleAccountSignInPage))
+		mux.HandleFunc("POST /account/sign-in/begin", h.wrap(h.handleAccountSignInBegin))
+		mux.HandleFunc("POST /account/sign-in/finish", h.wrap(h.handleAccountSignInFinish))
+		mux.HandleFunc("POST /account/sign-out", h.wrap(h.handleAccountSignOut))
+		mux.HandleFunc("GET /account/models", h.wrap(h.handleAccountModels))
+		mux.HandleFunc("GET /account/billing", h.wrap(h.handleAccountBilling))
+		mux.HandleFunc("GET /account/settings", h.wrap(h.handleAccountSettings))
+		mux.HandleFunc("GET /account/static/account.css", h.wrap(h.handleStatic("static/account.css", "text/css; charset=utf-8")))
+		mux.HandleFunc("GET /account/static/account.js", h.wrap(h.handleStatic("static/account.js", "application/javascript; charset=utf-8")))
 	}
 
 	// B5-14 provider performance billboard / switch / contract history
