@@ -171,10 +171,10 @@ func (r *DevCPURuntime) StopRuntime(ctx context.Context, spec Spec, instance Ins
 }
 
 // StartRuntime resumes a runtime stopped by StopRuntime: it restarts the
-// dev server from the stored spec and healthchecks it before returning
-// (v1.2 C-1). An already-running lease returns its current instance without
-// restarting; a lease with no entry (never deployed or fully wiped) is an
-// error.
+// dev server from the stored spec; the supervisor healthchecks the returned
+// instance with its bounded poll before serving the lease again (v1.2 C-1).
+// An already-running lease returns its current instance without restarting;
+// a lease with no entry (never deployed or fully wiped) is an error.
 func (r *DevCPURuntime) StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error) {
 	if spec.ScopeKey() != instance.LeaseID {
 		return Instance{}, fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.ScopeKey(), instance.LeaseID)
@@ -210,11 +210,7 @@ func (r *DevCPURuntime) StartRuntime(ctx context.Context, spec Spec, instance In
 	r.mu.Unlock()
 
 	go func() { _ = srv.Serve(ln) }()
-	inst := Instance{LeaseID: spec.ScopeKey(), Endpoint: endpoint}
-	if err := r.Healthcheck(ctx, inst); err != nil {
-		return Instance{}, fmt.Errorf("dev-cpu: resume healthcheck: %w", err)
-	}
-	return inst, nil
+	return Instance{LeaseID: spec.ScopeKey(), Endpoint: endpoint}, nil
 }
 
 func devCPUHandler(spec Spec) http.Handler {

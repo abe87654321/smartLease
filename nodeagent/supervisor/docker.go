@@ -292,10 +292,11 @@ func (r *DockerRuntime) StopRuntime(ctx context.Context, spec Spec, instance Ins
 }
 
 // StartRuntime resumes a container stopped by StopRuntime (docker start on
-// the original published port) and healthchecks it before the lease is
-// served again (v1.2 C-1). An already-running lease returns its current
-// instance without extra commands; a lease with no entry (never deployed or
-// force-removed) is an error.
+// the original published port); the supervisor healthchecks the returned
+// instance with its bounded poll before the lease is served again (v1.2
+// C-1). An already-running lease returns its current instance without extra
+// commands; a lease with no entry (never deployed or force-removed) is an
+// error.
 func (r *DockerRuntime) StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error) {
 	if spec.ScopeKey() != instance.LeaseID {
 		return Instance{}, fmt.Errorf("%w: spec lease %q does not match instance lease %q", ErrInvalidSpec, spec.ScopeKey(), instance.LeaseID)
@@ -306,14 +307,7 @@ func (r *DockerRuntime) StartRuntime(ctx context.Context, spec Spec, instance In
 	if !ok {
 		return Instance{}, fmt.Errorf("%w: no docker runtime state for lease %q", ErrInvalidSpec, spec.ScopeKey())
 	}
-	inst, err := r.Start(ctx, spec)
-	if err != nil {
-		return Instance{}, err
-	}
-	if err := r.Healthcheck(ctx, inst); err != nil {
-		return Instance{}, fmt.Errorf("docker runtime: resume healthcheck: %w", err)
-	}
-	return inst, nil
+	return r.Start(ctx, spec)
 }
 
 func freeLoopbackPort() (int, error) {

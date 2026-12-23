@@ -133,9 +133,10 @@ type Runtime interface {
 	// v1.2 C-1 (DESIGN.md §4.3) suspension lifecycle: StopRuntime stops the
 	// lease's runtime in place, keeping its deployment state (weights,
 	// container, server entry) so StartRuntime can resume it without a fresh
-	// pull; StartRuntime brings a stopped runtime back up and healthchecks it
-	// before the lease is served again. Both reject a spec whose lease does
-	// not match the instance and are idempotent on the matching state.
+	// pull; StartRuntime brings a stopped runtime back up. The supervisor
+	// owns the post-resume healthcheck (bounded WithHealthPolling, same as
+	// Deploy). Both reject a spec whose lease does not match the instance and
+	// are idempotent on the matching state.
 	StopRuntime(ctx context.Context, spec Spec, instance Instance) error
 	StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error)
 }
@@ -301,12 +302,23 @@ func (s *Supervisor) StopRuntime(ctx context.Context, spec Spec, instance Instan
 	return nil
 }
 
-// StartRuntime resumes a stopped runtime (v1.2 C-1) and healthchecks it
-// before the lease is served again. No deploy stage is re-reported.
+// StartRuntime resumes a stopped runtime (v1.2 C-1) and healthchecks it with
+// the same bounded poll as Deploy (WithHealthPolling; a single probe when no
+// poll budget is configured) before the lease is served again. A healthcheck
+// failure stops the runtime in place (deployment state kept for retry). No
+// deploy stage is re-reported.
 func (s *Supervisor) StartRuntime(ctx context.Context, spec Spec, instance Instance) (Instance, error) {
 	inst, err := s.runtime.StartRuntime(ctx, spec, instance)
 	if err != nil {
 		return Instance{}, fmt.Errorf("supervisor: start runtime: %w", err)
+	}
+	if inst.LeaseID != spec.ScopeKey() || strings.TrimSpace(inst.Endpoint) == "" {
+		s.stopBestEffort(ctx, spec, inst)
+		return Instance{}, fmt.Errorf("%w: runtime returned invalid instance", ErrInvalidSpec)
+	}
+	if err := s.pollHealthcheck(ctx, inst); err != nil {
+		s.stopBestEffort(ctx, spec, inst)
+		return Instance{}, fmt.Errorf("supervisor: resume healthcheck: %w", err)
 	}
 	return inst, nil
 }

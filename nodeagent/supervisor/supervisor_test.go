@@ -945,8 +945,9 @@ func TestSupervisorStopAndStartRuntime(t *testing.T) {
 	if len(rep.stages) != 4 {
 		t.Fatalf("stages after resume = %v, want the original 4 deploy stages only", rep.stages)
 	}
-	wantTail := []string{"stop_runtime:ls_1", "start_runtime:ls_1"}
-	if len(rt.calls) < 2 || rt.calls[len(rt.calls)-2] != wantTail[0] || rt.calls[len(rt.calls)-1] != wantTail[1] {
+	wantTail := []string{"stop_runtime:ls_1", "start_runtime:ls_1", "healthcheck:ls_1"}
+	if len(rt.calls) < 3 || rt.calls[len(rt.calls)-3] != wantTail[0] ||
+		rt.calls[len(rt.calls)-2] != wantTail[1] || rt.calls[len(rt.calls)-1] != wantTail[2] {
 		t.Fatalf("runtime calls = %v, want tail %v", rt.calls, wantTail)
 	}
 
@@ -959,6 +960,92 @@ func TestSupervisorStopAndStartRuntime(t *testing.T) {
 	rt.startRuntimeErr = errors.New("healthcheck failed")
 	if _, err := sup.StartRuntime(ctx, testSpec("ls_1"), inst); err == nil {
 		t.Fatal("StartRuntime succeeded despite runtime error")
+	}
+}
+
+// TestSupervisorStartRuntimeUsesBoundedHealthPolling: the resume path uses
+// the same bounded healthcheck poll as Deploy (WithHealthPolling), so a
+// cold-resuming runtime that answers /health only after a few probes
+// converges inside one StartRuntime without re-reporting deploy stages.
+func TestSupervisorStartRuntimeUsesBoundedHealthPolling(t *testing.T) {
+	rt := &recordingRuntime{}
+	rep := &recordingReporter{}
+	base, err := supervisor.New(rt, rep)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sup := base.WithHealthPolling(time.Millisecond, 5*time.Second)
+	ctx := context.Background()
+	spec := testSpec("ls_resume")
+	inst, err := sup.Deploy(ctx, spec)
+	if err != nil {
+		t.Fatalf("Deploy: %v", err)
+	}
+	if err := sup.StopRuntime(ctx, spec, inst); err != nil {
+		t.Fatalf("StopRuntime: %v", err)
+	}
+	// Make the next two probes fail so the resume path must poll.
+	rt.mu.Lock()
+	healthBefore := rt.healthChecks
+	rt.healthFailFirst = healthBefore + 3
+	rt.mu.Unlock()
+	restarted, err := sup.StartRuntime(ctx, spec, inst)
+	if err != nil {
+		t.Fatalf("StartRuntime: %v", err)
+	}
+	if restarted.LeaseID != "ls_resume" || restarted.Endpoint == "" {
+		t.Fatalf("restarted = %+v", restarted)
+	}
+	if got := rt.healthChecks - healthBefore; got != 3 {
+		t.Fatalf("resume healthchecks = %d, want 3 (bounded poll: two failures + success)", got)
+	}
+	for _, c := range rt.calls {
+		if c == "stop:ls_resume" {
+			t.Fatalf("destructive stop during resume convergence: %v", rt.calls)
+		}
+	}
+	if len(rep.stages) != 4 {
+		t.Fatalf("stages after resume = %v, want the original 4 deploy stages only", rep.stages)
+	}
+}
+
+// TestSupervisorStartRuntimeBoundedFailureStopsInPlace: a resume that never
+// becomes healthy fails within the bounded poll budget and stops the runtime
+// in place (never destructively), keeping deployment state for the next retry.
+func TestSupervisorStartRuntimeBoundedFailureStopsInPlace(t *testing.T) {
+	rt := &recordingRuntime{healthErr: errors.New("never ready")}
+	rep := &recordingReporter{}
+	base, err := supervisor.New(rt, rep)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	sup := base.WithHealthPolling(time.Millisecond, 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	spec := testSpec("ls_stuck")
+	inst := supervisor.Instance{LeaseID: "ls_stuck", Endpoint: "http://127.0.0.1:18000"}
+	rt.instance = inst
+	started := time.Now()
+	if _, err := sup.StartRuntime(ctx, spec, inst); err == nil {
+		t.Fatal("StartRuntime succeeded despite permanent healthcheck failure")
+	}
+	if elapsed := time.Since(started); elapsed > 5*time.Second {
+		t.Fatalf("StartRuntime took %s: healthcheck polling is not bounded", elapsed)
+	}
+	if rt.healthChecks < 2 {
+		t.Fatalf("healthchecks = %d, want >= 2 (polled, not a single attempt)", rt.healthChecks)
+	}
+	if rt.stopCalls != 0 {
+		t.Fatalf("destructive stop calls = %d, want 0", rt.stopCalls)
+	}
+	foundStopRuntime := false
+	for _, c := range rt.calls {
+		if c == "stop_runtime:ls_stuck" {
+			foundStopRuntime = true
+		}
+	}
+	if !foundStopRuntime {
+		t.Fatalf("runtime calls = %v, want in-place stop_runtime:ls_stuck after bounded failure", rt.calls)
 	}
 }
 
