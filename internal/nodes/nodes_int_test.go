@@ -555,6 +555,167 @@ func TestInt_NodeHealthcheckFailureFailsLeaseAndReleasesNode(t *testing.T) {
 	}
 }
 
+// TestInt_NodeHealthcheckFailWithoutSettlementCallbackFailsClosed pins the
+// nil-callback fail-closed rule: a node service built without
+// SettleProvisioningFail must NOT transition the lease or move money.
+func TestInt_NodeHealthcheckFailWithoutSettlementCallbackFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	suffix := fmt.Sprintf("node_nocb_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+	leaseID, _ := createSignedLease(t, ctx, pool, f)
+	ca := newTestCA(t)
+	cert := ca.issue(t, "nocb-node", true)
+	nodeID := "nd_nocb_" + suffix
+	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Register(ctx, nodes.RegisterInput{
+		ID: nodeID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform, CertFp: nodes.CertFingerprint(cert),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := svc.Heartbeat(ctx, nodeID, 0); err != nil || state.Assignment == nil || state.Assignment.LeaseID != leaseID {
+		t.Fatalf("Heartbeat = %+v err=%v", state, err)
+	}
+	if _, err := svc.ReportHealthcheck(ctx, nodeID, leaseID, false); err == nil {
+		t.Fatal("ReportHealthcheck(false) without settlement callback succeeded, want fail-closed error")
+	}
+	assertLeaseNodeState(t, ctx, pool, leaseID, lease.StateProvisioning, 2, nodeID)
+	var nodeStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, nodeID).Scan(&nodeStatus); err != nil || nodeStatus != nodes.NodeStatusAssigned {
+		t.Fatalf("node status = %q err=%v, want assigned", nodeStatus, err)
+	}
+	assertSettleLikeHoldWallet(t, ctx, pool, leaseID, f.walletID, "open", "0.000000", "931.000000", "69.000000")
+	var releasedLedger, charges int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1 AND kind = 'billing.released'`, leaseID).Scan(&releasedLedger); err != nil || releasedLedger != 0 {
+		t.Fatalf("billing.released rows = %d err=%v, want 0", releasedLedger, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges WHERE lease_id = $1`, leaseID).Scan(&charges); err != nil || charges != 0 {
+		t.Fatalf("charges = %d err=%v, want 0", charges, err)
+	}
+}
+
+// TestInt_NodeLateHealthcheckFailOnActiveLeaseRejected pins the state guard on
+// a sequential late fail report after a pass committed: active lease stays
+// active and its hold is untouched (no release/charge).
+func TestInt_NodeLateHealthcheckFailOnActiveLeaseRejected(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	suffix := fmt.Sprintf("node_latefail_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+	leaseID, _ := createSignedLease(t, ctx, pool, f)
+	ca := newTestCA(t)
+	cert := ca.issue(t, "latefail-node", true)
+	nodeID := "nd_latefail_" + suffix
+	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
+		Now:                    func() time.Time { return now },
+		SettleProvisioningFail: nodesSettleProvisioningFail(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Register(ctx, nodes.RegisterInput{
+		ID: nodeID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform, CertFp: nodes.CertFingerprint(cert),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := svc.Heartbeat(ctx, nodeID, 0); err != nil || state.Assignment == nil || state.Assignment.LeaseID != leaseID {
+		t.Fatalf("Heartbeat = %+v err=%v", state, err)
+	}
+	passRes, err := svc.ReportHealthcheck(ctx, nodeID, leaseID, true)
+	if err != nil || passRes.State != lease.StateActive {
+		t.Fatalf("ReportHealthcheck(true) = %+v err=%v", passRes, err)
+	}
+	if _, err := svc.ReportHealthcheck(ctx, nodeID, leaseID, false); !errors.Is(err, nodes.ErrInvalidStateTransition) {
+		t.Fatalf("late ReportHealthcheck(false) err = %v, want ErrInvalidStateTransition", err)
+	}
+	assertLeaseNodeState(t, ctx, pool, leaseID, lease.StateActive, 3, nodeID)
+	var nodeStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, nodeID).Scan(&nodeStatus); err != nil || nodeStatus != nodes.NodeStatusActive {
+		t.Fatalf("node status = %q err=%v, want active", nodeStatus, err)
+	}
+	assertSettleLikeHoldWallet(t, ctx, pool, leaseID, f.walletID, "open", "0.000000", "931.000000", "69.000000")
+	var releasedLedger, charges int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM ledger_entries WHERE ref_id = $1 AND kind = 'billing.released'`, leaseID).Scan(&releasedLedger); err != nil || releasedLedger != 0 {
+		t.Fatalf("billing.released rows = %d err=%v, want 0", releasedLedger, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges WHERE lease_id = $1`, leaseID).Scan(&charges); err != nil || charges != 0 {
+		t.Fatalf("charges = %d err=%v, want 0", charges, err)
+	}
+}
+
+// TestInt_NodeHealthcheckFailureOfflineNodeStillReleasesHold pins the
+// offline-node liveness fix: if the outage sweeper marked the node offline
+// while the lease was provisioning, healthcheck fail still commits the lease
+// failure + full hold release and leaves the node offline for heartbeat
+// recovery.
+func TestInt_NodeHealthcheckFailureOfflineNodeStillReleasesHold(t *testing.T) {
+	ctx := context.Background()
+	pool := openNodesTestPool(t)
+	suffix := fmt.Sprintf("node_offfail_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 18, 3, 0, 0, 0, time.UTC)
+	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
+	leaseID, _ := createSignedLease(t, ctx, pool, f)
+	ca := newTestCA(t)
+	cert := ca.issue(t, "offfail-node", true)
+	nodeID := "nd_offfail_" + suffix
+	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
+		Now:                    func() time.Time { return now },
+		SettleProvisioningFail: nodesSettleProvisioningFail(t),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Register(ctx, nodes.RegisterInput{
+		ID: nodeID, RegionID: "cn-gd", NodeClass: "dgx-spark-128g",
+		LocationClass: nodes.LocationSameCity, Trust: nodes.TrustPlatform, CertFp: nodes.CertFingerprint(cert),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if state, err := svc.Heartbeat(ctx, nodeID, 0); err != nil || state.Assignment == nil || state.Assignment.LeaseID != leaseID {
+		t.Fatalf("Heartbeat = %+v err=%v", state, err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE nodes SET status = 'offline' WHERE id = $1`, nodeID); err != nil {
+		t.Fatalf("mark node offline: %v", err)
+	}
+	res, err := svc.ReportHealthcheck(ctx, nodeID, leaseID, false)
+	if err != nil || res.State != lease.StateFailed {
+		t.Fatalf("ReportHealthcheck(false) on offline node = %+v err=%v, want failed", res, err)
+	}
+	assertLeaseNodeState(t, ctx, pool, leaseID, lease.StateFailed, 3, nodeID)
+	assertSettleLikeHoldWallet(t, ctx, pool, leaseID, f.walletID, "released", "0.000000", "1000.000000", "0.000000")
+	var nodeStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM nodes WHERE id = $1`, nodeID).Scan(&nodeStatus); err != nil || nodeStatus != nodes.NodeStatusOffline {
+		t.Fatalf("offline node status = %q err=%v, want offline (left to heartbeat recovery)", nodeStatus, err)
+	}
+}
+
+// assertSettleLikeHoldWallet checks the lease's single hold status/captured
+// and the wallet balance/held strings for the healthcheck-fail tests.
+func assertSettleLikeHoldWallet(t *testing.T, ctx context.Context, pool *pgxpool.Pool, leaseID, walletID, wantHold, wantCaptured, wantBalance, wantHeld string) {
+	t.Helper()
+	var holdStatus, captured string
+	if err := pool.QueryRow(ctx, `SELECT status, captured::text FROM holds WHERE lease_id = $1`, leaseID).Scan(&holdStatus, &captured); err != nil {
+		t.Fatalf("query hold: %v", err)
+	}
+	if holdStatus != wantHold || captured != wantCaptured {
+		t.Fatalf("hold = %q captured %s, want %s/%s", holdStatus, captured, wantHold, wantCaptured)
+	}
+	var balance, held string
+	if err := pool.QueryRow(ctx, `SELECT balance::text, held::text FROM wallets WHERE id = $1`, walletID).Scan(&balance, &held); err != nil {
+		t.Fatalf("query wallet: %v", err)
+	}
+	if balance != wantBalance || held != wantHeld {
+		t.Fatalf("wallet = balance %s held %s, want %s/%s", balance, held, wantBalance, wantHeld)
+	}
+}
+
 type testStageReporter struct {
 	fake *nodes.FakeNode
 }
@@ -1031,6 +1192,18 @@ func TestInt_NodeHealthcheckConcurrentOneWinner(t *testing.T) {
 		}
 		if state == lease.StateFailed && nodeStatus != nodes.NodeStatusAvailable {
 			t.Fatalf("failed winner node status = %q", nodeStatus)
+		}
+		// Money invariant under contention: fail winner => full hold released
+		// with zero capture, wallet restored, no charges; pass winner => hold
+		// still open and untouched. Either way no charges exist.
+		if state == lease.StateFailed {
+			assertSettleLikeHoldWallet(t, ctx, pool, leaseID, f.walletID, "released", "0.000000", "1000.000000", "0.000000")
+		} else {
+			assertSettleLikeHoldWallet(t, ctx, pool, leaseID, f.walletID, "open", "0.000000", "931.000000", "69.000000")
+		}
+		var raceCharges int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges WHERE lease_id = $1`, leaseID).Scan(&raceCharges); err != nil || raceCharges != 0 {
+			t.Fatalf("healthcheck race charges = %d err=%v, want 0", raceCharges, err)
 		}
 	})
 }

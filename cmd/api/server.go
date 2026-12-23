@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/shopspring/decimal"
 
@@ -28,7 +27,6 @@ import (
 	"github.com/ql/compute-lease/internal/audit"
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/benchmarks"
-	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
@@ -212,18 +210,9 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, err
 	}
 	nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
-		Now:            norm.Now,
-		RecipeResolver: pricingRecipeResolver{cat: catalog},
-		SettleProvisioningFail: func(ctx context.Context, tx pgx.Tx, leaseID string, now time.Time) error {
-			_, err := billing.SettleProvisioningFailInTx(ctx, tx, catalog, leaseID, now, 0)
-			if errors.Is(err, billing.ErrNoOpenHold) {
-				return nil
-			}
-			if errors.Is(err, billing.ErrLeaseNotActive) || errors.Is(err, billing.ErrLeaseNotFound) {
-				return nodes.ErrInvalidStateTransition
-			}
-			return err
-		},
+		Now:                    norm.Now,
+		RecipeResolver:         pricingRecipeResolver{cat: catalog},
+		SettleProvisioningFail: settleProvisioningFail(catalog),
 	})
 	if err != nil {
 		return nil, err

@@ -868,15 +868,16 @@ func (s *Service) ReportHealthcheck(ctx context.Context, nodeID, leaseID string,
 	if rows != 1 {
 		return HealthcheckResult{}, ErrInvalidStateTransition
 	}
-	rows, err = q.SetNodeStatus(ctx, db.SetNodeStatusParams{
+	if _, err := q.SetNodeStatus(ctx, db.SetNodeStatusParams{
 		ID: node.ID, Status: NodeStatusAssigned, Status_2: NodeStatusAvailable,
-	})
-	if err != nil {
+	}); err != nil {
 		return HealthcheckResult{}, err
 	}
-	if rows != 1 {
-		return HealthcheckResult{}, ErrNodeConflict
-	}
+	// If the outage sweeper marked the node offline while the lease was
+	// provisioning, the guarded assigned->available update affects 0 rows:
+	// leave the node status to heartbeat recovery (same asymmetry as the
+	// lease.timers provisioning timeout, DECISIONS PROV-TIMEOUT(3)) — the
+	// lease failure and full hold release must still commit.
 	nextVersion := int(leaseRow.Version) + 1
 	payload, err := json.Marshal(struct {
 		LeaseID     string   `json:"lease_id"`
