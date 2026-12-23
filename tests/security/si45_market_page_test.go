@@ -176,6 +176,39 @@ func TestSec_SI45_MarketPageHumanOnlyAndEscapesProviderText(t *testing.T) {
 		}
 	}
 
+	// (a2) an agent Bearer credential is never a web session: no session cookie
+	// still gets 401 on the pages and on the writes, with no board data.
+	for _, tc := range []struct {
+		method string
+		path   string
+		form   url.Values
+	}{
+		{http.MethodGet, "/market", nil},
+		{http.MethodGet, "/market/rows", nil},
+		{http.MethodPost, "/market/choice", url.Values{"contract_id": {"ct_mine"}, "mode": {"pinned"}, "offer_id": {"of_a"}}},
+		{http.MethodPost, "/market/lock", url.Values{"contract_id": {"ct_mine"}, "locked": {"1"}}},
+	} {
+		var body *strings.Reader
+		if tc.form != nil {
+			body = strings.NewReader(tc.form.Encode())
+		} else {
+			body = strings.NewReader("")
+		}
+		req := httptest.NewRequest(tc.method, tc.path, body)
+		if tc.form != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+		req.Header.Set("Authorization", "Bearer qla_si45_agent_token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%s %s with agent Bearer and no session status=%d, want 401", tc.method, tc.path, rec.Code)
+		}
+		if strings.Contains(rec.Body.String(), "ct_mine") || strings.Contains(rec.Body.String(), "Lessor") {
+			t.Errorf("%s %s agent Bearer leaked board data", tc.method, tc.path)
+		}
+	}
+
 	// (b) another user's contract is a 404 on pages and writes.
 	for _, path := range []string{
 		"/market?contract=ct_other", "/market/history?contract=ct_other", "/market/history.json?contract=ct_other",

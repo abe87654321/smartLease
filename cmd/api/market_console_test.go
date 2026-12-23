@@ -6,7 +6,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
+
 	"github.com/ql/compute-lease/internal/approval"
+	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/market"
 	"github.com/ql/compute-lease/internal/perf"
 	"github.com/ql/compute-lease/internal/pricing"
@@ -27,12 +31,16 @@ type fakeConsoleTokens struct {
 	changesErr error
 	lastChoice tokenflow.OwnerPreferenceInput
 	lastLock   tokenflow.OwnerLockInput
+	ownerUser  string
 }
 
 func (f *fakeConsoleTokens) ListOwnerContracts(context.Context, string) ([]tokenflow.OwnerContract, error) {
 	return f.contracts, nil
 }
-func (f *fakeConsoleTokens) GetOwnerContract(_ context.Context, _, contractID string) (tokenflow.OwnerContract, error) {
+func (f *fakeConsoleTokens) GetOwnerContract(_ context.Context, userID, contractID string) (tokenflow.OwnerContract, error) {
+	if f.ownerUser != "" && userID != f.ownerUser {
+		return tokenflow.OwnerContract{}, tokenflow.ErrContractNotFound
+	}
 	for _, c := range f.contracts {
 		if c.ID == contractID {
 			return c, nil
@@ -71,6 +79,7 @@ func (f *fakeConsoleTokens) GetOwnerRouteChanges(context.Context, tokenflow.Owne
 
 func consoleFixture() (*fakeConsoleTokens, *fakeMarketService, *marketConsole) {
 	tokens := &fakeConsoleTokens{
+		ownerUser: "u_1",
 		contracts: []tokenflow.OwnerContract{{
 			ID: "ct_1", Kind: "flow", WalletID: "w_1", RegionID: "cn-gd", Currency: "CNY",
 			Model: "DeepSeek-V4.1-Flash", RecipeID: "rc-12", Quant: "fp8",
@@ -186,6 +195,66 @@ func TestMarketConsoleChoiceSwitchAndLockMapping(t *testing.T) {
 	})
 	if err != nil || !locked.OwnerLocked || locked.Version != 4 || tokens.lastLock.ExpectedVersion != 3 {
 		t.Fatalf("lock result = %+v err=%v input=%+v", locked, err, tokens.lastLock)
+	}
+}
+
+func TestMarketConsoleSnapshotScoping(t *testing.T) {
+	_, _, mc := consoleFixture()
+	now := time.Date(2026, 12, 23, 5, 55, 0, 0, time.UTC)
+	body := []byte(`{
+		"computed_at":"2026-12-23T05:55:00Z","leader":"of_snap",
+		"price":{"amount":"0.004400","currency":"CNY"},
+		"offers":[{"offer_id":"of_snap","node_classes":"dgx-spark-128g","owner_id":"u_lessor",
+			"provider_name":"Lessor S","state":"ranked","ranks":{"answer_time":1},
+			"typical_ms":1500,"slow_case_ms":2500,"success_pct":"99.9","node_count":2,"nodes_up":2}]
+	}`)
+	snap := db.BoardSnapshot{
+		ID: 77, RegionID: "cn-gd", RecipeID: "rc-12", Model: "DeepSeek-V4.1-Flash",
+		RequestType: "chat", ComputedAt: pgtype.Timestamptz{Time: now, Valid: true},
+		Body: body,
+	}
+	mc.snapshotByID = func(_ context.Context, id int64) (db.BoardSnapshot, error) {
+		if id == 404 {
+			return db.BoardSnapshot{}, pgx.ErrNoRows
+		}
+		return snap, nil
+	}
+	got, err := mc.MarketSnapshot(context.Background(), "u_1", approval.MarketSnapshotQuery{
+		ContractID: "ct_1", SnapshotID: 77,
+	})
+	if err != nil {
+		t.Fatalf("same-region snapshot: %v", err)
+	}
+	if got.SnapshotID != 77 || len(got.Rows) != 1 ||
+		got.Rows[0].Provider.Text != "Lessor S" || !got.Rows[0].Provider.Untrusted ||
+		got.PriceAmount != "0.004400" || got.ComputedAt.IsZero() {
+		t.Fatalf("snapshot = %+v", got)
+	}
+	// Another user's or unknown contract is 404 before any snapshot read.
+	if _, err := mc.MarketSnapshot(context.Background(), "u_2", approval.MarketSnapshotQuery{
+		ContractID: "ct_1", SnapshotID: 77,
+	}); !errors.Is(err, approval.ErrMarketNotFound) {
+		t.Fatalf("cross-user snapshot err = %v, want ErrMarketNotFound", err)
+	}
+	if _, err := mc.MarketSnapshot(context.Background(), "u_1", approval.MarketSnapshotQuery{
+		ContractID: "ct_1", SnapshotID: 404,
+	}); !errors.Is(err, approval.ErrMarketNotFound) {
+		t.Fatalf("missing snapshot err = %v, want ErrMarketNotFound", err)
+	}
+	// Hard rule 10: region, model and recipe mismatches are all 404.
+	for name, mutate := range map[string]func(*db.BoardSnapshot){
+		"region": func(s *db.BoardSnapshot) { s.RegionID = "us-east" },
+		"model":  func(s *db.BoardSnapshot) { s.Model = "Other-Model" },
+		"recipe": func(s *db.BoardSnapshot) { s.RecipeID = "rc-99" },
+	} {
+		bad := snap
+		mutate(&bad)
+		mc.snapshotByID = func(context.Context, int64) (db.BoardSnapshot, error) { return bad, nil }
+		if _, err := mc.MarketSnapshot(context.Background(), "u_1", approval.MarketSnapshotQuery{
+			ContractID: "ct_1", SnapshotID: 77,
+		}); !errors.Is(err, approval.ErrMarketNotFound) {
+			t.Fatalf("mismatched %s snapshot err = %v, want ErrMarketNotFound", name, err)
+		}
 	}
 }
 

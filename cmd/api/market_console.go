@@ -36,18 +36,25 @@ type marketConsoleTokens interface {
 }
 
 type marketConsole struct {
-	market  marketService
-	tokens  marketConsoleTokens
-	catalog *pricing.Catalog
-	pool    *pgxpool.Pool
-	now     func() time.Time
+	market       marketService
+	tokens       marketConsoleTokens
+	catalog      *pricing.Catalog
+	pool         *pgxpool.Pool
+	now          func() time.Time
+	snapshotByID func(ctx context.Context, id int64) (db.BoardSnapshot, error)
 }
 
 func newMarketConsole(svc marketService, tokens marketConsoleTokens, catalog *pricing.Catalog, pool *pgxpool.Pool, now func() time.Time) *marketConsole {
 	if now == nil {
 		now = time.Now
 	}
-	return &marketConsole{market: svc, tokens: tokens, catalog: catalog, pool: pool, now: now}
+	c := &marketConsole{market: svc, tokens: tokens, catalog: catalog, pool: pool, now: now}
+	if pool != nil {
+		c.snapshotByID = func(ctx context.Context, id int64) (db.BoardSnapshot, error) {
+			return db.New(pool).GetBoardSnapshotByID(ctx, id)
+		}
+	}
+	return c
 }
 
 func mapMarketConsoleError(err error) error {
@@ -430,10 +437,10 @@ func (c *marketConsole) MarketSnapshot(ctx context.Context, userID string, q app
 	if err != nil {
 		return approval.MarketSnapshot{}, mapMarketConsoleError(err)
 	}
-	if c.pool == nil {
+	if c.snapshotByID == nil {
 		return approval.MarketSnapshot{}, approval.ErrMarketNotFound
 	}
-	snap, err := db.New(c.pool).GetBoardSnapshotByID(ctx, q.SnapshotID)
+	snap, err := c.snapshotByID(ctx, q.SnapshotID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return approval.MarketSnapshot{}, approval.ErrMarketNotFound

@@ -953,18 +953,18 @@ func (h *Handler) handleMarketRows(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) marketExpectedVersion(r *http.Request, s *Session, contractID string) (int, error) {
 	raw := strings.TrimSpace(r.PostFormValue("expected_version"))
-	if raw != "" {
-		v, err := strconv.Atoi(raw)
-		if err != nil || v < 0 {
-			return 0, ErrMarketInvalid
-		}
-		return v, nil
+	if raw == "" {
+		// The rendered forms always send the current version. A hand-made
+		// request without the field is treated as expecting version 0 (a
+		// first choice), never as "whatever the current version is": an
+		// existing choice then fails closed with 409.
+		return 0, nil
 	}
-	pref, err := h.market.MarketPreference(r.Context(), s.UserID, contractID)
-	if err != nil {
-		return 0, err
+	v, err := strconv.Atoi(raw)
+	if err != nil || v < 0 {
+		return 0, ErrMarketInvalid
 	}
-	return pref.Version, nil
+	return v, nil
 }
 
 // handleMarketChoice serves POST /market/choice (pin or always use best).

@@ -85,6 +85,9 @@ func (f *fakeMarketData) MarketSetChoice(_ context.Context, _ string, in MarketC
 	if !ok {
 		prev = defaultFakePreference(in.ContractID)
 	}
+	if in.ExpectedVersion != prev.Version {
+		return MarketChoiceResult{}, ErrMarketConflict
+	}
 	cur := MarketPreference{
 		ContractID: in.ContractID, Mode: in.Mode, OfferID: in.OfferID,
 		Fallback: in.Fallback, RequestType: in.RequestType,
@@ -137,6 +140,9 @@ func (f *fakeMarketData) MarketSetLock(_ context.Context, _ string, in MarketLoc
 	f.lockCalls = append(f.lockCalls, in)
 	p, ok := f.prefs[in.ContractID]
 	if !ok || p.Mode == "default" {
+		return MarketPreference{}, ErrMarketConflict
+	}
+	if in.ExpectedVersion != p.Version {
 		return MarketPreference{}, ErrMarketConflict
 	}
 	p.OwnerLocked = in.Locked
@@ -517,6 +523,109 @@ func TestMarketHistoryPageAndJSONDownload(t *testing.T) {
 	}
 	if !decoded.Changes[0].Reason.Untrusted || decoded.Changes[0].Note == nil || !decoded.Changes[0].Note.Untrusted {
 		t.Fatalf("history.json untrusted markers missing: %+v", decoded.Changes[0])
+	}
+}
+
+func TestMarketSnapshotPageAndErrors(t *testing.T) {
+	now := time.Date(2026, 12, 23, 6, 10, 0, 0, time.UTC)
+	md := newFakeMarketData()
+	md.board = marketTestBoard()
+	md.contracts = md.board.Contracts
+	md.snapshot = MarketSnapshot{
+		Contract: md.board.Contracts[0], Region: "cn-gd", Model: "DeepSeek-V4.1-Flash",
+		RequestType: "chat", RecipeID: "rc-12", Quant: "fp8",
+		ComputedAt:  time.Date(2026, 12, 23, 5, 55, 0, 0, time.UTC),
+		PriceAmount: "0.004400", PriceCurrency: "CNY",
+		Rows: []MarketRow{{
+			OfferID: "of_snap", Provider: fakeProvider("Lessor <script>snap</script>"),
+			Rank: intPtr(1), State: "ranked", Status: "ok",
+			TypicalMS: int64Ptr(1500), SlowCaseMS: int64Ptr(2500),
+			SuccessPct: "99.9", PriceAmount: "0.004400", PriceCurrency: "CNY",
+		}},
+	}
+	_, _, b := newMarketTestHandler(t, &now, "u_m", md)
+	rec := b.request(http.MethodGet, "/market?contract=ct_1&snapshot=77", nil, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET snapshot status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"Stored ranking at", "Snapshot #77", "Lessor &lt;script&gt;snap&lt;/script&gt;", "1.5 s", "2.5 s", "Back to live ranking"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("snapshot page missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<script>snap</script>") {
+		t.Error("snapshot provider name rendered unescaped")
+	}
+	if strings.Contains(body, "Use this provider") {
+		t.Error("read-only snapshot page rendered a switch button")
+	}
+	// Invalid snapshot id -> 400; backend not-found -> 404.
+	if rec := b.request(http.MethodGet, "/market?contract=ct_1&snapshot=abc", nil, "", false); rec.Code != http.StatusBadRequest {
+		t.Errorf("bad snapshot id status=%d, want 400", rec.Code)
+	}
+	md.snapshotErr = ErrMarketNotFound
+	if rec := b.request(http.MethodGet, "/market?contract=ct_1&snapshot=99", nil, "", false); rec.Code != http.StatusNotFound {
+		t.Errorf("missing snapshot status=%d, want 404", rec.Code)
+	}
+}
+
+func TestMarketEvidenceSectionRendered(t *testing.T) {
+	now := time.Date(2026, 12, 23, 6, 10, 0, 0, time.UTC)
+	md := newFakeMarketData()
+	md.board = marketTestBoard()
+	md.contracts = md.board.Contracts
+	md.evidence = MarketEvidence{
+		OfferID: "of_a", Model: "DeepSeek-V4.1-Flash", Region: "cn-gd", RecipeID: "rc-12",
+		RequestType: "chat", Provider: fakeProvider("Lessor <b>A</b>"),
+		NodeClass: "dgx-spark-128g", NodeCount: 2, NodesUp: 2,
+		ComputedAt:  time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC),
+		Definitions: map[string]string{"typical_ms": "typical answer time"},
+		Checks:      []MarketEvidenceCheck{{Time: now, Node: "node 1", Outcome: "ok", TotalMS: int64Ptr(1500)}},
+	}
+	_, _, b := newMarketTestHandler(t, &now, "u_m", md)
+	rec := b.request(http.MethodGet, "/market?contract=ct_1&evidence=of_a", nil, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET evidence page status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	for _, want := range []string{"Evidence for of_a", "typical_ms: typical answer time", "node 1", "ok", "1.5 s", "Back to the billboard"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("evidence section missing %q", want)
+		}
+	}
+	if strings.Contains(body, "<b>A</b>") || !strings.Contains(body, "provider's own name") {
+		t.Error("evidence provider label not escaped/labelled")
+	}
+}
+
+func TestMarketWebStaleVersionConflicts(t *testing.T) {
+	now := time.Date(2026, 12, 23, 6, 10, 0, 0, time.UTC)
+	md := newFakeMarketData()
+	md.board = marketTestBoard()
+	md.contracts = md.board.Contracts
+	md.prefs["ct_1"] = MarketPreference{
+		ContractID: "ct_1", Mode: "pinned", OfferID: "of_a", Offer: fakeProvider("Lessor A"),
+		Fallback: "next_best", RequestType: "chat", Version: 4,
+	}
+	_, _, b := newMarketTestHandler(t, &now, "u_m", md)
+	pin := url.Values{
+		"_csrf": {b.csrf}, "contract_id": {"ct_1"}, "mode": {"pinned"},
+		"offer_id": {"of_b"}, "fallback": {"next_best"}, "request_type": {"chat"},
+		"expected_version": {"1"},
+	}
+	if rec := postForm(t, b, "/market/choice", pin); rec.Code != http.StatusConflict {
+		t.Fatalf("stale choice version status=%d, want 409", rec.Code)
+	}
+	// A hand-made POST with no version is treated as version 0, not as the
+	// live version: with an existing choice it also conflicts.
+	pin.Del("expected_version")
+	if rec := postForm(t, b, "/market/choice", pin); rec.Code != http.StatusConflict {
+		t.Fatalf("missing choice version on existing choice status=%d, want 409", rec.Code)
+	}
+	lock := url.Values{"_csrf": {b.csrf}, "contract_id": {"ct_1"}, "locked": {"1"}, "expected_version": {"2"}}
+	if rec := postForm(t, b, "/market/lock", lock); rec.Code != http.StatusConflict {
+		t.Fatalf("stale lock version status=%d, want 409", rec.Code)
 	}
 }
 
