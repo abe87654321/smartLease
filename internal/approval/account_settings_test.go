@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -270,10 +271,21 @@ func TestAccountLimitsBeginRejectsBadInputsAndOtherAgents(t *testing.T) {
 			t.Errorf("begin %s stored a ceremony", name)
 		}
 	}
-	// Another user's / unknown agent is 404 with no existence oracle detail.
+	// A frozen agent is refused at begin (the store re-checks at finish).
 	form := limitsForm()
-	form.Set("agent_id", "ag_other")
+	form.Set("agent_id", "ag_frozen")
 	rec := postForm(t, b, "/account/action/limits/begin", form)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "This agent is not active") {
+		t.Fatalf("frozen agent begin = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	sessFrozen, _ := b.codec.Decode(b.cookie)
+	if sessFrozen != nil && sessFrozen.Ceremony != nil {
+		t.Fatal("frozen agent begin stored a ceremony")
+	}
+	// Another user's / unknown agent is 404 with no existence oracle detail.
+	form = limitsForm()
+	form.Set("agent_id", "ag_other")
+	rec = postForm(t, b, "/account/action/limits/begin", form)
 	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "That agent was not found.") {
 		t.Fatalf("other agent begin = %d body=%s, want 404", rec.Code, rec.Body.String())
 	}
@@ -512,5 +524,55 @@ func TestAccountDisconnectPreviewRunningLeasesAndRevokeFlow(t *testing.T) {
 		"application/x-www-form-urlencoded", true)
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("anonymous disconnect begin = %d, want 401", rec.Code)
+	}
+}
+
+func TestAccountSettingsAgentWithoutPolicyShowsPlaceholder(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	ad := &fakeAccountData{
+		wallets: map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}},
+		agents: []AccountAgent{{
+			ID: "ag_nopolicy", WalletID: "w_1", Region: "cn-gd",
+			DisplayName: "New Agent", KeyFingerprint: "ed25519:new",
+			Status: "active", CreatedAt: time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC),
+			HasPolicy: false,
+		}},
+	}
+	_, _, b := newSettingsHandler(t, &now, ad)
+	rec := b.request(http.MethodGet, "/account/settings", nil, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("settings = %d body=%s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "No policy yet. Ask your agent to set limits.") {
+		t.Errorf("no-policy agent card missing placeholder: %s", body)
+	}
+	if strings.Contains(body, `id="limits-ag_nopolicy"`) || strings.Contains(body, `data-form="limits-ag_nopolicy"`) {
+		t.Error("no-policy agent rendered a broken limits form")
+	}
+	if strings.Contains(body, "Monthly limit") {
+		t.Error("no-policy agent rendered empty limits block")
+	}
+}
+
+func TestAccountActionPostsRejectAgentBearer(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	ad := &fakeAccountData{
+		wallets: map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}},
+		agents:  limitsAgentsFake(),
+	}
+	_, _, _, b := newAccountTestHandler(t, &now, ad)
+	for _, path := range []string{"/account/action/limits/begin", "/account/action/limits/finish"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader("agent_id=ag_1"))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Authorization", "Bearer qla_agent_token")
+		rec := httptest.NewRecorder()
+		b.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("agent bearer POST %s = %d, want 401", path, rec.Code)
+		}
+	}
+	if len(ad.setLimitsCalls) != 0 {
+		t.Fatalf("agent bearer reached backend: %+v", ad.setLimitsCalls)
 	}
 }

@@ -93,6 +93,7 @@ type accountAgentView struct {
 	Created           string
 	Status            string
 	StatusText        string
+	HasPolicy         bool
 	CanChange         bool
 	CanDisconnect     bool
 	Limits            AccountAgentLimits
@@ -209,7 +210,8 @@ func buildAccountAgentViews(agents []AccountAgent) ([]accountAgentView, []accoun
 		view := accountAgentView{
 			ID: a.ID, Name: a.DisplayName, KeyFingerprint: a.KeyFingerprint,
 			Status: a.Status, StatusText: statusLabel(a.Status), Limits: a.Limits,
-			MonthlySpent: a.MonthlySpent, CanChange: a.Status == "active",
+			HasPolicy: a.HasPolicy, MonthlySpent: a.MonthlySpent,
+			CanChange:        a.Status == "active" && a.HasPolicy,
 			CanDisconnect:    a.Status != "revoked",
 			RenewalModeLabel: renewalModeLabel(a.Limits.RenewalMode),
 		}
@@ -421,8 +423,30 @@ func (h *Handler) handleAccountActionBegin(w http.ResponseWriter, r *http.Reques
 				writeJSONError(w, status, "internal error")
 				return
 			}
-			writeJSONError(w, status, accountActionErrorPublic(status))
+			writeJSONError(w, status, accountActionErrorMessage(action, err, status))
 			return
+		}
+		// Fail closed at begin for a frozen/revoked agent (the store re-checks
+		// active status at finish as well); the Settings form is only shown
+		// for active agents anyway.
+		agentName := ""
+		if agents, aerr := h.account.AccountAgents(r.Context(), s.UserID); aerr == nil {
+			found := false
+			for _, a := range agents {
+				if a.ID == agentID {
+					found = true
+					if a.Status != "active" {
+						writeJSONError(w, http.StatusConflict, "This agent is not active. Limits can be changed when it is active.")
+						return
+					}
+					agentName = a.DisplayName
+					break
+				}
+			}
+			if !found {
+				writeJSONError(w, http.StatusNotFound, accountActionErrorPublic(http.StatusNotFound))
+				return
+			}
 		}
 		maxConcurrent, err := parseAccountInt(formFirst(r, "max_concurrent_leases", "rentals_at_once"))
 		if err != nil {
@@ -462,17 +486,6 @@ func (h *Handler) handleAccountActionBegin(w http.ResponseWriter, r *http.Reques
 		if err := h.saveSession(w, s); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "internal error")
 			return
-		}
-		// The preview uses the agent display name only for this signed-in
-		// owner; the browser writes it with textContent (never innerHTML).
-		agentName := ""
-		if agents, aerr := h.account.AccountAgents(r.Context(), s.UserID); aerr == nil {
-			for _, a := range agents {
-				if a.ID == agentID {
-					agentName = a.DisplayName
-					break
-				}
-			}
 		}
 		writeJSON(w, http.StatusOK, accountActionBeginResponse{
 			CredentialAssertion: assertion,

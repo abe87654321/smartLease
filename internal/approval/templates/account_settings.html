@@ -24,6 +24,7 @@
 <section class="agent-card" id="agent-{{.ID}}" aria-labelledby="agent-heading-{{.ID}}">
 <h3 id="agent-heading-{{.ID}}"><span class="provider-name">{{.Name}}</span> <span class="label">Name chosen by the agent</span></h3>
 <p class="muted">Key fingerprint <code>{{.KeyFingerprint}}</code> · added {{.Created}} · {{.StatusText}}</p>
+{{if .HasPolicy}}
 <div class="monthly-bar">
 <svg class="limit-bar" width="180" height="10" role="img" aria-label="{{.BarAria}}">
 <rect class="limit-track" x="0" y="0" width="180" height="10" rx="3"></rect>
@@ -68,6 +69,9 @@
 </form>
 {{else}}
 <p class="muted">This agent is {{.StatusText}}. Limits can be changed when it is active.</p>
+{{end}}
+{{else}}
+<p class="muted">No policy yet. Ask your agent to set limits.</p>
 {{end}}
 {{if .CanDisconnect}}
 <form id="disconnect-{{.ID}}" class="disconnect-form">
