@@ -393,6 +393,9 @@ func TestPasskeyRegistrationLoginAndApproval(t *testing.T) {
 		RenewalMode:            "auto",
 		RenewPeriodDays:        1,
 		MaxCostPerRenewal:      "80",
+		TopupEnabled:           true,
+		TopupIfBalanceBelow:    "100",
+		TopupMaxTopup:          "500",
 	}
 	pending, err := svc.ValidateApproval(ctx, userID, "ABCD-2345", input)
 	if err != nil {
@@ -405,7 +408,9 @@ func TestPasskeyRegistrationLoginAndApproval(t *testing.T) {
 		t.Fatalf("scopes = %v", pending.Scopes)
 	}
 	if pending.Policy.Caps.SpendPerLeaseMax != "200.00" || pending.Policy.Caps.UsagePerLeasePerDayMax != "50.00" ||
-		pending.Policy.Renewal.MaxCostPerRenewal != "80.00" || pending.Policy.Currency != "CNY" {
+		pending.Policy.Renewal.MaxCostPerRenewal != "80.00" || pending.Policy.Currency != "CNY" ||
+		pending.Policy.Topup == nil || !pending.Policy.Topup.Enabled ||
+		pending.Policy.Topup.IfBalanceBelow != "100.00" || pending.Policy.Topup.MaxTopup != "500.00" {
 		t.Fatalf("policy = %+v", pending.Policy)
 	}
 
@@ -421,6 +426,8 @@ func TestPasskeyRegistrationLoginAndApproval(t *testing.T) {
 		{"bad amount", func(in *ApprovalInput) { in.SpendPerMonthMax = "lots" }, ErrInvalidInput},
 		{"bad renewal mode", func(in *ApprovalInput) { in.RenewalMode = "always" }, ErrInvalidInput},
 		{"bad period", func(in *ApprovalInput) { in.RenewPeriodDays = 0 }, ErrInvalidInput},
+		{"bad topup max", func(in *ApprovalInput) { in.TopupMaxTopup = "lots" }, ErrInvalidInput},
+		{"negative topup below", func(in *ApprovalInput) { in.TopupIfBalanceBelow = "-1" }, ErrInvalidInput},
 		{"other wallet", func(in *ApprovalInput) { in.WalletID = "w_other" }, ErrWalletNotFound},
 	}
 	for _, tc := range badInputs {

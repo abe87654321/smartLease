@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -67,6 +68,10 @@ func (s *apiServer) TopupWallet(w http.ResponseWriter, r *http.Request, params a
 		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
 		return
 	}
+	if !hasScope(p.Scopes, "lease") {
+		apierr.WriteError(w, apierr.New(apierr.CodeForbiddenScope, "agent token lacks the lease scope"))
+		return
+	}
 	if !s.devFakePayments || s.wallets == nil {
 		apierr.WriteError(w, apierr.New(apierr.CodeHumanApprovalRequired,
 			"top-up requires human approval; fake payments are disabled",
@@ -94,6 +99,29 @@ func (s *apiServer) TopupWallet(w http.ResponseWriter, r *http.Request, params a
 		apierr.WriteError(w, badRequest("amount must be positive"))
 		return
 	}
+	// Currency is checked against the authenticated wallet before the policy
+	// gate so a wrong-currency request is a REGION_MISMATCH (not misreported
+	// as needing policy approval).
+	walletRow, err := s.wallets.Get(r.Context(), p.WalletID)
+	if err != nil {
+		writeWalletError(w, err)
+		return
+	}
+	if err := amount.CheckCurrency(money.Currency(walletRow.Currency)); err != nil {
+		writeWalletError(w, err)
+		return
+	}
+	// Policy gate (DESIGN §5.2): an agent may top up autonomously only when
+	// its current policy has topup.enabled and the amount is <= max_topup in
+	// the policy/wallet currency. Missing/disabled/over-limit policy fails
+	// closed to human approval before any payment rail or wallet write.
+	if !s.topupAllowedByPolicy(r.Context(), p.AgentID, amount) {
+		apierr.WriteError(w, apierr.New(apierr.CodeHumanApprovalRequired,
+			"top-up requires human approval under the current policy",
+			"ask the wallet owner to enable topup in the policy with a sufficient max_topup",
+			"top up through the human approval flow"))
+		return
+	}
 	updated, err := s.wallets.Topup(r.Context(), p.WalletID, p.AgentID, idempotencyKey, amount)
 	if err != nil {
 		writeWalletError(w, err)
@@ -106,6 +134,25 @@ func (s *apiServer) TopupWallet(w http.ResponseWriter, r *http.Request, params a
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *apiServer) topupAllowedByPolicy(ctx context.Context, agentID string, amount money.Amount) bool {
+	if s.policies == nil {
+		return false
+	}
+	pol, err := s.policies.Get(ctx, agentID)
+	if err != nil || pol.Topup == nil || !pol.Topup.Enabled {
+		return false
+	}
+	if err := amount.CheckCurrency(money.Currency(pol.Currency)); err != nil {
+		return false
+	}
+	maxTopup, err := money.Parse(pol.Topup.MaxTopup, pol.Currency)
+	if err != nil || !maxTopup.IsPositive() {
+		return false
+	}
+	cmp, err := amount.Cmp(maxTopup)
+	return err == nil && cmp <= 0
 }
 
 func parseWalletTxTime(raw string) (time.Time, error) {

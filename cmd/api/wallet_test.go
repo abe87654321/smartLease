@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,9 +21,55 @@ import (
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/wallet"
 )
+
+// walletPolicyStore is a policy.Store fake for wallet top-up policy gating
+// tests: one policy served for any agent id (Agent normalized to the caller).
+type walletPolicyStore struct {
+	pol *policy.Policy
+	err error
+}
+
+func (s *walletPolicyStore) GetLatestPolicy(_ context.Context, agentID string) (policy.PolicyRecord, error) {
+	if s.err != nil {
+		return policy.PolicyRecord{}, s.err
+	}
+	if s.pol == nil {
+		return policy.PolicyRecord{}, policy.ErrNotFound
+	}
+	p := *s.pol
+	p.Agent = agentID
+	body, hash, err := policy.CanonicalBody(p)
+	if err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	return policy.PolicyRecord{ID: "pol_wallet", Version: 1, AgentID: agentID, Body: body, BodyHash: hash}, nil
+}
+func (s *walletPolicyStore) GetPolicyAgentContext(context.Context, string) (policy.AgentContext, error) {
+	return policy.AgentContext{}, policy.ErrNotFound
+}
+func (s *walletPolicyStore) CreateProposal(context.Context, policy.CreateProposalParams) error {
+	return errors.New("not implemented")
+}
+func (s *walletPolicyStore) ApproveProposal(context.Context, policy.ApproveProposalParams) (policy.PolicyRecord, error) {
+	return policy.PolicyRecord{}, errors.New("not implemented")
+}
+
+func defaultWalletPolicy() policy.Policy {
+	return policy.Policy{
+		Version:  1,
+		Currency: "CNY",
+		Caps: policy.Caps{
+			SpendPerLeaseMax: "200.00", SpendPerMonthMax: "3000.00",
+			UsagePerLeasePerDayMax: "50.00", MaxConcurrentLeases: 2,
+		},
+		Renewal: policy.Renewal{Mode: "auto", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
+		Topup:   &policy.Topup{Enabled: true, IfBalanceBelow: "100.00", MaxTopup: "500.00"},
+	}
+}
 
 func (f *fakeAuthStore) GetWalletByID(_ context.Context, walletID string) (wallet.Wallet, error) {
 	f.mu.Lock()
@@ -83,15 +130,22 @@ func (f *fakeAuthStore) TopupWallet(_ context.Context, params wallet.TopupParams
 }
 
 type walletTestEnv struct {
-	handler http.Handler
-	store   *fakeAuthStore
-	priv    ed25519.PrivateKey
-	token   string
-	agent   string
-	now     time.Time
+	handler     http.Handler
+	store       *fakeAuthStore
+	policyStore *walletPolicyStore
+	priv        ed25519.PrivateKey
+	token       string
+	agent       string
+	now         time.Time
 }
 
 func newWalletTestEnv(t *testing.T, devFakePayments bool) *walletTestEnv {
+	t.Helper()
+	def := defaultWalletPolicy()
+	return newWalletTestEnvWithPolicy(t, devFakePayments, &walletPolicyStore{pol: &def})
+}
+
+func newWalletTestEnvWithPolicy(t *testing.T, devFakePayments bool, polStore *walletPolicyStore) *walletTestEnv {
 	t.Helper()
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
@@ -107,9 +161,9 @@ func newWalletTestEnv(t *testing.T, devFakePayments bool) *walletTestEnv {
 	hash := sha256.Sum256([]byte(token))
 	store.accessTokens[hex.EncodeToString(hash[:])] = auth.TokenRecord{
 		TokenHash: hash[:], AgentID: "ag_wallet", WalletID: "w_1",
-		Scopes: []string{"read"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
+		Scopes: []string{"read", "lease"}, ExpiresAt: now.Add(time.Hour), AgentPubkey: pub, AgentStatus: "active",
 	}
-	h, err := newHandler(store, stubApprovalStore{}, stubPolicyStore{}, store, store, Config{
+	h, err := newHandler(store, stubApprovalStore{}, polStore, store, store, Config{
 		AppBaseURL:      "https://app.ql.example",
 		SessionSecret:   []byte("0123456789abcdef0123456789abcdef"),
 		Now:             func() time.Time { return now },
@@ -119,7 +173,7 @@ func newWalletTestEnv(t *testing.T, devFakePayments bool) *walletTestEnv {
 	if err != nil {
 		t.Fatalf("newHandler: %v", err)
 	}
-	return &walletTestEnv{handler: h, store: store, priv: priv, token: token, agent: "ag_wallet", now: now}
+	return &walletTestEnv{handler: h, store: store, policyStore: polStore, priv: priv, token: token, agent: "ag_wallet", now: now}
 }
 
 func (e *walletTestEnv) do(t *testing.T, method, path string, raw []byte, headers map[string]string) (int, []byte) {
@@ -437,6 +491,88 @@ func TestWalletTopupEndpointErrors(t *testing.T) {
 		}
 		if env.store.topupCalls != 0 {
 			t.Errorf("missing wallet credited")
+		}
+	})
+
+	t.Run("lease scope required", func(t *testing.T) {
+		env := newWalletTestEnv(t, true)
+		hash := sha256.Sum256([]byte(env.token))
+		rec := env.store.accessTokens[hex.EncodeToString(hash[:])]
+		rec.Scopes = []string{"read"}
+		env.store.accessTokens[hex.EncodeToString(hash[:])] = rec
+		status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody("50.00", "CNY"), idem)
+		if status != http.StatusForbidden {
+			t.Fatalf("read-only topup status=%d body=%s, want 403", status, body)
+		}
+		envErr := decodeQuoteError(t, body)
+		if envErr.Error.Code != "FORBIDDEN_SCOPE" || envErr.Error.HTTP != 403 {
+			t.Errorf("read-only topup error = %+v", envErr)
+		}
+		if env.store.topupCalls != 0 || env.store.wallet.Balance != "100.000000" {
+			t.Errorf("read-only topup credited: calls=%d balance=%s", env.store.topupCalls, env.store.wallet.Balance)
+		}
+	})
+
+	t.Run("policy gate requires enabled and within max_topup", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			store   *walletPolicyStore
+			amount  string
+			wantErr bool
+		}{
+			{"policy missing", &walletPolicyStore{}, "50.00", true},
+			{"policy lookup error", &walletPolicyStore{err: errors.New("boom")}, "50.00", true},
+			{"topup section missing", func() *walletPolicyStore {
+				p := defaultWalletPolicy()
+				p.Topup = nil
+				return &walletPolicyStore{pol: &p}
+			}(), "50.00", true},
+			{"topup disabled", func() *walletPolicyStore {
+				p := defaultWalletPolicy()
+				p.Topup.Enabled = false
+				return &walletPolicyStore{pol: &p}
+			}(), "50.00", true},
+			{"bad max_topup", func() *walletPolicyStore {
+				p := defaultWalletPolicy()
+				p.Topup.MaxTopup = "not-a-number"
+				return &walletPolicyStore{pol: &p}
+			}(), "50.00", true},
+			{"over max_topup", &walletPolicyStore{pol: func() *policy.Policy {
+				p := defaultWalletPolicy()
+				return &p
+			}()}, "500.01", true},
+			{"at max_topup allowed", &walletPolicyStore{pol: func() *policy.Policy {
+				p := defaultWalletPolicy()
+				return &p
+			}()}, "500.00", false},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				env := newWalletTestEnvWithPolicy(t, true, tc.store)
+				status, body := env.do(t, http.MethodPost, "/v1/wallet/topup", topupBody(tc.amount, "CNY"),
+					map[string]string{"Idempotency-Key": "ag_wallet:policy-" + strings.ReplaceAll(tc.name, " ", "-")})
+				if tc.wantErr {
+					if status != http.StatusForbidden {
+						t.Fatalf("status=%d body=%s, want 403", status, body)
+					}
+					envErr := decodeQuoteError(t, body)
+					if envErr.Error.Code != "HUMAN_APPROVAL_REQUIRED" || envErr.Error.HTTP != 403 {
+						t.Fatalf("policy refusal error = %+v", envErr)
+					}
+					if env.store.topupCalls != 0 || env.store.wallet.Balance != "100.000000" {
+						t.Fatalf("policy refusal credited: calls=%d balance=%s", env.store.topupCalls, env.store.wallet.Balance)
+					}
+					return
+				}
+				if status != http.StatusOK {
+					t.Fatalf("status=%d body=%s, want 200", status, body)
+				}
+				var w api.Wallet
+				if err := json.Unmarshal(body, &w); err != nil {
+					t.Fatal(err)
+				}
+				assertAPIMoney(t, "balance", w.Balance, "600.00", "CNY")
+			})
 		}
 	})
 

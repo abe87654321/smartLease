@@ -134,7 +134,7 @@ func TestWalletTopupIdempotencyThroughHandler(t *testing.T) {
 	env.store.mu.Lock()
 	env.store.accessTokens[hex.EncodeToString(hash2[:])] = auth.TokenRecord{
 		TokenHash: hash2[:], AgentID: "ag_wallet2", WalletID: "w_1",
-		Scopes: []string{"read"}, ExpiresAt: env.now.Add(time.Hour), AgentPubkey: pub2, AgentStatus: "active",
+		Scopes: []string{"read", "lease"}, ExpiresAt: env.now.Add(time.Hour), AgentPubkey: pub2, AgentStatus: "active",
 	}
 	env.store.mu.Unlock()
 	env.priv, env.token, env.agent = priv2, token2, "ag_wallet2"

@@ -70,6 +70,14 @@ Only continue if you asked an agent to connect in the last 10 minutes.
 <label for="max_cost_per_renewal">Maximum cost per renewal</label>
 <input id="max_cost_per_renewal" name="max_cost_per_renewal" type="text" inputmode="decimal" value="{{.MaxCostPerRenew}}" required>
 
+<h2>Autonomous top-up</h2>
+<p class="muted">Optional: allow the agent to top up within a maximum amount, in addition to create/renew within caps.</p>
+<label><input type="checkbox" name="topup_enabled" value="on"> Allow autonomous top-up within max_topup</label>
+<label for="topup_if_balance_below">Top-up suggestion threshold (if_balance_below)</label>
+<input id="topup_if_balance_below" name="topup_if_balance_below" type="text" inputmode="decimal" value="100">
+<label for="topup_max_topup">Maximum autonomous top-up per request (max_topup)</label>
+<input id="topup_max_topup" name="topup_max_topup" type="text" inputmode="decimal" value="500">
+
 <button type="submit" id="approve-btn">Approve with passkey</button>
 <p id="status" role="status"></p>
 </form>

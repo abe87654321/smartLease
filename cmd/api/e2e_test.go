@@ -276,6 +276,9 @@ func TestInt_A007DeviceFlowEndToEnd(t *testing.T) {
 		"renewal_mode":                {"auto"},
 		"renew_period_days":           {"1"},
 		"max_cost_per_renewal":        {"80"},
+		"topup_enabled":               {"on"},
+		"topup_if_balance_below":      {"100"},
+		"topup_max_topup":             {"500"},
 	}
 	approveBegin, _ := http.NewRequest(http.MethodPost, ts.URL+"/link/approve/begin", strings.NewReader(form.Encode()))
 	approveBegin.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -829,6 +832,7 @@ func TestInt_A010CLIEndToEnd(t *testing.T) {
 			UsagePerLeasePerDayMax: "50.00", MaxConcurrentLeases: 2,
 		},
 		Renewal: policy.Renewal{Mode: "auto", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
+		Topup:   &policy.Topup{Enabled: true, IfBalanceBelow: "100.00", MaxTopup: "500.00"},
 	}
 	policyBody, policyHash, err := policy.CanonicalBody(cliPolicy)
 	if err != nil {

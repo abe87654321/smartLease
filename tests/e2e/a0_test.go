@@ -239,6 +239,7 @@ func TestInt_A015FreshAgentCLI(t *testing.T) {
 			UsagePerLeasePerDayMax: "50.00", MaxConcurrentLeases: 2,
 		},
 		Renewal: policy.Renewal{Mode: "auto", RenewPeriodDays: 1, MaxCostPerRenewal: "80.00"},
+		Topup:   &policy.Topup{Enabled: true, IfBalanceBelow: "100.00", MaxTopup: "500.00"},
 	}
 	policyBody, policyHash, err := policy.CanonicalBody(bindingPolicy)
 	if err != nil {

@@ -495,6 +495,9 @@ type ApprovalInput struct {
 	RenewalMode            string
 	RenewPeriodDays        int
 	MaxCostPerRenewal      string
+	TopupEnabled           bool
+	TopupIfBalanceBelow    string
+	TopupMaxTopup          string
 }
 
 func parseMoney(value, currency string) (money.Amount, error) {
@@ -567,6 +570,17 @@ func (s *Service) ValidateApproval(ctx context.Context, userID, userCode string,
 			RenewPeriodDays:   in.RenewPeriodDays,
 			MaxCostPerRenewal: renewCost,
 		},
+	}
+	if in.TopupEnabled {
+		below, err := canonicalCap("topup.if_balance_below", in.TopupIfBalanceBelow, wallet.Currency)
+		if err != nil {
+			return PendingApproval{}, err
+		}
+		maxTopup, err := canonicalCap("topup.max_topup", in.TopupMaxTopup, wallet.Currency)
+		if err != nil {
+			return PendingApproval{}, err
+		}
+		pol.Topup = &policy.Topup{Enabled: true, IfBalanceBelow: below, MaxTopup: maxTopup}
 	}
 	if err := pol.Validate(); err != nil {
 		return PendingApproval{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)

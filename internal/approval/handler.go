@@ -701,6 +701,9 @@ func (h *Handler) handleApproveBegin(w http.ResponseWriter, r *http.Request) {
 		RenewalMode:            r.PostFormValue("renewal_mode"),
 		RenewPeriodDays:        renewPeriod,
 		MaxCostPerRenewal:      r.PostFormValue("max_cost_per_renewal"),
+		TopupEnabled:           formBool(r.PostFormValue("topup_enabled")),
+		TopupIfBalanceBelow:    r.PostFormValue("topup_if_balance_below"),
+		TopupMaxTopup:          r.PostFormValue("topup_max_topup"),
 	}
 	pending, err := h.svc.ValidateApproval(r.Context(), s.UserID, s.PendingCode, input)
 	if err != nil {
@@ -720,6 +723,15 @@ func (h *Handler) handleApproveBegin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, assertion)
+}
+
+func formBool(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "1", "true", "on", "yes":
+		return true
+	default:
+		return false
+	}
 }
 
 func (h *Handler) handleApproveFinish(w http.ResponseWriter, r *http.Request) {
