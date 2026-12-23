@@ -97,6 +97,22 @@ Tier 4 adds **strategy routing** for pool sessions (**decision D2, owner-confirm
 | Events | lease/endpoint/token/lessor catalog | new events **`benchmark.submitted`** (a signed C-6 submission accepted for validation), **`benchmark.recorded`** (the immutable record written — validation/runner completed), **`market_data.updated`** (a new market-data version imported) and additive **`route.selected`** (on session creation: the chosen deployment + strategy — server-built payload, no untrusted text) (§6.3) |
 | API / CLI | token session | additive `strategy` request field + `strategy`/`score_components`/`reasons` response fields on `POST /v1/token/sessions`; new `GET /v1/reports/comparison`, `POST /v1/benchmarks/run`, `GET /v1/catalog/market-data?region=` (§10.1); `butler reports comparison`, `butler benchmark run`, `butler catalog market-data` + the `--strategy` flag on `butler token session` (§10.3) |
 
+### 0.5 Changes from v1.2 (Tier 5, B5: provider performance billboard and audit trail)
+
+Additive provider-performance surface on top of strategy routing (Tier 4): the platform measures every pool deployment with its own paid test traffic, publishes a **billboard** per model/variant/region with plain reasons, lets the user save a choice (pin one offer or "always use the best") and lock it on the owner page, routes new sessions by that choice, and records every change in append-only trails. Every earlier hard rule and `/v1` response shape is unchanged (A0 freeze: fields/params only). The public billboard hides deployment IDs, node IDs, owner IDs and prober identities; third-party provider names are `untrusted: true` (hard rule 7); regions are isolated (hard rule 10).
+
+| # | Area | Earlier | B5 decision |
+|---|---|---|---|
+| Measurement | probe traffic covered leases only | pool deployments get standard `chat`/`coding`/`long_doc` requests (`perf_samples`, gateway `gateway_outcomes`), 99% success gate, 10-minute board freshness; failed/unmeasured lessor numbers never feed routing | `internal/perf`, `perfscore` worker (`perf.health`, `perf.score`, `perf.retention`) |
+| Billboard | no read surface | `GET /v1/market/models/{model}/board\|graph\|stream`, `GET /v1/market/offers/{offer_id}/evidence`, `GET /v1/market/models/{model}/changes` (all behind agent bearer+signature); `/market` owner web page (billboard, Ranking/Graph, switch, lock, history, JSON download, stored snapshot and evidence) | read-only views; no deployment/node/owner IDs or prober names leave `internal/market`; stale board recommends nobody |
+| Saved choice + trail | no provider preference | `route_preferences` (one row per contract: `auto` or `pinned`, `next_best`/`stop`, `owner_locked`, optimistic version) + append-only `route_changes` (who/when/from/to/reason/params/note/board snapshot), same-tx audit row; `GET/PUT /v1/token-contracts/{id}/route-preference`, `GET /v1/token-contracts/{id}/route-changes`; only the signed-in owner web page can lock/unlock; agents cannot change a locked choice (403 `HUMAN_APPROVAL_REQUIRED`) | `internal/routelog`, `internal/tokenflow`; notes always untrusted |
+| Sessions | strategy only (`cheapest`/`best_value`/`strongest`) | strategies `fastest` (board-aware) and `pinned`; session rule order `offer_id` > `strategy` > saved choice > `cheapest`; auto stays on previous provider while it remains in the best set and moves only when needed; provider changes log the server-built reason with actor `agent`/`system` and snapshot | session-sticky (decision D2) unchanged: one deployment per session TTL, never re-routed |
+| Board trail | — | append-only `board_changes` per ranking change (`leader_changed`, `rank_changed`, `status_changed`, `offer_added/removed/gated/ungated`, `settings_changed`) with both snapshot ids and strict template reasons | `perf.DiffBoards` + `routelog.RecordBoardChange`; no UPDATE/DELETE |
+| Model check | — | daily + weekly randomized fixed test set (24 short answers, 6 tool calls with JSON schemas, 2 long 1..400 sequences) run against an owner-named reference per recipe; pass = reference−3 correct / reference−1 tool calls / reference-complete long outputs; failed/unfinished requests are `inconclusive`; first fail retried within 10 min, `fail` only if both fail; append-only `model_checks`; gate active only when Settings `RequireModelCheck=true` (new settings version, owner-approved) | page copy says "Model check passed", never "Verified model" |
+| CLI / MCP | token and lease commands | `butler market board\|why\|changes`, `butler token route show\|use\|best\|history`; MCP tools `market.board`, `market.changes`, `route.get`, `route.history`, `route.set` (no tool locks/unlocks) | DESIGN §10.2/§10.3 |
+
+Deliberate limits: no per-request routing, no lessor-set prices, no automatic contract changes, no AI-written reason text, no production payment-rail/CA/frps changes. B5-15 step 6 (`RequireModelCheck: true`, settings version `2026-12-2`) requires owner approval after 7 days without an unexplained fail.
+
 ---
 
 ## 1. The Paradigm Shift
@@ -825,6 +841,39 @@ eligible — it is simply unscored in that component, and reasons says so
 NO_CAPACITY as in B1)
 ```
 
+### 8.9 Provider billboard, saved choice and audit trail (Tier 5, B5)
+
+```
+agent / user reads the board:
+  GET /v1/market/models/DeepSeek-V4.1-Flash/board?request_type=coding&sort=answer_time
+    -> per variant (recipe): rows with rank or "Tied", provider label (untrusted),
+       typical/slow/first-word/success/status, exact price, reasons, caller
+       current/recommended/switch fields; stale (>10 min) recommends nobody
+  GET /v1/market/models/{model}/graph | /v1/market/offers/{offer_id}/evidence
+  GET /v1/market/models/{model}/changes (board_changes newest first)
+  GET /v1/market/models/{model}/stream (SSE live board)
+
+saved choice (per signed token contract):
+  GET/PUT /v1/token-contracts/{id}/route-preference    # pinned offer or auto best
+  GET /v1/token-contracts/{id}/route-changes           # append-only trail
+  agent PUT with a lock field -> 400; locked choice -> 403 HUMAN_APPROVAL_REQUIRED
+  owner web page /market (passkey session + CSRF): pin, always best, lock/unlock,
+  history + JSON download, stored snapshot/evidence; switch result shows the
+  new provider and a Switch back form
+
+session resolution order: offer_id > strategy > saved choice > cheapest
+  auto: fastest over a fresh board snapshot; stay on previous provider while
+  in the best set; move only when down/unavailable/failing or a better provider
+  ties the hold rule; provider_changed logs the server reason, actor and
+  snapshot; trail written in the same transaction as the session
+  a new session on the same provider is not a trail row
+
+model check (B5-15): prober runs the embedded 24/6/2 test set against the
+  recipe reference deployment and every active target; pass rule at the limits,
+  inconclusive on failed/unfinished requests, first fail retried within 10 min;
+  append-only model_checks; board gate only when RequireModelCheck=true
+```
+
 ---
 
 ## 9. Trust & Security
@@ -899,10 +948,12 @@ These are open items, not legal conclusions.
 | events | `GET /events?after=` `GET /events/stream` (SSE) `POST /events/subscriptions` `GET /events/subscriptions` |
 | sla | `POST /sla/probes` (client probe results) |
 | audit | `GET /audit?since=&agent=` |
+| market (Tier 5, B5) | `GET /v1/market/models/{model}/board?request_type=&sort=&recipe_id=` `GET /v1/market/models/{model}/stream` (SSE) `GET /v1/market/models/{model}/graph` `GET /v1/market/offers/{offer_id}/evidence` `GET /v1/market/models/{model}/changes` — all signed agent auth, wallet-region-scoped; no deployment/node/owner ids or prober names; provider names `untrusted: true`; stale >10 min recommends nobody; web owner page `/market`, `/market/rows`, `POST /market/choice`, `POST /market/lock`, `/market/history`, `/market/history.json` (passkey session + CSRF; sign-in required; another user's contract 404) |
+| route choice (Tier 5, B5) | `GET /v1/token-contracts/{id}/route-preference` (saved choice or `mode: "default"`) `PUT /v1/token-contracts/{id}/route-preference` (signed + `Idempotency-Key`; `mode` `pinned`\|`auto`, `offer_id`, `fallback` `next_best`\|`stop`, `request_type`, `note`, `expected_version`; no lock fields accepted — lock/unlock is owner-web-only) `GET /v1/token-contracts/{id}/route-changes` (newest-first trail, `before`/`limit`); errors: other wallet 404 no oracle, locked 403 `HUMAN_APPROVAL_REQUIRED` + `switch_refused`, version conflict 409 `INVALID_STATE_TRANSITION`, other variant 400 (new contract needed); same choice logs nothing |
 
 ### 10.2 MCP server `compute-lease`
 
-tools: `lease.search` `lease.quote` `lease.create` `lease.get` `lease.list` `lease.renew` `lease.cancel` `deploy.trigger` `deploy.status` `endpoint.get` `endpoint.key_create` `endpoint.key_revoke` `wallet.get` `wallet.topup_quote` `policy.get` `policy.propose` `reports.summary` `reports.query` `events.poll` `audit.export`
+tools: `lease.search` `lease.quote` `lease.create` `lease.get` `lease.list` `lease.renew` `lease.cancel` `deploy.trigger` `deploy.status` `endpoint.get` `endpoint.key_create` `endpoint.key_revoke` `wallet.get` `wallet.topup_quote` `policy.get` `policy.propose` `reports.summary` `reports.query` `events.poll` `audit.export` `market.board` `market.changes` `route.get` `route.history` `route.set` (Tier 5; `route.set` write-only, no lock fields; no MCP tool locks/unlocks)
 
 resources: `contract://{lease_id}` `report://summary` `catalog://models` `catalog://machines` `policy://current`
 
@@ -922,6 +973,13 @@ butler endpoint key create|rotate|revoke
 butler token contract create|sign|get    # create: --kind flow|plan (default flow); plan adds --quota-in/--quota-out/--quota-cache --valid-days --max-concurrency --max-context --overflow-policy flow|hard_stop [--benchmark-id]; price is server-computed (shown in the draft, signed at sign — purchase happens at sign, no hold); get shows plan state (quota remaining, valid_until, throttled, guarantee, refunded_at/refund_amount)
 butler token key create|list|revoke
 butler token session --pool-key qlk_... [--strategy cheapest|best_value|strongest] [--format json|md]    # POST /v1/token/sessions; prints node_url + session_key (once) + strategy + score_components + reasons + model + expires_at; --strategy omitted = cheapest (D2 session-sticky — the deployment is fixed for the session's TTL); --format md prints an OpenAI-compatible base_url/key example
+butler market board <model> [--request-type chat|coding|long_doc] [--sort answer_time|first_word|writing_speed|slow_case|price] [--watch]   # Tier 5 billboard; --watch follows the live SSE stream
+butler market why <offer_id> [--request-type ...]       # evidence behind a row
+butler market changes <model> [--request-type ...]      # board change trail
+butler token route show <contract_id>                   # saved route choice
+butler token route use <contract_id> <offer_id> [--fallback next_best|stop] [--note ...]   # pin (fresh Idempotency-Key; no lock field)
+butler token route best <contract_id>                   # always use the best
+butler token route history <contract_id> [--all]        # append-only contract trail
 butler lessor apply|profile|nodes|calendar|retire|revenue    # v1.2 Tier 3: apply (signed write; human approval), show profile (untrusted fields labelled; recipes + price derived read-time), list own nodes, manage the declared calendar (weekly + ad-hoc self-use/sold), request retirement (30-day notice), show own revenue (GET /v1/lessors/me/revenue: accruals/reversals/balance)
 butler wallet get|topup|tx
 butler reports summary|usage|cost|performance|sla|anomalies|comparison [--region --model] [--format md|json]    # comparison (v1.2 Tier 4): cost_per_1k_tokens vs. official-API baseline (source/as-of cited) + regional alternatives with savings
@@ -945,6 +1003,7 @@ butler audit [--since 7d]
 | **A3 (2 wks)** MCP + NL | MCP server; `reports/ask` with row isolation + untrusted marking | Claude Code / opencode complete the same loop over MCP |
 | **Gate before any public launch** | external security review + penetration test; regional compliance checklist (§9.4) | no open critical/high findings |
 | **A4+** ecosystem | community nodes under §9.3; multi-region wallets; contract-evidence export; confidential-compute nodes; third-party agent certification | any MCP/shell agent is plug-and-play |
+| **B5 (Tier 5)** provider performance billboard and audit trail | platform-paid standard test traffic for pool deployments (`perf_samples`, `gateway_outcomes`), append-only board trail (`board_changes`), saved route choice + lock + append-only contract trail (`route_changes`), `/v1/market/...` read API + SSE, `/market` owner web page, CLI/MCP market+route commands, runtime model checks (`model_checks`) | billboard ranks honest measured offers with plain reasons and hides internal ids; stale board recommends nobody; sessions follow saved choice and log every provider move with actor/reason/snapshot; only owner web page can lock; agents cannot approve/lock; model-check gate enabled only after owner approval |
 | **B4 (2 wks)** v1.2 Tier 4: strategy routing + comparison + benchmarks + market data (per `docs/superpowers/plans/2026-12-20-v1.2-b4-routing.md`) | `internal/router` — admission-first strategy ranking for session resolution (decision D2: session-sticky, `strategy` additive on `POST /v1/token/sessions`, default `cheapest`); `GET /v1/reports/comparison` (C-3 vs. C-7 baseline, source/date cited); C-6 `POST /v1/benchmarks/run` + immutable benchmark records + `BenchmarkRunner` interface stub (no untrusted execution); C-7 `GET /v1/catalog/market-data?region=` versioned reference prices (stubbed source, no live scraping); events `benchmark.submitted`/`benchmark.recorded`/`market_data.updated`/`route.selected` | a session picks the cheapest / best-value / strongest deployment explainably (`score_components` + `reasons` in the response; deterministic tie-break); the comparison report cites its baseline source + as-of date and never mixes stale baselines; a user benchmark is validated, recorded immutable and feeds freshness-gated ranking; no `confidential` data on community nodes; hard rule 11 (SNI passthrough) unchanged |
 
 ---

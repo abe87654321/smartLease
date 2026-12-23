@@ -342,6 +342,17 @@ type MigrationOffer struct {
 	OfferedAt       pgtype.Timestamptz
 }
 
+type ModelCheck struct {
+	ID           int64
+	DeploymentID string
+	OfferID      string
+	RecipeID     string
+	TestVersion  string
+	Result       string
+	Scores       []byte
+	CheckedAt    pgtype.Timestamptz
+}
+
 type Node struct {
 	ID            string
 	RegionID      string

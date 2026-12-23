@@ -13,8 +13,12 @@ roles:
      for future tables,
    - only `SELECT, INSERT` on `ledger_entries` (`UPDATE`, `DELETE`, `TRUNCATE`
      revoked, `PUBLIC` privileges revoked),
+   - only `SELECT, INSERT` on the append-only B5 trail tables
+     `board_changes` and `route_changes` (`UPDATE`, `DELETE`, `TRUNCATE`
+     revoked; their row/statement triggers also call `reject_change()`), and
+     never on `model_checks`/`perf_samples` past append-only INSERTs,
    - no ownership of any table, so it cannot `DROP TRIGGER`, `ALTER TABLE` or
-     rewrite ledger history.
+     rewrite ledger or trail history.
 
 Create a login user for the API/worker and grant it the group role:
 
