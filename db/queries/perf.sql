@@ -50,6 +50,11 @@ WHERE region_id = sqlc.arg(region_id)
 ORDER BY id DESC
 LIMIT 1;
 
+-- name: GetBoardSnapshotByID :one
+-- B5-14 history: open the stored ranking referenced by a route_changes row.
+SELECT * FROM board_snapshots
+WHERE id = $1;
+
 -- name: InsertBoardSnapshot :one
 INSERT INTO board_snapshots (
   region_id, recipe_id, model, request_type, computed_at, window_start,

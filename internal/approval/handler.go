@@ -43,6 +43,7 @@ type Handler struct {
 	codeLimiter *ratelimit.Limiter
 	logger      *slog.Logger
 	console     ConsoleData
+	market      MarketData
 }
 
 // NewHandler validates config and builds the handler.
@@ -120,6 +121,20 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		mux.HandleFunc("GET /owner/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
 		mux.HandleFunc("GET /admin/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
 		mux.HandleFunc("GET /admin/static/console.js", h.wrap(h.handleStatic("static/console.js", "application/javascript; charset=utf-8")))
+	}
+
+	// B5-14 provider performance billboard / switch / contract history
+	// (registered only when the composition root wired a MarketData
+	// backend; a human surface behind the passkey session cookie).
+	if h.market != nil {
+		mux.HandleFunc("GET /market", h.wrap(h.handleMarket))
+		mux.HandleFunc("GET /market/rows", h.wrap(h.handleMarketRows))
+		mux.HandleFunc("POST /market/choice", h.wrap(h.handleMarketChoice))
+		mux.HandleFunc("POST /market/lock", h.wrap(h.handleMarketLock))
+		mux.HandleFunc("GET /market/history", h.wrap(h.handleMarketHistory))
+		mux.HandleFunc("GET /market/history.json", h.wrap(h.handleMarketHistoryJSON))
+		mux.HandleFunc("GET /market/static/market.css", h.wrap(h.handleStatic("static/market.css", "text/css; charset=utf-8")))
+		mux.HandleFunc("GET /market/static/market.js", h.wrap(h.handleStatic("static/market.js", "application/javascript; charset=utf-8")))
 	}
 }
 

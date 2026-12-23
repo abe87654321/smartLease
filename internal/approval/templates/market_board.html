@@ -1,0 +1,325 @@
+{{define "market_action"}}
+{{if .CanSwitch}}
+{{if .Current}}<span class="badge">In use</span>
+{{else}}
+<form method="post" action="/market/choice" class="inline-form">
+<input type="hidden" name="_csrf" value="{{.FormCSRF}}">
+<input type="hidden" name="contract_id" value="{{.FormContractID}}">
+<input type="hidden" name="mode" value="pinned">
+<input type="hidden" name="offer_id" value="{{.OfferID}}">
+<input type="hidden" name="fallback" value="{{.FormFallback}}">
+<input type="hidden" name="request_type" value="{{.FormRequestType}}">
+<input type="hidden" name="expected_version" value="{{.FormExpectedVersion}}">
+<button type="submit">Use this provider</button>
+</form>
+{{end}}
+{{else}}
+<button type="button" class="secondary" disabled>Get a quote</button>
+<span class="muted small">A new contract is needed for this variant.</span>
+{{end}}
+{{end}}
+
+{{define "market_row_more"}}
+<div class="row-more">
+{{if .Reasons}}
+<ul class="reason-list">
+{{range .Reasons}}<li class="reason">{{.Text}}{{if .Untrusted}} <span class="label">provider's own text</span>{{end}}</li>{{end}}
+</ul>
+{{else}}<p class="muted">No reasons are recorded for this row yet.</p>{{end}}
+<dl class="counts">
+<dt>Checks</dt><dd>{{.Checks}} ({{.Failures}} failed)</dd>
+<dt>Rounds</dt><dd>{{.Rounds}}</dd>
+<dt>Last check</dt><dd>{{.LastCheckText}}{{if ne .LastCheckAgo "—"}} ({{.LastCheckAgo}}){{end}}</dd>
+</dl>
+{{if .EvidenceURL}}<a href="{{.EvidenceURL}}">See the evidence</a>{{end}}
+</div>
+{{end}}
+
+{{define "market_rows"}}
+<div class="market-rows-inner">
+{{if .Snapshot}}
+<section class="snapshot" aria-labelledby="snapshot-heading">
+<h2 id="snapshot-heading">Stored ranking at {{.Snapshot.ComputedAt}}</h2>
+<p class="muted">Snapshot #{{.Snapshot.SnapshotID}} · {{.Snapshot.Region}} · {{.Snapshot.Model}} · {{.Snapshot.RecipeID}} {{.Snapshot.Quant}} · {{.Snapshot.RequestType}}</p>
+{{if .Snapshot.PriceText}}<p class="price">Price per request: {{.Snapshot.PriceText}}</p>{{end}}
+<div class="table-wrap">
+<table>
+<caption>Ranking as stored at that moment (read-only)</caption>
+<thead><tr><th>Rank</th><th>Provider</th><th>Typical answer time</th><th>Slow case</th><th>Success</th><th>Status</th><th>Price</th></tr></thead>
+<tbody>
+{{range .Snapshot.Rows}}
+<tr>
+<td>{{.RankText}}</td>
+<td><span class="provider-name">{{.ProviderText}}</span>{{if .ProviderUntrusted}} <span class="label">provider's own name</span>{{end}}</td>
+<td>{{.TypicalText}}</td>
+<td>{{.SlowCaseText}}</td>
+<td>{{.SuccessText}}</td>
+<td>{{.StatusText}}</td>
+<td>{{.PriceText}}</td>
+</tr>
+{{end}}
+</tbody>
+</table>
+</div>
+<a href="{{.Snapshot.BackURL}}">Back to live ranking</a>
+</section>
+{{else}}
+<section class="recommendation" aria-labelledby="recommendation-heading">
+<h2 id="recommendation-heading">Recommendation</h2>
+{{if .Paused}}
+<p class="warning" role="status">{{.PauseText}}</p>
+{{else if .Recommended}}
+<p class="recommended-line">Recommended provider:
+<span class="provider-name">{{.Recommended.ProviderText}}</span>{{if .Recommended.ProviderUntrusted}} <span class="label">provider's own name</span>{{end}}</p>
+{{if .Recommended.ReasonText}}<p class="recommended-why">{{.Recommended.ReasonText}}{{if .Recommended.ReasonUntrusted}} <span class="label">provider's own text</span>{{end}}</p>{{end}}
+{{if .Recommended.Current}}
+<p><strong>You are using the best provider.</strong></p>
+{{else}}
+{{template "market_action" .Recommended}}
+{{end}}
+{{else}}
+<p>No provider is recommended now.</p>
+{{end}}
+{{if .UpdatedText}}<p class="muted updated">{{.UpdatedText}}</p>{{end}}
+</section>
+
+{{if .HasContract}}
+<section class="saved-choice" aria-labelledby="saved-choice-heading">
+<h2 id="saved-choice-heading">Saved choice</h2>
+{{if .HasPreference}}
+{{if eq .Preference.Mode "pinned"}}
+<p>Saved choice: always use
+<span class="provider-name">{{if .Preference.Offer.Text}}{{.Preference.Offer.Text}}{{else}}{{.Preference.OfferID}}{{end}}</span>{{if .Preference.Offer.Untrusted}} <span class="label">provider's own name</span>{{end}} for {{.Preference.RequestType}}.</p>
+{{else}}
+<p>Saved choice: always use the best provider for {{.Preference.RequestType}}.</p>
+{{end}}
+<p>Lock: {{if .Locked}}locked by you. Agents can no longer change this choice.{{else}}unlocked. Agents can change this choice.{{end}}</p>
+<form method="post" action="/market/lock" class="inline-form">
+<input type="hidden" name="_csrf" value="{{.CSRF}}">
+<input type="hidden" name="contract_id" value="{{.ContractID}}">
+<input type="hidden" name="locked" value="{{.LockValue}}">
+<input type="hidden" name="expected_version" value="{{.Preference.Version}}">
+<button type="submit">{{.LockAction}}</button>
+</form>
+{{else}}
+<p>Default: cheapest provider. Choose a provider or always use the best to save a choice.</p>
+<p class="muted">Choose a provider first to lock the choice.</p>
+{{end}}
+<form method="post" action="/market/choice" class="inline-form">
+<input type="hidden" name="_csrf" value="{{.CSRF}}">
+<input type="hidden" name="contract_id" value="{{.ContractID}}">
+<input type="hidden" name="mode" value="auto">
+<input type="hidden" name="offer_id" value="">
+<input type="hidden" name="fallback" value="next_best">
+<input type="hidden" name="request_type" value="{{.RequestType}}">
+<input type="hidden" name="expected_version" value="{{.Preference.Version}}">
+<button type="submit" class="secondary">Always use the best</button>
+</form>
+</section>
+{{end}}
+
+{{if eq .View "graph"}}
+<section class="graph" aria-labelledby="graph-heading">
+<h2 id="graph-heading">Graph</h2>
+<ul class="graph-model">
+<li><strong>{{.Model}}</strong>
+<ul class="graph-variants">
+{{range .Variants}}
+<li><strong>{{.RecipeID}}</strong> <span class="muted">{{.Quant}}</span>
+{{if .Stale}}<span class="muted"> — {{.PauseText}}</span>{{end}}
+<ul class="graph-offers">
+{{range .GraphRows}}
+<li>
+<details class="graph-offer">
+<summary><span class="provider-name">{{.ProviderText}}</span>{{if .ProviderUntrusted}} <span class="label">provider's own name</span>{{end}} — {{.NodeClass}}, {{.NodesUp}}/{{.NodeCount}} nodes up</summary>
+{{template "market_row_more" .}}
+<div class="graph-action">{{template "market_action" .}}</div>
+</details>
+</li>
+{{end}}
+</ul>
+</li>
+{{end}}
+</ul>
+</li>
+</ul>
+</section>
+{{else}}
+{{range .Variants}}
+<section class="variant" aria-labelledby="variant-{{.RecipeID}}">
+<h2 id="variant-{{.RecipeID}}">{{.RecipeID}} <span class="muted">{{.Quant}}</span></h2>
+<p class="muted">{{.UpdatedText}}</p>
+{{if .Stale}}<p class="warning" role="status">{{.PauseText}}</p>{{end}}
+{{if and .SamePrice .PriceText}}<p class="price">Price per request: {{.PriceText}}</p>{{end}}
+<div class="row-head" aria-hidden="true">
+<span>Rank</span><span>Provider</span><span>Typical answer time</span><span>Slow case</span><span>Success</span><span>Status</span><span>Price (when different)</span>
+</div>
+{{range .Ranked}}
+<div class="market-row">
+<details id="offer-{{.OfferID}}"{{if .DetailsOpen}} open{{end}}>
+<summary>
+<span class="row-cols">
+<span class="col-rank">{{.RankText}}</span>
+<span class="col-provider"><span class="provider-name">{{.ProviderText}}</span>{{if .ProviderUntrusted}} <span class="label">provider's own name</span>{{end}}</span>
+<span class="col-typical">{{.TypicalText}}
+<svg class="bar" viewBox="0 0 100 8" preserveAspectRatio="none" role="img" aria-label="Typical answer time {{.TypicalText}}">
+<rect width="{{.TypicalBarWidth}}" height="8" rx="2"></rect>
+</svg>
+</span>
+<span class="col-slow">{{.SlowCaseText}}</span>
+<span class="col-success">{{.SuccessText}}</span>
+<span class="col-status">{{.StatusText}}</span>
+<span class="col-price">{{if .ShowPrice}}{{.PriceText}}{{end}}</span>
+</span>
+</summary>
+{{template "market_row_more" .}}
+</details>
+<div class="row-action">{{template "market_action" .}}</div>
+</div>
+{{else}}
+<p class="muted">No ranked providers yet.</p>
+{{end}}
+{{if .Measuring}}
+<section class="below" aria-labelledby="measuring-{{.RecipeID}}">
+<h3 id="measuring-{{.RecipeID}}">Still measuring</h3>
+<ul>
+{{range .Measuring}}<li><strong class="provider-name">{{.ProviderText}}</strong>{{if .ProviderUntrusted}} <span class="label">provider's own name</span>{{end}} — {{.ReasonText}}{{if .ReasonUntrusted}} <span class="label">provider's own text</span>{{end}}</li>{{end}}
+</ul>
+</section>
+{{end}}
+{{if .NotRecommended}}
+<section class="below" aria-labelledby="not-recommended-{{.RecipeID}}">
+<h3 id="not-recommended-{{.RecipeID}}">Not recommended</h3>
+<ul>
+{{range .NotRecommended}}<li><strong class="provider-name">{{.ProviderText}}</strong>{{if .ProviderUntrusted}} <span class="label">provider's own name</span>{{end}} — {{.ReasonText}}{{if .ReasonUntrusted}} <span class="label">provider's own text</span>{{end}}</li>{{end}}
+</ul>
+</section>
+{{end}}
+</section>
+{{end}}
+{{end}}
+{{end}}
+</div>
+{{end}}
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Provider billboard — smartLease</title>
+<link rel="stylesheet" href="/market/static/market.css">
+<script src="/market/static/market.js" defer></script>
+</head>
+<body>
+<main class="market-main">
+<nav aria-label="market">
+<a href="/market">Billboard</a>
+<a href="{{.HistoryURL}}">History</a>
+</nav>
+<h1>Provider billboard</h1>
+
+{{if .SwitchResult}}
+<div class="switch-result" role="status">
+<p>{{.SwitchResult.Message}}</p>
+{{if .SwitchResult.CanSwitchBack}}
+<form method="post" action="/market/choice" class="inline-form">
+<input type="hidden" name="_csrf" value="{{.SwitchResult.CSRF}}">
+<input type="hidden" name="contract_id" value="{{.SwitchResult.ContractID}}">
+<input type="hidden" name="mode" value="{{.SwitchResult.Mode}}">
+<input type="hidden" name="offer_id" value="{{.SwitchResult.OfferID}}">
+<input type="hidden" name="fallback" value="{{.SwitchResult.Fallback}}">
+<input type="hidden" name="request_type" value="{{.SwitchResult.RequestType}}">
+<input type="hidden" name="expected_version" value="{{.SwitchResult.ExpectedVersion}}">
+<button type="submit" class="secondary">Switch back</button>
+</form>
+{{end}}
+</div>
+{{end}}
+
+{{if .NoWallet}}
+<p class="warning">You have no wallet yet. Connect an agent first.</p>
+{{else if not .Snapshot}}
+<form method="get" action="/market" class="pickers">
+<fieldset>
+<legend>Choose what to show</legend>
+<div class="picker-grid">
+<label for="contract">Contract
+<select id="contract" name="contract">
+{{range .Contracts}}
+<option value="{{.ID}}"{{if eq .ID $.ContractID}} selected{{end}}>{{.ID}} — {{.Model}} ({{.RecipeID}} {{.Quant}}) — {{.Region}} {{.Currency}}</option>
+{{else}}
+<option value="">No signed contract</option>
+{{end}}
+</select>
+</label>
+<label for="model">Model
+<select id="model" name="model">
+{{range .Models}}
+<option value="{{.}}"{{if eq . $.Model}} selected{{end}}>{{.}}</option>
+{{end}}
+</select>
+</label>
+<label for="request_type">Request type
+<select id="request_type" name="request_type">
+{{range .RequestTypes}}
+<option value="{{.Value}}"{{if eq .Value $.RequestType}} selected{{end}}>{{.Label}}</option>
+{{end}}
+</select>
+</label>
+<label for="sort">Sort
+<select id="sort" name="sort">
+{{range .Sorts}}
+<option value="{{.Value}}"{{if eq .Value $.Sort}} selected{{end}}>{{.Label}}</option>
+{{end}}
+</select>
+</label>
+</div>
+<p class="region">Region: <strong>{{.Region}}</strong> <span class="muted">(from your contract's wallet; not selectable)</span></p>
+<button type="submit">Apply</button>
+</fieldset>
+</form>
+{{end}}
+
+{{if not .Snapshot}}
+<div class="view-tabs" role="navigation" aria-label="billboard view">
+<a href="{{.RankingURL}}"{{if eq .View "ranking"}} aria-current="page"{{end}}>Ranking</a>
+<a href="{{.GraphURL}}"{{if eq .View "graph"}} aria-current="page"{{end}}>Graph</a>
+</div>
+{{end}}
+
+<div id="market-rows" data-refresh-url="{{.RowsURL}}">
+{{template "market_rows" .}}
+</div>
+
+{{if .Evidence}}
+<section class="evidence" aria-labelledby="evidence-heading">
+<h2 id="evidence-heading">Evidence for {{.Evidence.OfferID}}</h2>
+<p>Provider: <span class="provider-name">{{.Evidence.ProviderText}}</span>{{if .Evidence.ProviderUntrusted}} <span class="label">provider's own name</span>{{end}}</p>
+<dl>
+<dt>Model</dt><dd>{{.Evidence.Model}}</dd>
+<dt>Region</dt><dd>{{.Evidence.Region}}</dd>
+<dt>Recipe</dt><dd>{{.Evidence.RecipeID}}</dd>
+<dt>Request type</dt><dd>{{.Evidence.RequestType}}</dd>
+<dt>Hardware</dt><dd>{{.Evidence.NodeClass}} — {{.Evidence.NodesUp}}/{{.Evidence.NodeCount}} nodes up</dd>
+<dt>Computed at</dt><dd>{{.Evidence.ComputedAt}}{{if .Evidence.Stale}} (stale){{end}}</dd>
+</dl>
+{{if .Evidence.Definitions}}
+<h3>Measurements</h3>
+<ul>{{range .Evidence.Definitions}}<li>{{.}}</li>{{end}}</ul>
+{{end}}
+<div class="table-wrap">
+<table>
+<caption>Recent checks behind this offer</caption>
+<thead><tr><th>Time</th><th>Node</th><th>Outcome</th><th>First token</th><th>Total</th></tr></thead>
+<tbody>
+{{range .Evidence.Checks}}<tr><td>{{.Time}}</td><td>{{.Node}}</td><td>{{.Outcome}}</td><td>{{.FirstToken}}</td><td>{{.Total}}</td></tr>
+{{else}}<tr><td colspan="5">No checks are stored for this board window.</td></tr>{{end}}
+</tbody>
+</table>
+</div>
+<a href="{{.Evidence.BackURL}}">Back to the billboard</a>
+</section>
+{{end}}
+</main>
+</body>
+</html>

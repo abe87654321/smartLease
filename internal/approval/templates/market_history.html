@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Provider history — smartLease</title>
+<link rel="stylesheet" href="/market/static/market.css">
+</head>
+<body>
+<main class="market-main">
+<nav aria-label="market">
+<a href="{{.BoardURL}}">Billboard</a>
+<a href="/market/history">History</a>
+</nav>
+<h1>Provider history</h1>
+
+<form method="get" action="/market/history" class="pickers">
+<fieldset>
+<legend>Contract</legend>
+<label for="history-contract">Contract
+<select id="history-contract" name="contract">
+{{range .Contracts}}
+<option value="{{.ID}}"{{if eq .ID $.ContractID}} selected{{end}}>{{.ID}} — {{.Model}} ({{.RecipeID}} {{.Quant}}) — {{.Region}} {{.Currency}}</option>
+{{else}}
+<option value="">No signed contract</option>
+{{end}}
+</select>
+</label>
+<button type="submit">Show history</button>
+</fieldset>
+</form>
+
+{{if .HasContract}}
+<p>Showing the trail of contract <code>{{.Contract.ID}}</code> ({{.Contract.Model}}, {{.Contract.RecipeID}} {{.Contract.Quant}}, {{.Region}}).</p>
+<p><a href="{{.BoardURL}}">Open the billboard for this contract</a> · <a href="{{.JSONURL}}" download>Download JSON</a></p>
+
+{{if .NoChanges}}
+<p class="muted">No changes have been recorded for this contract yet.</p>
+{{else}}
+<ol class="history-list">
+{{range .Entries}}
+<li class="history-entry">
+<p class="entry-head"><time>{{.Time}}</time> · <span class="who">{{.Who}}</span>{{if .WhoUntrusted}} <span class="label">agent's own name</span>{{end}}</p>
+<p class="flow"><span class="provider-name">{{.From}}</span>{{if .FromUntrusted}} <span class="label">provider's own name</span>{{end}} → <span class="provider-name">{{.To}}</span>{{if .ToUntrusted}} <span class="label">provider's own name</span>{{end}}</p>
+<p class="reason">{{.Reason}}{{if .ReasonUntrusted}} <span class="label">provider's own text</span>{{end}}</p>
+{{if .Note}}<p class="note"><span class="label">Note (your own words, untrusted):</span> {{.Note}}</p>{{end}}
+{{if .SnapshotURL}}<p><a href="{{.SnapshotURL}}">See the ranking at that moment</a></p>{{end}}
+</li>
+{{end}}
+</ol>
+{{if .HasMore}}<p><a href="{{.NextURL}}">Older entries</a></p>{{end}}
+{{end}}
+{{else}}
+<p class="muted">No signed contract is available yet. Connect an agent and get a token contract first.</p>
+{{end}}
+</main>
+</body>
+</html>

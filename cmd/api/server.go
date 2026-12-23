@@ -130,6 +130,9 @@ type Config struct {
 	// market is the B5-09 provider performance billboard read service
 	// (satisfied by *market.Service; wired in NewHandler).
 	market marketService
+	// marketConsole is the B5-14 approval.MarketData adapter wired in
+	// NewHandler (nil in unit tests that do not exercise /market).
+	marketConsole approval.MarketData
 	// B5-10 market board SSE stream intervals. Zero values use the
 	// production defaults (5 s poll, 15 s heartbeat, 30 s token re-check).
 	MarketStreamPollInterval      time.Duration
@@ -255,6 +258,7 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	}
 	norm.tokenService = tokenSvc
 	norm.routeChoice = tokenSvc
+	norm.marketConsole = newMarketConsole(marketSvc, tokenSvc, catalog, pool, norm.Now)
 	eventSvc, err := eventbus.NewService(store, eventbus.NewPGSubscriber(pool), eventbus.Config{Now: norm.Now})
 	if err != nil {
 		return nil, err
@@ -435,6 +439,9 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	// routes).
 	if cfg.lessor != nil {
 		linkHandler.SetConsoleData(consoleData{svc: cfg.lessor})
+	}
+	if cfg.marketConsole != nil {
+		linkHandler.SetMarketData(cfg.marketConsole)
 	}
 	limiter, err := ratelimit.New(cfg.RateLimitPerMinute, time.Minute)
 	if err != nil {

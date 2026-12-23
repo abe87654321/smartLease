@@ -99,6 +99,104 @@ func (q *Queries) GetGuaranteeWindowSamples(ctx context.Context, arg GetGuarante
 	return items, nil
 }
 
+const getOwnerTokenContract = `-- name: GetOwnerTokenContract :one
+SELECT ct.id, ct.kind, ct.lease_id, ct.wallet_id, ct.agent_id, ct.region_id,
+       ct.body, ct.body_hash, ct.lessee_sig, ct.lessor_sig, ct.ledger_seq
+FROM contracts ct
+JOIN wallets w ON w.id = ct.wallet_id
+WHERE ct.id = $1 AND w.user_id = $2 AND ct.kind IN ('flow','plan')
+`
+
+type GetOwnerTokenContractParams struct {
+	ID     string
+	UserID string
+}
+
+type GetOwnerTokenContractRow struct {
+	ID        string
+	Kind      string
+	LeaseID   pgtype.Text
+	WalletID  string
+	AgentID   string
+	RegionID  string
+	Body      []byte
+	BodyHash  []byte
+	LesseeSig []byte
+	LessorSig []byte
+	LedgerSeq pgtype.Int8
+}
+
+// B5-14/C4-01: owner-scoped token contract load. The join checks the
+// contract's wallet belongs to the session user; another user's contract is
+// indistinguishable from an unknown one (no-oracle 404).
+func (q *Queries) GetOwnerTokenContract(ctx context.Context, arg GetOwnerTokenContractParams) (GetOwnerTokenContractRow, error) {
+	row := q.db.QueryRow(ctx, getOwnerTokenContract, arg.ID, arg.UserID)
+	var i GetOwnerTokenContractRow
+	err := row.Scan(
+		&i.ID,
+		&i.Kind,
+		&i.LeaseID,
+		&i.WalletID,
+		&i.AgentID,
+		&i.RegionID,
+		&i.Body,
+		&i.BodyHash,
+		&i.LesseeSig,
+		&i.LessorSig,
+		&i.LedgerSeq,
+	)
+	return i, err
+}
+
+const getOwnerTokenContractForUpdate = `-- name: GetOwnerTokenContractForUpdate :one
+SELECT ct.id, ct.kind, ct.lease_id, ct.wallet_id, ct.agent_id, ct.region_id,
+       ct.body, ct.body_hash, ct.lessee_sig, ct.lessor_sig, ct.ledger_seq
+FROM contracts ct
+JOIN wallets w ON w.id = ct.wallet_id
+WHERE ct.id = $1 AND w.user_id = $2 AND ct.kind IN ('flow','plan')
+FOR UPDATE OF ct
+`
+
+type GetOwnerTokenContractForUpdateParams struct {
+	ID     string
+	UserID string
+}
+
+type GetOwnerTokenContractForUpdateRow struct {
+	ID        string
+	Kind      string
+	LeaseID   pgtype.Text
+	WalletID  string
+	AgentID   string
+	RegionID  string
+	Body      []byte
+	BodyHash  []byte
+	LesseeSig []byte
+	LessorSig []byte
+	LedgerSeq pgtype.Int8
+}
+
+// B5-14/C4-01: row lock on the contract (the first lock in the preference
+// write order) with owner check in the same statement.
+func (q *Queries) GetOwnerTokenContractForUpdate(ctx context.Context, arg GetOwnerTokenContractForUpdateParams) (GetOwnerTokenContractForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getOwnerTokenContractForUpdate, arg.ID, arg.UserID)
+	var i GetOwnerTokenContractForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.Kind,
+		&i.LeaseID,
+		&i.WalletID,
+		&i.AgentID,
+		&i.RegionID,
+		&i.Body,
+		&i.BodyHash,
+		&i.LesseeSig,
+		&i.LessorSig,
+		&i.LedgerSeq,
+	)
+	return i, err
+}
+
 const getPlanQuotas = `-- name: GetPlanQuotas :one
 SELECT contract_id, tokens_in_total, tokens_out_total, tokens_cache_total,
        tokens_in_remaining, tokens_out_remaining, tokens_cache_remaining,
@@ -772,6 +870,72 @@ func (q *Queries) ListGuaranteeCandidatePlans(ctx context.Context, validUntil pg
 	return items, nil
 }
 
+const listWalletSignedTokenContracts = `-- name: ListWalletSignedTokenContracts :many
+SELECT ct.id, ct.wallet_id, ct.region_id, w.currency, ct.kind,
+       COALESCE(ct.body->'workload'->>'model', '')::text AS model,
+       COALESCE(ct.body->'workload'->>'recipe_id', '')::text AS recipe_id,
+       COALESCE(ct.body->'workload'->>'quant', '')::text AS quant
+FROM contracts ct
+JOIN wallets w ON w.id = ct.wallet_id
+WHERE ct.wallet_id = $1
+  AND ct.kind IN ('flow','plan')
+  AND ct.lessee_sig IS NOT NULL
+  AND ct.lessor_sig IS NOT NULL
+  AND (ct.kind = 'flow'
+       OR EXISTS (SELECT 1 FROM plan_quotas pq
+                  WHERE pq.contract_id = ct.id
+                    AND pq.refunded_at IS NULL
+                    AND pq.valid_until > $2::timestamptz))
+ORDER BY ct.id
+`
+
+type ListWalletSignedTokenContractsParams struct {
+	WalletID string
+	Now      pgtype.Timestamptz
+}
+
+type ListWalletSignedTokenContractsRow struct {
+	ID       string
+	WalletID string
+	RegionID string
+	Currency string
+	Kind     string
+	Model    string
+	RecipeID string
+	Quant    string
+}
+
+// C4-01/B5-14: the signed active flow and plan contracts of one wallet (all
+// models), with the workload fields the web billboard picker needs.
+func (q *Queries) ListWalletSignedTokenContracts(ctx context.Context, arg ListWalletSignedTokenContractsParams) ([]ListWalletSignedTokenContractsRow, error) {
+	rows, err := q.db.Query(ctx, listWalletSignedTokenContracts, arg.WalletID, arg.Now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWalletSignedTokenContractsRow{}
+	for rows.Next() {
+		var i ListWalletSignedTokenContractsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.RegionID,
+			&i.Currency,
+			&i.Kind,
+			&i.Model,
+			&i.RecipeID,
+			&i.Quant,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const lockPoolKeyForSession = `-- name: LockPoolKeyForSession :one
 SELECT id, contract_id, scope_kind, revoked_at, expires_at
 FROM endpoint_keys
@@ -987,6 +1151,56 @@ func (q *Queries) UpdateRoutePreference(ctx context.Context, arg UpdateRoutePref
 		arg.OfferID,
 		arg.Fallback,
 		arg.RequestType,
+		arg.SetByKind,
+		arg.SetByID,
+		arg.UpdatedAt,
+		arg.ContractID,
+		arg.ExpectedVersion,
+	)
+	var i RoutePreference
+	err := row.Scan(
+		&i.ContractID,
+		&i.Mode,
+		&i.OfferID,
+		&i.Fallback,
+		&i.RequestType,
+		&i.OwnerLocked,
+		&i.Version,
+		&i.SetByKind,
+		&i.SetByID,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const updateRoutePreferenceLock = `-- name: UpdateRoutePreferenceLock :one
+UPDATE route_preferences
+SET owner_locked = $1,
+    version = version + 1,
+    set_by_kind = $2,
+    set_by_id = $3,
+    updated_at = $4
+WHERE contract_id = $5
+  AND version = $6
+RETURNING contract_id, mode, offer_id, fallback, request_type, owner_locked,
+          version, set_by_kind, set_by_id, updated_at
+`
+
+type UpdateRoutePreferenceLockParams struct {
+	OwnerLocked     bool
+	SetByKind       string
+	SetByID         string
+	UpdatedAt       pgtype.Timestamptz
+	ContractID      string
+	ExpectedVersion int32
+}
+
+// B5-14/C4-01: only the owner web page can lock or unlock a saved choice.
+// Updates owner_locked, bumps the optimistic version and records the owner
+// as set_by; zero rows = version conflict.
+func (q *Queries) UpdateRoutePreferenceLock(ctx context.Context, arg UpdateRoutePreferenceLockParams) (RoutePreference, error) {
+	row := q.db.QueryRow(ctx, updateRoutePreferenceLock,
+		arg.OwnerLocked,
 		arg.SetByKind,
 		arg.SetByID,
 		arg.UpdatedAt,

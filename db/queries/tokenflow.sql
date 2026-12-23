@@ -332,3 +332,58 @@ SET refunded_at = sqlc.arg(settled_at),
     throttled = false
 WHERE contract_id = sqlc.arg(contract_id)
   AND refunded_at IS NULL;
+
+-- name: ListWalletSignedTokenContracts :many
+-- C4-01/B5-14: the signed active flow and plan contracts of one wallet (all
+-- models), with the workload fields the web billboard picker needs.
+SELECT ct.id, ct.wallet_id, ct.region_id, w.currency, ct.kind,
+       COALESCE(ct.body->'workload'->>'model', '')::text AS model,
+       COALESCE(ct.body->'workload'->>'recipe_id', '')::text AS recipe_id,
+       COALESCE(ct.body->'workload'->>'quant', '')::text AS quant
+FROM contracts ct
+JOIN wallets w ON w.id = ct.wallet_id
+WHERE ct.wallet_id = sqlc.arg(wallet_id)
+  AND ct.kind IN ('flow','plan')
+  AND ct.lessee_sig IS NOT NULL
+  AND ct.lessor_sig IS NOT NULL
+  AND (ct.kind = 'flow'
+       OR EXISTS (SELECT 1 FROM plan_quotas pq
+                  WHERE pq.contract_id = ct.id
+                    AND pq.refunded_at IS NULL
+                    AND pq.valid_until > sqlc.arg(now)::timestamptz))
+ORDER BY ct.id;
+
+-- name: GetOwnerTokenContract :one
+-- B5-14/C4-01: owner-scoped token contract load. The join checks the
+-- contract's wallet belongs to the session user; another user's contract is
+-- indistinguishable from an unknown one (no-oracle 404).
+SELECT ct.id, ct.kind, ct.lease_id, ct.wallet_id, ct.agent_id, ct.region_id,
+       ct.body, ct.body_hash, ct.lessee_sig, ct.lessor_sig, ct.ledger_seq
+FROM contracts ct
+JOIN wallets w ON w.id = ct.wallet_id
+WHERE ct.id = $1 AND w.user_id = $2 AND ct.kind IN ('flow','plan');
+
+-- name: GetOwnerTokenContractForUpdate :one
+-- B5-14/C4-01: row lock on the contract (the first lock in the preference
+-- write order) with owner check in the same statement.
+SELECT ct.id, ct.kind, ct.lease_id, ct.wallet_id, ct.agent_id, ct.region_id,
+       ct.body, ct.body_hash, ct.lessee_sig, ct.lessor_sig, ct.ledger_seq
+FROM contracts ct
+JOIN wallets w ON w.id = ct.wallet_id
+WHERE ct.id = $1 AND w.user_id = $2 AND ct.kind IN ('flow','plan')
+FOR UPDATE OF ct;
+
+-- name: UpdateRoutePreferenceLock :one
+-- B5-14/C4-01: only the owner web page can lock or unlock a saved choice.
+-- Updates owner_locked, bumps the optimistic version and records the owner
+-- as set_by; zero rows = version conflict.
+UPDATE route_preferences
+SET owner_locked = sqlc.arg(owner_locked),
+    version = version + 1,
+    set_by_kind = sqlc.arg(set_by_kind),
+    set_by_id = sqlc.arg(set_by_id),
+    updated_at = sqlc.arg(updated_at)
+WHERE contract_id = sqlc.arg(contract_id)
+  AND version = sqlc.arg(expected_version)
+RETURNING contract_id, mode, offer_id, fallback, request_type, owner_locked,
+          version, set_by_kind, set_by_id, updated_at;

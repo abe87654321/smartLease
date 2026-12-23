@@ -33,6 +33,9 @@ var (
 	// the contract's region and recipe (400; another variant needs a new
 	// contract).
 	ErrOfferNotForContract = errors.New("tokenflow: offer does not match this contract's variant")
+	// ErrPreferenceNotFound is returned when the owner tries to lock or
+	// unlock before a saved choice exists (B5-14/C4-01; 409).
+	ErrPreferenceNotFound = errors.New("tokenflow: route preference not found")
 )
 
 const (
@@ -66,6 +69,10 @@ type PreferenceView struct {
 	SetByKind   string
 	SetByID     string
 	UpdatedAt   time.Time
+	// OfferProviderText/Untrusted resolve the saved pinned offer for the
+	// owner web page (B5-14); third-party lessor names are untrusted.
+	OfferProviderText      string
+	OfferProviderUntrusted bool
 }
 
 // SetPreferenceInput is the PUT route-preference request.
@@ -107,6 +114,8 @@ type RouteOfferRefView struct {
 type RouteActorView struct {
 	Kind string
 	ID   string
+	// Name is the agent display name for agent actors (owner history page).
+	Name string
 }
 
 // RouteReasonView is the server-built reason of a trail entry.

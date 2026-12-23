@@ -42,6 +42,31 @@ func (q *Queries) DeleteOldPerfSamples(ctx context.Context, before pgtype.Timest
 	return result.RowsAffected(), nil
 }
 
+const getBoardSnapshotByID = `-- name: GetBoardSnapshotByID :one
+SELECT id, region_id, recipe_id, model, request_type, computed_at, window_start, settings_version, seed, leader_offer_id, body FROM board_snapshots
+WHERE id = $1
+`
+
+// B5-14 history: open the stored ranking referenced by a route_changes row.
+func (q *Queries) GetBoardSnapshotByID(ctx context.Context, id int64) (BoardSnapshot, error) {
+	row := q.db.QueryRow(ctx, getBoardSnapshotByID, id)
+	var i BoardSnapshot
+	err := row.Scan(
+		&i.ID,
+		&i.RegionID,
+		&i.RecipeID,
+		&i.Model,
+		&i.RequestType,
+		&i.ComputedAt,
+		&i.WindowStart,
+		&i.SettingsVersion,
+		&i.Seed,
+		&i.LeaderOfferID,
+		&i.Body,
+	)
+	return i, err
+}
+
 const getBoardStateForUpdate = `-- name: GetBoardStateForUpdate :one
 SELECT region_id, recipe_id, request_type, leader_offer_id, challenger_offer_id,
        challenger_since, updated_at
