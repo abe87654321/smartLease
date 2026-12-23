@@ -5,6 +5,8 @@ package tokenflow_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"testing"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/ql/compute-lease/internal/perf"
 	"github.com/ql/compute-lease/internal/tokenflow"
 )
 
@@ -208,6 +211,110 @@ func TestInt_OwnerRouteChoiceLockAndHistory(t *testing.T) {
 		UserID: other.userID, ContractID: contractID,
 	}); !errors.Is(err, tokenflow.ErrContractNotFound) {
 		t.Fatalf("cross-user history err = %v, want ErrContractNotFound", err)
+	}
+}
+
+func TestInt_OwnerRouteChoiceScopingOffersAndStaleVersion(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("ownerpref2_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	other := seedFlowFixture(t, ctx, pool, suffix+"_other", "cn-gd", "CNY", "1000.00", now)
+	svc, _ := newFlowService(t, pool, func() time.Time { return now })
+	contractID := seedSignedOwnerFlowContract(t, ctx, svc, f, now)
+
+	_, offerPlatform := seedOfferDeployment(t, ctx, pool, suffix+"_plat", "", "", now)
+	_, offerLessor := seedOfferDeployment(t, ctx, pool, suffix+"_lessor", "u_lessor_"+suffix, "Lessor B", now)
+	// A real deployment for a different recipe: its offer must be refused for
+	// this contract's rc-12 workload.
+	otherNodeID := "nd_other_recipe_" + suffix
+	sum := sha256.Sum256([]byte("other-node-" + suffix))
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, owner_id)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'community', $2, 'available', $3)`,
+		otherNodeID, "sha256:"+hex.EncodeToString(sum[:]), "u_lessor_"+suffix); err != nil {
+		t.Fatalf("seed other-recipe node: %v", err)
+	}
+	otherPD := "pd_other_" + suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO pool_deployments (id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
+		VALUES ($1, $2, 'cn-gd', 'dgx-spark-128g', 'rc-other', 'Another-Model', 'active', $3, $3)`,
+		otherPD, otherNodeID, now); err != nil {
+		t.Fatalf("seed other-recipe deployment: %v", err)
+	}
+	otherRecipeOffer := perf.OfferID("cn-gd", "rc-other", "u_lessor_"+suffix)
+
+	// Another user's contract is ErrContractNotFound on every owner method.
+	if _, err := svc.SetRoutePreferenceAsOwner(ctx, tokenflow.OwnerPreferenceInput{
+		UserID: other.userID, ContractID: contractID, Mode: "auto", ExpectedVersion: 0,
+	}); !errors.Is(err, tokenflow.ErrContractNotFound) {
+		t.Fatalf("cross-user SetRoutePreferenceAsOwner err = %v, want ErrContractNotFound", err)
+	}
+	if _, err := svc.SetRouteLock(ctx, tokenflow.OwnerLockInput{
+		UserID: other.userID, ContractID: contractID, Locked: true, ExpectedVersion: 1,
+	}); !errors.Is(err, tokenflow.ErrContractNotFound) {
+		t.Fatalf("cross-user SetRouteLock err = %v, want ErrContractNotFound", err)
+	}
+	if _, err := svc.ListOwnerRouteOffers(ctx, other.userID, contractID); !errors.Is(err, tokenflow.ErrContractNotFound) {
+		t.Fatalf("cross-user ListOwnerRouteOffers err = %v, want ErrContractNotFound", err)
+	}
+
+	offers, err := svc.ListOwnerRouteOffers(ctx, f.userID, contractID)
+	if err != nil {
+		t.Fatalf("ListOwnerRouteOffers: %v", err)
+	}
+	if len(offers) < 2 || offers[0].OfferID != offerPlatform || offers[0].Name != "Platform" || offers[0].Untrusted {
+		t.Fatalf("offers = %+v, want platform first", offers)
+	}
+	foundLessor := false
+	for _, o := range offers {
+		if o.OfferID == offerLessor {
+			foundLessor = true
+			if o.Name != "Lessor B" || !o.Untrusted {
+				t.Fatalf("lessor offer = %+v, want untrusted Lessor B", o)
+			}
+		}
+	}
+	if !foundLessor {
+		t.Fatalf("lessor offer missing: %+v", offers)
+	}
+
+	// Offer of another recipe refused.
+	if _, err := svc.SetRoutePreferenceAsOwner(ctx, tokenflow.OwnerPreferenceInput{
+		UserID: f.userID, ContractID: contractID, Mode: "pinned",
+		OfferID: otherRecipeOffer, Fallback: "next_best", RequestType: "chat", ExpectedVersion: 0,
+	}); !errors.Is(err, tokenflow.ErrOfferNotForContract) {
+		t.Fatalf("other-recipe offer err = %v, want ErrOfferNotForContract", err)
+	}
+
+	// Find the exact platform offer id from the list above.
+	if _, err := svc.SetRoutePreferenceAsOwner(ctx, tokenflow.OwnerPreferenceInput{
+		UserID: f.userID, ContractID: contractID, Mode: "pinned",
+		OfferID: offerPlatform, Fallback: "next_best", RequestType: "chat", ExpectedVersion: 0,
+	}); err != nil {
+		t.Fatalf("owner pinned platform: %v", err)
+	}
+	assertOwnerTrail(t, ctx, pool, contractID, 1, "preference_changed", "pinned_by_request", f.userID)
+
+	// Stale version is still a conflict for owner choices (409).
+	if _, err := svc.SetRoutePreferenceAsOwner(ctx, tokenflow.OwnerPreferenceInput{
+		UserID: f.userID, ContractID: contractID, Mode: "auto",
+		Fallback: "next_best", RequestType: "chat", ExpectedVersion: 0,
+	}); !errors.Is(err, tokenflow.ErrPreferenceVersionConflict) {
+		t.Fatalf("stale owner version err = %v, want ErrPreferenceVersionConflict", err)
+	}
+
+	// Agent cannot unlock: the lock query is not part of the agent write path,
+	// and a locked choice still refuses the agent with ErrPreferenceLocked.
+	if _, err := svc.SetRouteLock(ctx, tokenflow.OwnerLockInput{
+		UserID: f.userID, ContractID: contractID, Locked: true, ExpectedVersion: 1,
+	}); err != nil {
+		t.Fatalf("owner lock: %v", err)
+	}
+	if _, err := svc.SetRoutePreference(ctx, tokenflow.SetPreferenceInput{
+		ContractID: contractID, AgentID: f.agentID, WalletID: f.walletID,
+		Mode: "auto", ExpectedVersion: 2,
+	}); !errors.Is(err, tokenflow.ErrPreferenceLocked) {
+		t.Fatalf("agent locked change err = %v, want ErrPreferenceLocked", err)
 	}
 }
 

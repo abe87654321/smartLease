@@ -10,7 +10,6 @@ package approval
 
 import (
 	"context"
-	"errors"
 	"net/http"
 	"time"
 
@@ -144,6 +143,9 @@ type AccountData interface {
 	AccountStatement(ctx context.Context, userID, walletID, month string) (AccountStatement, error)
 	AccountStatementMonths(ctx context.Context, userID, walletID string) ([]string, error)
 	AccountModels(ctx context.Context, userID string) (AccountModelsData, error)
+	AccountRoutes(ctx context.Context, userID string) (AccountRoutesData, error)
+	AccountSetRouteChoice(ctx context.Context, userID string, in AccountRouteChoiceInput) (AccountRoutePreference, error)
+	AccountSetRouteLock(ctx context.Context, userID string, in AccountRouteLockInput) (AccountRoutePreference, error)
 }
 
 // SetAccountData wires the account console backend. Nil leaves the /account
@@ -154,12 +156,6 @@ func (h *Handler) SetAccountData(ad AccountData) {
 
 type accountSignInView struct {
 	CSRF string
-}
-
-type accountPageView struct {
-	CSRF    string
-	Active  string
-	Wallets []AccountWallet
 }
 
 // accountSignedIn gates the account pages. GET without a session redirects
@@ -285,29 +281,4 @@ func (h *Handler) handleAccountSignOut(w http.ResponseWriter, r *http.Request) {
 		Expires:  time.Unix(0, 0).UTC(),
 	})
 	http.Redirect(w, r, "/account/sign-in", http.StatusSeeOther)
-}
-
-func (h *Handler) renderAccountPage(w http.ResponseWriter, r *http.Request, active, tmpl string) {
-	s, ok := h.accountSignedIn(w, r)
-	if !ok {
-		return
-	}
-	if h.account == nil {
-		http.NotFound(w, r)
-		return
-	}
-	wallets, err := h.account.AccountWallets(r.Context(), s.UserID)
-	if err != nil {
-		if errors.Is(err, ErrConsoleNotFound) {
-			http.NotFound(w, r)
-			return
-		}
-		h.serverError(w)
-		return
-	}
-	h.render(w, http.StatusOK, tmpl, accountPageView{CSRF: s.CSRF, Active: active, Wallets: wallets})
-}
-
-func (h *Handler) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
-	h.renderAccountPage(w, r, "settings", "account_settings.html")
 }

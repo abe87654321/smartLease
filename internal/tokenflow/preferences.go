@@ -15,6 +15,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/perf"
 	"github.com/ql/compute-lease/internal/routelog"
+	"github.com/ql/compute-lease/internal/tokencontract"
 )
 
 // B5-11 (docs/PERFORMANCE-BILLBOARD-BUILD.md §7.4/§8.1): the saved route
@@ -220,6 +221,23 @@ func (s *Service) GetRoutePreference(ctx context.Context, in GetInput) (Preferen
 	return preferenceViewFromRow(pref), nil
 }
 
+// routePreferenceWrite is the validated form/body input of a route choice,
+// shared by the agent API path and the owner account-console path (C4-01).
+type routePreferenceWrite struct {
+	ContractID      string
+	Mode            string
+	OfferID         string
+	Fallback        string
+	RequestType     string
+	Note            string
+	ExpectedVersion int
+}
+
+// routePreferenceLoader loads and verifies the contract under the caller's
+// ownership scope (agent+wallet for /v1, session user contract->wallet->user
+// for /account), locking the contract row for the write transaction.
+type routePreferenceLoader func(ctx context.Context, q *db.Queries, contractID string, forUpdate bool) (tokenContractRow, tokencontract.TokenContract, [32]byte, error)
+
 // SetRoutePreference writes the saved choice in one transaction: lock the
 // contract row, verify ownership, check the lock, validate the offer for the
 // contract's region+recipe, write the row (optimistic expected_version) and
@@ -228,14 +246,29 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 	in.ContractID = strings.TrimSpace(in.ContractID)
 	in.AgentID = strings.TrimSpace(in.AgentID)
 	in.WalletID = strings.TrimSpace(in.WalletID)
+	if in.ContractID == "" || in.AgentID == "" || in.WalletID == "" {
+		return PreferenceView{}, fmt.Errorf("%w: contract_id, agent_id and wallet_id are required", ErrInvalidInput)
+	}
+	agentID, walletID := in.AgentID, in.WalletID
+	return s.setRoutePreference(ctx, "agent", in.AgentID, routePreferenceWrite{
+		ContractID: in.ContractID, Mode: in.Mode, OfferID: in.OfferID,
+		Fallback: in.Fallback, RequestType: in.RequestType, Note: in.Note,
+		ExpectedVersion: in.ExpectedVersion,
+	}, func(ctx context.Context, q *db.Queries, contractID string, forUpdate bool) (tokenContractRow, tokencontract.TokenContract, [32]byte, error) {
+		return loadOwnedTokenContract(ctx, q, contractID, agentID, walletID, forUpdate)
+	})
+}
+
+// setRoutePreference is the shared inner preference write. ActorKind is
+// "agent" (locked choices refuse with a switch_refused trail row) or "user"
+// (the owner can change a locked choice and keeps the lock). The preference
+// row, route_changes trail row and audit_log row commit together.
+func (s *Service) setRoutePreference(ctx context.Context, actorKind, actorID string, in routePreferenceWrite, load routePreferenceLoader) (PreferenceView, error) {
 	mode := strings.TrimSpace(in.Mode)
 	offerID := strings.TrimSpace(in.OfferID)
 	fallback := strings.TrimSpace(in.Fallback)
 	requestType := strings.TrimSpace(in.RequestType)
 	note := strings.TrimSpace(in.Note)
-	if in.ContractID == "" || in.AgentID == "" || in.WalletID == "" {
-		return PreferenceView{}, fmt.Errorf("%w: contract_id, agent_id and wallet_id are required", ErrInvalidInput)
-	}
 	if mode != PreferenceModeAuto && mode != PreferenceModePinned {
 		return PreferenceView{}, fmt.Errorf("%w: mode must be auto or pinned", ErrInvalidInput)
 	}
@@ -277,7 +310,7 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 	}
 	defer rollback()
 	q := db.New(tx)
-	row, c, _, err := loadOwnedTokenContract(ctx, q, in.ContractID, in.AgentID, in.WalletID, true)
+	row, c, _, err := load(ctx, q, in.ContractID, true)
 	if err != nil {
 		return PreferenceView{}, err
 	}
@@ -301,7 +334,15 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 			if int(cur.Version) != in.ExpectedVersion {
 				return PreferenceView{}, ErrPreferenceVersionConflict
 			}
-			return preferenceViewFromRow(*cur), nil
+			view := preferenceViewFromRow(*cur)
+			if actorKind == "user" {
+				providers, err := offerProviders(ctx, q, c.Region, c.Workload.RecipeID)
+				if err != nil {
+					return PreferenceView{}, err
+				}
+				view = attachPreferenceProvider(view, providers)
+			}
+			return view, nil
 		}
 	}
 
@@ -309,7 +350,7 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 	if err != nil {
 		return PreferenceView{}, err
 	}
-	if cur != nil && cur.OwnerLocked {
+	if actorKind == "agent" && cur != nil && cur.OwnerLocked {
 		// A refused switch rolls back its main transaction, then writes the
 		// switch_refused row in a new short transaction (if that write fails
 		// the refusal is not returned — the caller gets the 500).
@@ -328,7 +369,7 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 			}
 		}
 		if err := s.recordSwitchRefused(ctx, row.ID, row.WalletID, row.RegionID, fromOffer, offerID,
-			beforePref, toName, note, in.AgentID, now); err != nil {
+			beforePref, toName, note, actorID, now); err != nil {
 			return PreferenceView{}, err
 		}
 		return PreferenceView{}, ErrPreferenceLocked
@@ -382,8 +423,8 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 			OfferID:     nullableText(offerID),
 			Fallback:    fallback,
 			RequestType: requestType,
-			SetByKind:   "agent",
-			SetByID:     in.AgentID,
+			SetByKind:   actorKind,
+			SetByID:     actorID,
 			UpdatedAt:   ts(now),
 		})
 	} else {
@@ -392,8 +433,8 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 			OfferID:         nullableText(offerID),
 			Fallback:        fallback,
 			RequestType:     requestType,
-			SetByKind:       "agent",
-			SetByID:         in.AgentID,
+			SetByKind:       actorKind,
+			SetByID:         actorID,
 			UpdatedAt:       ts(now),
 			ContractID:      row.ID,
 			ExpectedVersion: cur.Version,
@@ -415,15 +456,19 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 		p := preferenceRow(*cur)
 		before = &p
 	}
-	after := preferenceFromInput(mode, offerID, fallback, requestType, false)
+	auditAgentID := ""
+	if actorKind == "agent" {
+		auditAgentID = actorID
+	}
+	after := preferenceFromInput(mode, offerID, fallback, requestType, saved.OwnerLocked)
 	if _, err := routelog.Record(ctx, q, routelog.Entry{
 		ContractID:   row.ID,
 		WalletID:     row.WalletID,
 		RegionID:     row.RegionID,
 		Kind:         "preference_changed",
-		ActorKind:    "agent",
-		ActorID:      in.AgentID,
-		AuditAgentID: in.AgentID,
+		ActorKind:    actorKind,
+		ActorID:      actorID,
+		AuditAgentID: auditAgentID,
 		FromOfferID:  fromOffer,
 		ToOfferID:    offerID,
 		Before:       before,
@@ -440,7 +485,11 @@ func (s *Service) SetRoutePreference(ctx context.Context, in SetPreferenceInput)
 		return PreferenceView{}, err
 	}
 	rolledBack = true
-	return preferenceViewFromRow(saved), nil
+	view := preferenceViewFromRow(saved)
+	if actorKind == "user" {
+		view = attachPreferenceProvider(view, providers)
+	}
+	return view, nil
 }
 
 func versionOf(cur *db.RoutePreference) int32 {

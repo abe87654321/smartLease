@@ -485,6 +485,11 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		if ps, ok := approvalStore.(accountPerfStore); ok {
 			data.perf = ps
 		}
+		if ts, ok := cfg.tokenService.(*tokenflow.Service); ok {
+			data.tokens = ts
+		} else if ts, ok := cfg.routeChoice.(*tokenflow.Service); ok {
+			data.tokens = ts
+		}
 		linkHandler.SetAccountData(data)
 	}
 	if cfg.ask == nil && cfg.reports != nil {

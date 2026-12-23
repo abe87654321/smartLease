@@ -22,17 +22,24 @@ import (
 )
 
 type fakeAccountData struct {
-	wallets         map[string][]AccountWallet
-	err             error
-	calls           []string
-	billing         map[string]AccountBilling
-	billErr         func(walletID, month string) error
-	statements      map[string]AccountStatement
-	statementMonths map[string][]string
-	statementErr    func(walletID, month string) error
-	monthsErr       error
-	models          AccountModelsData
-	modelsErr       error
+	wallets          map[string][]AccountWallet
+	err              error
+	calls            []string
+	billing          map[string]AccountBilling
+	billErr          func(walletID, month string) error
+	statements       map[string]AccountStatement
+	statementMonths  map[string][]string
+	statementErr     func(walletID, month string) error
+	monthsErr        error
+	models           AccountModelsData
+	modelsErr        error
+	routes           AccountRoutesData
+	routesErr        error
+	routeChoiceErr   error
+	routeLockErr     error
+	routeChoiceCalls []AccountRouteChoiceInput
+	routeLockCalls   []AccountRouteLockInput
+	routeUsers       []string
 }
 
 func (f *fakeAccountData) AccountWallets(_ context.Context, userID string) ([]AccountWallet, error) {
@@ -85,6 +92,90 @@ func (f *fakeAccountData) AccountModels(_ context.Context, _ string) (AccountMod
 		return AccountModelsData{}, f.modelsErr
 	}
 	return f.models, nil
+}
+
+func (f *fakeAccountData) AccountRoutes(_ context.Context, userID string) (AccountRoutesData, error) {
+	f.routeUsers = append(f.routeUsers, userID)
+	if f.routesErr != nil {
+		return AccountRoutesData{}, f.routesErr
+	}
+	return f.routes, nil
+}
+
+func (f *fakeAccountData) AccountSetRouteChoice(_ context.Context, userID string, in AccountRouteChoiceInput) (AccountRoutePreference, error) {
+	f.routeUsers = append(f.routeUsers, userID)
+	f.routeChoiceCalls = append(f.routeChoiceCalls, in)
+	if f.routeChoiceErr != nil {
+		return AccountRoutePreference{}, f.routeChoiceErr
+	}
+	if in.ContractID == "ct_other" {
+		return AccountRoutePreference{}, ErrConsoleNotFound
+	}
+	for i := range f.routes.Contracts {
+		c := &f.routes.Contracts[i]
+		if c.ID != in.ContractID {
+			continue
+		}
+		p := &c.Preference
+		if p.Version != in.ExpectedVersion {
+			return AccountRoutePreference{}, ErrConsoleConflict
+		}
+		p.Mode = in.Mode
+		p.OfferID = in.OfferID
+		p.RequestType = in.RequestType
+		if p.RequestType == "" {
+			p.RequestType = "chat"
+		}
+		p.Fallback = in.Fallback
+		if p.Fallback == "" {
+			p.Fallback = "next_best"
+		}
+		p.Version++
+		if in.Mode == "pinned" {
+			p.OfferName = in.OfferID
+			p.OfferUntrusted = true
+			for _, o := range c.Offers {
+				if o.OfferID == in.OfferID {
+					p.OfferName = o.Name
+					p.OfferUntrusted = o.Untrusted
+				}
+			}
+		} else {
+			p.OfferID = ""
+			p.OfferName = ""
+			p.OfferUntrusted = false
+		}
+		return *p, nil
+	}
+	return AccountRoutePreference{}, ErrConsoleNotFound
+}
+
+func (f *fakeAccountData) AccountSetRouteLock(_ context.Context, userID string, in AccountRouteLockInput) (AccountRoutePreference, error) {
+	f.routeUsers = append(f.routeUsers, userID)
+	f.routeLockCalls = append(f.routeLockCalls, in)
+	if f.routeLockErr != nil {
+		return AccountRoutePreference{}, f.routeLockErr
+	}
+	if in.ContractID == "ct_other" {
+		return AccountRoutePreference{}, ErrConsoleNotFound
+	}
+	for i := range f.routes.Contracts {
+		c := &f.routes.Contracts[i]
+		if c.ID != in.ContractID {
+			continue
+		}
+		p := &c.Preference
+		if p.Mode != "pinned" && p.Mode != "auto" {
+			return AccountRoutePreference{}, ErrConsoleConflict
+		}
+		if p.Version != in.ExpectedVersion {
+			return AccountRoutePreference{}, ErrConsoleConflict
+		}
+		p.OwnerLocked = in.Locked
+		p.Version++
+		return *p, nil
+	}
+	return AccountRoutePreference{}, ErrConsoleNotFound
 }
 
 func newAccountTestHandler(t *testing.T, now *time.Time, ad AccountData) (*Handler, *Service, *fakeApprovalStore, *testBrowser) {

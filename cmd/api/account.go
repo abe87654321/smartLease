@@ -19,6 +19,7 @@ import (
 	perfpkg "github.com/ql/compute-lease/internal/perf"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/tokenflow"
 )
 
 type accountPerfStore interface {
@@ -26,11 +27,21 @@ type accountPerfStore interface {
 	ListAccountProviderHours(ctx context.Context, regionID, recipeID string, since time.Time) ([]db.ListAccountProviderHoursRow, error)
 }
 
+type accountRouteService interface {
+	ListOwnerContracts(ctx context.Context, userID string) ([]tokenflow.OwnerContract, error)
+	GetRoutePreferenceAsOwner(ctx context.Context, userID, contractID string) (tokenflow.PreferenceView, error)
+	ListOwnerRouteOffers(ctx context.Context, userID, contractID string) ([]tokenflow.OwnerRouteOffer, error)
+	GetOwnerRouteChanges(ctx context.Context, in tokenflow.OwnerRouteChangesInput) (tokenflow.RouteChangesResult, error)
+	SetRoutePreferenceAsOwner(ctx context.Context, in tokenflow.OwnerPreferenceInput) (tokenflow.PreferenceView, error)
+	SetRouteLock(ctx context.Context, in tokenflow.OwnerLockInput) (tokenflow.PreferenceView, error)
+}
+
 type accountData struct {
 	store   approval.Store
 	svc     *account.Service
 	catalog *pricing.Catalog
 	perf    accountPerfStore
+	tokens  accountRouteService
 	now     func() time.Time
 }
 
@@ -277,4 +288,111 @@ func (a accountData) fillAccountProviders(ctx context.Context, regionID, recipeI
 			ButtonLabel: "How to use",
 		})
 	}
+}
+
+func mapAccountRouteError(err error) error {
+	switch {
+	case errors.Is(err, tokenflow.ErrContractNotFound):
+		return approval.ErrConsoleNotFound
+	case errors.Is(err, tokenflow.ErrPreferenceVersionConflict),
+		errors.Is(err, tokenflow.ErrPreferenceNotFound),
+		errors.Is(err, tokenflow.ErrPreferenceLocked):
+		return approval.ErrConsoleConflict
+	case errors.Is(err, tokenflow.ErrInvalidInput),
+		errors.Is(err, tokenflow.ErrOfferNotForContract):
+		return approval.ErrConsoleInvalid
+	default:
+		return err
+	}
+}
+
+func toApprovalRoutePreference(v tokenflow.PreferenceView) approval.AccountRoutePreference {
+	offerName := strings.TrimSpace(v.OfferProviderText)
+	untrusted := v.OfferProviderUntrusted
+	if v.Mode == tokenflow.PreferenceModePinned && offerName == "" && strings.TrimSpace(v.OfferID) != "" {
+		offerName = "Unnamed provider"
+		untrusted = true
+	}
+	return approval.AccountRoutePreference{
+		Mode: v.Mode, OfferID: v.OfferID, OfferName: offerName,
+		OfferUntrusted: untrusted, Fallback: v.Fallback, RequestType: v.RequestType,
+		OwnerLocked: v.OwnerLocked, Version: v.Version, SetByKind: v.SetByKind,
+	}
+}
+
+func (a accountData) AccountRoutes(ctx context.Context, userID string) (approval.AccountRoutesData, error) {
+	if a.tokens == nil {
+		return approval.AccountRoutesData{}, nil
+	}
+	contracts, err := a.tokens.ListOwnerContracts(ctx, userID)
+	if err != nil {
+		return approval.AccountRoutesData{}, mapAccountRouteError(err)
+	}
+	data := approval.AccountRoutesData{Contracts: make([]approval.AccountRouteContract, 0, len(contracts))}
+	for _, c := range contracts {
+		pref, err := a.tokens.GetRoutePreferenceAsOwner(ctx, userID, c.ID)
+		if err != nil {
+			return approval.AccountRoutesData{}, mapAccountRouteError(err)
+		}
+		offers, err := a.tokens.ListOwnerRouteOffers(ctx, userID, c.ID)
+		if err != nil {
+			return approval.AccountRoutesData{}, mapAccountRouteError(err)
+		}
+		hist, err := a.tokens.GetOwnerRouteChanges(ctx, tokenflow.OwnerRouteChangesInput{
+			UserID: userID, ContractID: c.ID, Limit: 5,
+		})
+		if err != nil {
+			return approval.AccountRoutesData{}, mapAccountRouteError(err)
+		}
+		item := approval.AccountRouteContract{
+			ID: c.ID, Kind: c.Kind, Model: c.Model, RecipeID: c.RecipeID,
+			Quant: c.Quant, Region: c.RegionID, Currency: c.Currency,
+			Preference: toApprovalRoutePreference(pref),
+		}
+		item.Offers = make([]approval.AccountRouteOffer, 0, len(offers))
+		for _, o := range offers {
+			item.Offers = append(item.Offers, approval.AccountRouteOffer{
+				OfferID: o.OfferID, Name: o.Name, Untrusted: o.Untrusted,
+			})
+		}
+		item.Changes = make([]approval.AccountRouteChange, 0, len(hist.Changes))
+		for _, ch := range hist.Changes {
+			item.Changes = append(item.Changes, approval.AccountRouteChange{
+				ID: ch.ID, At: ch.At, Kind: ch.Kind,
+				ActorKind: ch.Actor.Kind, ActorName: ch.Actor.Name,
+				Reason: ch.Reason.Text, ReasonUntrusted: ch.Reason.Untrusted,
+			})
+		}
+		data.Contracts = append(data.Contracts, item)
+	}
+	return data, nil
+}
+
+func (a accountData) AccountSetRouteChoice(ctx context.Context, userID string, in approval.AccountRouteChoiceInput) (approval.AccountRoutePreference, error) {
+	if a.tokens == nil {
+		return approval.AccountRoutePreference{}, approval.ErrConsoleNotFound
+	}
+	saved, err := a.tokens.SetRoutePreferenceAsOwner(ctx, tokenflow.OwnerPreferenceInput{
+		UserID: userID, ContractID: in.ContractID, Mode: in.Mode,
+		OfferID: in.OfferID, Fallback: in.Fallback, RequestType: in.RequestType,
+		ExpectedVersion: in.ExpectedVersion,
+	})
+	if err != nil {
+		return approval.AccountRoutePreference{}, mapAccountRouteError(err)
+	}
+	return toApprovalRoutePreference(saved), nil
+}
+
+func (a accountData) AccountSetRouteLock(ctx context.Context, userID string, in approval.AccountRouteLockInput) (approval.AccountRoutePreference, error) {
+	if a.tokens == nil {
+		return approval.AccountRoutePreference{}, approval.ErrConsoleNotFound
+	}
+	saved, err := a.tokens.SetRouteLock(ctx, tokenflow.OwnerLockInput{
+		UserID: userID, ContractID: in.ContractID, Locked: in.Locked,
+		ExpectedVersion: in.ExpectedVersion,
+	})
+	if err != nil {
+		return approval.AccountRoutePreference{}, mapAccountRouteError(err)
+	}
+	return toApprovalRoutePreference(saved), nil
 }

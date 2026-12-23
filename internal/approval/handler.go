@@ -157,6 +157,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		mux.HandleFunc("GET /account/billing.csv", h.wrap(h.handleAccountBillingCSV))
 		mux.HandleFunc("GET /account/statement", h.wrap(h.handleAccountStatement))
 		mux.HandleFunc("GET /account/settings", h.wrap(h.handleAccountSettings))
+		mux.HandleFunc("POST /account/routes/choice", h.wrap(h.handleAccountRouteChoice))
+		mux.HandleFunc("POST /account/routes/lock", h.wrap(h.handleAccountRouteLock))
 		mux.HandleFunc("GET /account/static/account.css", h.wrap(h.handleStatic("static/account.css", "text/css; charset=utf-8")))
 		mux.HandleFunc("GET /account/static/account.js", h.wrap(h.handleStatic("static/account.js", "application/javascript; charset=utf-8")))
 	}

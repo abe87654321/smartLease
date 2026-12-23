@@ -10,7 +10,74 @@
 {{template "account_header" .}}
 <main class="account-main">
 <h1>Settings</h1>
-{{template "account_no_wallet" .}}
+{{if .Error}}<p class="notice" role="alert">{{.Error}}</p>{{end}}
+{{if not .HasWallets}}{{template "account_no_wallet" .}}{{end}}
+
+<section id="provider-choice" aria-labelledby="provider-choice-heading">
+<h2 id="provider-choice-heading">Provider choice</h2>
+<p class="muted">Choose the best provider or one fixed provider for each signed contract. Changing a choice or locking it needs only this signed-in page.</p>
+{{if .Routes}}
+{{range .Routes}}
+{{$c := .}}
+<section class="route-choice" id="contract-{{.ID}}" aria-labelledby="contract-heading-{{.ID}}">
+<h3 id="contract-heading-{{.ID}}">{{if .Model}}{{.Model}}{{else}}{{.RecipeID}}{{end}}{{if .Quant}} — {{.Quant}}{{end}} <span class="muted">{{.KindLabel}} — {{.Region}} {{.Currency}}</span></h3>
+{{if .HasChoice}}
+<p>Saved choice: {{if eq .Preference.Mode "pinned"}}one fixed provider — <span class="provider-name"{{if .Preference.OfferUntrusted}} title="Name chosen by the provider"{{end}}>{{.OfferName}}</span>{{if .Preference.OfferUntrusted}} <span class="label">name chosen by the provider</span>{{end}}{{else}}the best provider for {{.Preference.RequestType}}{{end}}.</p>
+<p>{{if .Locked}}Locked. Agents can no longer change this choice.{{else}}Not locked. Agents can change this choice.{{end}}</p>
+<form method="post" action="/account/routes/lock" class="inline-form">
+<input type="hidden" name="_csrf" value="{{$.CSRF}}">
+<input type="hidden" name="contract_id" value="{{.ID}}">
+<input type="hidden" name="locked" value="{{.LockValue}}">
+<input type="hidden" name="expected_version" value="{{.Preference.Version}}">
+<button type="submit">{{.LockAction}}</button>
+</form>
+{{else}}
+<p>No choice is saved yet. The best provider is used.</p>
+<p class="muted">Choose a provider first to lock the choice.</p>
+{{end}}
+<form method="post" action="/account/routes/choice" class="route-form">
+<input type="hidden" name="_csrf" value="{{$.CSRF}}">
+<input type="hidden" name="contract_id" value="{{.ID}}">
+<input type="hidden" name="expected_version" value="{{.Preference.Version}}">
+<input type="hidden" name="fallback" value="{{.Fallback}}">
+<input type="hidden" name="request_type" value="{{.RequestType}}">
+<fieldset>
+<legend>Save a provider choice</legend>
+<label class="choice"><input type="radio" name="mode" value="auto"{{if eq .Preference.Mode "auto"}} checked{{end}}> Best provider</label>
+<label class="choice"><input type="radio" name="mode" value="pinned"{{if eq .Preference.Mode "pinned"}} checked{{end}}> One fixed provider</label>
+<label>Fixed provider
+<select name="offer_id">
+<option value="">Choose a provider</option>
+{{range .Offers}}<option value="{{.OfferID}}"{{if eq .OfferID $c.Preference.OfferID}} selected{{end}}{{if .Untrusted}} title="Name chosen by the provider"{{end}}>{{.Name}}{{if .Untrusted}} — name chosen by the provider{{end}}</option>
+{{end}}
+</select>
+</label>
+<button type="submit">Save choice</button>
+</fieldset>
+</form>
+<h4>Last route changes</h4>
+{{if .HasChanges}}
+<div class="table-wrap">
+<table>
+<caption>Last five route changes written by the server</caption>
+<thead><tr><th>Time</th><th>Who</th><th>Reason</th></tr></thead>
+<tbody>
+{{range .Changes}}<tr><td>{{.Time}}</td><td>{{.Who}}{{if .WhoUntrusted}} <span class="label">Name chosen by the agent</span>{{end}}</td><td><span class="provider-name"{{if .ReasonUntrusted}} title="Name chosen by the provider"{{end}}>{{.Reason}}</span>{{if .ReasonUntrusted}} <span class="label">name chosen by the provider</span>{{end}}</td></tr>{{end}}
+</tbody>
+</table>
+</div>
+{{else}}<p class="muted">No route changes yet.</p>{{end}}
+</section>
+{{end}}
+{{else}}
+<p class="muted">You have no signed contract yet. Ask your agent to create a flow or plan contract for a model.</p>
+{{end}}
+</section>
+
+<section aria-labelledby="connect-agent-heading">
+<h2 id="connect-agent-heading">Connect an agent</h2>
+<p><a href="/link">Connect an agent</a> with its code.</p>
+</section>
 </main>
 </body>
 </html>

@@ -10,8 +10,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 
@@ -241,156 +241,78 @@ func (s *Service) GetRoutePreferenceAsOwner(ctx context.Context, userID, contrac
 }
 
 // SetRoutePreferenceAsOwner saves the owner's pin/always-best choice. It
-// works on a locked choice and keeps the lock (C4-01). The update, trail row
-// and audit row are written in one transaction; owner scope is contract ->
-// wallet -> user.
+// works on a locked choice and keeps the lock (C4-01). It shares the exact
+// write path with the agent call (setRoutePreference), differing only in the
+// actor kind/id and the contract -> wallet -> user ownership scope.
 func (s *Service) SetRoutePreferenceAsOwner(ctx context.Context, in OwnerPreferenceInput) (PreferenceView, error) {
 	in.UserID = strings.TrimSpace(in.UserID)
 	in.ContractID = strings.TrimSpace(in.ContractID)
-	mode := strings.TrimSpace(in.Mode)
-	offerID := strings.TrimSpace(in.OfferID)
-	fallback := strings.TrimSpace(in.Fallback)
-	requestType := strings.TrimSpace(in.RequestType)
-	note := strings.TrimSpace(in.Note)
 	if in.UserID == "" || in.ContractID == "" {
 		return PreferenceView{}, fmt.Errorf("%w: user_id and contract_id are required", ErrInvalidInput)
 	}
-	if mode != PreferenceModeAuto && mode != PreferenceModePinned {
-		return PreferenceView{}, fmt.Errorf("%w: mode must be auto or pinned", ErrInvalidInput)
+	userID := in.UserID
+	return s.setRoutePreference(ctx, "user", in.UserID, routePreferenceWrite{
+		ContractID: in.ContractID, Mode: in.Mode, OfferID: in.OfferID,
+		Fallback: in.Fallback, RequestType: in.RequestType, Note: in.Note,
+		ExpectedVersion: in.ExpectedVersion,
+	}, func(ctx context.Context, q *db.Queries, contractID string, forUpdate bool) (tokenContractRow, tokencontract.TokenContract, [32]byte, error) {
+		return loadOwnerTokenContract(ctx, q, contractID, userID, forUpdate)
+	})
+}
+
+// OwnerRouteOffer is one provider choice offered for a signed contract.
+type OwnerRouteOffer struct {
+	OfferID   string
+	Name      string
+	Untrusted bool
+}
+
+// ListOwnerRouteOffers returns the provider offers of one owned contract's
+// region+recipe for the settings provider-choice picker, sorted platform
+// first, then display name. Another user's contract is ErrContractNotFound.
+func (s *Service) ListOwnerRouteOffers(ctx context.Context, userID, contractID string) ([]OwnerRouteOffer, error) {
+	userID = strings.TrimSpace(userID)
+	contractID = strings.TrimSpace(contractID)
+	if userID == "" || contractID == "" {
+		return nil, fmt.Errorf("%w: user_id and contract_id are required", ErrInvalidInput)
 	}
-	if mode == PreferenceModePinned && offerID == "" {
-		return PreferenceView{}, fmt.Errorf("%w: offer_id is required when mode is pinned", ErrInvalidInput)
-	}
-	if mode == PreferenceModeAuto && offerID != "" {
-		return PreferenceView{}, fmt.Errorf("%w: offer_id is not allowed when mode is auto", ErrInvalidInput)
-	}
-	if fallback == "" {
-		fallback = preferenceFallbackNextBest
-	}
-	if fallback != preferenceFallbackNextBest && fallback != preferenceFallbackStop {
-		return PreferenceView{}, fmt.Errorf("%w: fallback must be next_best or stop", ErrInvalidInput)
-	}
-	if requestType == "" {
-		requestType = preferenceRequestChat
-	}
-	if requestType != preferenceRequestChat && requestType != preferenceRequestCoding && requestType != preferenceRequestLongDoc {
-		return PreferenceView{}, fmt.Errorf("%w: request_type is invalid", ErrInvalidInput)
-	}
-	if utf8.RuneCountInString(note) > routelog.MaxNoteChars {
-		return PreferenceView{}, fmt.Errorf("%w: note exceeds %d characters", ErrInvalidInput, routelog.MaxNoteChars)
-	}
-	if in.ExpectedVersion < 0 {
-		return PreferenceView{}, fmt.Errorf("%w: expected_version must be non-negative", ErrInvalidInput)
-	}
-	now := s.now().UTC()
 	tx, err := s.db.Begin(ctx)
 	if err != nil {
-		return PreferenceView{}, err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	q := db.New(tx)
-	row, c, _, err := loadOwnerTokenContract(ctx, q, in.ContractID, in.UserID, true)
+	row, c, _, err := loadOwnerTokenContract(ctx, q, contractID, userID, false)
 	if err != nil {
-		return PreferenceView{}, err
+		return nil, err
 	}
-	if c.Region != row.RegionID || c.Workload.RecipeID == "" || c.Workload.Model == "" {
-		return PreferenceView{}, fmt.Errorf("%w: contract workload/region mismatch", ErrContractInvalid)
-	}
-	var cur *db.RoutePreference
-	curRow, err := q.GetRoutePreference(ctx, row.ID)
-	if err == nil {
-		cur = &curRow
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return PreferenceView{}, err
-	}
-	providers, err := offerProviders(ctx, q, c.Region, c.Workload.RecipeID)
+	providers, err := offerProviders(ctx, q, row.RegionID, c.Workload.RecipeID)
 	if err != nil {
-		return PreferenceView{}, err
+		return nil, err
 	}
-	if cur != nil {
-		curPref := preferenceRow(*cur)
-		if samePreference(curPref, mode, offerID, fallback, requestType) {
-			if int(cur.Version) != in.ExpectedVersion {
-				return PreferenceView{}, ErrPreferenceVersionConflict
-			}
-			return attachPreferenceProvider(preferenceViewFromRow(*cur), providers), nil
+	out := make([]OwnerRouteOffer, 0, len(providers))
+	for id, p := range providers {
+		if p == nil {
+			out = append(out, OwnerRouteOffer{OfferID: id, Name: "Unnamed provider", Untrusted: true})
+			continue
 		}
-	}
-	if int32(in.ExpectedVersion) != versionOf(cur) {
-		return PreferenceView{}, ErrPreferenceVersionConflict
-	}
-	if mode == PreferenceModePinned {
-		if _, ok := providers[offerID]; !ok {
-			return PreferenceView{}, ErrOfferNotForContract
+		name := strings.TrimSpace(p.Text)
+		if name == "" {
+			continue
 		}
+		out = append(out, OwnerRouteOffer{OfferID: id, Name: name, Untrusted: p.Untrusted})
 	}
-	var snapshotID int64
-	rankText := "not ranked"
-	snap, err := q.GetLatestBoardSnapshot(ctx, db.GetLatestBoardSnapshotParams{
-		RegionID: c.Region, RecipeID: c.Workload.RecipeID, RequestType: requestType,
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Untrusted != out[j].Untrusted {
+			return !out[i].Untrusted
+		}
+		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return out[i].OfferID < out[j].OfferID
 	})
-	if err == nil {
-		snapshotID = snap.ID
-		rankText = offerRankText(snap.Body, offerID)
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		return PreferenceView{}, err
-	}
-	var code string
-	params := map[string]string{}
-	if mode == PreferenceModePinned {
-		toName := offerID
-		if p := providers[offerID]; p != nil && p.Text != "" {
-			toName = p.Text
-		}
-		code = "pinned_by_request"
-		params["to"] = toName
-		params["to_rank_text"] = rankText
-	} else {
-		code = "auto_by_request"
-		params["request_type"] = requestType
-	}
-	var saved db.RoutePreference
-	if cur == nil {
-		saved, err = q.InsertRoutePreference(ctx, db.InsertRoutePreferenceParams{
-			ContractID: row.ID, Mode: mode, OfferID: nullableText(offerID),
-			Fallback: fallback, RequestType: requestType,
-			SetByKind: "user", SetByID: in.UserID, UpdatedAt: ts(now),
-		})
-	} else {
-		saved, err = q.UpdateRoutePreference(ctx, db.UpdateRoutePreferenceParams{
-			Mode: mode, OfferID: nullableText(offerID), Fallback: fallback,
-			RequestType: requestType, SetByKind: "user", SetByID: in.UserID,
-			UpdatedAt: ts(now), ContractID: row.ID, ExpectedVersion: cur.Version,
-		})
-		if errors.Is(err, pgx.ErrNoRows) {
-			return PreferenceView{}, ErrPreferenceVersionConflict
-		}
-	}
-	if err != nil {
-		return PreferenceView{}, err
-	}
-	fromOffer := ""
-	var before *routelog.Preference
-	if cur != nil {
-		if cur.OfferID.Valid {
-			fromOffer = cur.OfferID.String
-		}
-		p := preferenceRow(*cur)
-		before = &p
-	}
-	after := preferenceFromInput(mode, offerID, fallback, requestType, saved.OwnerLocked)
-	if _, err := routelog.Record(ctx, q, routelog.Entry{
-		ContractID: row.ID, WalletID: row.WalletID, RegionID: row.RegionID,
-		Kind: "preference_changed", ActorKind: "user", ActorID: in.UserID,
-		FromOfferID: fromOffer, ToOfferID: offerID, Before: before, After: &after,
-		Code: code, Params: params, Note: note, SnapshotID: snapshotID, At: now,
-	}); err != nil {
-		return PreferenceView{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return PreferenceView{}, err
-	}
-	return attachPreferenceProvider(preferenceViewFromRow(saved), providers), nil
+	return out, nil
 }
 
 // SetRouteLock locks or unlocks an existing saved choice. There must be a
