@@ -858,7 +858,10 @@ func TestInt_NodeDeployFailureFailsLeaseAndReleasesNode(t *testing.T) {
 	_, serverPair := ca.issueKeyPair(t, "api", false)
 	clientCert, clientPair := ca.issueKeyPair(t, "deploy-fail-node", true)
 	nodeID := "nd_dfail_" + suffix
-	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
+		Now:                    func() time.Time { return now },
+		SettleProvisioningFail: nodesSettleProvisioningFail(t),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
