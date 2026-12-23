@@ -117,6 +117,9 @@ type Config struct {
 	// MaxInflightPerLease optionally overrides the default per-lease
 	// concurrent upstream request cap; non-positive uses the default.
 	MaxInflightPerLease int
+	// Telemetry optionally receives one latency/error record per gateway
+	// request (never bodies/keys/headers). Nil disables telemetry.
+	Telemetry RequestTelemetrySink
 }
 
 type leaseState struct {
@@ -206,6 +209,7 @@ type Gateway struct {
 	maxRequestBody  int64
 	maxResponseBody int64
 	maxInflight     int
+	telemetry       RequestTelemetrySink
 
 	mu       sync.RWMutex
 	leases   map[string]*leaseState
@@ -291,6 +295,7 @@ func New(cfg Config) (*Gateway, error) {
 		maxRequestBody:  maxReq,
 		maxResponseBody: maxResp,
 		maxInflight:     maxInflight,
+		telemetry:       cfg.Telemetry,
 		leases:          make(map[string]*leaseState),
 		pools:           make(map[string]*poolState),
 	}, nil
@@ -822,6 +827,43 @@ func (g *Gateway) Serve(ctx context.Context, ln net.Listener) error {
 // the lease's upstream inference runtime, meters usage from its response and
 // emits a usage batch. Request/response bodies are never logged.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	telemetryStart := g.now().UTC()
+	tw := &telemetryResponseWriter{ResponseWriter: w}
+	w = tw
+	var telemetryAuth authScope
+	telemetryStreaming := false
+	defer func() {
+		if g.telemetry == nil {
+			return
+		}
+		end := g.now().UTC()
+		if end.Before(telemetryStart) {
+			end = telemetryStart
+		}
+		status := tw.status
+		if status == 0 {
+			status = http.StatusOK
+		}
+		rec := RequestTelemetry{
+			NodeID:    g.nodeID,
+			Method:    r.Method,
+			Path:      r.URL.Path,
+			Status:    status,
+			Outcome:   telemetryOutcome(status),
+			LatencyMS: msBetween(telemetryStart, end),
+			Streaming: telemetryStreaming,
+		}
+		if telemetryAuth.kind != "" {
+			rec.ScopeKind = telemetryAuth.kind
+			if telemetryAuth.kind == "lease" {
+				rec.LeaseID = telemetryAuth.leaseID
+			} else {
+				rec.ContractID = telemetryAuth.contractID
+				rec.DeploymentID = telemetryAuth.deployment
+			}
+		}
+		g.telemetry.RecordRequestTelemetry(context.WithoutCancel(r.Context()), rec)
+	}()
 	token, ok := parseBearer(r.Header.Get("Authorization"))
 	if !ok {
 		writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
@@ -832,6 +874,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeGatewayError(w, apierr.New(apierr.CodeUnauthenticated, "invalid endpoint API key"))
 		return
 	}
+	telemetryAuth = auth
 	if expectedDomain := g.domainFor(auth); expectedDomain != "" {
 		sni := ""
 		if r.TLS != nil {
@@ -973,6 +1016,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer resp.Body.Close()
 
 	if isEventStream(resp) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		telemetryStreaming = true
 		g.proxyStream(w, r, resp, auth, start)
 		return
 	}

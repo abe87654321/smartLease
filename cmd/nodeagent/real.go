@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
 	"os"
 	"path/filepath"
@@ -189,6 +190,31 @@ func buildTunnelClientConfig(ctx context.Context, cfg Config, control *nodes.Fak
 // certificate issuance/CA remains an open owner decision (IMPLEMENTATION §12.1),
 // so this directory can later be fed by a cert-delivery agent without changing
 // the wiring.
+// gatewayTelemetryLogger writes one structured, body-free request telemetry
+// line per gateway request through the nodeagent's redacted logger.
+type gatewayTelemetryLogger struct {
+	logger *slog.Logger
+}
+
+func (l gatewayTelemetryLogger) RecordRequestTelemetry(_ context.Context, rec gateway.RequestTelemetry) {
+	logger := l.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	logger.Info("gateway request",
+		"node_id", rec.NodeID,
+		"scope_kind", rec.ScopeKind,
+		"lease_id", rec.LeaseID,
+		"contract_id", rec.ContractID,
+		"deployment_id", rec.DeploymentID,
+		"method", rec.Method,
+		"path", rec.Path,
+		"status", rec.Status,
+		"outcome", rec.Outcome,
+		"latency_ms", rec.LatencyMS,
+		"streaming", rec.Streaming)
+}
+
 func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt supervisor.Runtime) error {
 	sup, err := supervisor.New(rt, stageReporter{fake: control, logger: cfg.Logger})
 	if err != nil {
@@ -217,6 +243,7 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 		TLSConfig:   certStore.TLSConfig(),
 		Sink:        controlUsageSink{control: control},
 		Now:         cfg.Now,
+		Telemetry:   gatewayTelemetryLogger{logger: cfg.Logger},
 	})
 	if err != nil {
 		return err
