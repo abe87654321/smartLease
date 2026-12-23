@@ -128,14 +128,14 @@ func (h *Handler) handleConfirmApproveBegin(w http.ResponseWriter, r *http.Reque
 		writeJSONError(w, status, publicErrorMessage(status, err))
 		return
 	}
+	if conf.Status == ConfirmationExpired || !h.svc.Now().Before(conf.Deadline) {
+		status := approvalErrorStatus(ErrConfirmationExpired)
+		writeJSONError(w, status, publicErrorMessage(status, ErrConfirmationExpired))
+		return
+	}
 	if conf.Status != ConfirmationPending {
 		status := approvalErrorStatus(ErrConfirmationNotPending)
 		writeJSONError(w, status, publicErrorMessage(status, ErrConfirmationNotPending))
-		return
-	}
-	if !h.svc.Now().Before(conf.Deadline) {
-		status := approvalErrorStatus(ErrConfirmationExpired)
-		writeJSONError(w, status, publicErrorMessage(status, ErrConfirmationExpired))
 		return
 	}
 	assertion, sd, err := h.svc.StartAssertion(r.Context(), s.UserID)

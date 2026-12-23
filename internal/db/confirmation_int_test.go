@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -13,6 +14,208 @@ import (
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/canonjson"
 )
+
+func TestInt_ExpireDueConfirmationsEventsAuditAndRace(t *testing.T) {
+	ctx := context.Background()
+	pool := openPolicyTestPool(t)
+	suffix := time.Now().UnixNano()
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	userID := fmt.Sprintf("u_cfe_%d", suffix)
+	walletID := fmt.Sprintf("w_cfe_%d", suffix)
+	agentID := fmt.Sprintf("ag_cfe_%d", suffix)
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, userID, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'cn-gd', 'CNY', 100, 0)`, walletID, userID); err != nil {
+		t.Fatalf("seed wallet: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'expiry agent', $3, $4, 'active', $5)`,
+		agentID, walletID, []byte{3}, "ed25519:cfe"+agentID, now); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	subjectRaw := []byte(`{"action":"cap_raise","currency":"CNY","amount":"50.00"}`)
+	subject, err := canonjson.Canonicalize(subjectRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subjectHash := sha256.Sum256(subject)
+	insertConfirmation := func(id, status string, deadline time.Time, approvedAt *time.Time) {
+		t.Helper()
+		var approved any
+		if approvedAt != nil {
+			approved = *approvedAt
+		}
+		if _, err := pool.Exec(ctx, `INSERT INTO confirmations
+			(id, agent_id, kind, subject, subject_hash, status, deadline, approved_at, created_at)
+			VALUES ($1, $2, 'cap_raise', $3::jsonb, $4, $5, $6, $7, $8)`,
+			id, agentID, string(subject), subjectHash[:], status, deadline, approved, now); err != nil {
+			t.Fatalf("insert confirmation %s: %v", id, err)
+		}
+	}
+	cfDue1 := fmt.Sprintf("cf_cfe_due1_%d", suffix)
+	cfDue2 := fmt.Sprintf("cf_cfe_due2_%d", suffix)
+	cfFuture := fmt.Sprintf("cf_cfe_future_%d", suffix)
+	cfApprovedDue := fmt.Sprintf("cf_cfe_approved_due_%d", suffix)
+	cfAlreadyExpired := fmt.Sprintf("cf_cfe_already_%d", suffix)
+	cfRace := fmt.Sprintf("cf_cfe_race_%d", suffix)
+	approvedAt := now.Add(-2 * time.Hour)
+	insertConfirmation(cfDue1, "pending", now.Add(-time.Minute), nil)
+	insertConfirmation(cfDue2, "pending", now, nil) // deadline == now is due (<=)
+	insertConfirmation(cfFuture, "pending", now.Add(time.Hour), nil)
+	insertConfirmation(cfApprovedDue, "approved", now.Add(-time.Minute), &approvedAt)
+	insertConfirmation(cfAlreadyExpired, "expired", now.Add(-time.Minute), nil)
+
+	store := NewStore(pool)
+	expired, err := store.ExpireDueConfirmations(ctx, now)
+	if err != nil {
+		t.Fatalf("ExpireDueConfirmations: %v", err)
+	}
+	gotExpired := map[string]bool{}
+	for _, item := range expired {
+		gotExpired[item.ID] = true
+		if item.AgentID != agentID || item.WalletID != walletID || item.Kind != "cap_raise" {
+			t.Fatalf("expired item = %+v", item)
+		}
+	}
+	if len(expired) < 2 || !gotExpired[cfDue1] || !gotExpired[cfDue2] {
+		t.Fatalf("expired ids = %+v, want %s and %s", expired, cfDue1, cfDue2)
+	}
+	for id, want := range map[string]string{
+		cfDue1: "expired", cfDue2: "expired", cfFuture: "pending",
+		cfApprovedDue: "approved", cfAlreadyExpired: "expired",
+	} {
+		var status string
+		if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, id).Scan(&status); err != nil || status != want {
+			t.Errorf("confirmation %s status = %q err=%v, want %q", id, status, err, want)
+		}
+	}
+	// Exactly one confirmation.expired event+audit per expired row; approved,
+	// future and already-expired rows emit none.
+	var eventCount, auditCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events
+		WHERE wallet_id = $1 AND agent_id = $2 AND type = 'confirmation.expired'`,
+		walletID, agentID).Scan(&eventCount); err != nil || eventCount != 2 {
+		t.Fatalf("confirmation.expired events = %d err=%v, want 2", eventCount, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log
+		WHERE agent_id = $1 AND user_id IS NULL AND action = 'confirmation.expired' AND result = 'expired'`,
+		agentID).Scan(&auditCount); err != nil || auditCount != 2 {
+		t.Fatalf("confirmation.expired audit rows = %d err=%v, want 2", auditCount, err)
+	}
+	var payload []byte
+	if err := pool.QueryRow(ctx, `SELECT payload FROM events
+		WHERE wallet_id = $1 AND agent_id = $2 AND type = 'confirmation.expired'
+		  AND payload->>'confirmation_id' = $3`, walletID, agentID, cfDue1).Scan(&payload); err != nil {
+		t.Fatalf("confirmation.expired payload for due1: %v", err)
+	}
+	var payloadFields map[string]string
+	if err := json.Unmarshal(payload, &payloadFields); err != nil ||
+		payloadFields["confirmation_id"] != cfDue1 || payloadFields["kind"] != "cap_raise" || len(payloadFields) != 2 {
+		t.Fatalf("confirmation.expired payload = %s err=%v", payload, err)
+	}
+	var approvedExpiredEvents int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events
+		WHERE wallet_id = $1 AND type = 'confirmation.expired'
+		  AND payload->>'confirmation_id' = ANY($2)`,
+		walletID, []string{cfApprovedDue, cfFuture, cfAlreadyExpired}).Scan(&approvedExpiredEvents); err != nil || approvedExpiredEvents != 0 {
+		t.Fatalf("non-due confirmation.expired events = %d err=%v, want 0", approvedExpiredEvents, err)
+	}
+	// Idempotent rerun: nothing new.
+	again, err := store.ExpireDueConfirmations(ctx, now)
+	if err != nil {
+		t.Fatalf("ExpireDueConfirmations rerun: %v", err)
+	}
+	for _, item := range again {
+		if item.ID == cfDue1 || item.ID == cfDue2 {
+			t.Fatalf("rerun re-expired %s", item.ID)
+		}
+	}
+	var eventCountAfter int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM events
+		WHERE wallet_id = $1 AND agent_id = $2 AND type = 'confirmation.expired'`,
+		walletID, agentID).Scan(&eventCountAfter); err != nil || eventCountAfter != 2 {
+		t.Fatalf("rerun confirmation.expired events = %d err=%v, want still 2", eventCountAfter, err)
+	}
+
+	// A worker-expired confirmation is rejected as Expired (not generic
+	// not-pending) by the approval store, even if the deadline were future.
+	cfMarked := fmt.Sprintf("cf_cfe_marked_%d", suffix)
+	insertConfirmation(cfMarked, "expired", now.Add(time.Hour), nil)
+	svc, err := approval.NewService(store, approval.Config{
+		RPID: "app.ql.example", RPOrigins: []string{"https://app.ql.example"},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.ApproveConfirmation(ctx, userID, cfMarked); !errors.Is(err, approval.ErrConfirmationExpired) {
+		t.Fatalf("approve worker-expired confirmation err = %v, want ErrConfirmationExpired", err)
+	}
+
+	// Race: a human approval racing the sweep on a due row has exactly one
+	// winner and exactly one lifecycle event (approved OR expired, never both).
+	insertConfirmation(cfRace, "pending", now.Add(-time.Second), nil)
+	approveNow := now.Add(-2 * time.Minute) // clock before the deadline
+	raceSvc, err := approval.NewService(store, approval.Config{
+		RPID: "app.ql.example", RPOrigins: []string{"https://app.ql.example"},
+		Now: func() time.Time { return approveNow },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var approveErr, expireErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		_, _, approveErr = raceSvc.ApproveConfirmation(ctx, userID, cfRace)
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		_, expireErr = store.ExpireDueConfirmations(ctx, now)
+	}()
+	close(start)
+	wg.Wait()
+	if expireErr != nil {
+		t.Fatalf("race expiry err = %v", expireErr)
+	}
+	if approveErr != nil && !errors.Is(approveErr, approval.ErrConfirmationExpired) {
+		t.Fatalf("race approve err = %v, want nil or ErrConfirmationExpired", approveErr)
+	}
+	var raceStatus string
+	if err := pool.QueryRow(ctx, `SELECT status FROM confirmations WHERE id = $1`, cfRace).Scan(&raceStatus); err != nil {
+		t.Fatalf("race status query: %v", err)
+	}
+	var raceApprovedEvents, raceExpiredEvents int
+	if err := pool.QueryRow(ctx, `SELECT
+		count(*) FILTER (WHERE type = 'confirmation.approved' AND payload->>'confirmation_id' = $3),
+		count(*) FILTER (WHERE type = 'confirmation.expired' AND payload->>'confirmation_id' = $3)
+		FROM events WHERE wallet_id = $1 AND agent_id = $2`,
+		walletID, agentID, cfRace).Scan(&raceApprovedEvents, &raceExpiredEvents); err != nil {
+		t.Fatalf("race event query: %v", err)
+	}
+	switch raceStatus {
+	case "approved":
+		if approveErr != nil || raceApprovedEvents != 1 || raceExpiredEvents != 0 {
+			t.Fatalf("approved race: err=%v approvedEvents=%d expiredEvents=%d", approveErr, raceApprovedEvents, raceExpiredEvents)
+		}
+	case "expired":
+		if !errors.Is(approveErr, approval.ErrConfirmationExpired) || raceApprovedEvents != 0 || raceExpiredEvents != 1 {
+			t.Fatalf("expired race: err=%v approvedEvents=%d expiredEvents=%d", approveErr, raceApprovedEvents, raceExpiredEvents)
+		}
+	default:
+		t.Fatalf("race final status = %q, want approved or expired", raceStatus)
+	}
+}
 
 func TestInt_SI16_HumanTokenBoundToConfirmation(t *testing.T) {
 	ctx := context.Background()

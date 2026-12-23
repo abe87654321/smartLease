@@ -202,6 +202,10 @@ func TestConfirmRoutesCSRFAndStatusMappings(t *testing.T) {
 	expired.ID = "cf_expired"
 	expired.Status = ConfirmationPending
 	expired.Deadline = now.Add(-time.Minute)
+	expiredMarked := base
+	expiredMarked.ID = "cf_expired_marked"
+	expiredMarked.Status = ConfirmationExpired
+	expiredMarked.Deadline = now.Add(time.Hour) // worker already marked it expired
 	approved := base
 	approved.ID = "cf_approved"
 	approved.Status = ConfirmationApproved
@@ -214,14 +218,20 @@ func TestConfirmRoutesCSRFAndStatusMappings(t *testing.T) {
 	otherUser.WalletUserID = "u_other"
 	store.mu.Lock()
 	store.confirmations[expired.ID] = expired
+	store.confirmations[expiredMarked.ID] = expiredMarked
 	store.confirmations[approved.ID] = approved
 	store.confirmations[otherUser.ID] = otherUser
 	store.mu.Unlock()
 
-	// Expired confirmation approve/begin -> 410 Gone.
+	// Expired confirmation approve/begin -> 410 Gone (whether the deadline just
+	// passed or the confirmations.expire worker already marked it expired).
 	rec := b.request(http.MethodPost, "/confirm/cf_expired/approve/begin", nil, "", true)
 	if rec.Code != http.StatusGone {
 		t.Errorf("expired approve/begin status=%d body=%s, want 410", rec.Code, rec.Body.String())
+	}
+	rec = b.request(http.MethodPost, "/confirm/cf_expired_marked/approve/begin", nil, "", true)
+	if rec.Code != http.StatusGone {
+		t.Errorf("worker-expired approve/begin status=%d body=%s, want 410", rec.Code, rec.Body.String())
 	}
 	// Non-pending confirmation approve/begin -> 409 Conflict.
 	rec = b.request(http.MethodPost, "/confirm/cf_approved/approve/begin", nil, "", true)

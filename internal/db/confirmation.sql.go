@@ -11,6 +11,35 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const expireDueConfirmation = `-- name: ExpireDueConfirmation :one
+UPDATE confirmations
+SET status = 'expired'
+WHERE id = $1
+  AND status = 'pending'
+  AND deadline <= $2::timestamptz
+RETURNING id, agent_id, kind
+`
+
+type ExpireDueConfirmationParams struct {
+	ID  string
+	Now pgtype.Timestamptz
+}
+
+type ExpireDueConfirmationRow struct {
+	ID      string
+	AgentID string
+	Kind    string
+}
+
+// Guarded status+deadline transition (one winner against a concurrent human
+// approval): only a still-pending, past-deadline confirmation is expired.
+func (q *Queries) ExpireDueConfirmation(ctx context.Context, arg ExpireDueConfirmationParams) (ExpireDueConfirmationRow, error) {
+	row := q.db.QueryRow(ctx, expireDueConfirmation, arg.ID, arg.Now)
+	var i ExpireDueConfirmationRow
+	err := row.Scan(&i.ID, &i.AgentID, &i.Kind)
+	return i, err
+}
+
 const getConfirmationWithAgent = `-- name: GetConfirmationWithAgent :one
 
 SELECT c.id, c.agent_id, c.kind, c.subject, c.subject_hash, c.status,
@@ -79,6 +108,51 @@ func (q *Queries) InsertHumanToken(ctx context.Context, arg InsertHumanTokenPara
 		arg.ExpiresAt,
 	)
 	return err
+}
+
+const listDueConfirmationsForExpiry = `-- name: ListDueConfirmationsForExpiry :many
+SELECT c.id, c.agent_id, c.kind, c.deadline, a.wallet_id
+FROM confirmations c
+JOIN agents a ON a.id = c.agent_id
+WHERE c.status = 'pending'
+  AND c.deadline <= $1::timestamptz
+ORDER BY c.id
+`
+
+type ListDueConfirmationsForExpiryRow struct {
+	ID       string
+	AgentID  string
+	Kind     string
+	Deadline pgtype.Timestamptz
+	WalletID string
+}
+
+// confirmations.expire worker (IMPLEMENTATION §4.2): pending confirmations
+// whose deadline has passed. Joined to the agent for the wallet-scoped event.
+func (q *Queries) ListDueConfirmationsForExpiry(ctx context.Context, now pgtype.Timestamptz) ([]ListDueConfirmationsForExpiryRow, error) {
+	rows, err := q.db.Query(ctx, listDueConfirmationsForExpiry, now)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDueConfirmationsForExpiryRow{}
+	for rows.Next() {
+		var i ListDueConfirmationsForExpiryRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.AgentID,
+			&i.Kind,
+			&i.Deadline,
+			&i.WalletID,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const markConfirmationApproved = `-- name: MarkConfirmationApproved :execrows

@@ -38,6 +38,7 @@ import (
 const (
 	defaultBillingInterval         = 5 * time.Minute
 	defaultUsageInterval           = time.Minute
+	defaultConfirmExpireInterval   = time.Minute
 	defaultRenewalInterval         = 5 * time.Minute
 	defaultLeaseTimerInterval      = time.Minute
 	defaultEventsRetentionInterval = time.Hour
@@ -60,6 +61,7 @@ const (
 	usageJobLockKey                = "worker:usage.ingest"
 	renewalJobLockKey              = "worker:renewal.evaluate"
 	leaseTimerJobLockKey           = "worker:lease.timers"
+	confirmExpireJobLockKey        = "worker:confirmations.expire"
 	eventsRetentionJobLockKey      = "worker:events.retention"
 	webhookJobLockKey              = "worker:events.webhooks"
 	slaProbeJobLockKey             = "worker:sla.probe"
@@ -112,13 +114,16 @@ const (
 
 // Config configures the worker process.
 type Config struct {
-	DatabaseURL             string
-	AppBaseURL              string
-	EndpointDomain          string
-	Interval                time.Duration
-	UsageInterval           time.Duration
-	RenewalInterval         time.Duration
-	LeaseTimerInterval      time.Duration
+	DatabaseURL        string
+	AppBaseURL         string
+	EndpointDomain     string
+	Interval           time.Duration
+	UsageInterval      time.Duration
+	RenewalInterval    time.Duration
+	LeaseTimerInterval time.Duration
+	// ConfirmExpireInterval is the confirmations.expire (IMPLEMENTATION
+	// §4.2) job cadence: expire past-deadline pending confirmations.
+	ConfirmExpireInterval   time.Duration
 	EventsRetentionInterval time.Duration
 	WebhookInterval         time.Duration
 	SLAProbeInterval        time.Duration
@@ -260,6 +265,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	ConfirmExpireInterval, err := parsePositiveDuration("CONFIRMATIONS_EXPIRE_INTERVAL", os.Getenv("CONFIRMATIONS_EXPIRE_INTERVAL"), defaultConfirmExpireInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	eventsRetentionInterval, err := parsePositiveDuration("EVENTS_RETENTION_INTERVAL", os.Getenv("EVENTS_RETENTION_INTERVAL"), defaultEventsRetentionInterval)
 	if err != nil {
 		return Config{}, err
@@ -386,6 +395,7 @@ func configFromEnv() (Config, error) {
 		UsageInterval:            usageInterval,
 		RenewalInterval:          renewalInterval,
 		LeaseTimerInterval:       leaseTimerInterval,
+		ConfirmExpireInterval:    ConfirmExpireInterval,
 		EventsRetentionInterval:  eventsRetentionInterval,
 		WebhookInterval:          webhookInterval,
 		SLAProbeInterval:         slaProbeInterval,
@@ -433,6 +443,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.LeaseTimerInterval <= 0 {
 		cfg.LeaseTimerInterval = defaultLeaseTimerInterval
+	}
+	if cfg.ConfirmExpireInterval <= 0 {
+		cfg.ConfirmExpireInterval = defaultConfirmExpireInterval
 	}
 	if cfg.EventsRetentionInterval <= 0 {
 		cfg.EventsRetentionInterval = defaultEventsRetentionInterval
@@ -563,6 +576,7 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"usage_interval", cfg.UsageInterval.String(),
 		"renewal_interval", cfg.RenewalInterval.String(),
 		"lease_timer_interval", cfg.LeaseTimerInterval.String(),
+		"confirmations_expire_interval", cfg.ConfirmExpireInterval.String(),
 		"events_retention_interval", cfg.EventsRetentionInterval.String(),
 		"webhook_interval", cfg.WebhookInterval.String(),
 		"sla_probe_interval", cfg.SLAProbeInterval.String(),
@@ -592,6 +606,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		}
 		if err := runLeaseTimerTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("lease.timers failed", "error", err)
+		}
+		if err := runConfirmationsExpireTick(ctx, pool, store, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("confirmations.expire failed", "error", err)
 		}
 		if err := runEventsRetentionTick(ctx, pool, eventsSvc, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("events.retention failed", "error", err)
@@ -655,6 +672,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer renewalTicker.Stop()
 	leaseTimerTicker := time.NewTicker(cfg.LeaseTimerInterval)
 	defer leaseTimerTicker.Stop()
+	confirmationsExpireTicker := time.NewTicker(cfg.ConfirmExpireInterval)
+	defer confirmationsExpireTicker.Stop()
 	eventsRetentionTicker := time.NewTicker(cfg.EventsRetentionInterval)
 	defer eventsRetentionTicker.Stop()
 	webhookTicker := time.NewTicker(cfg.WebhookInterval)
@@ -726,6 +745,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-leaseTimerTicker.C:
 			if err := runLeaseTimerTick(ctx, pool, leaseSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("lease.timers failed", "error", err)
+			}
+		case <-confirmationsExpireTicker.C:
+			if err := runConfirmationsExpireTick(ctx, pool, store, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("confirmations.expire failed", "error", err)
 			}
 		case <-eventsRetentionTicker.C:
 			if err := runEventsRetentionTick(ctx, pool, eventsSvc, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
@@ -1026,6 +1049,20 @@ func runRenewalTick(ctx context.Context, pool *pgxpool.Pool, svc *lease.Service,
 				"hold_id", res.HoldID,
 				"confirmation_id", res.ConfirmationID,
 				"ledger_seq", res.LedgerSeq)
+		}
+		return err
+	})
+}
+
+// runConfirmationsExpireTick runs the confirmations.expire job
+// (IMPLEMENTATION §4.2) under the worker:confirmations.expire advisory lock:
+// pending confirmations past their deadline become expired with a
+// confirmation.expired event and audit row in one transaction per row.
+func runConfirmationsExpireTick(ctx context.Context, pool *pgxpool.Pool, store *db.Store, now time.Time, logger *slog.Logger) error {
+	return runJobWithLock(ctx, pool, confirmExpireJobLockKey, logger, func(ctx context.Context) error {
+		expired, err := store.ExpireDueConfirmations(ctx, now.UTC())
+		if len(expired) > 0 {
+			logger.Info("confirmations.expire expired rows", "expired", len(expired))
 		}
 		return err
 	})
