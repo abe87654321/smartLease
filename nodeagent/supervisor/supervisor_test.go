@@ -704,6 +704,83 @@ func TestDockerRuntimeInspectErrorFailsClosed(t *testing.T) {
 	}
 }
 
+// TestDockerRuntimeSweepOrphans: startup reconciliation removes only
+// compute-lease containers whose lease_id label is not in the keep set
+// (terminated/reassigned leases, leftover pool deployments), leaves kept
+// containers (active or suspended) alone, drops removed in-memory state, and
+// fails closed on a docker ps error while collecting per-rm errors.
+func TestDockerRuntimeSweepOrphans(t *testing.T) {
+	ctx := context.Background()
+	runner := &fakeCommandRunner{respond: func(call []string) ([]byte, error) {
+		if len(call) > 1 && call[1] == "ps" {
+			return []byte("cid_keep ls_keep\ncid_orphan ls_orphan\ncid_pool pd_orphan\n"), nil
+		}
+		if len(call) > 1 && call[1] == "rm" && len(call) > 3 && call[3] == "cid_orphan" {
+			return []byte("rm failed\n"), errors.New("exit status 1")
+		}
+		return []byte("ok"), nil
+	}}
+	rt, err := supervisor.NewDockerRuntime(supervisor.DockerConfig{Runner: runner, Image: "img"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sup, err := supervisor.New(rt, &recordingReporter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	removed, err := sup.SweepOrphans(ctx, []string{"ls_keep"})
+	if err == nil {
+		t.Fatal("SweepOrphans succeeded despite a failed docker rm")
+	}
+	if len(removed) != 1 || removed[0] != "pd_orphan" {
+		t.Fatalf("removed = %v, want [pd_orphan] (one rm failed after the other succeeded)", removed)
+	}
+	var psArgs string
+	var rmCalls []string
+	for _, c := range runner.calls {
+		joined := strings.Join(c, " ")
+		if len(c) > 1 && c[1] == "ps" {
+			psArgs = joined
+		}
+		if len(c) > 1 && c[1] == "rm" {
+			rmCalls = append(rmCalls, joined)
+		}
+	}
+	for _, want := range []string{"docker ps -a", "--filter label=compute-lease.lease_id", `{{.ID}} {{.Label "compute-lease.lease_id"}}`} {
+		if !strings.Contains(psArgs, want) {
+			t.Errorf("ps args missing %q: %s", want, psArgs)
+		}
+	}
+	wantRMs := []string{"docker rm -f cid_orphan", "docker rm -f cid_pool"}
+	if len(rmCalls) != len(wantRMs) {
+		t.Fatalf("rm calls = %v, want %v", rmCalls, wantRMs)
+	}
+	for i := range wantRMs {
+		if rmCalls[i] != wantRMs[i] {
+			t.Fatalf("rm call %d = %q, want %q", i, rmCalls[i], wantRMs[i])
+		}
+	}
+	if strings.Contains(strings.Join(rmCalls, " "), "cid_keep") {
+		t.Fatalf("kept container removed: %v", rmCalls)
+	}
+
+	// docker ps failure is surfaced (caller retries next tick).
+	failing, _ := supervisor.NewDockerRuntime(supervisor.DockerConfig{
+		Runner: &fakeCommandRunner{err: errors.New("daemon down")}, Image: "img",
+	})
+	if _, err := failing.SweepOrphans(ctx, nil); err == nil {
+		t.Fatal("SweepOrphans succeeded despite docker ps failure")
+	}
+	// DevCPURuntime has no persistent orphan state; the supervisor is a no-op.
+	devSup, err := supervisor.New(supervisor.NewDevCPURuntime(), &recordingReporter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := devSup.SweepOrphans(ctx, nil); err != nil || len(removed) != 0 {
+		t.Fatalf("dev-cpu SweepOrphans = %v err=%v, want no-op", removed, err)
+	}
+}
+
 // TestDockerRuntimeResumeHealthcheckPolling (v1.2 B0-07 fix round 3, N2): a
 // re-adopted container (process restart, daemon reconciliation) that boots
 // slowly must converge inside the bounded healthcheck poll WITHOUT the

@@ -291,6 +291,57 @@ func (r *DockerRuntime) StopRuntime(ctx context.Context, spec Spec, instance Ins
 	return nil
 }
 
+// SweepOrphans removes compute-lease containers on the daemon whose lease_id
+// label is not in keep (e.g. containers left behind when the nodeagent
+// process died before releasing a terminated lease, or after the control
+// plane reassigned the node). It implements the optional OrphanSweeper
+// capability. A failed `docker ps` is returned as an error (the caller
+// retries on a later tick); a failed `docker rm -f` for one container is
+// collected while the remaining orphans are still removed. In-memory state
+// for removed containers is dropped; kept containers are untouched so a
+// subsequent Start can recover them.
+func (r *DockerRuntime) SweepOrphans(ctx context.Context, keep []string) ([]string, error) {
+	kept := make(map[string]struct{}, len(keep))
+	for _, id := range keep {
+		kept[id] = struct{}{}
+	}
+	out, err := r.runner.Run(ctx, r.binary, "ps", "-a",
+		"--filter", "label=compute-lease.lease_id",
+		"--format", `{{.ID}} {{.Label "compute-lease.lease_id"}}`)
+	if err != nil {
+		return nil, fmt.Errorf("docker ps: %w", err)
+	}
+	var removed []string
+	var errs []error
+	for _, line := range strings.Split(string(out), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		id := fields[0]
+		leaseID := ""
+		if len(fields) > 1 {
+			leaseID = fields[1]
+		}
+		if _, ok := kept[leaseID]; ok {
+			continue
+		}
+		if _, err := r.runner.Run(ctx, r.binary, "rm", "-f", id); err != nil {
+			errs = append(errs, fmt.Errorf("docker rm -f %s (lease %s): %w", id, leaseID, err))
+			continue
+		}
+		if leaseID != "" {
+			r.mu.Lock()
+			delete(r.containers, leaseID)
+			r.mu.Unlock()
+			removed = append(removed, leaseID)
+		} else {
+			removed = append(removed, id)
+		}
+	}
+	return removed, errors.Join(errs...)
+}
+
 // StartRuntime resumes a container stopped by StopRuntime (docker start on
 // the original published port); the supervisor healthchecks the returned
 // instance with its bounded poll before the lease is served again (v1.2

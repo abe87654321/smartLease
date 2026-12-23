@@ -284,6 +284,27 @@ func (s *Supervisor) stopBestEffort(ctx context.Context, spec Spec, inst Instanc
 	_ = s.runtime.StopRuntime(stopCtx, spec, inst)
 }
 
+// OrphanSweeper is an optional Runtime capability for runtimes that keep
+// state outside the process (DockerRuntime): SweepOrphans removes leftover
+// runtime state whose scope id is not in keep and returns the removed ids.
+type OrphanSweeper interface {
+	SweepOrphans(ctx context.Context, keep []string) ([]string, error)
+}
+
+// SweepOrphans delegates to the runtime's OrphanSweeper capability when it
+// implements one; runtimes without persistent state return no removals.
+func (s *Supervisor) SweepOrphans(ctx context.Context, keep []string) ([]string, error) {
+	sweeper, ok := s.runtime.(OrphanSweeper)
+	if !ok {
+		return nil, nil
+	}
+	removed, err := sweeper.SweepOrphans(ctx, keep)
+	if err != nil {
+		return removed, fmt.Errorf("supervisor: sweep orphans: %w", err)
+	}
+	return removed, nil
+}
+
 // Stop tears down a deployed instance.
 func (s *Supervisor) Stop(ctx context.Context, instance Instance) error {
 	if err := s.runtime.Stop(ctx, instance); err != nil {

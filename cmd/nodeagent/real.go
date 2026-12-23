@@ -522,6 +522,7 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 		return setTunnelLease(p.DeploymentID, p.Region)
 	}
 
+	orphanSweepDone := false
 	onStep := func(step nodes.FakeNodeStep) error {
 		leaseID, leaseState := "", ""
 		if step.State.Assignment != nil {
@@ -536,6 +537,31 @@ func runRealNode(ctx context.Context, cfg Config, control *nodes.FakeNode, rt su
 		drainID := ""
 		if step.State.Drain != nil {
 			drainID = step.State.Drain.WindowID
+		}
+		// B0 deferred follow-up: one startup orphan sweep reconciling local
+		// containers against the desired state from the first heartbeat.
+		// Containers of a non-terminal assignment (including suspended ones,
+		// whose stopped container must survive for resume) or a non-disabled
+		// pool deployment are kept; everything else labelled compute-lease is
+		// removed. A transient docker error is logged and retried next tick
+		// without stalling the heartbeat loop.
+		if !orphanSweepDone {
+			keep := make([]string, 0, 2)
+			if step.State.Assignment != nil && leaseState != "terminated" && leaseState != "failed" {
+				keep = append(keep, step.State.Assignment.LeaseID)
+			}
+			if step.State.Pool != nil && poolState != nodes.PoolStatusDisabled {
+				keep = append(keep, step.State.Pool.DeploymentID)
+			}
+			removed, err := sup.SweepOrphans(runCtx, keep)
+			if err != nil {
+				cfg.Logger.Warn("nodeagent orphan sweep failed", "error", err)
+			} else {
+				orphanSweepDone = true
+				if len(removed) > 0 {
+					cfg.Logger.Info("nodeagent orphan sweep removed containers", "removed", removed)
+				}
+			}
 		}
 		cfg.Logger.Info("nodeagent heartbeat",
 			"mode", "real",
