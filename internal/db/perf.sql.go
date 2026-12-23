@@ -150,6 +150,29 @@ func (q *Queries) GetLatestBoardSnapshot(ctx context.Context, arg GetLatestBoard
 	return i, err
 }
 
+const getLatestEffectiveModelCheck = `-- name: GetLatestEffectiveModelCheck :one
+SELECT deployment_id, result, checked_at
+FROM model_checks
+WHERE deployment_id = $1
+  AND result IN ('pass','fail')
+ORDER BY checked_at DESC, id DESC
+LIMIT 1
+`
+
+type GetLatestEffectiveModelCheckRow struct {
+	DeploymentID string
+	Result       string
+	CheckedAt    pgtype.Timestamptz
+}
+
+// B5-15: the newest decisive model check for one deployment.
+func (q *Queries) GetLatestEffectiveModelCheck(ctx context.Context, deploymentID string) (GetLatestEffectiveModelCheckRow, error) {
+	row := q.db.QueryRow(ctx, getLatestEffectiveModelCheck, deploymentID)
+	var i GetLatestEffectiveModelCheckRow
+	err := row.Scan(&i.DeploymentID, &i.Result, &i.CheckedAt)
+	return i, err
+}
+
 const getOfferMetaFromSamples = `-- name: GetOfferMetaFromSamples :one
 SELECT ps.recipe_id, ps.model,
        COALESCE(n.owner_id, '')::text AS owner_id,
@@ -256,6 +279,42 @@ func (q *Queries) InsertBoardStateIfAbsent(ctx context.Context, arg InsertBoardS
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const insertModelCheck = `-- name: InsertModelCheck :exec
+INSERT INTO model_checks (
+  deployment_id, offer_id, recipe_id, test_version, result, scores, checked_at
+) VALUES (
+  $1, $2, $3,
+  $4, $5, $6::text::jsonb,
+  $7
+)
+`
+
+type InsertModelCheckParams struct {
+	DeploymentID string
+	OfferID      string
+	RecipeID     string
+	TestVersion  string
+	Result       string
+	Scores       string
+	CheckedAt    pgtype.Timestamptz
+}
+
+// B5-15: one append-only model-check attempt row. scores is the structured
+// counts/summary returned by internal/prober (no model output or key
+// material); returned as JSONB.
+func (q *Queries) InsertModelCheck(ctx context.Context, arg InsertModelCheckParams) error {
+	_, err := q.db.Exec(ctx, insertModelCheck,
+		arg.DeploymentID,
+		arg.OfferID,
+		arg.RecipeID,
+		arg.TestVersion,
+		arg.Result,
+		arg.Scores,
+		arg.CheckedAt,
+	)
+	return err
 }
 
 const insertPerfSample = `-- name: InsertPerfSample :execrows
@@ -522,6 +581,44 @@ func (q *Queries) ListLatestBoardSnapshotsForModel(ctx context.Context, arg List
 			&i.LeaderOfferID,
 			&i.Body,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listLatestEffectiveModelChecksForDeployments = `-- name: ListLatestEffectiveModelChecksForDeployments :many
+SELECT DISTINCT ON (deployment_id)
+       deployment_id, result, checked_at
+FROM model_checks
+WHERE deployment_id = ANY($1::text[])
+  AND result IN ('pass','fail')
+ORDER BY deployment_id, checked_at DESC, id DESC
+`
+
+type ListLatestEffectiveModelChecksForDeploymentsRow struct {
+	DeploymentID string
+	Result       string
+	CheckedAt    pgtype.Timestamptz
+}
+
+// B5-15: the newest decisive ('pass' or 'fail') model check per deployment.
+// 'inconclusive' rows change nothing, so they are skipped and the previous
+// decisive row (if any) remains effective.
+func (q *Queries) ListLatestEffectiveModelChecksForDeployments(ctx context.Context, deploymentIds []string) ([]ListLatestEffectiveModelChecksForDeploymentsRow, error) {
+	rows, err := q.db.Query(ctx, listLatestEffectiveModelChecksForDeployments, deploymentIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListLatestEffectiveModelChecksForDeploymentsRow{}
+	for rows.Next() {
+		var i ListLatestEffectiveModelChecksForDeploymentsRow
+		if err := rows.Scan(&i.DeploymentID, &i.Result, &i.CheckedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

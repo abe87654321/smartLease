@@ -26,6 +26,23 @@ func TestDefaultSettingsView(t *testing.T) {
 	}
 }
 
+func TestWithModelCheckRequired(t *testing.T) {
+	if DefaultSettings.RequireModelCheck {
+		t.Fatal("DefaultSettings must keep RequireModelCheck false until owner approves step 6")
+	}
+	s := WithModelCheckRequired(DefaultSettings)
+	if !s.RequireModelCheck || s.Version != VersionModelCheckRequired || s.Version == DefaultSettings.Version {
+		t.Fatalf("WithModelCheckRequired = %+v, want new version %q and gate on", s, VersionModelCheckRequired)
+	}
+	if s.MinGap != DefaultSettings.MinGap || s.MinRounds != DefaultSettings.MinRounds || s.ModelCheckMaxAge != DefaultSettings.ModelCheckMaxAge {
+		t.Fatalf("WithModelCheckRequired changed another setting: %+v", s)
+	}
+	// The original value is not mutated.
+	if DefaultSettings.RequireModelCheck || DefaultSettings.Version != "2026-12-1" {
+		t.Fatalf("DefaultSettings mutated: %+v", DefaultSettings)
+	}
+}
+
 func TestRequestTypes(t *testing.T) {
 	cases := map[string]RequestSpec{
 		"chat": {

@@ -20,7 +20,14 @@ type Settings struct {
 	RequireModelCheck bool          `json:"require_model_check"`
 }
 
-// DefaultSettings is the agreed v1 ranking configuration.
+// VersionModelCheckRequired is the new settings version for enabling the
+// model-check gate (B5-15 step 6). Any change to a setting needs a new
+// version string.
+const VersionModelCheckRequired = "2026-12-2"
+
+// DefaultSettings is the agreed v1 ranking configuration. RequireModelCheck
+// stays false until the owner approves step 6 after 7 days of results
+// without an unexplained fail.
 var DefaultSettings = Settings{
 	Version:           "2026-12-1",
 	MinGap:            0.05,
@@ -29,7 +36,18 @@ var DefaultSettings = Settings{
 	LeaderHold:        15 * time.Minute,
 	SlowCaseMargin:    1.10,
 	ModelCheckMaxAge:  48 * time.Hour,
-	RequireModelCheck: false, // true in B5-15
+	RequireModelCheck: false,
+}
+
+// WithModelCheckRequired returns a copy of s with the model-check gate on
+// and the new settings version (B5-15 step 6; call only after owner
+// approval).
+func WithModelCheckRequired(s Settings) Settings {
+	s.RequireModelCheck = true
+	if s.Version == "" || s.Version == DefaultSettings.Version {
+		s.Version = VersionModelCheckRequired
+	}
+	return s
 }
 
 // SettingsView is the wire-safe view of Settings: percentages are decimal

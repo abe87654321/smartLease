@@ -109,6 +109,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"route_changes",
 		"recovery_codes",
 		"node_tunnel_credentials",
+		"model_checks",
 	}
 
 	// Migrate to 0002, seed a pre-0003 refresh token with broader access-token
@@ -1058,7 +1059,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		VALUES ('ts_34y', 'ct_flow', 'ek_flow', 'pd_1', '\x45', 'wxyz', 'cn-gd', now(), now() + interval '1 hour', 'fastest')`); err == nil {
 		t.Fatal("token session strategy 'fastest' accepted after 0034 down, want old CHECK violation")
 	}
-	// Back to 35 so the next sections can step through 0035..0037.
+	// Back to 35 so the next sections can step through 0035..0038.
 	if err := goose.UpToContext(ctx, db, dir, 35); err != nil {
 		t.Fatalf("goose up to 35 after 0034 down: %v", err)
 	}
@@ -1155,6 +1156,43 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatalf("goose up to 37 after 0037 down: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 37)
+
+	// 0038: B5-15 model checks (append-only per-check rows; inconclusive is a
+	// valid result, unknown results and UPDATE/DELETE are refused).
+	if err := goose.UpToContext(ctx, db, dir, 38); err != nil {
+		t.Fatalf("goose up to 38: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 38)
+	assertTableExists(t, ctx, db, "model_checks", true)
+	mustExec(t, ctx, db, `INSERT INTO model_checks
+		(deployment_id, offer_id, recipe_id, test_version, result, scores, checked_at)
+		VALUES ('pd_1', 'of_migration_test', 'rc_1', 'v1', 'pass', '{"correct":24}', now())`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO model_checks
+		(deployment_id, offer_id, recipe_id, test_version, result, scores, checked_at)
+		VALUES ('pd_1', 'of_migration_test', 'rc_1', 'v1', 'bogus', '{}', now())`); err == nil {
+		t.Fatal("model_checks accepted unknown result, want CHECK violation")
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO model_checks
+		(deployment_id, offer_id, recipe_id, test_version, result, scores, checked_at)
+		VALUES ('pd_missing', 'of_migration_test', 'rc_1', 'v1', 'pass', '{}', now())`); err == nil {
+		t.Fatal("model_checks accepted missing deployment, want FK violation")
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE model_checks SET result = 'fail'`); err == nil {
+		t.Fatal("model_checks UPDATE succeeded, want append-only refusal")
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM model_checks`); err == nil {
+		t.Fatal("model_checks DELETE succeeded, want append-only refusal")
+	}
+	if err := goose.DownToContext(ctx, db, dir, 37); err != nil {
+		t.Fatalf("goose down to 37: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 37)
+	assertTableExists(t, ctx, db, "model_checks", false)
+	if err := goose.UpToContext(ctx, db, dir, 38); err != nil {
+		t.Fatalf("goose up to 38 after down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 38)
+	assertTableExists(t, ctx, db, "model_checks", true)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {

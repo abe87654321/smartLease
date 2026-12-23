@@ -15,6 +15,7 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 
+	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/prober"
 )
 
@@ -127,5 +128,77 @@ func TestInt_ProberInsertPerfSampleStoresNullableFieldsAndDeduplicates(t *testin
 		  AND first_token_ms IS NULL AND total_ms IS NULL AND tokens_in IS NULL
 		  AND http_status IS NULL`, depID).Scan(&nulls); err != nil || nulls != 1 {
 		t.Fatalf("failure sample NULL columns = %d err=%v, want 1", nulls, err)
+	}
+}
+
+// B5-15: model_checks rows are append-only; inconclusive rows change nothing
+// (the previous decisive pass/fail stays effective), and a later decisive row
+// replaces it.
+func TestInt_ModelChecksEffectiveAndAppendOnly(t *testing.T) {
+	ctx := context.Background()
+	pool := openProberTestPool(t)
+	now := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	nodeID, depID := "nd_mc_"+suffix, "pd_mc_"+suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO nodes
+		(id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'active', $3)`,
+		nodeID, fmt.Sprintf("sha256:%064x", uint64(now.UnixNano())), now); err != nil {
+		t.Fatalf("seed node: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO pool_deployments
+		(id, node_id, region_id, node_class, recipe_id, model, status, created_at, updated_at)
+		VALUES ($1, $2, 'cn-gd', 'dgx-spark-128g', 'rc-12', 'DeepSeek-V4.1-Flash', 'active', $3, $3)`,
+		depID, nodeID, now); err != nil {
+		t.Fatalf("seed pool deployment: %v", err)
+	}
+	writer := dbWriter{pool: pool}
+	mkScores := func(correct int) prober.ModelCheckScores {
+		return prober.ModelCheckScores{QuestionsTotal: 24, CorrectAnswers: correct, ReferenceCorrectAnswers: 24}
+	}
+	// First decisive row: pass.
+	if err := writer.InsertModelCheck(ctx, prober.ModelCheckRecord{
+		DeploymentID: depID, OfferID: "of_mc", RecipeID: "rc-12", TestVersion: "v1",
+		Result: prober.ModelCheckPass, Scores: mkScores(24), CheckedAt: now,
+	}); err != nil {
+		t.Fatalf("insert pass: %v", err)
+	}
+	// Inconclusive keeps the previous pass (same result and timestamp).
+	if err := writer.InsertModelCheck(ctx, prober.ModelCheckRecord{
+		DeploymentID: depID, OfferID: "of_mc", RecipeID: "rc-12", TestVersion: "v1",
+		Result: prober.ModelCheckInconclusive, Scores: mkScores(0), CheckedAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatalf("insert inconclusive: %v", err)
+	}
+	got, err := db.New(pool).GetLatestEffectiveModelCheck(ctx, depID)
+	if err != nil || got.Result != prober.ModelCheckPass || !got.CheckedAt.Time.Equal(now) {
+		t.Fatalf("effective after inconclusive = %+v err=%v, want pass at first time", got, err)
+	}
+	// A later decisive fail becomes effective.
+	if err := writer.InsertModelCheck(ctx, prober.ModelCheckRecord{
+		DeploymentID: depID, OfferID: "of_mc", RecipeID: "rc-12", TestVersion: "v1",
+		Result: prober.ModelCheckFail, Scores: mkScores(2), CheckedAt: now.Add(2 * time.Hour),
+	}); err != nil {
+		t.Fatalf("insert fail: %v", err)
+	}
+	got, err = db.New(pool).GetLatestEffectiveModelCheck(ctx, depID)
+	if err != nil || got.Result != prober.ModelCheckFail || !got.CheckedAt.Time.Equal(now.Add(2*time.Hour)) {
+		t.Fatalf("effective after fail = %+v err=%v", got, err)
+	}
+	// Invalid result and append-only UPDATE/DELETE are refused.
+	if _, err := pool.Exec(ctx, `INSERT INTO model_checks
+		(deployment_id, offer_id, recipe_id, test_version, result, scores, checked_at)
+		VALUES ($1, 'of_mc', 'rc-12', 'v1', 'bogus', '{}', now())`, depID); err == nil {
+		t.Fatal("bogus model check result accepted")
+	}
+	if _, err := pool.Exec(ctx, `UPDATE model_checks SET result = 'pass' WHERE deployment_id = $1`, depID); err == nil {
+		t.Fatal("model_checks UPDATE succeeded, want append-only refusal")
+	}
+	if _, err := pool.Exec(ctx, `DELETE FROM model_checks WHERE deployment_id = $1`, depID); err == nil {
+		t.Fatal("model_checks DELETE succeeded, want append-only refusal")
 	}
 }

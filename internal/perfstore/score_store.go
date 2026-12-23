@@ -146,6 +146,26 @@ func (b BoardStore) LoadBoardInput(ctx context.Context, key BoardKey, now time.T
 		addSamples(chatSamples)
 	}
 
+	// B5-15: latest decisive model check per deployment. Inconclusive rows
+	// are skipped by the query so they keep the previous effective result;
+	// the gate only uses these fields when Settings.RequireModelCheck is true.
+	depIDs := make([]string, 0)
+	for _, o := range offers {
+		for _, d := range o.Deployments {
+			depIDs = append(depIDs, d.DeploymentID)
+		}
+	}
+	modelChecks := map[string]db.ListLatestEffectiveModelChecksForDeploymentsRow{}
+	if len(depIDs) > 0 {
+		rows, err := q.ListLatestEffectiveModelChecksForDeployments(ctx, depIDs)
+		if err != nil {
+			return perf.BoardInput{}, err
+		}
+		for _, row := range rows {
+			modelChecks[row.DeploymentID] = row
+		}
+	}
+
 	cat, err := pricing.NewDefaultCatalog()
 	if err != nil {
 		return perf.BoardInput{}, err
@@ -163,11 +183,19 @@ func (b BoardStore) LoadBoardInput(ctx context.Context, key BoardKey, now time.T
 			PriceAmount: priceAmount,
 		}
 		for _, d := range o.Deployments {
-			io.Deployments = append(io.Deployments, perf.BoardInputDeployment{
+			bd := perf.BoardInputDeployment{
 				DeploymentID: d.DeploymentID, NodeClass: d.NodeClass,
 				HealthKnown: d.HealthKnown, Up: d.HealthUp, StatusSince: d.HealthChangedAt,
 				Sellable: d.Sellable, Samples: samplesByDep[d.DeploymentID],
-			})
+			}
+			if chk, ok := modelChecks[d.DeploymentID]; ok {
+				bd.ModelCheckDone = true
+				bd.ModelCheckPass = chk.Result == "pass"
+				if chk.CheckedAt.Valid {
+					bd.ModelCheckAt = chk.CheckedAt.Time.UTC()
+				}
+			}
+			io.Deployments = append(io.Deployments, bd)
 		}
 		inputOffers = append(inputOffers, io)
 	}

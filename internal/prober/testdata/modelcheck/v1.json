@@ -1,0 +1,147 @@
+{
+  "version": "v1",
+  "questions": [
+    {"id": "q01", "prompt": "What is 2 + 2? Answer with one number only.", "answer": "4"},
+    {"id": "q02", "prompt": "What is the capital of France? Answer with one word only.", "answer": "Paris"},
+    {"id": "q03", "prompt": "What is 7 times 8? Answer with one number only.", "answer": "56"},
+    {"id": "q04", "prompt": "What is the chemical symbol for water? Answer with the formula only.", "answer": "H2O"},
+    {"id": "q05", "prompt": "How many legs does a spider have? Answer with one number only.", "answer": "8"},
+    {"id": "q06", "prompt": "Which is the largest planet in our solar system? Answer with one word only.", "answer": "Jupiter"},
+    {"id": "q07", "prompt": "At sea level, what is the boiling point of water in degrees Celsius? Answer with one number only.", "answer": "100"},
+    {"id": "q08", "prompt": "What is 15 minus 9? Answer with one number only.", "answer": "6"},
+    {"id": "q09", "prompt": "What color is chlorophyll? Answer with one word only.", "answer": "green"},
+    {"id": "q10", "prompt": "What is the smallest prime number? Answer with one number only.", "answer": "2"},
+    {"id": "q11", "prompt": "Who wrote Romeo and Juliet? Answer with the surname only.", "answer": "Shakespeare"},
+    {"id": "q12", "prompt": "How many days are in a leap year? Answer with one number only.", "answer": "366"},
+    {"id": "q13", "prompt": "What is 10 squared? Answer with one number only.", "answer": "100"},
+    {"id": "q14", "prompt": "What is the fastest land animal? Answer with one word only.", "answer": "cheetah"},
+    {"id": "q15", "prompt": "What is the chemical symbol for gold? Answer with the symbol only.", "answer": "Au"},
+    {"id": "q16", "prompt": "Which continent contains Egypt? Answer with one word only.", "answer": "Africa"},
+    {"id": "q17", "prompt": "What is 12 divided by 3? Answer with one number only.", "answer": "4"},
+    {"id": "q18", "prompt": "How many sides does a hexagon have? Answer with one number only.", "answer": "6"},
+    {"id": "q19", "prompt": "At sea level, what is the freezing point of water in degrees Celsius? Answer with one number only.", "answer": "0"},
+    {"id": "q20", "prompt": "Which planet is known as the Red Planet? Answer with one word only.", "answer": "Mars"},
+    {"id": "q21", "prompt": "What is 5 + 7? Answer with one number only.", "answer": "12"},
+    {"id": "q22", "prompt": "What is the capital of Japan? Answer with one word only.", "answer": "Tokyo"},
+    {"id": "q23", "prompt": "How many minutes are in one hour? Answer with one number only.", "answer": "60"},
+    {"id": "q24", "prompt": "What is the chemical symbol for oxygen? Answer with the symbol only.", "answer": "O"}
+  ],
+  "tool_calls": [
+    {
+      "id": "t01",
+      "prompt": "Call the get_weather tool for Paris.",
+      "tool": {
+        "name": "get_weather",
+        "description": "Get the current weather for a city.",
+        "parameters": {
+          "type": "object",
+          "properties": {"city": {"type": "string"}},
+          "required": ["city"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "id": "t02",
+      "prompt": "Call create_calendar_event for a meeting titled Sync starting at 2026-01-01T10:00:00Z and ending at 2026-01-01T11:00:00Z.",
+      "tool": {
+        "name": "create_calendar_event",
+        "description": "Create a calendar event.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "title": {"type": "string"},
+            "start": {"type": "string"},
+            "end": {"type": "string"}
+          },
+          "required": ["title", "start", "end"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "id": "t03",
+      "prompt": "Call search_contacts with query Ada and limit 5.",
+      "tool": {
+        "name": "search_contacts",
+        "description": "Search contacts by name.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "query": {"type": "string"},
+            "limit": {"type": "integer"}
+          },
+          "required": ["query", "limit"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "id": "t04",
+      "prompt": "Call convert_currency to convert 100 USD to EUR.",
+      "tool": {
+        "name": "convert_currency",
+        "description": "Convert an amount between currencies.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "amount": {"type": "number"},
+            "from": {"type": "string"},
+            "to": {"type": "string"}
+          },
+          "required": ["amount", "from", "to"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "id": "t05",
+      "prompt": "Call send_email to alice@example.com with subject Hello and body Good morning.",
+      "tool": {
+        "name": "send_email",
+        "description": "Send an email.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "to": {"type": "string"},
+            "subject": {"type": "string"},
+            "body": {"type": "string"}
+          },
+          "required": ["to", "subject", "body"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "id": "t06",
+      "prompt": "Call create_todo with task Buy milk and priority high.",
+      "tool": {
+        "name": "create_todo",
+        "description": "Create a todo item.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "task": {"type": "string"},
+            "priority": {"type": "string", "enum": ["low", "medium", "high"]}
+          },
+          "required": ["task", "priority"],
+          "additionalProperties": false
+        }
+      }
+    }
+  ],
+  "long_outputs": [
+    {
+      "id": "l01",
+      "prompt": "Count from 1 to 400 in order, separated by spaces. Output only the numbers.",
+      "start": 1,
+      "end": 400
+    },
+    {
+      "id": "l02",
+      "prompt": "Write the numbers 1 through 400 in order, one per line. Add nothing else.",
+      "start": 1,
+      "end": 400
+    }
+  ]
+}

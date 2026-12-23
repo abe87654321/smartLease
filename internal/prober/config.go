@@ -16,6 +16,9 @@ type ConfigFile struct {
 	APIURL         string         `json:"api_url"`
 	PromptSeedFile string         `json:"prompt_seed_file"`
 	Identities     []IdentityFile `json:"identities"`
+	// ModelCheckReferences names the owner-chosen reference deployment per
+	// recipe for the B5-15 model check (recipe id -> pool deployment id).
+	ModelCheckReferences map[string]string `json:"model_check_references,omitempty"`
 }
 
 // IdentityFile configures one probe agent identity.
@@ -34,10 +37,11 @@ type Identity struct {
 
 // Config is the validated prober configuration.
 type Config struct {
-	Region     string
-	APIURL     string
-	PromptSeed []byte
-	Identities []Identity
+	Region               string
+	APIURL               string
+	PromptSeed           []byte
+	Identities           []Identity
+	ModelCheckReferences map[string]string // recipe id -> reference deployment id
 }
 
 // LoadConfig reads and validates PERF_PROBER_CONFIG's JSON file. Relative
@@ -86,7 +90,18 @@ func LoadConfig(path string) (Config, error) {
 	if len(seed) < 32 {
 		return Config{}, errors.New("prober: prompt_seed_file must contain at least 32 bytes of random data (for example: openssl rand -base64 48 > prompt-seed.txt)")
 	}
-	cfg := Config{Region: strings.TrimSpace(f.Region), APIURL: apiURL, PromptSeed: seed}
+	cfg := Config{
+		Region: strings.TrimSpace(f.Region), APIURL: apiURL, PromptSeed: seed,
+		ModelCheckReferences: map[string]string{},
+	}
+	for recipe, deploymentID := range f.ModelCheckReferences {
+		recipe = strings.TrimSpace(recipe)
+		deploymentID = strings.TrimSpace(deploymentID)
+		if recipe == "" || deploymentID == "" {
+			return Config{}, errors.New("prober: model_check_references entries need a recipe id and a deployment id")
+		}
+		cfg.ModelCheckReferences[recipe] = deploymentID
+	}
 	seenNames := map[string]bool{}
 	for i, idf := range f.Identities {
 		name := strings.TrimSpace(idf.Name)

@@ -7,6 +7,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -64,6 +66,22 @@ func (w dbWriter) InsertPerfSample(ctx context.Context, s prober.Sample) error {
 
 func ts(t time.Time) pgtype.Timestamptz {
 	return pgtype.Timestamptz{Time: t.UTC(), Valid: !t.IsZero()}
+}
+
+func (w dbWriter) InsertModelCheck(ctx context.Context, rec prober.ModelCheckRecord) error {
+	scores, err := json.Marshal(rec.Scores)
+	if err != nil {
+		return err
+	}
+	return db.New(w.pool).InsertModelCheck(ctx, db.InsertModelCheckParams{
+		DeploymentID: rec.DeploymentID,
+		OfferID:      rec.OfferID,
+		RecipeID:     rec.RecipeID,
+		TestVersion:  rec.TestVersion,
+		Result:       rec.Result,
+		Scores:       string(scores),
+		CheckedAt:    ts(rec.CheckedAt),
+	})
 }
 
 func clampInt32(v int64) int32 {
@@ -181,10 +199,27 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
-	return schedule(ctx, runner, pool, cfg.Region, logger)
+	mcRunner := prober.NewModelCheckRunner(cfg, runner.Sessions, prober.NewModelCheckClient(nil, time.Now), logger)
+	return schedule(ctx, runner, pool, cfg.Region, logger, mcRunner, len(cfg.ModelCheckReferences) > 0)
 }
 
-func schedule(ctx context.Context, runner *prober.RoundRunner, pool *pgxpool.Pool, region string, logger *slog.Logger) error {
+func runModelCheckJob(ctx context.Context, pool *pgxpool.Pool, mc *prober.ModelCheckRunner, region string, logger *slog.Logger, now time.Time) {
+	targets, err := listTargets(ctx, pool, region, now, targetRecipes(mc.Config.Identities))
+	if err != nil {
+		if ctx.Err() == nil {
+			logger.Error("prober: list deployments for model check failed", "error", err)
+		}
+		return
+	}
+	if len(targets) == 0 {
+		return
+	}
+	if err := mc.RunCycle(ctx, targets, dbWriter{pool: pool}, now); err != nil && ctx.Err() == nil {
+		logger.Error("prober: model check failed", "error", err)
+	}
+}
+
+func schedule(ctx context.Context, runner *prober.RoundRunner, pool *pgxpool.Pool, region string, logger *slog.Logger, mc *prober.ModelCheckRunner, modelCheckEnabled bool) error {
 	recipes := targetRecipes(runner.Config.Identities)
 	types := prober.RequestTypes()
 	next := make(map[string]time.Time, len(types))
@@ -192,14 +227,27 @@ func schedule(ctx context.Context, runner *prober.RoundRunner, pool *pgxpool.Poo
 		spec, _ := perf.RequestType(rt)
 		next[rt] = prober.NextRoundTime(time.Now(), spec.Interval)
 	}
-	logger.Info("prober started", "region", region, "request_types", len(types))
+	var plan prober.ModelCheckPlan
+	var nextModelCheck time.Time
+	if modelCheckEnabled {
+		var err error
+		plan, err = prober.NewModelCheckPlan(rand.Reader)
+		if err != nil {
+			return err
+		}
+		nextModelCheck = plan.NextAfter(time.Now())
+	}
+	logger.Info("prober started", "region", region, "request_types", len(types), "model_check_enabled", modelCheckEnabled)
 	for {
-		// Pick the earliest due boundary.
+		// Pick the earliest due boundary (probe rounds or the model check).
 		var earliest time.Time
 		for _, rt := range types {
 			if earliest.IsZero() || next[rt].Before(earliest) {
 				earliest = next[rt]
 			}
+		}
+		if modelCheckEnabled && (earliest.IsZero() || nextModelCheck.Before(earliest)) {
+			earliest = nextModelCheck
 		}
 		wait := time.Until(earliest)
 		if wait > 0 {
@@ -215,6 +263,10 @@ func schedule(ctx context.Context, runner *prober.RoundRunner, pool *pgxpool.Poo
 			return nil
 		}
 		now := time.Now()
+		if modelCheckEnabled && !now.Before(nextModelCheck) {
+			runModelCheckJob(ctx, pool, mc, region, logger, now)
+			nextModelCheck = plan.NextAfter(now)
+		}
 		for _, rt := range types {
 			if next[rt].After(now) {
 				continue

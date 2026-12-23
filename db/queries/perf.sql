@@ -245,6 +245,38 @@ WHERE ps.region_id = sqlc.arg(region_id)
 ORDER BY ps.round_at DESC, ps.id DESC
 LIMIT 1;
 
+-- name: InsertModelCheck :exec
+-- B5-15: one append-only model-check attempt row. scores is the structured
+-- counts/summary returned by internal/prober (no model output or key
+-- material); returned as JSONB.
+INSERT INTO model_checks (
+  deployment_id, offer_id, recipe_id, test_version, result, scores, checked_at
+) VALUES (
+  sqlc.arg(deployment_id), sqlc.arg(offer_id), sqlc.arg(recipe_id),
+  sqlc.arg(test_version), sqlc.arg(result), sqlc.arg(scores)::text::jsonb,
+  sqlc.arg(checked_at)
+);
+
+-- name: ListLatestEffectiveModelChecksForDeployments :many
+-- B5-15: the newest decisive ('pass' or 'fail') model check per deployment.
+-- 'inconclusive' rows change nothing, so they are skipped and the previous
+-- decisive row (if any) remains effective.
+SELECT DISTINCT ON (deployment_id)
+       deployment_id, result, checked_at
+FROM model_checks
+WHERE deployment_id = ANY(sqlc.arg(deployment_ids)::text[])
+  AND result IN ('pass','fail')
+ORDER BY deployment_id, checked_at DESC, id DESC;
+
+-- name: GetLatestEffectiveModelCheck :one
+-- B5-15: the newest decisive model check for one deployment.
+SELECT deployment_id, result, checked_at
+FROM model_checks
+WHERE deployment_id = $1
+  AND result IN ('pass','fail')
+ORDER BY checked_at DESC, id DESC
+LIMIT 1;
+
 -- name: ListDownDeploymentsForIDs :many
 -- B5-12 fastest/pinned "not down": current deployment_health rows that are
 -- down for the candidate deployment ids.
