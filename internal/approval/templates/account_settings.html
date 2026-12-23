@@ -69,10 +69,30 @@
 {{else}}
 <p class="muted">This agent is {{.StatusText}}. Limits can be changed when it is active.</p>
 {{end}}
+{{if .CanDisconnect}}
+<form id="disconnect-{{.ID}}" class="disconnect-form">
+<input type="hidden" name="_csrf" value="{{$.CSRF}}">
+<input type="hidden" name="agent_id" value="{{.ID}}">
+<h4>Disconnect</h4>
+{{if .RunningLeases}}<p>Running rentals that continue:</p>
+<ul class="running-list">{{range .RunningLeases}}<li>{{.Summary}}</li>{{end}}</ul>{{end}}
+<p class="muted">Disconnecting stops the agent's sign-in and tokens. It does not end a rental and the charges of a running rental continue.</p>
+<button type="button" data-account-action="disconnect" data-form="disconnect-{{.ID}}">Disconnect</button>
+</form>
+{{end}}
 </section>
 {{end}}
 {{else}}
 <p class="muted">You have no active or frozen agents.</p>
+{{end}}
+{{if .RunningLeases}}
+<div class="running-rentals" id="running-rentals">
+<h3>Running rentals</h3>
+<p class="muted">Disconnecting an agent does not end these rentals; their charges continue.</p>
+<ul>
+{{range .RunningLeases}}<li><span class="provider-name">{{.AgentName}}</span> <span class="label">Name chosen by the agent</span> — {{.Summary}}</li>{{end}}
+</ul>
+</div>
 {{end}}
 {{if .RevokedAgents}}
 <details class="revoked-agents">

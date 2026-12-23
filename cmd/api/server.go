@@ -510,6 +510,9 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		if as, ok := approvalStore.(accountAgentSource); ok {
 			data.agents = as
 		}
+		if rv, ok := approvalStore.(accountAgentRevoker); ok {
+			data.revoker = rv
+		}
 		if ts, ok := cfg.tokenService.(*tokenflow.Service); ok {
 			data.tokens = ts
 		} else if ts, ok := cfg.routeChoice.(*tokenflow.Service); ok {

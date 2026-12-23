@@ -704,6 +704,19 @@ type Wallet struct {
 	Held     pgtype.Numeric
 }
 
+type WalletTopup struct {
+	ID         string
+	WalletID   string
+	RegionID   string
+	Kind       string
+	Amount     pgtype.Numeric
+	Currency   string
+	Rail       pgtype.Text
+	PaymentRef pgtype.Text
+	LedgerSeq  int64
+	CreatedAt  pgtype.Timestamptz
+}
+
 type WebhookDelivery struct {
 	EventID        int64
 	SubscriptionID string

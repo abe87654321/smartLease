@@ -34,6 +34,15 @@ type AccountAgentLimits struct {
 	PolicyVersion          int
 }
 
+// AccountRunningLease is one still-running rental shown on Settings (C4-03).
+type AccountRunningLease struct {
+	ID          string
+	Model       string
+	State       string
+	PeriodStart time.Time
+	PeriodEnd   time.Time
+}
+
 // AccountAgent is one owned agent shown in Settings.
 type AccountAgent struct {
 	ID             string
@@ -47,6 +56,7 @@ type AccountAgent struct {
 	MonthlySpent   string
 	HasPolicy      bool
 	Limits         AccountAgentLimits
+	RunningLeases  []AccountRunningLease
 }
 
 // AccountLimitsInput is the owner's direct limits change (values from the
@@ -61,6 +71,17 @@ type AccountLimitsInput struct {
 	ExpectedVersion        int
 }
 
+type accountRunningLeaseView struct {
+	ID             string
+	Model          string
+	State          string
+	StateText      string
+	Ends           string
+	Summary        string
+	AgentName      string
+	AgentUntrusted bool
+}
+
 type accountAgentView struct {
 	ID                string
 	Name              string
@@ -69,6 +90,7 @@ type accountAgentView struct {
 	Status            string
 	StatusText        string
 	CanChange         bool
+	CanDisconnect     bool
 	Limits            AccountAgentLimits
 	MonthlySpent      string
 	MonthlyLimitText  string
@@ -76,6 +98,7 @@ type accountAgentView struct {
 	BarAria           string
 	RenewalModeLabel  string
 	MaxCostPerRenewal string
+	RunningLeases     []accountRunningLeaseView
 }
 
 type accountActionPreview struct {
@@ -85,6 +108,7 @@ type accountActionPreview struct {
 	AgentNameUntrusted bool                `json:"agentNameUntrusted,omitempty"`
 	Currency           string              `json:"currency,omitempty"`
 	Rows               []accountPreviewRow `json:"rows"`
+	Bullets            []string            `json:"bullets,omitempty"`
 	Note               string              `json:"note,omitempty"`
 }
 
@@ -125,6 +149,48 @@ func statusLabel(status string) string {
 	}
 }
 
+func leaseStateLabel(state string) string {
+	switch state {
+	case "active":
+		return "Active"
+	case "provisioning":
+		return "Provisioning"
+	case "expiring":
+		return "Expiring"
+	case "terminating":
+		return "Terminating"
+	case "suspended":
+		return "Suspended"
+	case "signed":
+		return "Signed"
+	default:
+		return state
+	}
+}
+
+func buildRunningLeaseViews(leases []AccountRunningLease, agentName string) []accountRunningLeaseView {
+	out := make([]accountRunningLeaseView, 0, len(leases))
+	for _, l := range leases {
+		v := accountRunningLeaseView{
+			ID: l.ID, Model: l.Model, State: l.State, StateText: leaseStateLabel(l.State),
+			AgentName: agentName, AgentUntrusted: true,
+		}
+		if !l.PeriodEnd.IsZero() {
+			v.Ends = l.PeriodEnd.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		model := l.Model
+		if model == "" {
+			model = "Rental"
+		}
+		v.Summary = "Rental " + l.ID + " — " + model + " — " + v.StateText
+		if v.Ends != "" {
+			v.Summary += " — ends " + v.Ends
+		}
+		out = append(out, v)
+	}
+	return out
+}
+
 func buildAccountAgentViews(agents []AccountAgent) ([]accountAgentView, []accountAgentView) {
 	active := make([]accountAgentView, 0, len(agents))
 	revoked := make([]accountAgentView, 0)
@@ -133,8 +199,10 @@ func buildAccountAgentViews(agents []AccountAgent) ([]accountAgentView, []accoun
 			ID: a.ID, Name: a.DisplayName, KeyFingerprint: a.KeyFingerprint,
 			Status: a.Status, StatusText: statusLabel(a.Status), Limits: a.Limits,
 			MonthlySpent: a.MonthlySpent, CanChange: a.Status == "active",
+			CanDisconnect:    a.Status != "revoked",
 			RenewalModeLabel: renewalModeLabel(a.Limits.RenewalMode),
 		}
+		view.RunningLeases = buildRunningLeaseViews(a.RunningLeases, a.DisplayName)
 		if !a.CreatedAt.IsZero() {
 			view.Created = a.CreatedAt.UTC().Format("2006-01-02")
 		}
@@ -193,6 +261,24 @@ func buildLimitsPreview(cur AccountAgentLimits, agentName string, pending *Pendi
 		AgentName: agentName, AgentNameUntrusted: true, Currency: currency,
 		Rows: rows,
 		Note: "Everything else in the policy (top-up, notifications, confirmations and renewal details) stays the same. New limits apply to new spending. Rentals that are already running continue to their end date.",
+	}
+}
+
+func buildDisconnectPreview(a AccountAgent) accountActionPreview {
+	bullets := []string{
+		"Disconnecting stops the agent's sign-in and tokens. It does not end a rental and the charges of a running rental continue.",
+	}
+	if len(a.RunningLeases) == 0 {
+		bullets = append(bullets, "Running rentals: none.")
+	} else {
+		bullets = append(bullets, "Running rentals that continue:")
+		for _, l := range buildRunningLeaseViews(a.RunningLeases, a.DisplayName) {
+			bullets = append(bullets, l.Summary)
+		}
+	}
+	return accountActionPreview{
+		Action: AccountActionDisconnect, Title: "Disconnect agent",
+		AgentName: a.DisplayName, AgentNameUntrusted: true, Bullets: bullets,
 	}
 }
 
@@ -309,6 +395,47 @@ func (h *Handler) handleAccountActionBegin(w http.ResponseWriter, r *http.Reques
 			CredentialAssertion: assertion,
 			Preview:             buildLimitsPreview(cur, agentName, pending),
 		})
+	case AccountActionDisconnect:
+		agentID := formFirst(r, "agent_id")
+		if agentID == "" {
+			writeJSONError(w, http.StatusBadRequest, "agent id required")
+			return
+		}
+		agents, err := h.account.AccountAgents(r.Context(), s.UserID)
+		if err != nil {
+			status := accountRouteStatus(err)
+			writeJSONError(w, status, accountActionErrorPublic(status))
+			return
+		}
+		var target *AccountAgent
+		for i := range agents {
+			if agents[i].ID == agentID {
+				target = &agents[i]
+				break
+			}
+		}
+		if target == nil {
+			writeJSONError(w, http.StatusNotFound, accountActionErrorPublic(http.StatusNotFound))
+			return
+		}
+		pending := &PendingAccountAction{Action: AccountActionDisconnect, AgentID: agentID}
+		assertion, sd, err := h.svc.StartAssertion(r.Context(), s.UserID)
+		if err != nil {
+			status := approvalErrorStatus(err)
+			writeJSONError(w, status, publicErrorMessage(status, err))
+			return
+		}
+		s.Ceremony = &Ceremony{
+			Kind: CeremonyAccountAction, UserID: s.UserID, WebAuthn: sd, Account: pending,
+		}
+		if err := h.saveSession(w, s); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, accountActionBeginResponse{
+			CredentialAssertion: assertion,
+			Preview:             buildDisconnectPreview(*target),
+		})
 	default:
 		writeJSONError(w, http.StatusBadRequest, "unknown account action")
 	}
@@ -375,6 +502,8 @@ func (h *Handler) runAccountAction(r *http.Request, userID string, pending *Pend
 			ExpectedVersion:        pending.ExpectedVersion,
 		})
 		return err
+	case AccountActionDisconnect:
+		return h.account.AccountDisconnectAgent(ctx, userID, pending.AgentID)
 	default:
 		return errors.New("approval: unknown account action")
 	}

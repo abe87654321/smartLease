@@ -15,6 +15,7 @@ import (
 
 	"github.com/ql/compute-lease/internal/account"
 	"github.com/ql/compute-lease/internal/approval"
+	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/money"
 	perfpkg "github.com/ql/compute-lease/internal/perf"
@@ -46,6 +47,10 @@ type accountAgentSource interface {
 	ListAccountAgents(ctx context.Context, userID string, now time.Time) ([]db.AccountAgentRecord, error)
 }
 
+type accountAgentRevoker interface {
+	RevokeAgentAsOwner(ctx context.Context, userID, agentID string, now time.Time) error
+}
+
 type accountData struct {
 	store   approval.Store
 	svc     *account.Service
@@ -54,6 +59,7 @@ type accountData struct {
 	tokens  accountRouteService
 	policy  accountPolicyService
 	agents  accountAgentSource
+	revoker accountAgentRevoker
 	now     func() time.Time
 }
 
@@ -475,6 +481,13 @@ func (a accountData) AccountAgents(ctx context.Context, userID string) ([]approv
 		if r.HasPolicy {
 			item.Limits = toAccountAgentLimits(r.Policy)
 		}
+		item.RunningLeases = make([]approval.AccountRunningLease, 0, len(r.RunningLeases))
+		for _, l := range r.RunningLeases {
+			item.RunningLeases = append(item.RunningLeases, approval.AccountRunningLease{
+				ID: l.ID, Model: l.Model, State: l.State,
+				PeriodStart: l.PeriodStart, PeriodEnd: l.PeriodEnd,
+			})
+		}
 		out = append(out, item)
 	}
 	return out, nil
@@ -512,4 +525,18 @@ func (a accountData) AccountSetLimits(ctx context.Context, userID, agentID strin
 		return approval.AccountAgentLimits{}, mapAccountPolicyError(err)
 	}
 	return toAccountAgentLimits(pol), nil
+}
+
+func (a accountData) AccountDisconnectAgent(ctx context.Context, userID, agentID string) error {
+	if a.revoker == nil {
+		return approval.ErrConsoleNotFound
+	}
+	err := a.revoker.RevokeAgentAsOwner(ctx, userID, agentID, a.nowTime().UTC())
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			return approval.ErrConsoleNotFound
+		}
+		return err
+	}
+	return nil
 }

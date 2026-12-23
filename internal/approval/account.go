@@ -149,6 +149,7 @@ type AccountData interface {
 	AccountAgents(ctx context.Context, userID string) ([]AccountAgent, error)
 	AccountAgentLimits(ctx context.Context, userID, agentID string) (AccountAgentLimits, error)
 	AccountSetLimits(ctx context.Context, userID, agentID string, in AccountLimitsInput) (AccountAgentLimits, error)
+	AccountDisconnectAgent(ctx context.Context, userID, agentID string) error
 }
 
 // SetAccountData wires the account console backend. Nil leaves the /account

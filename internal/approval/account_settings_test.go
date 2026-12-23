@@ -376,3 +376,141 @@ func TestAccountActionFinishChecksActionAndUser(t *testing.T) {
 	}
 	_ = limitsForm
 }
+
+func TestAccountDisconnectPreviewRunningLeasesAndRevokeFlow(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	agents := limitsAgentsFake()
+	agents[0].RunningLeases = []AccountRunningLease{{
+		ID: "ls_1", Model: "DeepSeek-V4.1-Flash", State: "active",
+		PeriodStart: time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC),
+		PeriodEnd:   time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC),
+	}}
+	agents[2].RunningLeases = []AccountRunningLease{{
+		ID: "ls_old", Model: "Old-Model", State: "expiring",
+		PeriodEnd: time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC),
+	}}
+	ad := &fakeAccountData{
+		wallets: map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}},
+		agents:  agents,
+	}
+	_, svc, b := newSettingsHandler(t, &now, ad)
+	authn, userHandle := createAccountTestPasskey(t, svc, "u_1")
+
+	rec := b.request(http.MethodGet, "/account/settings", nil, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("settings status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		"Running rentals",
+		"Rental ls_1 — DeepSeek-V4.1-Flash — Active — ends 2026-12-25 12:00 UTC",
+		"Rental ls_old — Old-Model — Expiring — ends 2026-12-24 00:00 UTC",
+		`data-account-action="disconnect"`, `data-form="disconnect-ag_1"`,
+		"Disconnecting stops the agent's sign-in and tokens. It does not end a rental and the charges of a running rental continue.",
+		"Running rentals that continue:",
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("settings disconnect UI missing %q", want)
+		}
+	}
+	if strings.Contains(body, `data-form="disconnect-ag_revoked"`) {
+		t.Error("revoked agent rendered a disconnect form")
+	}
+
+	// Begin returns a server-built preview listing the running rentals.
+	rec = b.request(http.MethodPost, "/account/action/disconnect/begin",
+		strings.NewReader(url.Values{"agent_id": {"ag_1"}}.Encode()),
+		"application/x-www-form-urlencoded", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disconnect begin = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var begin struct {
+		Preview accountActionPreview `json:"preview"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &begin); err != nil {
+		t.Fatalf("decode disconnect begin: %v body=%s", err, rec.Body.String())
+	}
+	pv := begin.Preview
+	if pv.Action != AccountActionDisconnect || pv.Title != "Disconnect agent" ||
+		pv.AgentName != "<b>Agent One</b>" || !pv.AgentNameUntrusted {
+		t.Fatalf("disconnect preview header = %+v", pv)
+	}
+	joined := strings.Join(pv.Bullets, " | ")
+	for _, want := range []string{
+		"Disconnecting stops the agent's sign-in and tokens.",
+		"Rental ls_1 — DeepSeek-V4.1-Flash — Active — ends 2026-12-25 12:00 UTC",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("disconnect preview bullets missing %q: %v", want, pv.Bullets)
+		}
+	}
+	if len(ad.disconnectCalls) != 0 {
+		t.Fatal("disconnect executed before passkey finish")
+	}
+	challenge, err := testauth.ParseRequestOptions(rec.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertion, err := authn.AssertionResponse(challenge, userHandle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = b.request(http.MethodPost, "/account/action/disconnect/finish",
+		bytes.NewReader(assertion), "application/json", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disconnect finish = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if len(ad.disconnectCalls) != 1 || ad.disconnectCalls[0] != "ag_1" || ad.disconnectUsers[0] != "u_1" {
+		t.Fatalf("disconnect calls = %v users=%v", ad.disconnectCalls, ad.disconnectUsers)
+	}
+	if ad.agents[0].Status != "revoked" {
+		t.Fatalf("agent status after disconnect = %q", ad.agents[0].Status)
+	}
+	if len(ad.agents[0].RunningLeases) != 1 {
+		t.Fatalf("disconnect touched running leases: %+v", ad.agents[0].RunningLeases)
+	}
+	// The running rental is still listed and the agent is under the revoked list.
+	rec = b.request(http.MethodGet, "/account/settings", nil, "", false)
+	body = rec.Body.String()
+	if !strings.Contains(body, "Rental ls_1 — DeepSeek-V4.1-Flash — Active — ends 2026-12-25 12:00 UTC") ||
+		!strings.Contains(body, "Revoked agents (2)") {
+		t.Errorf("after disconnect settings missing running rental or revoked agent")
+	}
+
+	// A second disconnect changes nothing and still succeeds (idempotent).
+	revokedAt := ad.agents[0].RevokedAt
+	rec = postForm(t, b, "/account/action/disconnect/begin", url.Values{"agent_id": {"ag_1"}})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second disconnect begin = %d body=%s", rec.Code, rec.Body.String())
+	}
+	challenge, err = testauth.ParseRequestOptions(rec.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertion2, err := authn.AssertionResponse(challenge, userHandle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = b.request(http.MethodPost, "/account/action/disconnect/finish",
+		bytes.NewReader(assertion2), "application/json", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second disconnect finish = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if ad.agents[0].Status != "revoked" || !ad.agents[0].RevokedAt.Equal(revokedAt) {
+		t.Fatalf("second disconnect changed agent: %+v", ad.agents[0])
+	}
+
+	// Another user's / unknown agent is 404 at begin.
+	rec = postForm(t, b, "/account/action/disconnect/begin", url.Values{"agent_id": {"ag_other"}})
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("other agent disconnect begin = %d body=%s, want 404", rec.Code, rec.Body.String())
+	}
+	// Agent bearer/no session cannot start disconnect.
+	anon := &testBrowser{t: t, mux: b.mux, codec: b.codec}
+	rec = anon.request(http.MethodPost, "/account/action/disconnect/begin",
+		strings.NewReader(url.Values{"agent_id": {"ag_1"}}.Encode()),
+		"application/x-www-form-urlencoded", true)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous disconnect begin = %d, want 401", rec.Code)
+	}
+}

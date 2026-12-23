@@ -149,28 +149,38 @@
       var agentLine = preview.agentName + (preview.agentNameUntrusted ? " (Name chosen by the agent)" : "");
       box.appendChild(textEl("p", "Agent: " + agentLine));
     }
-    var wrap = document.createElement("div");
-    wrap.className = "table-wrap";
-    var table = document.createElement("table");
-    var thead = document.createElement("thead");
-    var hrow = document.createElement("tr");
-    hrow.appendChild(textEl("th", "Setting"));
-    hrow.appendChild(textEl("th", "Now"));
-    hrow.appendChild(textEl("th", "New"));
-    thead.appendChild(hrow);
-    table.appendChild(thead);
-    var tbody = document.createElement("tbody");
-    var rows = preview.rows || [];
-    for (var i = 0; i < rows.length; i++) {
-      var tr = document.createElement("tr");
-      tr.appendChild(textEl("td", rows[i].label));
-      tr.appendChild(textEl("td", rows[i].old));
-      tr.appendChild(textEl("td", rows[i].new));
-      tbody.appendChild(tr);
+    var bullets = preview.bullets || [];
+    if (bullets.length > 0) {
+      var ul = document.createElement("ul");
+      for (var bi = 0; bi < bullets.length; bi++) {
+        ul.appendChild(textEl("li", bullets[bi]));
+      }
+      box.appendChild(ul);
     }
-    table.appendChild(tbody);
-    wrap.appendChild(table);
-    box.appendChild(wrap);
+    var rows = preview.rows || [];
+    if (rows.length > 0) {
+      var wrap = document.createElement("div");
+      wrap.className = "table-wrap";
+      var table = document.createElement("table");
+      var thead = document.createElement("thead");
+      var hrow = document.createElement("tr");
+      hrow.appendChild(textEl("th", "Setting"));
+      hrow.appendChild(textEl("th", "Now"));
+      hrow.appendChild(textEl("th", "New"));
+      thead.appendChild(hrow);
+      table.appendChild(thead);
+      var tbody = document.createElement("tbody");
+      for (var i = 0; i < rows.length; i++) {
+        var tr = document.createElement("tr");
+        tr.appendChild(textEl("td", rows[i].label));
+        tr.appendChild(textEl("td", rows[i].old));
+        tr.appendChild(textEl("td", rows[i].new));
+        tbody.appendChild(tr);
+      }
+      table.appendChild(tbody);
+      wrap.appendChild(table);
+      box.appendChild(wrap);
+    }
     if (preview.note) {
       box.appendChild(textEl("p", preview.note, "muted"));
     }

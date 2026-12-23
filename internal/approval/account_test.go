@@ -45,6 +45,9 @@ type fakeAccountData struct {
 	setLimitsCalls   []AccountLimitsInput
 	setLimitsUser    string
 	setLimitsErr     error
+	disconnectCalls  []string
+	disconnectUsers  []string
+	disconnectErr    error
 }
 
 func (f *fakeAccountData) AccountWallets(_ context.Context, userID string) ([]AccountWallet, error) {
@@ -241,6 +244,30 @@ func (f *fakeAccountData) AccountSetLimits(_ context.Context, userID, agentID st
 		return a.Limits, nil
 	}
 	return AccountAgentLimits{}, ErrConsoleNotFound
+}
+
+func (f *fakeAccountData) AccountDisconnectAgent(_ context.Context, userID, agentID string) error {
+	f.disconnectUsers = append(f.disconnectUsers, userID)
+	f.disconnectCalls = append(f.disconnectCalls, agentID)
+	if f.disconnectErr != nil {
+		return f.disconnectErr
+	}
+	if agentID == "ag_other" {
+		return ErrConsoleNotFound
+	}
+	for i := range f.agents {
+		a := &f.agents[i]
+		if a.ID != agentID {
+			continue
+		}
+		if a.Status == "revoked" {
+			return nil
+		}
+		a.Status = "revoked"
+		a.RevokedAt = time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+		return nil
+	}
+	return ErrConsoleNotFound
 }
 
 func newAccountTestHandler(t *testing.T, now *time.Time, ad AccountData) (*Handler, *Service, *fakeApprovalStore, *testBrowser) {

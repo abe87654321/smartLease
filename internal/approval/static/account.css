@@ -361,6 +361,19 @@ td {
   gap: 0.5rem;
   margin-top: 0.75rem;
 }
+.disconnect-form {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+  margin-top: 0.85rem;
+}
+.disconnect-form h4 {
+  margin: 0 0 0.4rem;
+}
+.running-rentals,
+.running-list {
+  overflow-wrap: anywhere;
+}
 .revoked-agents {
   margin: 0.75rem 0;
 }

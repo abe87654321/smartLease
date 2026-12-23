@@ -93,6 +93,7 @@ type accountSettingsView struct {
 	Agents        []accountAgentView
 	RevokedAgents []accountAgentView
 	HasAgents     bool
+	RunningLeases []accountRunningLeaseView
 	Routes        []accountRouteContractView
 	Error         string
 }
@@ -145,6 +146,9 @@ func (h *Handler) accountSettingsView(r *http.Request, s *Session, errorText str
 	}
 	view.Agents, view.RevokedAgents = buildAccountAgentViews(agents)
 	view.HasAgents = len(view.Agents) > 0 || len(view.RevokedAgents) > 0
+	for _, a := range agents {
+		view.RunningLeases = append(view.RunningLeases, buildRunningLeaseViews(a.RunningLeases, a.DisplayName)...)
+	}
 	for _, c := range routes.Contracts {
 		view.Routes = append(view.Routes, buildAccountRouteView(c))
 	}
