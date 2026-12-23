@@ -93,6 +93,13 @@ type Ceremony struct {
 	// Account is the C4 customer console action bound to the account_action
 	// ceremony (nil for other kinds).
 	Account *PendingAccountAction `json:"q,omitempty"`
+
+	// RecoveryHighestID is the expected recovery_codes.id for the legacy
+	// /link recovery-codes fresh-passkey ceremony.
+	RecoveryHighestID int64 `json:"h,omitempty"`
+	// PasskeyAddExpiresAt is the explicit 5-minute expiry of the second
+	// registration ceremony of account action passkey_add.
+	PasskeyAddExpiresAt time.Time `json:"x,omitempty"`
 }
 
 // PendingAccountAction is the server-validated customer console settings

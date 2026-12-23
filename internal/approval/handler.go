@@ -635,13 +635,26 @@ func (h *Handler) handleRecoveryCodesBegin(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusUnauthorized, "sign in required")
 		return
 	}
+	_, highest, err := h.svc.RecoveryCodeState(r.Context(), s.UserID)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			writeJSONError(w, http.StatusUnauthorized, "sign in required")
+			return
+		}
+		status := approvalErrorStatus(err)
+		writeJSONError(w, status, publicErrorMessage(status, err))
+		return
+	}
 	assertion, sd, err := h.svc.StartAssertion(r.Context(), s.UserID)
 	if err != nil {
 		status := approvalErrorStatus(err)
 		writeJSONError(w, status, publicErrorMessage(status, err))
 		return
 	}
-	s.Ceremony = &Ceremony{Kind: CeremonyRecoveryCodes, UserID: s.UserID, WebAuthn: sd}
+	s.Ceremony = &Ceremony{
+		Kind: CeremonyRecoveryCodes, UserID: s.UserID,
+		RecoveryHighestID: highest, WebAuthn: sd,
+	}
 	if err := h.saveSession(w, s); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
 		return
@@ -676,10 +689,17 @@ func (h *Handler) handleRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, status, publicErrorMessage(status, err))
 		return
 	}
-	codes, err := h.svc.SetRecoveryCodes(r.Context(), s.UserID)
+	// Re-check the expected highest recovery-code id in the write transaction
+	// so a replayed finish (old cookie + captured assertion) cannot rotate the
+	// codes a second time and invalidate the set just saved.
+	codes, err := h.svc.RotateRecoveryCodes(r.Context(), s.UserID, s.Ceremony.RecoveryHighestID)
 	if err != nil {
 		if errors.Is(err, auth.ErrNotFound) {
 			writeJSONError(w, http.StatusUnauthorized, "sign in required")
+			return
+		}
+		if errors.Is(err, ErrRecoveryCodesChanged) {
+			writeJSONError(w, http.StatusConflict, "recovery codes changed; reload the page and try again")
 			return
 		}
 		status := approvalErrorStatus(err)

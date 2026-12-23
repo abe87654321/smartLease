@@ -671,7 +671,11 @@ func (h *Handler) handleAccountActionFinish(w http.ResponseWriter, r *http.Reque
 	if action == AccountActionPasskeyAdd && s.UserID != "" && s.Ceremony != nil &&
 		s.Ceremony.Kind == CeremonyAccountPasskeyAdd && s.Ceremony.WebAuthn != nil &&
 		s.Ceremony.UserID == s.UserID {
-		if exp := s.Ceremony.WebAuthn.Expires; !exp.IsZero() && !h.svc.Now().Before(exp) {
+		exp := s.Ceremony.PasskeyAddExpiresAt
+		if exp.IsZero() {
+			exp = s.Ceremony.WebAuthn.Expires
+		}
+		if !exp.IsZero() && !h.svc.Now().Before(exp) {
 			writeJSONError(w, http.StatusBadRequest, "passkey registration expired")
 			return
 		}
@@ -715,6 +719,7 @@ func (h *Handler) handleAccountActionFinish(w http.ResponseWriter, r *http.Reque
 		}
 		s.Ceremony = &Ceremony{
 			Kind: CeremonyAccountPasskeyAdd, UserID: s.UserID, WebAuthn: sd,
+			PasskeyAddExpiresAt: h.svc.Now().Add(5 * time.Minute),
 		}
 		if err := h.saveSession(w, s); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "internal error")

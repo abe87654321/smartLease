@@ -3,9 +3,11 @@ package approval
 // C4-04 passkeys and recovery codes tests.
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -272,5 +274,126 @@ func TestAccountRecoveryCodesActionShowsOnceAndChecksHighestID(t *testing.T) {
 	highestAfter, _ := svc.store.(*fakeApprovalStore).HighestRecoveryCodeID(context.Background(), "u_1")
 	if highestAfter != highestBefore {
 		t.Fatalf("stale recovery finish rotated codes: highest %d -> %d", highestBefore, highestAfter)
+	}
+}
+
+func newSettingsLogHandler(t *testing.T, now *time.Time, ad *fakeAccountData) (*Handler, *Service, *testBrowser, *bytes.Buffer) {
+	t.Helper()
+	store := newFakeApprovalStore()
+	svc := newTestService(t, store, now)
+	codec, err := NewSessionCodec([]byte(testSessionSecret), func() time.Time { return *now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	logs := &bytes.Buffer{}
+	h, err := NewHandler(HandlerConfig{
+		Service: svc, Codec: codec, SecureCookies: false,
+		Logger: slog.New(slog.NewJSONHandler(logs, nil)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.SetAccountData(ad)
+	mux := http.NewServeMux()
+	h.Register(mux)
+	b := &testBrowser{t: t, mux: mux, codec: codec}
+	signInAccountBrowser(t, b, "u_1")
+	return h, svc, b, logs
+}
+
+func TestAccountPasskeyAddRegistrationExpiresAfterFiveMinutes(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	ad := &fakeAccountData{
+		wallets: map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}},
+	}
+	_, svc, b := newSettingsHandler(t, &now, ad)
+	auth1, userHandle := createAccountTestPasskey(t, svc, "u_1")
+	rec := postForm(t, b, "/account/action/passkey_add/begin", url.Values{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("passkey_add begin = %d", rec.Code)
+	}
+	challenge, err := testauth.ParseRequestOptions(rec.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertion, err := auth1.AssertionResponse(challenge, userHandle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = b.request(http.MethodPost, "/account/action/passkey_add/finish",
+		strings.NewReader(string(assertion)), "application/json", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("passkey_add step1 = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var step struct {
+		Creation json.RawMessage `json:"creation"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &step); err != nil {
+		t.Fatal(err)
+	}
+	regChallenge, _, err := testauth.ParseCreationOptions(step.Creation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth2, err := testauth.New(testRPID, testOrigin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	regResp, err := auth2.RegistrationResponse(regChallenge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance the server clock past the 5-minute registration ceremony window.
+	now = now.Add(6 * time.Minute)
+	rec = b.request(http.MethodPost, "/account/action/passkey_add/finish",
+		strings.NewReader(string(regResp)), "application/json", true)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "passkey registration expired") {
+		t.Fatalf("expired passkey registration finish = %d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	passkeys, err := svc.ListPasskeys(context.Background(), "u_1")
+	if err != nil || len(passkeys) != 1 {
+		t.Fatalf("passkeys after expired registration = %+v err=%v, want 1", passkeys, err)
+	}
+}
+
+func TestAccountRecoveryCodesNeverInLogs(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	ad := &fakeAccountData{
+		wallets: map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}},
+	}
+	_, svc, b, logs := newSettingsLogHandler(t, &now, ad)
+	auth1, userHandle := createAccountTestPasskey(t, svc, "u_1")
+	rec := b.request(http.MethodPost, "/account/action/recovery_codes/begin",
+		strings.NewReader(""), "application/x-www-form-urlencoded", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recovery begin = %d body=%s", rec.Code, rec.Body.String())
+	}
+	challenge, err := testauth.ParseRequestOptions(rec.Body.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertion, err := auth1.AssertionResponse(challenge, userHandle)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = b.request(http.MethodPost, "/account/action/recovery_codes/finish",
+		strings.NewReader(string(assertion)), "application/json", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("recovery finish = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var gen struct {
+		RecoveryCodes []string `json:"recovery_codes"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &gen); err != nil || len(gen.RecoveryCodes) != RecoveryCodeCount {
+		t.Fatalf("recovery finish body = %s err=%v", rec.Body.String(), err)
+	}
+	logText := logs.String()
+	if strings.Contains(logText, "QLRC-") {
+		t.Fatalf("recovery code prefix leaked into logs: %s", logText)
+	}
+	for _, code := range gen.RecoveryCodes {
+		if strings.Contains(logText, code) {
+			t.Fatalf("recovery code %q leaked into logs", code)
+		}
 	}
 }

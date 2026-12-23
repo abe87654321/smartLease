@@ -321,10 +321,15 @@ func TestRecoveryHandlersFlowAndCodes(t *testing.T) {
 	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "passkey confirmation required") {
 		t.Fatalf("recovery codes without passkey check = %d body=%s, want 400", rec.Code, rec.Body.String())
 	}
+	rec = b.request(http.MethodPost, "/link/recovery/codes/begin", strings.NewReader(`{}`), "application/json", false)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("recovery codes begin without CSRF = %d, want 403", rec.Code)
+	}
 	rec = b.request(http.MethodPost, "/link/recovery/codes/begin", strings.NewReader(`{}`), "application/json", true)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /link/recovery/codes/begin = %d body=%s", rec.Code, rec.Body.String())
 	}
+	oldCookie, oldCSRF := b.cookie, b.csrf
 	regenChallenge, err := testauth.ParseRequestOptions(rec.Body.Bytes())
 	if err != nil {
 		t.Fatalf("parse recovery codes assertion options: %v", err)
@@ -342,6 +347,21 @@ func TestRecoveryHandlersFlowAndCodes(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &gen); err != nil || len(gen.RecoveryCodes) != RecoveryCodeCount {
 		t.Fatalf("regenerate body = %s err=%v", rec.Body.String(), err)
+	}
+	_, highestAfter, err := svc.RecoveryCodeState(context.Background(), userID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replaying the old signed cookie + captured assertion within the 5-minute
+	// window must not rotate the codes a second time (expected highest id is
+	// re-checked in the write transaction) -> 409.
+	replay := &testBrowser{t: t, mux: b.mux, codec: b.codec, cookie: oldCookie, csrf: oldCSRF}
+	rec = replay.request(http.MethodPost, "/link/recovery/codes", bytes.NewReader(regenAssertion), "application/json", true)
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "recovery codes changed") {
+		t.Fatalf("replayed recovery codes finish = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	if _, highestAfterReplay, _ := svc.RecoveryCodeState(context.Background(), userID); highestAfterReplay != highestAfter {
+		t.Fatalf("replayed recovery codes rotated again: highest %d -> %d", highestAfter, highestAfterReplay)
 	}
 	sessAfterRegen, err := b.codec.Decode(b.cookie)
 	if err != nil || sessAfterRegen.Ceremony != nil {
