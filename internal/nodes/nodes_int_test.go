@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"github.com/pressly/goose/v3"
@@ -26,6 +27,7 @@ import (
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 
 	"github.com/ql/compute-lease/internal/auth"
+	"github.com/ql/compute-lease/internal/billing"
 	"github.com/ql/compute-lease/internal/contract"
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/ledger"
@@ -98,6 +100,23 @@ func seedNodeLeaseFixture(t *testing.T, ctx context.Context, pool *pgxpool.Pool,
 		t.Fatalf("seed policy: %v", err)
 	}
 	return nodeLeaseFixture{agentID: agentID, walletID: walletID, userID: userID, lesseePriv: priv, now: now}
+}
+
+// nodesSettleProvisioningFail wires the production hold-release settlement
+// into a nodes test service (same mapping as cmd/api).
+func nodesSettleProvisioningFail(t *testing.T) func(context.Context, pgx.Tx, string, time.Time) error {
+	t.Helper()
+	cat := pricing.DefaultCatalog()
+	return func(ctx context.Context, tx pgx.Tx, leaseID string, now time.Time) error {
+		_, err := billing.SettleProvisioningFailInTx(ctx, tx, cat, leaseID, now, 0)
+		if errors.Is(err, billing.ErrNoOpenHold) {
+			return nil
+		}
+		if errors.Is(err, billing.ErrLeaseNotActive) || errors.Is(err, billing.ErrLeaseNotFound) {
+			return nodes.ErrInvalidStateTransition
+		}
+		return err
+	}
 }
 
 func createSignedLease(t *testing.T, ctx context.Context, pool *pgxpool.Pool, f nodeLeaseFixture) (leaseID string, leaseContract contract.Contract) {
@@ -460,7 +479,10 @@ func TestInt_NodeHealthcheckFailureFailsLeaseAndReleasesNode(t *testing.T) {
 	ca := newTestCA(t)
 	cert := ca.issue(t, "fail-node", true)
 	nodeID := "nd_fail_" + suffix
-	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
+		Now:                    func() time.Time { return now },
+		SettleProvisioningFail: nodesSettleProvisioningFail(t),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -492,6 +514,34 @@ func TestInt_NodeHealthcheckFailureFailsLeaseAndReleasesNode(t *testing.T) {
 	}
 	if !strings.Contains(body, "HEALTHCHECK_FAILED") || !strings.Contains(body, "failed") {
 		t.Fatalf("lease.failed ledger body = %s", body)
+	}
+	// The failed provisioning lease never became active: its full prepay hold
+	// is released with no charge (wallet restored, held cleared).
+	var holdStatus string
+	var holdCaptured string
+	if err := pool.QueryRow(ctx, `SELECT status, captured::text FROM holds WHERE lease_id = $1`, leaseID).Scan(&holdStatus, &holdCaptured); err != nil {
+		t.Fatalf("query hold: %v", err)
+	}
+	if holdStatus != "released" || holdCaptured != "0.000000" {
+		t.Fatalf("hold after healthcheck failure = %q captured=%s, want released/0", holdStatus, holdCaptured)
+	}
+	var balance, held string
+	if err := pool.QueryRow(ctx, `SELECT balance::text, held::text FROM wallets WHERE id = $1`, f.walletID).Scan(&balance, &held); err != nil {
+		t.Fatalf("query wallet: %v", err)
+	}
+	if balance != "1000.000000" || held != "0.000000" {
+		t.Fatalf("wallet after healthcheck failure = balance %s held %s, want 1000/0", balance, held)
+	}
+	var charges int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM charges WHERE lease_id = $1`, leaseID).Scan(&charges); err != nil || charges != 0 {
+		t.Fatalf("charges after healthcheck failure = %d err=%v, want 0", charges, err)
+	}
+	var releasedBody string
+	if err := pool.QueryRow(ctx, `SELECT body::text FROM ledger_entries WHERE ref_id = $1 AND kind = 'billing.released'`, leaseID).Scan(&releasedBody); err != nil {
+		t.Fatalf("billing.released ledger: %v", err)
+	}
+	if !strings.Contains(releasedBody, "provisioning_failed") {
+		t.Fatalf("billing.released body = %s, want reason provisioning_failed", releasedBody)
 	}
 	if err := ledger.VerifyRegion(ctx, pool, "cn-gd", 1, res.LedgerSeq); err != nil {
 		t.Fatalf("VerifyRegion: %v", err)
@@ -916,7 +966,10 @@ func TestInt_NodeHealthcheckConcurrentOneWinner(t *testing.T) {
 		ca := newTestCA(t)
 		cert := ca.issue(t, "hc-pf-node", true)
 		nodeID := "nd_hcpf_" + suffix
-		svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+		svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
+			Now:                    func() time.Time { return now },
+			SettleProvisioningFail: nodesSettleProvisioningFail(t),
+		})
 		if err != nil {
 			t.Fatal(err)
 		}

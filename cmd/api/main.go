@@ -107,6 +107,16 @@ func run(logger *slog.Logger) error {
 		nodeSvc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
 			Now:            cfg.Now,
 			RecipeResolver: pricingRecipeResolver{cat: pricingCatalog},
+			SettleProvisioningFail: func(ctx context.Context, tx pgx.Tx, leaseID string, now time.Time) error {
+				_, err := billing.SettleProvisioningFailInTx(ctx, tx, pricingCatalog, leaseID, now, 0)
+				if errors.Is(err, billing.ErrNoOpenHold) {
+					return nil
+				}
+				if errors.Is(err, billing.ErrLeaseNotActive) || errors.Is(err, billing.ErrLeaseNotFound) {
+					return nodes.ErrInvalidStateTransition
+				}
+				return err
+			},
 		})
 		if err != nil {
 			return err

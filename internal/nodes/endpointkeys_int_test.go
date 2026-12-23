@@ -23,7 +23,10 @@ func TestInt_AssignmentPushesActiveEndpointKeyHashes(t *testing.T) {
 	f := seedNodeLeaseFixture(t, ctx, pool, suffix, now)
 	leaseID, _ := createSignedLease(t, ctx, pool, f)
 
-	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{Now: func() time.Time { return now }})
+	svc, err := nodes.NewService(pool, nodes.DefaultCatalog(), nodes.Config{
+		Now:                    func() time.Time { return now },
+		SettleProvisioningFail: nodesSettleProvisioningFail(t),
+	})
 	if err != nil {
 		t.Fatal(err)
 	}

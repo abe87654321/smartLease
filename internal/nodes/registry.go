@@ -249,6 +249,11 @@ type Config struct {
 	// a recipe/model from the catalog). Required for CreatePoolDeployment;
 	// wired to internal/pricing by the composition root.
 	RecipeResolver RecipeResolver
+	// SettleProvisioningFail releases the full prepay hold of a provisioning
+	// lease inside tx before it transitions to failed (wired to
+	// billing.SettleProvisioningFailInTx by the composition root; returns nil
+	// when the lease has no open hold). Required for ReportHealthcheck fail.
+	SettleProvisioningFail func(ctx context.Context, tx pgx.Tx, leaseID string, now time.Time) error
 }
 
 // TxBeginner starts a database transaction (satisfied by *pgxpool.Pool).
@@ -258,11 +263,12 @@ type TxBeginner interface {
 
 // Service implements the node registry and control-channel state transitions.
 type Service struct {
-	db      TxBeginner
-	catalog *Catalog
-	regions *region.Registry
-	recipes RecipeResolver
-	now     func() time.Time
+	db                     TxBeginner
+	catalog                *Catalog
+	regions                *region.Registry
+	recipes                RecipeResolver
+	settleProvisioningFail func(ctx context.Context, tx pgx.Tx, leaseID string, now time.Time) error
+	now                    func() time.Time
 }
 
 // NewService validates dependencies and builds the node service.
@@ -277,11 +283,12 @@ func NewService(beginner TxBeginner, catalog *Catalog, cfg Config) (*Service, er
 		cfg.Now = time.Now
 	}
 	return &Service{
-		db:      beginner,
-		catalog: catalog,
-		regions: region.DefaultRegistry(),
-		recipes: cfg.RecipeResolver,
-		now:     cfg.Now,
+		db:                     beginner,
+		catalog:                catalog,
+		regions:                region.DefaultRegistry(),
+		recipes:                cfg.RecipeResolver,
+		settleProvisioningFail: cfg.SettleProvisioningFail,
+		now:                    cfg.Now,
 	}, nil
 }
 
@@ -771,6 +778,70 @@ func (s *Service) ReportHealthcheck(ctx context.Context, nodeID, leaseID string,
 	if node.Status == NodeStatusDisabled {
 		return HealthcheckResult{}, ErrNodeDisabled
 	}
+
+	if passed {
+		leaseRow, err := q.GetLeaseByIDForUpdate(ctx, leaseID)
+		if err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				return HealthcheckResult{}, ErrAssignmentNotFound
+			}
+			return HealthcheckResult{}, err
+		}
+		if !leaseRow.NodeID.Valid || leaseRow.NodeID.String != node.ID {
+			return HealthcheckResult{}, ErrNodeNotAssigned
+		}
+		if leaseRow.RegionID != node.RegionID {
+			return HealthcheckResult{}, &region.RegionMismatchError{Expected: node.RegionID, Got: leaseRow.RegionID}
+		}
+		if leaseRow.State == "active" {
+			return HealthcheckResult{
+				SpecVersion: SpecVersion, LeaseID: leaseRow.ID, State: leaseRow.State,
+				Version: int(leaseRow.Version), Idempotent: true,
+			}, nil
+		}
+		if leaseRow.State != "provisioning" {
+			return HealthcheckResult{}, ErrInvalidStateTransition
+		}
+		res, err := activateLeaseLocked(ctx, tx, q, node, leaseRow, now)
+		if err != nil {
+			return HealthcheckResult{}, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return HealthcheckResult{}, err
+		}
+		return res, nil
+	}
+
+	// Fail path: a provisioning lease that never passed its healthcheck
+	// releases the full prepay hold (NO charge: the lease never became active)
+	// in the SAME transaction as the provisioning -> failed transition. Lock
+	// order is node (already locked) -> wallet -> lease -> contract -> holds,
+	// compatible with heartbeat/healthcheck node->lease and billing
+	// wallet->lease. The pre-read only supplies the wallet id/basic target
+	// checks; the settlement re-locks and re-validates the lease, and the
+	// state guard below re-checks under the lease lock.
+	leasePre, err := q.GetLeaseByID(ctx, leaseID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return HealthcheckResult{}, ErrAssignmentNotFound
+		}
+		return HealthcheckResult{}, err
+	}
+	if !leasePre.NodeID.Valid || leasePre.NodeID.String != node.ID {
+		return HealthcheckResult{}, ErrNodeNotAssigned
+	}
+	if leasePre.RegionID != node.RegionID {
+		return HealthcheckResult{}, &region.RegionMismatchError{Expected: node.RegionID, Got: leasePre.RegionID}
+	}
+	if leasePre.State != "provisioning" {
+		return HealthcheckResult{}, ErrInvalidStateTransition
+	}
+	if s.settleProvisioningFail == nil {
+		return HealthcheckResult{}, errors.New("nodes: provisioning failure settlement is not configured")
+	}
+	if err := s.settleProvisioningFail(ctx, tx, leaseID, now); err != nil {
+		return HealthcheckResult{}, err
+	}
 	leaseRow, err := q.GetLeaseByIDForUpdate(ctx, leaseID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -784,26 +855,8 @@ func (s *Service) ReportHealthcheck(ctx context.Context, nodeID, leaseID string,
 	if leaseRow.RegionID != node.RegionID {
 		return HealthcheckResult{}, &region.RegionMismatchError{Expected: node.RegionID, Got: leaseRow.RegionID}
 	}
-
-	if passed && leaseRow.State == "active" {
-		return HealthcheckResult{
-			SpecVersion: SpecVersion, LeaseID: leaseRow.ID, State: leaseRow.State,
-			Version: int(leaseRow.Version), Idempotent: true,
-		}, nil
-	}
 	if leaseRow.State != "provisioning" {
 		return HealthcheckResult{}, ErrInvalidStateTransition
-	}
-
-	if passed {
-		res, err := activateLeaseLocked(ctx, tx, q, node, leaseRow, now)
-		if err != nil {
-			return HealthcheckResult{}, err
-		}
-		if err := tx.Commit(ctx); err != nil {
-			return HealthcheckResult{}, err
-		}
-		return res, nil
 	}
 
 	rows, err := q.TransitionLeaseState(ctx, db.TransitionLeaseStateParams{
