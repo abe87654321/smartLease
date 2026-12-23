@@ -106,8 +106,10 @@ func TestAccountSettingsProviderChoiceRendersContractOptionsAndFiveChanges(t *te
 	if !strings.Contains(body, `title="Name chosen by the provider"`) {
 		t.Error("settings page missing provider-name title label")
 	}
-	// CSP / hidden identifier rules.
-	if strings.Contains(body, "<style") || strings.Contains(body, `style="`) || strings.Contains(body, "<script") {
+	// CSP / hidden identifier rules: no inline style/script; only the
+	// same-origin external account script is allowed.
+	if strings.Contains(body, "<style") || strings.Contains(body, `style="`) || strings.Contains(body, "<script>") ||
+		(strings.Contains(body, "<script") && !strings.Contains(body, `<script src="/account/static/account.js"`)) {
 		t.Error("settings page violates CSP rules (inline style/script)")
 	}
 	for _, bad := range []string{"owner_id", "ow_", "nd_", "pd_", "prober"} {

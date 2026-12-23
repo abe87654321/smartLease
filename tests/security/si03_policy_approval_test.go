@@ -29,6 +29,9 @@ func (s *si03PolicyStore) ApproveProposal(context.Context, policy.ApproveProposa
 	s.approveCalled = true
 	return policy.PolicyRecord{}, policy.ErrHumanApprovalRequired
 }
+func (s *si03PolicyStore) SetPolicyAsOwner(context.Context, policy.SetPolicyAsOwnerParams) (policy.PolicyRecord, error) {
+	return policy.PolicyRecord{}, policy.ErrHumanApprovalRequired
+}
 
 // SI-3: agent credentials can never approve policy proposals. Every policy
 // approval route is protected by agent auth (so the handler can reject the

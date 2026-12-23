@@ -43,6 +43,9 @@ var (
 	ErrProposalStale = errors.New("policy: proposal is stale")
 	// ErrAgentNotActive is returned when the agent is not active.
 	ErrAgentNotActive = errors.New("policy: agent is not active")
+	// ErrVersionConflict is returned when an owner policy edit is based on an
+	// old policy version.
+	ErrVersionConflict = errors.New("policy: version conflict")
 	// ErrHumanApprovalRequired is returned when a human_token is missing.
 	ErrHumanApprovalRequired = errors.New("policy: human approval required")
 	// ErrHumanTokenInvalid is returned when a human_token is unknown or bound
@@ -102,12 +105,26 @@ type ApproveProposalParams struct {
 	Now        time.Time
 }
 
+// SetPolicyAsOwnerParams is passed to Store.SetPolicyAsOwner atomically.
+type SetPolicyAsOwnerParams struct {
+	UserID                 string
+	AgentID                string
+	ExpectedVersion        int
+	SpendPerMonthMax       string
+	SpendPerLeaseMax       string
+	UsagePerLeasePerDayMax string
+	MaxConcurrentLeases    int
+	RenewalMode            string
+	Now                    time.Time
+}
+
 // Store is the persistence contract for policy reads, versions and proposals.
 type Store interface {
 	GetPolicyAgentContext(ctx context.Context, agentID string) (AgentContext, error)
 	GetLatestPolicy(ctx context.Context, agentID string) (PolicyRecord, error)
 	CreateProposal(ctx context.Context, params CreateProposalParams) error
 	ApproveProposal(ctx context.Context, params ApproveProposalParams) (PolicyRecord, error)
+	SetPolicyAsOwner(ctx context.Context, params SetPolicyAsOwnerParams) (PolicyRecord, error)
 }
 
 // Change is one server-computed policy field difference.
@@ -387,6 +404,28 @@ func (s *Service) Approve(ctx context.Context, proposalID, agentID, humanToken s
 		TokenHash:  tokenHash[:],
 		Now:        s.now().UTC(),
 	})
+	if err != nil {
+		return Policy{}, err
+	}
+	return Parse(rec.Body)
+}
+
+// SetPolicyAsOwner stores a direct owner change of the five limit fields. The
+// store resolves the agent through the user's wallet and writes the next
+// policy version, event and audit row atomically.
+func (s *Service) SetPolicyAsOwner(ctx context.Context, params SetPolicyAsOwnerParams) (Policy, error) {
+	params.UserID = strings.TrimSpace(params.UserID)
+	params.AgentID = strings.TrimSpace(params.AgentID)
+	if params.UserID == "" || params.AgentID == "" {
+		return Policy{}, ErrNotFound
+	}
+	if params.Now.IsZero() {
+		params.Now = s.now().UTC()
+	}
+	if params.ExpectedVersion < 0 {
+		return Policy{}, ErrVersionConflict
+	}
+	rec, err := s.store.SetPolicyAsOwner(ctx, params)
 	if err != nil {
 		return Policy{}, err
 	}

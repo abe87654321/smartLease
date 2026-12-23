@@ -5,13 +5,84 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Settings — smartLease</title>
 <link rel="stylesheet" href="/account/static/account.css">
+<script src="/account/static/account.js" defer></script>
 </head>
-<body>
+<body data-csrf="{{.CSRF}}">
 {{template "account_header" .}}
 <main class="account-main">
 <h1>Settings</h1>
 {{if .Error}}<p class="notice" role="alert">{{.Error}}</p>{{end}}
 {{if not .HasWallets}}{{template "account_no_wallet" .}}{{end}}
+<p id="status" role="status"></p>
+<section id="account-action-preview" class="action-preview" aria-live="polite" hidden></section>
+
+<section id="agents" aria-labelledby="agents-heading">
+<h2 id="agents-heading">Agents</h2>
+<p class="muted">The bar “Spent this month” uses the cap rule that blocks a new rental (charges by billing window, without credits), so it can differ a little from Billing.</p>
+{{if .Agents}}
+{{range .Agents}}
+<section class="agent-card" id="agent-{{.ID}}" aria-labelledby="agent-heading-{{.ID}}">
+<h3 id="agent-heading-{{.ID}}"><span class="provider-name">{{.Name}}</span> <span class="label">Name chosen by the agent</span></h3>
+<p class="muted">Key fingerprint <code>{{.KeyFingerprint}}</code> · added {{.Created}} · {{.StatusText}}</p>
+<div class="monthly-bar">
+<svg class="limit-bar" width="180" height="10" role="img" aria-label="{{.BarAria}}">
+<rect class="limit-track" x="0" y="0" width="180" height="10" rx="3"></rect>
+<rect class="limit-fill" x="0" y="0" width="{{.BarWidth}}" height="10" rx="3"></rect>
+</svg>
+<p class="muted">Spent this month {{.MonthlySpent}} {{.Limits.Currency}} of {{.MonthlyLimitText}}</p>
+</div>
+<dl class="limits">
+<dt>Monthly limit</dt><dd>{{.Limits.SpendPerMonthMax}} {{.Limits.Currency}}</dd>
+<dt>One rental</dt><dd>{{.Limits.SpendPerLeaseMax}} {{.Limits.Currency}}</dd>
+<dt>Token usage per day</dt><dd>{{.Limits.UsagePerLeasePerDayMax}} {{.Limits.Currency}}</dd>
+<dt>Rentals at once</dt><dd>{{.Limits.MaxConcurrentLeases}}</dd>
+<dt>Renewal</dt><dd>{{.RenewalModeLabel}}{{if .MaxCostPerRenewal}} — up to {{.MaxCostPerRenewal}} per renewal{{end}}</dd>
+</dl>
+{{if .CanChange}}
+<form id="limits-{{.ID}}" class="limits-form">
+<input type="hidden" name="_csrf" value="{{$.CSRF}}">
+<input type="hidden" name="agent_id" value="{{.ID}}">
+<h4>Change limits</h4>
+<label>Monthly limit <span class="muted">({{.Limits.Currency}})</span>
+<input type="text" inputmode="decimal" name="spend_per_month_max" value="{{.Limits.SpendPerMonthMax}}" required>
+</label>
+<label>One rental <span class="muted">({{.Limits.Currency}})</span>
+<input type="text" inputmode="decimal" name="spend_per_lease_max" value="{{.Limits.SpendPerLeaseMax}}" required>
+</label>
+<label>Token usage per day <span class="muted">({{.Limits.Currency}})</span>
+<input type="text" inputmode="decimal" name="usage_per_lease_per_day_max" value="{{.Limits.UsagePerLeasePerDayMax}}" required>
+</label>
+<label>Rentals at once
+<input type="text" inputmode="numeric" name="max_concurrent_leases" value="{{.Limits.MaxConcurrentLeases}}" required>
+</label>
+<label>Renewal
+<select name="renewal_mode">
+<option value="off"{{if eq .Limits.RenewalMode "off"}} selected{{end}}>Off</option>
+<option value="ask"{{if eq .Limits.RenewalMode "ask"}} selected{{end}}>Ask me first</option>
+<option value="auto"{{if eq .Limits.RenewalMode "auto"}} selected{{end}}>Automatic within limits</option>
+</select>
+</label>
+{{if eq .Limits.RenewalMode "auto"}}<p class="muted">Automatic renewal is limited to {{.Limits.MaxCostPerRenewal}} {{.Limits.Currency}} per renewal; that amount and the other renewal details are copied without change.</p>{{end}}
+<p class="muted">New limits apply to new spending. Rentals that are already running continue to their end date.</p>
+<button type="button" data-account-action="limits" data-form="limits-{{.ID}}">Change limits</button>
+</form>
+{{else}}
+<p class="muted">This agent is {{.StatusText}}. Limits can be changed when it is active.</p>
+{{end}}
+</section>
+{{end}}
+{{else}}
+<p class="muted">You have no active or frozen agents.</p>
+{{end}}
+{{if .RevokedAgents}}
+<details class="revoked-agents">
+<summary>Revoked agents ({{len .RevokedAgents}})</summary>
+<ul>
+{{range .RevokedAgents}}<li><span class="provider-name">{{.Name}}</span> <span class="label">Name chosen by the agent</span> — <code>{{.KeyFingerprint}}</code> · added {{.Created}} · Revoked</li>{{end}}
+</ul>
+</details>
+{{end}}
+</section>
 
 <section id="provider-choice" aria-labelledby="provider-choice-heading">
 <h2 id="provider-choice-heading">Provider choice</h2>

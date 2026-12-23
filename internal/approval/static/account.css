@@ -298,6 +298,79 @@ td {
   min-height: 1.25rem;
   width: 1.25rem;
 }
+.agent-card {
+  border: 1px solid var(--thin-line);
+  border-radius: 8px;
+  padding: 0.85rem 0.9rem;
+  margin: 1rem 0;
+}
+.agent-card h3 {
+  margin: 0 0 0.35rem;
+  overflow-wrap: anywhere;
+}
+.limit-bar {
+  display: block;
+}
+.limit-track {
+  fill: var(--thin-line);
+}
+.limit-fill {
+  fill: var(--chart-rental);
+}
+.limits {
+  display: grid;
+  grid-template-columns: minmax(10rem, max-content) 1fr;
+  gap: 0.25rem 0.75rem;
+}
+.limits dt {
+  color: var(--quiet);
+}
+.limits dd {
+  margin: 0;
+  font-variant-numeric: tabular-nums;
+}
+.limits-form {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+  margin-top: 0.85rem;
+}
+.limits-form h4 {
+  margin: 0 0 0.4rem;
+}
+.limits-form label {
+  display: block;
+  margin: 0.5rem 0;
+}
+.limits-form input,
+.limits-form select {
+  display: block;
+  width: 100%;
+  margin-top: 0.2rem;
+}
+.action-preview {
+  border: 1px solid var(--line);
+  background: var(--tint);
+  border-radius: 8px;
+  padding: 0.75rem 0.9rem;
+  margin: 0.75rem 0;
+}
+.preview-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+.revoked-agents {
+  margin: 0.75rem 0;
+}
+.revoked-agents summary {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  font-weight: 600;
+}
 @media (max-width: 720px) {
   .boxes {
     grid-template-columns: 1fr;

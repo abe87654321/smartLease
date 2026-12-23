@@ -40,6 +40,11 @@ type fakeAccountData struct {
 	routeChoiceCalls []AccountRouteChoiceInput
 	routeLockCalls   []AccountRouteLockInput
 	routeUsers       []string
+	agents           []AccountAgent
+	agentsErr        error
+	setLimitsCalls   []AccountLimitsInput
+	setLimitsUser    string
+	setLimitsErr     error
 }
 
 func (f *fakeAccountData) AccountWallets(_ context.Context, userID string) ([]AccountWallet, error) {
@@ -176,6 +181,66 @@ func (f *fakeAccountData) AccountSetRouteLock(_ context.Context, userID string, 
 		return *p, nil
 	}
 	return AccountRoutePreference{}, ErrConsoleNotFound
+}
+
+func (f *fakeAccountData) AccountAgents(_ context.Context, userID string) ([]AccountAgent, error) {
+	f.routeUsers = append(f.routeUsers, userID)
+	if f.agentsErr != nil {
+		return nil, f.agentsErr
+	}
+	return append([]AccountAgent(nil), f.agents...), nil
+}
+
+func (f *fakeAccountData) AccountAgentLimits(_ context.Context, userID, agentID string) (AccountAgentLimits, error) {
+	if f.agentsErr != nil {
+		return AccountAgentLimits{}, f.agentsErr
+	}
+	if agentID == "ag_other" {
+		return AccountAgentLimits{}, ErrConsoleNotFound
+	}
+	for _, a := range f.agents {
+		if a.ID == agentID {
+			if !a.HasPolicy {
+				return AccountAgentLimits{}, ErrConsoleConflict
+			}
+			return a.Limits, nil
+		}
+	}
+	return AccountAgentLimits{}, ErrConsoleNotFound
+}
+
+func (f *fakeAccountData) AccountSetLimits(_ context.Context, userID, agentID string, in AccountLimitsInput) (AccountAgentLimits, error) {
+	f.setLimitsUser = userID
+	f.setLimitsCalls = append(f.setLimitsCalls, in)
+	if f.setLimitsErr != nil {
+		return AccountAgentLimits{}, f.setLimitsErr
+	}
+	if agentID == "ag_other" {
+		return AccountAgentLimits{}, ErrConsoleNotFound
+	}
+	for i := range f.agents {
+		a := &f.agents[i]
+		if a.ID != agentID {
+			continue
+		}
+		if a.Status != "active" {
+			return AccountAgentLimits{}, ErrConsoleConflict
+		}
+		if a.Limits.PolicyVersion != in.ExpectedVersion {
+			return AccountAgentLimits{}, ErrConsoleConflict
+		}
+		a.Limits.SpendPerMonthMax = in.SpendPerMonthMax
+		a.Limits.SpendPerLeaseMax = in.SpendPerLeaseMax
+		a.Limits.UsagePerLeasePerDayMax = in.UsagePerLeasePerDayMax
+		a.Limits.MaxConcurrentLeases = in.MaxConcurrentLeases
+		a.Limits.RenewalMode = in.RenewalMode
+		a.Limits.PolicyVersion++
+		if a.Limits.Currency == "" {
+			a.Limits.Currency = "CNY"
+		}
+		return a.Limits, nil
+	}
+	return AccountAgentLimits{}, ErrConsoleNotFound
 }
 
 func newAccountTestHandler(t *testing.T, now *time.Time, ad AccountData) (*Handler, *Service, *fakeApprovalStore, *testBrowser) {

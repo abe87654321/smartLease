@@ -46,6 +46,20 @@ const (
 	// (C1-01): a discoverable passkey assertion that needs no pending device
 	// code and is never interchangeable with the /link login ceremony.
 	CeremonyAccountLogin = "account_login"
+	// CeremonyAccountAction is the customer account console fresh-passkey
+	// step-up for a settings change (C4-02..C4-04): limits, disconnect,
+	// passkey add/remove, recovery codes. The validated form values and
+	// expected state live in the signed session ceremony; finish runs them.
+	CeremonyAccountAction = "account_action"
+)
+
+// Account console action names (section 6.2 step-up targets).
+const (
+	AccountActionLimits        = "limits"
+	AccountActionDisconnect    = "disconnect"
+	AccountActionPasskeyRemove = "passkey_remove"
+	AccountActionPasskeyAdd    = "passkey_add"
+	AccountActionRecoveryCodes = "recovery_codes"
 )
 
 // Session is the signed stateless state of the approval web flow.
@@ -69,6 +83,27 @@ type Ceremony struct {
 	// Console is the B3-09 admin console action bound to the console_action
 	// ceremony (nil for the other kinds).
 	Console *PendingConsoleAction `json:"n,omitempty"`
+	// Account is the C4 customer console action bound to the account_action
+	// ceremony (nil for other kinds).
+	Account *PendingAccountAction `json:"q,omitempty"`
+}
+
+// PendingAccountAction is the server-validated customer console settings
+// change bound to the account_action step-up ceremony (section 6.2). Finish
+// runs these values from the signed session, never values sent with finish.
+// The cookie is readable by its owner and never carries recovery codes or
+// tokens.
+type PendingAccountAction struct {
+	Action                 string `json:"a"`
+	AgentID                string `json:"g,omitempty"`
+	ExpectedVersion        int    `json:"v,omitempty"`
+	SpendPerMonthMax       string `json:"m,omitempty"`
+	SpendPerLeaseMax       string `json:"l,omitempty"`
+	UsagePerLeasePerDayMax string `json:"d,omitempty"`
+	MaxConcurrentLeases    int    `json:"c,omitempty"`
+	RenewalMode            string `json:"r,omitempty"`
+	PasskeyID              string `json:"p,omitempty"`
+	RecoveryHighestID      int64  `json:"h,omitempty"`
 }
 
 // PendingConsoleAction is the server-validated admin console action bound to

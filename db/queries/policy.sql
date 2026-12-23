@@ -6,6 +6,16 @@ FROM agents a
 JOIN wallets w ON w.id = a.wallet_id
 WHERE a.id = $1;
 
+-- name: GetOwnerPolicyAgentForUpdate :one
+-- C4-02: owner-scoped agent load for a direct limits change. The join checks
+-- the agent's wallet belongs to the session user; another user's agent is
+-- the same no-row 404. Locks the agent row (first lock) before its policy.
+SELECT a.id, a.wallet_id, a.status AS agent_status, w.user_id, w.currency, w.region_id
+FROM agents a
+JOIN wallets w ON w.id = a.wallet_id
+WHERE a.id = $1 AND w.user_id = $2
+FOR UPDATE OF a;
+
 -- name: GetLatestPolicyForAgentForUpdate :one
 SELECT id, version, agent_id, body, body_hash, approved_at
 FROM policies

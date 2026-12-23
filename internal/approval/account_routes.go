@@ -86,12 +86,15 @@ type AccountRouteLockInput struct {
 }
 
 type accountSettingsView struct {
-	CSRF       string
-	Active     string
-	Wallets    []AccountWallet
-	HasWallets bool
-	Routes     []accountRouteContractView
-	Error      string
+	CSRF          string
+	Active        string
+	Wallets       []AccountWallet
+	HasWallets    bool
+	Agents        []accountAgentView
+	RevokedAgents []accountAgentView
+	HasAgents     bool
+	Routes        []accountRouteContractView
+	Error         string
 }
 
 type accountRouteContractView struct {
@@ -132,10 +135,16 @@ func (h *Handler) accountSettingsView(r *http.Request, s *Session, errorText str
 	if err != nil {
 		return accountSettingsView{}, err
 	}
+	agents, err := h.account.AccountAgents(r.Context(), s.UserID)
+	if err != nil {
+		return accountSettingsView{}, err
+	}
 	view := accountSettingsView{
 		CSRF: s.CSRF, Active: "settings", Wallets: wallets,
 		HasWallets: len(wallets) > 0, Error: errorText,
 	}
+	view.Agents, view.RevokedAgents = buildAccountAgentViews(agents)
+	view.HasAgents = len(view.Agents) > 0 || len(view.RevokedAgents) > 0
 	for _, c := range routes.Contracts {
 		view.Routes = append(view.Routes, buildAccountRouteView(c))
 	}

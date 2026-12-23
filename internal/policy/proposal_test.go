@@ -17,6 +17,9 @@ type fakeStore struct {
 	approveCall *ApproveProposalParams
 	approved    PolicyRecord
 	approveErr  error
+	ownerCall   *SetPolicyAsOwnerParams
+	ownerRec    PolicyRecord
+	ownerErr    error
 }
 
 func (f *fakeStore) GetPolicyAgentContext(context.Context, string) (AgentContext, error) {
@@ -34,6 +37,11 @@ func (f *fakeStore) ApproveProposal(_ context.Context, p ApproveProposalParams) 
 	cp := p
 	f.approveCall = &cp
 	return f.approved, f.approveErr
+}
+func (f *fakeStore) SetPolicyAsOwner(_ context.Context, p SetPolicyAsOwnerParams) (PolicyRecord, error) {
+	cp := p
+	f.ownerCall = &cp
+	return f.ownerRec, f.ownerErr
 }
 
 func validCurrentPolicy() Policy {

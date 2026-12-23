@@ -138,6 +138,45 @@ func (q *Queries) GetLatestPolicyForAgentForUpdate(ctx context.Context, agentID 
 	return i, err
 }
 
+const getOwnerPolicyAgentForUpdate = `-- name: GetOwnerPolicyAgentForUpdate :one
+SELECT a.id, a.wallet_id, a.status AS agent_status, w.user_id, w.currency, w.region_id
+FROM agents a
+JOIN wallets w ON w.id = a.wallet_id
+WHERE a.id = $1 AND w.user_id = $2
+FOR UPDATE OF a
+`
+
+type GetOwnerPolicyAgentForUpdateParams struct {
+	ID     string
+	UserID string
+}
+
+type GetOwnerPolicyAgentForUpdateRow struct {
+	ID          string
+	WalletID    string
+	AgentStatus string
+	UserID      string
+	Currency    string
+	RegionID    string
+}
+
+// C4-02: owner-scoped agent load for a direct limits change. The join checks
+// the agent's wallet belongs to the session user; another user's agent is
+// the same no-row 404. Locks the agent row (first lock) before its policy.
+func (q *Queries) GetOwnerPolicyAgentForUpdate(ctx context.Context, arg GetOwnerPolicyAgentForUpdateParams) (GetOwnerPolicyAgentForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getOwnerPolicyAgentForUpdate, arg.ID, arg.UserID)
+	var i GetOwnerPolicyAgentForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.WalletID,
+		&i.AgentStatus,
+		&i.UserID,
+		&i.Currency,
+		&i.RegionID,
+	)
+	return i, err
+}
+
 const getPolicyProposalForUpdate = `-- name: GetPolicyProposalForUpdate :one
 SELECT id, agent_id, body, status, created_at, expires_at
 FROM policy_proposals

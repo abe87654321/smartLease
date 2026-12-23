@@ -57,6 +57,9 @@ func (s *walletPolicyStore) CreateProposal(context.Context, policy.CreateProposa
 func (s *walletPolicyStore) ApproveProposal(context.Context, policy.ApproveProposalParams) (policy.PolicyRecord, error) {
 	return policy.PolicyRecord{}, errors.New("not implemented")
 }
+func (s *walletPolicyStore) SetPolicyAsOwner(context.Context, policy.SetPolicyAsOwnerParams) (policy.PolicyRecord, error) {
+	return policy.PolicyRecord{}, errors.New("not implemented")
+}
 
 func defaultWalletPolicy() policy.Policy {
 	return policy.Policy{

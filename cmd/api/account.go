@@ -16,7 +16,9 @@ import (
 	"github.com/ql/compute-lease/internal/account"
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/db"
+	"github.com/ql/compute-lease/internal/money"
 	perfpkg "github.com/ql/compute-lease/internal/perf"
+	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
 	"github.com/ql/compute-lease/internal/tokenflow"
@@ -36,13 +38,30 @@ type accountRouteService interface {
 	SetRouteLock(ctx context.Context, in tokenflow.OwnerLockInput) (tokenflow.PreferenceView, error)
 }
 
+type accountPolicyService interface {
+	SetPolicyAsOwner(ctx context.Context, params policy.SetPolicyAsOwnerParams) (policy.Policy, error)
+}
+
+type accountAgentSource interface {
+	ListAccountAgents(ctx context.Context, userID string, now time.Time) ([]db.AccountAgentRecord, error)
+}
+
 type accountData struct {
 	store   approval.Store
 	svc     *account.Service
 	catalog *pricing.Catalog
 	perf    accountPerfStore
 	tokens  accountRouteService
+	policy  accountPolicyService
+	agents  accountAgentSource
 	now     func() time.Time
+}
+
+func (a accountData) nowTime() time.Time {
+	if a.now != nil {
+		return a.now()
+	}
+	return time.Now()
 }
 
 func (a accountData) AccountWallets(ctx context.Context, userID string) ([]approval.AccountWallet, error) {
@@ -395,4 +414,93 @@ func (a accountData) AccountSetRouteLock(ctx context.Context, userID string, in 
 		return approval.AccountRoutePreference{}, mapAccountRouteError(err)
 	}
 	return toApprovalRoutePreference(saved), nil
+}
+
+func toAccountAgentLimits(p policy.Policy) approval.AccountAgentLimits {
+	return approval.AccountAgentLimits{
+		Currency: p.Currency, SpendPerMonthMax: p.Caps.SpendPerMonthMax,
+		SpendPerLeaseMax:       p.Caps.SpendPerLeaseMax,
+		UsagePerLeasePerDayMax: p.Caps.UsagePerLeasePerDayMax,
+		MaxConcurrentLeases:    p.Caps.MaxConcurrentLeases,
+		RenewalMode:            p.Renewal.Mode,
+		MaxCostPerRenewal:      p.Renewal.MaxCostPerRenewal,
+		PolicyVersion:          p.Version,
+	}
+}
+
+func mapAccountPolicyError(err error) error {
+	switch {
+	case errors.Is(err, policy.ErrNotFound):
+		return approval.ErrConsoleNotFound
+	case errors.Is(err, policy.ErrVersionConflict),
+		errors.Is(err, policy.ErrProposalStale),
+		errors.Is(err, policy.ErrAgentNotActive):
+		return approval.ErrConsoleConflict
+	case errors.Is(err, policy.ErrInvalidPolicy):
+		return approval.ErrConsoleInvalid
+	default:
+		return err
+	}
+}
+
+func (a accountData) AccountAgents(ctx context.Context, userID string) ([]approval.AccountAgent, error) {
+	if a.agents == nil {
+		return nil, nil
+	}
+	rows, err := a.agents.ListAccountAgents(ctx, userID, a.nowTime())
+	if err != nil {
+		return nil, err
+	}
+	out := make([]approval.AccountAgent, 0, len(rows))
+	for _, r := range rows {
+		spent := r.MonthlySpent
+		if amt, perr := money.Parse(spent, r.Currency); perr == nil {
+			spent = amt.ValueString()
+		}
+		item := approval.AccountAgent{
+			ID: r.ID, WalletID: r.WalletID, Region: r.RegionID,
+			DisplayName: r.DisplayName, KeyFingerprint: r.KeyFp,
+			Status: r.Status, CreatedAt: r.CreatedAt, RevokedAt: r.RevokedAt,
+			MonthlySpent: spent, HasPolicy: r.HasPolicy,
+		}
+		if r.HasPolicy {
+			item.Limits = toAccountAgentLimits(r.Policy)
+		}
+		out = append(out, item)
+	}
+	return out, nil
+}
+
+func (a accountData) AccountAgentLimits(ctx context.Context, userID, agentID string) (approval.AccountAgentLimits, error) {
+	agents, err := a.AccountAgents(ctx, userID)
+	if err != nil {
+		return approval.AccountAgentLimits{}, err
+	}
+	for _, ag := range agents {
+		if ag.ID == agentID {
+			if !ag.HasPolicy {
+				return approval.AccountAgentLimits{}, approval.ErrConsoleConflict
+			}
+			return ag.Limits, nil
+		}
+	}
+	return approval.AccountAgentLimits{}, approval.ErrConsoleNotFound
+}
+
+func (a accountData) AccountSetLimits(ctx context.Context, userID, agentID string, in approval.AccountLimitsInput) (approval.AccountAgentLimits, error) {
+	if a.policy == nil {
+		return approval.AccountAgentLimits{}, approval.ErrConsoleNotFound
+	}
+	pol, err := a.policy.SetPolicyAsOwner(ctx, policy.SetPolicyAsOwnerParams{
+		UserID: userID, AgentID: agentID, ExpectedVersion: in.ExpectedVersion,
+		SpendPerMonthMax: in.SpendPerMonthMax, SpendPerLeaseMax: in.SpendPerLeaseMax,
+		UsagePerLeasePerDayMax: in.UsagePerLeasePerDayMax,
+		MaxConcurrentLeases:    in.MaxConcurrentLeases,
+		RenewalMode:            in.RenewalMode,
+		Now:                    a.nowTime().UTC(),
+	})
+	if err != nil {
+		return approval.AccountAgentLimits{}, mapAccountPolicyError(err)
+	}
+	return toAccountAgentLimits(pol), nil
 }

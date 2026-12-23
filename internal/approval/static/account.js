@@ -121,4 +121,123 @@
         });
     });
   }
+
+  function clearElement(el) {
+    while (el.firstChild) {
+      el.removeChild(el.firstChild);
+    }
+  }
+
+  function textEl(tag, text, className) {
+    var el = document.createElement(tag);
+    el.textContent = text;
+    if (className) {
+      el.className = className;
+    }
+    return el;
+  }
+
+  function showAccountPreview(preview, options, base, actionButton) {
+    var box = document.getElementById("account-action-preview");
+    if (!box) {
+      return;
+    }
+    clearElement(box);
+    box.hidden = false;
+    box.appendChild(textEl("h2", preview.title || "Confirm change"));
+    if (preview.agentName) {
+      var agentLine = preview.agentName + (preview.agentNameUntrusted ? " (Name chosen by the agent)" : "");
+      box.appendChild(textEl("p", "Agent: " + agentLine));
+    }
+    var wrap = document.createElement("div");
+    wrap.className = "table-wrap";
+    var table = document.createElement("table");
+    var thead = document.createElement("thead");
+    var hrow = document.createElement("tr");
+    hrow.appendChild(textEl("th", "Setting"));
+    hrow.appendChild(textEl("th", "Now"));
+    hrow.appendChild(textEl("th", "New"));
+    thead.appendChild(hrow);
+    table.appendChild(thead);
+    var tbody = document.createElement("tbody");
+    var rows = preview.rows || [];
+    for (var i = 0; i < rows.length; i++) {
+      var tr = document.createElement("tr");
+      tr.appendChild(textEl("td", rows[i].label));
+      tr.appendChild(textEl("td", rows[i].old));
+      tr.appendChild(textEl("td", rows[i].new));
+      tbody.appendChild(tr);
+    }
+    table.appendChild(tbody);
+    wrap.appendChild(table);
+    box.appendChild(wrap);
+    if (preview.note) {
+      box.appendChild(textEl("p", preview.note, "muted"));
+    }
+    var actions = document.createElement("div");
+    actions.className = "preview-actions";
+    var confirmBtn = textEl("button", "Confirm with passkey");
+    confirmBtn.type = "button";
+    var cancelBtn = textEl("button", "Cancel", "secondary");
+    cancelBtn.type = "button";
+    actions.appendChild(confirmBtn);
+    actions.appendChild(cancelBtn);
+    box.appendChild(actions);
+    cancelBtn.addEventListener("click", function () {
+      box.hidden = true;
+      clearElement(box);
+      setStatus("");
+      if (actionButton) {
+        actionButton.disabled = false;
+      }
+    });
+    confirmBtn.addEventListener("click", function () {
+      confirmBtn.disabled = true;
+      cancelBtn.disabled = true;
+      setStatus("Confirm with your passkey…");
+      prepareAssertion(options)
+        .then(function (cred) {
+          return post(base + "/finish", JSON.stringify(credentialToJSON(cred)), "application/json");
+        })
+        .then(function () {
+          window.location.reload();
+        })
+        .catch(function (err) {
+          setStatus("Change failed: " + err.message);
+          confirmBtn.disabled = false;
+          cancelBtn.disabled = false;
+          if (actionButton) {
+            actionButton.disabled = false;
+          }
+        });
+    });
+  }
+
+  var actionButtons = document.querySelectorAll("button[data-account-action]");
+  for (var ai = 0; ai < actionButtons.length; ai++) {
+    (function (btn) {
+      btn.addEventListener("click", function () {
+        var action = btn.dataset.accountAction;
+        var form = document.getElementById(btn.dataset.form);
+        var base = "/account/action/" + encodeURIComponent(action);
+        var body = form ? new URLSearchParams(new FormData(form)).toString() : "";
+        btn.disabled = true;
+        setStatus("Preparing change…");
+        post(base + "/begin", body, "application/x-www-form-urlencoded")
+          .then(function (options) {
+            if (!options.preview) {
+              setStatus("Nothing to preview.");
+              btn.disabled = false;
+              return;
+            }
+            setStatus("Check the old and new values, then confirm with your passkey.");
+            showAccountPreview(options.preview, options, base, btn);
+          })
+          .catch(function (err) {
+            setStatus("Change failed: " + err.message);
+            btn.disabled = false;
+          });
+      });
+    })(actionButtons[ai]);
+  }
 })();

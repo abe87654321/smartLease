@@ -361,6 +361,130 @@ func (s *Store) ApproveProposal(ctx context.Context, params policy.ApprovePropos
 	}, nil
 }
 
+// SetPolicyAsOwner implements policy.Store for the customer account console
+// (C4-02): in one transaction lock the agent through the user's wallet, require
+// an active agent, lock the latest policy and compare the expected version,
+// copy the stored policy changing only the five owner fields, build the next
+// version with policy.ApplyProposal, write the row with the same policy id,
+// emit policy.changed and an audit row with the user id.
+func (s *Store) SetPolicyAsOwner(ctx context.Context, params policy.SetPolicyAsOwnerParams) (policy.PolicyRecord, error) {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+
+	agent, err := q.GetOwnerPolicyAgentForUpdate(ctx, GetOwnerPolicyAgentForUpdateParams{
+		ID: params.AgentID, UserID: params.UserID,
+	})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return policy.PolicyRecord{}, policy.ErrNotFound
+		}
+		return policy.PolicyRecord{}, err
+	}
+	if agent.AgentStatus != "active" {
+		return policy.PolicyRecord{}, policy.ErrAgentNotActive
+	}
+	latest, err := q.GetLatestPolicyForAgentForUpdate(ctx, params.AgentID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return policy.PolicyRecord{}, policy.ErrNotFound
+		}
+		return policy.PolicyRecord{}, err
+	}
+	if int(latest.Version) != params.ExpectedVersion {
+		return policy.PolicyRecord{}, policy.ErrVersionConflict
+	}
+	current, err := policy.Parse(latest.Body)
+	if err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	if current.Currency != agent.Currency || current.Agent != agent.ID {
+		return policy.PolicyRecord{}, policy.ErrInvalidPolicy
+	}
+	limits, err := policy.NormalizeOwnerLimits(agent.Currency, policy.OwnerLimitsInput{
+		SpendPerMonthMax:       params.SpendPerMonthMax,
+		SpendPerLeaseMax:       params.SpendPerLeaseMax,
+		UsagePerLeasePerDayMax: params.UsagePerLeasePerDayMax,
+		MaxConcurrentLeases:    params.MaxConcurrentLeases,
+		RenewalMode:            params.RenewalMode,
+	})
+	if err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	proposed := current
+	proposed.Caps.SpendPerMonthMax = limits.SpendPerMonthMax
+	proposed.Caps.SpendPerLeaseMax = limits.SpendPerLeaseMax
+	proposed.Caps.UsagePerLeasePerDayMax = limits.UsagePerLeasePerDayMax
+	proposed.Caps.MaxConcurrentLeases = limits.MaxConcurrentLeases
+	proposed.Renewal.Mode = limits.RenewalMode
+	next, err := policy.ApplyProposal(current, proposed)
+	if err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	body, bodyHash, err := policy.CanonicalBody(next)
+	if err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	now := params.Now.UTC()
+	if err := q.InsertPolicy(ctx, InsertPolicyParams{
+		ID:         latest.ID,
+		Version:    int32(next.Version),
+		AgentID:    agent.ID,
+		Body:       body,
+		BodyHash:   bodyHash[:],
+		ApprovedAt: ts(now),
+	}); err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	payload, err := json.Marshal(struct {
+		PolicyID   string `json:"policy_id"`
+		Version    int    `json:"version"`
+		PolicyHash string `json:"policy_hash"`
+		ChangedBy  string `json:"changed_by"`
+	}{
+		PolicyID:   latest.ID,
+		Version:    next.Version,
+		PolicyHash: "sha256:" + hex.EncodeToString(bodyHash[:]),
+		ChangedBy:  "owner",
+	})
+	if err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	if err := q.InsertEvent(ctx, InsertEventParams{
+		WalletID:  agent.WalletID,
+		AgentID:   nullableText(agent.ID),
+		Type:      "policy.changed",
+		Payload:   payload,
+		CreatedAt: ts(now),
+	}); err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		AgentID:      nullableText(agent.ID),
+		UserID:       nullableText(agent.UserID),
+		Action:       "policy.changed",
+		ParamsDigest: bodyHash[:],
+		Result:       nullableText("owner_updated"),
+		CreatedAt:    ts(now),
+	}); err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return policy.PolicyRecord{}, err
+	}
+	return policy.PolicyRecord{
+		ID:         latest.ID,
+		Version:    next.Version,
+		AgentID:    agent.ID,
+		Body:       append([]byte(nil), body...),
+		BodyHash:   bodyHash,
+		ApprovedAt: now,
+	}, nil
+}
+
 func recordHash(b []byte) ([32]byte, error) {
 	var out [32]byte
 	if len(b) != 32 {

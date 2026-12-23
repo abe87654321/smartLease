@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -64,6 +65,10 @@ func (f *fakePolicyStore) ApproveProposal(_ context.Context, p policy.ApprovePro
 		ver = f.current.Version + 1
 	}
 	return policy.PolicyRecord{ID: f.current.ID, Version: ver, AgentID: f.agent.AgentID, Body: f.nextBody, BodyHash: f.nextHash, ApprovedAt: time.Date(2026, 12, 17, 11, 0, 0, 0, time.UTC)}, nil
+}
+
+func (f *fakePolicyStore) SetPolicyAsOwner(context.Context, policy.SetPolicyAsOwnerParams) (policy.PolicyRecord, error) {
+	return policy.PolicyRecord{}, errors.New("not implemented")
 }
 
 type policyTestEnv struct {

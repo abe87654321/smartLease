@@ -1,0 +1,381 @@
+package approval
+
+// Customer account console C4-02: Settings agents and the fresh-passkey
+// change-limits step-up (docs/CUSTOMER-CONSOLE-BUILD.md §4.6/§6.2/§7 C4-02).
+//
+// The generic /account/action/{action}/begin|finish routes carry a validated
+// PendingAccountAction in the signed session ceremony. Finish runs only the
+// values from that ceremony (never form values sent with finish) and re-checks
+// the expected state atomically in the backend store.
+
+import (
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/go-webauthn/webauthn/protocol"
+	"github.com/shopspring/decimal"
+
+	"github.com/ql/compute-lease/internal/policy"
+)
+
+// AccountAgentLimits is the current owner-editable policy state for one agent.
+type AccountAgentLimits struct {
+	Currency               string
+	SpendPerMonthMax       string
+	SpendPerLeaseMax       string
+	UsagePerLeasePerDayMax string
+	MaxConcurrentLeases    int
+	RenewalMode            string
+	MaxCostPerRenewal      string
+	PolicyVersion          int
+}
+
+// AccountAgent is one owned agent shown in Settings.
+type AccountAgent struct {
+	ID             string
+	WalletID       string
+	Region         string
+	DisplayName    string
+	KeyFingerprint string
+	Status         string
+	CreatedAt      time.Time
+	RevokedAt      time.Time
+	MonthlySpent   string
+	HasPolicy      bool
+	Limits         AccountAgentLimits
+}
+
+// AccountLimitsInput is the owner's direct limits change (values from the
+// validated session ceremony).
+type AccountLimitsInput struct {
+	AgentID                string
+	SpendPerMonthMax       string
+	SpendPerLeaseMax       string
+	UsagePerLeasePerDayMax string
+	MaxConcurrentLeases    int
+	RenewalMode            string
+	ExpectedVersion        int
+}
+
+type accountAgentView struct {
+	ID                string
+	Name              string
+	KeyFingerprint    string
+	Created           string
+	Status            string
+	StatusText        string
+	CanChange         bool
+	Limits            AccountAgentLimits
+	MonthlySpent      string
+	MonthlyLimitText  string
+	BarWidth          int
+	BarAria           string
+	RenewalModeLabel  string
+	MaxCostPerRenewal string
+}
+
+type accountActionPreview struct {
+	Action             string              `json:"action"`
+	Title              string              `json:"title"`
+	AgentName          string              `json:"agentName,omitempty"`
+	AgentNameUntrusted bool                `json:"agentNameUntrusted,omitempty"`
+	Currency           string              `json:"currency,omitempty"`
+	Rows               []accountPreviewRow `json:"rows"`
+	Note               string              `json:"note,omitempty"`
+}
+
+type accountPreviewRow struct {
+	Label string `json:"label"`
+	Old   string `json:"old"`
+	New   string `json:"new"`
+}
+
+type accountActionBeginResponse struct {
+	*protocol.CredentialAssertion
+	Preview accountActionPreview `json:"preview"`
+}
+
+func renewalModeLabel(mode string) string {
+	switch mode {
+	case policy.RenewalOff:
+		return "Off"
+	case policy.RenewalAsk:
+		return "Ask me first"
+	case policy.RenewalAuto:
+		return "Automatic within limits"
+	default:
+		return mode
+	}
+}
+
+func statusLabel(status string) string {
+	switch status {
+	case "active":
+		return "Active"
+	case "frozen":
+		return "Frozen"
+	case "revoked":
+		return "Revoked"
+	default:
+		return status
+	}
+}
+
+func buildAccountAgentViews(agents []AccountAgent) ([]accountAgentView, []accountAgentView) {
+	active := make([]accountAgentView, 0, len(agents))
+	revoked := make([]accountAgentView, 0)
+	for _, a := range agents {
+		view := accountAgentView{
+			ID: a.ID, Name: a.DisplayName, KeyFingerprint: a.KeyFingerprint,
+			Status: a.Status, StatusText: statusLabel(a.Status), Limits: a.Limits,
+			MonthlySpent: a.MonthlySpent, CanChange: a.Status == "active",
+			RenewalModeLabel: renewalModeLabel(a.Limits.RenewalMode),
+		}
+		if !a.CreatedAt.IsZero() {
+			view.Created = a.CreatedAt.UTC().Format("2006-01-02")
+		}
+		if view.MonthlySpent == "" {
+			view.MonthlySpent = "0.00"
+		}
+		view.MonthlyLimitText = a.Limits.SpendPerMonthMax + " " + a.Limits.Currency
+		if a.Limits.RenewalMode == policy.RenewalAuto {
+			view.MaxCostPerRenewal = a.Limits.MaxCostPerRenewal + " " + a.Limits.Currency
+		}
+		spent := parseDecimalAmount(view.MonthlySpent)
+		limit := parseDecimalAmount(a.Limits.SpendPerMonthMax)
+		view.BarAria = "Spent this month " + view.MonthlySpent + " of " + view.MonthlyLimitText
+		if limit.IsPositive() && spent.IsPositive() {
+			ratio := spent.Div(limit)
+			if ratio.GreaterThan(decimal.NewFromInt(1)) {
+				ratio = decimal.NewFromInt(1)
+			}
+			view.BarWidth = int(ratio.Mul(decimal.NewFromInt(180)).IntPart())
+			if view.BarWidth < 2 {
+				view.BarWidth = 2
+			}
+		}
+		if a.Status == "revoked" {
+			revoked = append(revoked, view)
+		} else {
+			active = append(active, view)
+		}
+	}
+	return active, revoked
+}
+
+func formFirst(r *http.Request, names ...string) string {
+	for _, n := range names {
+		if v := strings.TrimSpace(r.PostFormValue(n)); v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func buildLimitsPreview(cur AccountAgentLimits, agentName string, pending *PendingAccountAction) accountActionPreview {
+	row := func(label, old, new string) accountPreviewRow {
+		return accountPreviewRow{Label: label, Old: old, New: new}
+	}
+	currency := cur.Currency
+	rows := []accountPreviewRow{
+		row("Monthly limit", cur.SpendPerMonthMax+" "+currency, pending.SpendPerMonthMax+" "+currency),
+		row("One rental", cur.SpendPerLeaseMax+" "+currency, pending.SpendPerLeaseMax+" "+currency),
+		row("Token usage per day", cur.UsagePerLeasePerDayMax+" "+currency, pending.UsagePerLeasePerDayMax+" "+currency),
+		row("Rentals at once", strconv.Itoa(cur.MaxConcurrentLeases), strconv.Itoa(pending.MaxConcurrentLeases)),
+		row("Renewal", renewalModeLabel(cur.RenewalMode), renewalModeLabel(pending.RenewalMode)),
+	}
+	return accountActionPreview{
+		Action: AccountActionLimits, Title: "Change limits",
+		AgentName: agentName, AgentNameUntrusted: true, Currency: currency,
+		Rows: rows,
+		Note: "Everything else in the policy (top-up, notifications, confirmations and renewal details) stays the same. New limits apply to new spending. Rentals that are already running continue to their end date.",
+	}
+}
+
+func accountActionErrorPublic(status int) string {
+	switch status {
+	case http.StatusNotFound:
+		return "That agent was not found."
+	case http.StatusConflict:
+		return "That change conflicts with the current settings. Reload the page and try again."
+	case http.StatusBadRequest:
+		return "That request could not be processed."
+	case http.StatusUnauthorized:
+		return "passkey verification failed"
+	default:
+		return "internal error"
+	}
+}
+
+func parseAccountInt(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, fmt.Errorf("missing value")
+	}
+	v, err := strconv.Atoi(raw)
+	if err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+// handleAccountActionBegin serves POST /account/action/{action}/begin.
+func (h *Handler) handleAccountActionBegin(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.accountSignedIn(w, r)
+	if !ok {
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 16<<10)
+	if err := r.ParseForm(); err != nil {
+		writeJSONError(w, http.StatusBadRequest, "invalid form")
+		return
+	}
+	if !consoleFormCSRF(w, r, s) {
+		return
+	}
+	action := strings.TrimSpace(r.PathValue("action"))
+	switch action {
+	case AccountActionLimits:
+		agentID := formFirst(r, "agent_id")
+		if agentID == "" {
+			writeJSONError(w, http.StatusBadRequest, "agent id required")
+			return
+		}
+		cur, err := h.account.AccountAgentLimits(r.Context(), s.UserID, agentID)
+		if err != nil {
+			status := accountRouteStatus(err)
+			if status == http.StatusInternalServerError {
+				writeJSONError(w, status, "internal error")
+				return
+			}
+			writeJSONError(w, status, accountActionErrorPublic(status))
+			return
+		}
+		maxConcurrent, err := parseAccountInt(formFirst(r, "max_concurrent_leases", "rentals_at_once"))
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "rentals at once must be a whole number")
+			return
+		}
+		norm, err := policy.NormalizeOwnerLimits(cur.Currency, policy.OwnerLimitsInput{
+			SpendPerMonthMax:       formFirst(r, "spend_per_month_max", "monthly_limit"),
+			SpendPerLeaseMax:       formFirst(r, "spend_per_lease_max", "one_rental_limit", "per_lease_max"),
+			UsagePerLeasePerDayMax: formFirst(r, "usage_per_lease_per_day_max", "usage_per_day_max", "daily_token_limit"),
+			MaxConcurrentLeases:    maxConcurrent,
+			RenewalMode:            formFirst(r, "renewal_mode", "renewal"),
+		})
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "Enter non-negative amounts in "+cur.Currency+" and a valid renewal choice.")
+			return
+		}
+		pending := &PendingAccountAction{
+			Action:                 AccountActionLimits,
+			AgentID:                agentID,
+			ExpectedVersion:        cur.PolicyVersion,
+			SpendPerMonthMax:       norm.SpendPerMonthMax,
+			SpendPerLeaseMax:       norm.SpendPerLeaseMax,
+			UsagePerLeasePerDayMax: norm.UsagePerLeasePerDayMax,
+			MaxConcurrentLeases:    norm.MaxConcurrentLeases,
+			RenewalMode:            norm.RenewalMode,
+		}
+		assertion, sd, err := h.svc.StartAssertion(r.Context(), s.UserID)
+		if err != nil {
+			status := approvalErrorStatus(err)
+			writeJSONError(w, status, publicErrorMessage(status, err))
+			return
+		}
+		s.Ceremony = &Ceremony{
+			Kind: CeremonyAccountAction, UserID: s.UserID, WebAuthn: sd, Account: pending,
+		}
+		if err := h.saveSession(w, s); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		// The preview uses the agent display name only for this signed-in
+		// owner; the browser writes it with textContent (never innerHTML).
+		agentName := ""
+		if agents, aerr := h.account.AccountAgents(r.Context(), s.UserID); aerr == nil {
+			for _, a := range agents {
+				if a.ID == agentID {
+					agentName = a.DisplayName
+					break
+				}
+			}
+		}
+		writeJSON(w, http.StatusOK, accountActionBeginResponse{
+			CredentialAssertion: assertion,
+			Preview:             buildLimitsPreview(cur, agentName, pending),
+		})
+	default:
+		writeJSONError(w, http.StatusBadRequest, "unknown account action")
+	}
+}
+
+// handleAccountActionFinish serves POST /account/action/{action}/finish.
+func (h *Handler) handleAccountActionFinish(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.accountSignedIn(w, r)
+	if !ok {
+		return
+	}
+	if !consoleFormCSRF(w, r, s) {
+		return
+	}
+	action := strings.TrimSpace(r.PathValue("action"))
+	if s.UserID == "" || s.Ceremony == nil || s.Ceremony.Kind != CeremonyAccountAction ||
+		s.Ceremony.WebAuthn == nil || s.Ceremony.UserID != s.UserID ||
+		s.Ceremony.Account == nil || s.Ceremony.Account.Action != action {
+		writeJSONError(w, http.StatusBadRequest, "no account action in progress")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := h.svc.FinishAssertion(r.Context(), s.UserID, *s.Ceremony.WebAuthn, r); err != nil {
+		status := approvalErrorStatus(err)
+		writeJSONError(w, status, publicErrorMessage(status, err))
+		return
+	}
+	pending := s.Ceremony.Account
+	// The ceremony is single-use from this response on; the backend re-checks
+	// its expected state inside the write transaction so a replayed old cookie
+	// cannot apply the change twice.
+	s.Ceremony = nil
+	err := h.runAccountAction(r, s.UserID, pending)
+	if err != nil {
+		_ = h.saveSession(w, s)
+		status := accountRouteStatus(err)
+		if status == http.StatusInternalServerError {
+			writeJSONError(w, status, "internal error")
+			return
+		}
+		writeJSONError(w, status, accountActionErrorPublic(status))
+		return
+	}
+	if err := h.saveSession(w, s); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"status": "ok", "action": action, "next": "/account/settings",
+	})
+}
+
+func (h *Handler) runAccountAction(r *http.Request, userID string, pending *PendingAccountAction) error {
+	ctx := r.Context()
+	switch pending.Action {
+	case AccountActionLimits:
+		_, err := h.account.AccountSetLimits(ctx, userID, pending.AgentID, AccountLimitsInput{
+			AgentID:                pending.AgentID,
+			SpendPerMonthMax:       pending.SpendPerMonthMax,
+			SpendPerLeaseMax:       pending.SpendPerLeaseMax,
+			UsagePerLeasePerDayMax: pending.UsagePerLeasePerDayMax,
+			MaxConcurrentLeases:    pending.MaxConcurrentLeases,
+			RenewalMode:            pending.RenewalMode,
+			ExpectedVersion:        pending.ExpectedVersion,
+		})
+		return err
+	default:
+		return errors.New("approval: unknown account action")
+	}
+}

@@ -478,20 +478,6 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	if err != nil {
 		return nil, fmt.Errorf("catalog seed: %w", err)
 	}
-	// Customer account console (C1-01): keep /account routes unregistered in
-	// handler tests that pass a nil approval store; production wires the store.
-	if approvalStore != nil {
-		data := accountData{store: approvalStore, svc: cfg.accountService, catalog: catalog, now: cfg.Now}
-		if ps, ok := approvalStore.(accountPerfStore); ok {
-			data.perf = ps
-		}
-		if ts, ok := cfg.tokenService.(*tokenflow.Service); ok {
-			data.tokens = ts
-		} else if ts, ok := cfg.routeChoice.(*tokenflow.Service); ok {
-			data.tokens = ts
-		}
-		linkHandler.SetAccountData(data)
-	}
 	if cfg.ask == nil && cfg.reports != nil {
 		model := cfg.AskModel
 		if model == nil {
@@ -510,6 +496,26 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	policySvc, err := policy.NewService(policyStore, cfg.Now)
 	if err != nil {
 		return nil, err
+	}
+	// Customer account console (C1-01): keep /account routes unregistered in
+	// handler tests that pass a nil approval store; production wires the store.
+	if approvalStore != nil {
+		data := accountData{
+			store: approvalStore, svc: cfg.accountService, catalog: catalog,
+			policy: policySvc, now: cfg.Now,
+		}
+		if ps, ok := approvalStore.(accountPerfStore); ok {
+			data.perf = ps
+		}
+		if as, ok := approvalStore.(accountAgentSource); ok {
+			data.agents = as
+		}
+		if ts, ok := cfg.tokenService.(*tokenflow.Service); ok {
+			data.tokens = ts
+		} else if ts, ok := cfg.routeChoice.(*tokenflow.Service); ok {
+			data.tokens = ts
+		}
+		linkHandler.SetAccountData(data)
 	}
 	idemMW, err := idempotency.New(idemStore, idempotency.Config{
 		Now: cfg.Now,

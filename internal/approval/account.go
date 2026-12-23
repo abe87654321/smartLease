@@ -146,6 +146,9 @@ type AccountData interface {
 	AccountRoutes(ctx context.Context, userID string) (AccountRoutesData, error)
 	AccountSetRouteChoice(ctx context.Context, userID string, in AccountRouteChoiceInput) (AccountRoutePreference, error)
 	AccountSetRouteLock(ctx context.Context, userID string, in AccountRouteLockInput) (AccountRoutePreference, error)
+	AccountAgents(ctx context.Context, userID string) ([]AccountAgent, error)
+	AccountAgentLimits(ctx context.Context, userID, agentID string) (AccountAgentLimits, error)
+	AccountSetLimits(ctx context.Context, userID, agentID string, in AccountLimitsInput) (AccountAgentLimits, error)
 }
 
 // SetAccountData wires the account console backend. Nil leaves the /account

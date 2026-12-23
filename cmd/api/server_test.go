@@ -341,6 +341,9 @@ func (stubPolicyStore) CreateProposal(context.Context, policy.CreateProposalPara
 func (stubPolicyStore) ApproveProposal(context.Context, policy.ApproveProposalParams) (policy.PolicyRecord, error) {
 	return policy.PolicyRecord{}, errors.New("not implemented")
 }
+func (stubPolicyStore) SetPolicyAsOwner(context.Context, policy.SetPolicyAsOwnerParams) (policy.PolicyRecord, error) {
+	return policy.PolicyRecord{}, errors.New("not implemented")
+}
 
 func TestOauthDeviceAndTokenEndpoints(t *testing.T) {
 	now := time.Date(2026, 12, 17, 10, 0, 0, 0, time.UTC)
