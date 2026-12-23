@@ -142,7 +142,17 @@ func newControlClient(cfg Config) (*nodes.FakeNode, error) {
 		return nil, err
 	}
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: tlsCfg}}
-	return nodes.NewFakeNode(nodes.FakeNodeConfig{BaseURL: cfg.APIURL, Client: client})
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return nodes.NewFakeNode(nodes.FakeNodeConfig{
+		BaseURL: cfg.APIURL,
+		Client:  client,
+		OnRetry: func(err error, backoff time.Duration) {
+			logger.Warn("nodeagent control-plane error; retrying", "error", err, "backoff", backoff.String())
+		},
+	})
 }
 
 func configFromEnv() (Config, error) {

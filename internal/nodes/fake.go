@@ -25,6 +25,9 @@ type FakeNodeConfig struct {
 	// pool-healthcheck for a provisioning pool deployment. cmd/nodeagent uses
 	// it to run the deployment supervisor scoped to the deployment id.
 	DeployPool func(ctx context.Context, pool PoolAssignment) error
+	// OnRetry, when non-nil, is called before a retryable heartbeat/Step or
+	// onStep error is retried with exponential backoff (Run).
+	OnRetry func(err error, backoff time.Duration)
 }
 
 // FakeNode is a minimal node agent: it heartbeats, receives its assignment (or
@@ -34,6 +37,7 @@ type FakeNode struct {
 	client     *http.Client
 	deploy     func(ctx context.Context, assignment Assignment) error
 	deployPool func(ctx context.Context, pool PoolAssignment) error
+	onRetry    func(err error, backoff time.Duration)
 }
 
 // NewFakeNode validates cfg and builds a fake node client.
@@ -51,7 +55,14 @@ func NewFakeNode(cfg FakeNodeConfig) (*FakeNode, error) {
 		client:     client,
 		deploy:     cfg.Deploy,
 		deployPool: cfg.DeployPool,
+		onRetry:    cfg.OnRetry,
 	}, nil
+}
+
+// SetRetryHook installs the callback invoked before a retryable Run error is
+// retried with backoff.
+func (f *FakeNode) SetRetryHook(fn func(err error, backoff time.Duration)) {
+	f.onRetry = fn
 }
 
 // SetDeployer installs the deployment callback used before healthcheck pass.
@@ -204,14 +215,73 @@ func (f *FakeNode) Step(ctx context.Context) (FakeNodeStep, error) {
 	return step, nil
 }
 
+// maxHeartbeatBackoff caps the exponential retry delay after transient
+// control-plane errors (the interval is used instead when it is larger).
+const maxHeartbeatBackoff = 30 * time.Second
+
+// controlHTTPError is a non-2xx control-plane response. 5xx, 408 and 429 are
+// treated as transient; other 4xx (auth, validation, conflicts) are
+// permanent and stop Run so a misconfigured node is visible instead of
+// spinning silently.
+type controlHTTPError struct {
+	Method     string
+	Path       string
+	StatusCode int
+	Body       string
+}
+
+func (e *controlHTTPError) Error() string {
+	return fmt.Sprintf("nodes: %s %s: status %d: %s", e.Method, e.Path, e.StatusCode, e.Body)
+}
+
+func retryableHeartbeatError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var httpErr *controlHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.StatusCode >= 500 || httpErr.StatusCode == http.StatusRequestTimeout || httpErr.StatusCode == http.StatusTooManyRequests
+	}
+	// Network failures, response decode errors, deploy/runtime failures and
+	// onStep errors are retried with backoff: the next heartbeat reconciles
+	// against the control plane and recovers without taking the node offline.
+	return true
+}
+
 // Run loops Step at interval until ctx is cancelled. onStep, when non-nil, is
-// called after every successful Step.
+// called after every successful Step. Transient Step/onStep errors (network
+// failures, 5xx/408/429, runtime errors) are retried with exponential backoff
+// starting at interval and capped at max(interval, 30s); permanent control
+// errors (other 4xx) are returned. A successful cycle resets the backoff.
 func (f *FakeNode) Run(ctx context.Context, interval time.Duration, onStep func(FakeNodeStep) error) error {
 	if interval <= 0 {
 		return errors.New("nodes: fake node interval must be positive")
 	}
+	maxBackoff := maxHeartbeatBackoff
+	if interval > maxBackoff {
+		maxBackoff = interval
+	}
 	timer := time.NewTimer(0)
 	defer timer.Stop()
+	backoff := interval
+	nextRetry := func(err error) error {
+		if !retryableHeartbeatError(err) {
+			return err
+		}
+		wait := backoff
+		if wait > maxBackoff {
+			wait = maxBackoff
+		}
+		if f.onRetry != nil {
+			f.onRetry(err, wait)
+		}
+		backoff *= 2
+		if backoff > maxBackoff {
+			backoff = maxBackoff
+		}
+		timer.Reset(wait)
+		return nil
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -222,13 +292,23 @@ func (f *FakeNode) Run(ctx context.Context, interval time.Duration, onStep func(
 				if ctx.Err() != nil {
 					return nil
 				}
-				return err
+				if retryErr := nextRetry(err); retryErr != nil {
+					return retryErr
+				}
+				continue
 			}
 			if onStep != nil {
 				if err := onStep(step); err != nil {
-					return err
+					if ctx.Err() != nil {
+						return nil
+					}
+					if retryErr := nextRetry(err); retryErr != nil {
+						return retryErr
+					}
+					continue
 				}
 			}
+			backoff = interval
 			timer.Reset(interval)
 		}
 	}
@@ -260,7 +340,12 @@ func (f *FakeNode) doJSON(ctx context.Context, method, path string, body any, ds
 		return err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("nodes: %s %s: status %d: %s", method, path, resp.StatusCode, strings.TrimSpace(string(raw)))
+		return &controlHTTPError{
+			Method:     method,
+			Path:       path,
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(raw)),
+		}
 	}
 	if dst != nil {
 		if err := json.Unmarshal(raw, dst); err != nil {
