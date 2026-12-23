@@ -13,8 +13,9 @@ import (
 )
 
 // Audit reads must stay wallet- and region-isolated (AGENTS.md hard rule 10):
-// audit_log has no wallet_id/region_id, so the query must scope rows strictly
-// through the acting agent's wallet (agents.wallet_id), which pins the wallet
+// a row belongs to a wallet through its acting agent (agents.wallet_id) or
+// through an explicit audit_log.wallet_id for owner/system rows with no
+// acting agent (migration 0042); both columns pin one wallet and therefore one
 // region. Any owner/user_id fallback or cross-wallet join would leak rows
 // across wallets or across regions of the same user.
 func TestSec_AuditQueryWalletAndRegionScoped(t *testing.T) {
@@ -35,15 +36,18 @@ func TestSec_AuditQueryWalletAndRegionScoped(t *testing.T) {
 	query := strings.Join(strings.Fields(b.String()), " ")
 	lower := strings.ToLower(query)
 
-	agentScopeRe := regexp.MustCompile(`(?i)exists\s*\(\s*select\s+1\s+from\s+agents\s+ag\s+where\s+ag\.id\s*=\s*a\.agent_id\s+and\s+ag\.wallet_id\s*=\s*\$1\s*\)`)
+	walletParam := `(?:\$1|sqlc\.arg\(wallet_id\))(?:::text)?`
+	agentScopeRe := regexp.MustCompile(`(?i)exists\s*\(\s*select\s+1\s+from\s+agents\s+ag\s+where\s+ag\.id\s*=\s*a\.agent_id\s+and\s+ag\.wallet_id\s*=\s*` + walletParam + `\s*\)`)
 	if !agentScopeRe.MatchString(query) {
-		t.Fatal("audit query must scope every row through EXISTS (agents ag WHERE ag.id = a.agent_id AND ag.wallet_id = $1)")
+		t.Fatal("audit query must scope agent rows through EXISTS (agents ag WHERE ag.id = a.agent_id AND ag.wallet_id = $1)")
+	}
+	if !regexp.MustCompile(`(?i)a\.wallet_id\s*=\s*` + walletParam).MatchString(query) {
+		t.Fatal("audit query must scope explicit owner/system rows through a.wallet_id = $1")
 	}
 	for _, forbidden := range []string{
 		"a.user_id",
 		"user_id =",
 		"from wallets",
-		"a.wallet_id",
 	} {
 		if strings.Contains(lower, forbidden) {
 			t.Errorf("audit query contains forbidden cross-wallet/ambiguous scope fragment %q: %s", forbidden, query)
