@@ -72,28 +72,133 @@ func (q *Queries) GetWalletByIDForUpdate(ctx context.Context, id string) (GetWal
 	return i, err
 }
 
+const getWalletTopupByPaymentRef = `-- name: GetWalletTopupByPaymentRef :one
+SELECT id, wallet_id, region_id, kind, amount::text AS amount, currency,
+       rail, payment_ref, ledger_seq, created_at
+FROM wallet_topups
+WHERE kind = 'topup'
+  AND rail = $1::text
+  AND payment_ref = $2::text
+`
+
+type GetWalletTopupByPaymentRefParams struct {
+	Rail       string
+	PaymentRef string
+}
+
+type GetWalletTopupByPaymentRefRow struct {
+	ID         string
+	WalletID   string
+	RegionID   string
+	Kind       string
+	Amount     string
+	Currency   string
+	Rail       pgtype.Text
+	PaymentRef pgtype.Text
+	LedgerSeq  int64
+	CreatedAt  pgtype.Timestamptz
+}
+
+// C2-01: one payment reference is credited at most once globally (the unique
+// index is (rail, payment_ref) WHERE kind='topup'). The top-up path checks
+// this after locking the wallet and after a concurrent unique violation.
+func (q *Queries) GetWalletTopupByPaymentRef(ctx context.Context, arg GetWalletTopupByPaymentRefParams) (GetWalletTopupByPaymentRefRow, error) {
+	row := q.db.QueryRow(ctx, getWalletTopupByPaymentRef, arg.Rail, arg.PaymentRef)
+	var i GetWalletTopupByPaymentRefRow
+	err := row.Scan(
+		&i.ID,
+		&i.WalletID,
+		&i.RegionID,
+		&i.Kind,
+		&i.Amount,
+		&i.Currency,
+		&i.Rail,
+		&i.PaymentRef,
+		&i.LedgerSeq,
+		&i.CreatedAt,
+	)
+	return i, err
+}
+
+const insertWalletTopup = `-- name: InsertWalletTopup :exec
+INSERT INTO wallet_topups (
+    id, wallet_id, region_id, kind, amount, currency,
+    rail, payment_ref, ledger_seq, created_at
+) VALUES (
+    $1, $2, $3, 'topup', $5::text::numeric, $4,
+    $6::text, $7::text,
+    $8::bigint, $9::timestamptz
+)
+`
+
+type InsertWalletTopupParams struct {
+	ID         string
+	WalletID   string
+	RegionID   string
+	Currency   string
+	Amount     string
+	Rail       string
+	PaymentRef string
+	LedgerSeq  int64
+	CreatedAt  pgtype.Timestamptz
+}
+
+func (q *Queries) InsertWalletTopup(ctx context.Context, arg InsertWalletTopupParams) error {
+	_, err := q.db.Exec(ctx, insertWalletTopup,
+		arg.ID,
+		arg.WalletID,
+		arg.RegionID,
+		arg.Currency,
+		arg.Amount,
+		arg.Rail,
+		arg.PaymentRef,
+		arg.LedgerSeq,
+		arg.CreatedAt,
+	)
+	return err
+}
+
 const listWalletTransactions = `-- name: ListWalletTransactions :many
-SELECT c.id,
-       c.kind,
-       c.amount::text AS amount,
-       c.currency,
-       le.created_at,
-       c.ledger_seq,
-       le.ref_id AS source_ref
-FROM charges c
-JOIN wallets w ON w.id = $1
-JOIN ledger_entries le ON le.region_id = w.region_id AND le.seq = c.ledger_seq
-LEFT JOIN leases l ON l.id = c.lease_id
-LEFT JOIN contracts ct ON ct.id = c.contract_id
-WHERE c.kind IN ('rental_hour','usage','credit','refund','plan_purchase')
-  AND c.currency = w.currency
-  AND ((l.wallet_id = w.id) OR (ct.wallet_id = w.id))
-  AND ($2::timestamptz IS NULL OR le.created_at >= $2::timestamptz)
-  AND ($3::timestamptz IS NULL OR le.created_at < $3::timestamptz)
+SELECT id, kind, amount, currency, created_at, ledger_seq, source_ref
+FROM (
+    SELECT c.id,
+           c.kind,
+           c.amount::text AS amount,
+           c.currency,
+           le.created_at,
+           c.ledger_seq,
+           le.ref_id AS source_ref
+    FROM charges c
+    JOIN wallets w ON w.id = $1
+    JOIN ledger_entries le ON le.region_id = w.region_id AND le.seq = c.ledger_seq
+    LEFT JOIN leases l ON l.id = c.lease_id
+    LEFT JOIN contracts ct ON ct.id = c.contract_id
+    WHERE c.kind IN ('rental_hour','usage','credit','refund','plan_purchase')
+      AND c.currency = w.currency
+      AND ((l.wallet_id = w.id) OR (ct.wallet_id = w.id))
+
+    UNION ALL
+
+    SELECT t.id,
+           t.kind,
+           t.amount::text AS amount,
+           t.currency,
+           t.created_at,
+           t.ledger_seq,
+           t.id AS source_ref
+    FROM wallet_topups t
+    JOIN wallets w ON w.id = $1
+    WHERE t.wallet_id = w.id
+      AND t.region_id = w.region_id
+      AND t.currency = w.currency
+      AND t.kind = 'topup'
+) entries
+WHERE ($2::timestamptz IS NULL OR entries.created_at >= $2::timestamptz)
+  AND ($3::timestamptz IS NULL OR entries.created_at < $3::timestamptz)
   AND ($4::bigint = 0
-       OR c.ledger_seq < $4::bigint
-       OR (c.ledger_seq = $4::bigint AND c.id < $5::text))
-ORDER BY c.ledger_seq DESC, c.id DESC
+       OR entries.ledger_seq < $4::bigint
+       OR (entries.ledger_seq = $4::bigint AND entries.id < $5::text))
+ORDER BY entries.ledger_seq DESC, entries.id DESC
 LIMIT $6
 `
 
@@ -117,11 +222,12 @@ type ListWalletTransactionsRow struct {
 }
 
 // C2-05 wallet ledger transaction view: money movements of this wallet's
-// leases/contracts in the wallet's own region, newest first by
-// (ledger_seq, id) cursor. Hold/release moves between available and held and
-// are deliberately excluded. The ledger row supplies created_at and the
-// source ref (lease/contract id); topup rows join this once C2-01 records
-// topups in the ledger.
+// leases/contracts in the wallet's own region, plus recorded top-ups
+// (C2-01 wallet_topups kind='topup' with their wallet.topup ledger seq),
+// newest first by (ledger_seq, id) cursor. Hold/release moves between
+// available and held and are deliberately excluded. The ledger row supplies
+// created_at for charges; top-up rows carry the same created_at as their
+// ledger entry.
 func (q *Queries) ListWalletTransactions(ctx context.Context, arg ListWalletTransactionsParams) ([]ListWalletTransactionsRow, error) {
 	rows, err := q.db.Query(ctx, listWalletTransactions,
 		arg.WalletID,

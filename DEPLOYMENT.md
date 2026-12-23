@@ -109,7 +109,9 @@ export DATABASE_OWNER_URL='postgres://lease_owner:<owner-url-encoded-password>@1
   postgres "$DATABASE_OWNER_URL" status
 ```
 
-当前源码的最新迁移是 `0030_node_claim_codes.sql`，`status` 应显示所有文件均已应用。以后新增的迁移同样用 `up` 执行。
+> **执行迁移 `0045_wallet_statement.sql`（`wallet_topups`/开户行）前必须先停止 `api` 和 `worker`。** 该迁移会锁定 `wallets` 与 `ledger_entries`，并把每个钱包余额快照为一条 opening 记录。此后任何人不得手工修改 `wallets.balance`：所有余额变动都必须经过应用写入对应的 ledger 记录 / `wallet_topups` 行（余额对不上时账单页会拒绝显示）。
+
+当前源码的最新迁移是 `0045_wallet_statement.sql`，`status` 应显示所有文件均已应用。以后新增的迁移同样用 `up` 执行。
 
 ### 3.3 创建 runtime 登录角色并授权
 
@@ -816,7 +818,9 @@ export DATABASE_OWNER_URL='postgres://lease_owner:<owner-url-encoded-password>@1
   postgres "$DATABASE_OWNER_URL" status
 ```
 
-The newest migration in the current source is `0030_node_claim_codes.sql`; `status` should show every file as applied. Later migrations are applied with the same `up` command.
+The newest migration in the current source is `0045_wallet_statement.sql`; `status` should show every file as applied. Later migrations are applied with the same `up` command.
+
+> **Before migration `0045_wallet_statement.sql` (`wallet_topups`/opening rows): stop `api` and `worker` first.** The migration locks `wallets` and `ledger_entries` and snapshots every wallet balance into an opening row. From then on nobody may change `wallets.balance` by hand: every balance movement must go through the application so it has a matching ledger entry / `wallet_topups` row (statements refuse to render when the balance does not add up).
 
 ### 3.3 Create the runtime login role and grants
 

@@ -2,10 +2,15 @@ package db
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/base32"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/ql/compute-lease/internal/money"
@@ -31,8 +36,12 @@ func (s *Store) GetWalletByID(ctx context.Context, walletID string) (wallet.Wall
 	}, nil
 }
 
-// TopupWallet implements wallet.Store. It locks the wallet row, verifies the
-// currency, credits the balance and writes the audit entry in one transaction.
+// TopupWallet implements wallet.Store. In ONE transaction it locks the wallet
+// row, verifies the currency, credits the balance, appends the wallet.topup
+// ledger entry (RefID = the wallet_topups row id), inserts the wallet_topups
+// row with that ledger seq and the same timestamp, writes the audit entry with
+// ledger_seq, and commits. A repeated (rail, payment_ref) for the same wallet
+// and amount is an idempotent no-op; a different wallet or amount is an error.
 func (s *Store) TopupWallet(ctx context.Context, params wallet.TopupParams) (wallet.Wallet, error) {
 	if _, err := money.ParseCurrency(string(params.Amount.Currency())); err != nil {
 		return wallet.Wallet{}, fmt.Errorf("%w: %v", wallet.ErrInvalidAmount, err)
@@ -40,6 +49,59 @@ func (s *Store) TopupWallet(ctx context.Context, params wallet.TopupParams) (wal
 	if !params.Amount.IsPositive() {
 		return wallet.Wallet{}, fmt.Errorf("%w: amount must be positive", wallet.ErrInvalidAmount)
 	}
+	topupID, err := newWalletTopupID()
+	if err != nil {
+		return wallet.Wallet{}, err
+	}
+	updated, err := s.topupWalletTx(ctx, params, topupID)
+	if err == nil {
+		return updated, nil
+	}
+	if isWalletTopupPaymentConflict(err) {
+		return s.resolveWalletTopupConflict(ctx, params)
+	}
+	return wallet.Wallet{}, err
+}
+
+func newWalletTopupID() (string, error) {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return "", fmt.Errorf("wallet topup id: %w", err)
+	}
+	return "wt_" + base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw[:]), nil
+}
+
+func isWalletTopupPaymentConflict(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "wallet_topups_payment_idx"
+}
+
+func topupMatches(existingWalletID, existingAmount, existingCurrency string, params wallet.TopupParams) bool {
+	if existingWalletID != params.WalletID || strings.TrimSpace(existingCurrency) != string(params.Amount.Currency()) {
+		return false
+	}
+	existing, err := money.Parse(strings.TrimSpace(existingAmount), string(params.Amount.Currency()))
+	if err != nil {
+		return false
+	}
+	cmp, err := existing.Cmp(params.Amount)
+	return err == nil && cmp == 0
+}
+
+func (s *Store) resolveWalletTopupConflict(ctx context.Context, params wallet.TopupParams) (wallet.Wallet, error) {
+	existing, err := s.q.GetWalletTopupByPaymentRef(ctx, GetWalletTopupByPaymentRefParams{
+		Rail: params.Rail, PaymentRef: params.PaymentRef,
+	})
+	if err != nil {
+		return wallet.Wallet{}, err
+	}
+	if !topupMatches(existing.WalletID, existing.Amount, existing.Currency, params) {
+		return wallet.Wallet{}, fmt.Errorf("%w: %s:%s", wallet.ErrPaymentConflict, params.Rail, params.PaymentRef)
+	}
+	return s.GetWalletByID(ctx, params.WalletID)
+}
+
+func (s *Store) topupWalletTx(ctx context.Context, params wallet.TopupParams, topupID string) (wallet.Wallet, error) {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return wallet.Wallet{}, err
@@ -57,6 +119,23 @@ func (s *Store) TopupWallet(ctx context.Context, params wallet.TopupParams) (wal
 	if err := params.Amount.CheckCurrency(money.Currency(row.Currency)); err != nil {
 		return wallet.Wallet{}, err
 	}
+	// Same payment reference check after the wallet lock: same wallet + same
+	// amount is an idempotent no-op; anything else is a conflict.
+	existing, err := q.GetWalletTopupByPaymentRef(ctx, GetWalletTopupByPaymentRefParams{
+		Rail: params.Rail, PaymentRef: params.PaymentRef,
+	})
+	switch {
+	case err == nil:
+		if !topupMatches(existing.WalletID, existing.Amount, existing.Currency, params) {
+			return wallet.Wallet{}, fmt.Errorf("%w: %s:%s", wallet.ErrPaymentConflict, params.Rail, params.PaymentRef)
+		}
+		return wallet.Wallet{
+			ID: row.ID, UserID: row.UserID, RegionID: row.RegionID, Currency: row.Currency,
+			Balance: row.Balance, Held: row.Held,
+		}, nil
+	case !errors.Is(err, pgx.ErrNoRows):
+		return wallet.Wallet{}, err
+	}
 	current, err := money.Parse(row.Balance, row.Currency)
 	if err != nil {
 		return wallet.Wallet{}, fmt.Errorf("wallet balance: %w", err)
@@ -72,6 +151,42 @@ func (s *Store) TopupWallet(ctx context.Context, params wallet.TopupParams) (wal
 	if err != nil {
 		return wallet.Wallet{}, err
 	}
+	ledgerBody, err := json.Marshal(struct {
+		WalletID   string `json:"wallet_id"`
+		Amount     string `json:"amount"`
+		Currency   string `json:"currency"`
+		Rail       string `json:"rail"`
+		PaymentRef string `json:"payment_ref"`
+	}{
+		WalletID: row.ID, Amount: params.Amount.ValueString(), Currency: row.Currency,
+		Rail: params.Rail, PaymentRef: params.PaymentRef,
+	})
+	if err != nil {
+		return wallet.Wallet{}, err
+	}
+	entry, err := AppendLedgerEntry(ctx, tx, LedgerAppendInput{
+		RegionID:  row.RegionID,
+		Kind:      "wallet.topup",
+		RefID:     topupID,
+		Body:      ledgerBody,
+		CreatedAt: params.At,
+	})
+	if err != nil {
+		return wallet.Wallet{}, err
+	}
+	if err := q.InsertWalletTopup(ctx, InsertWalletTopupParams{
+		ID:         topupID,
+		WalletID:   row.ID,
+		RegionID:   row.RegionID,
+		Currency:   row.Currency,
+		Amount:     params.Amount.ValueString(),
+		Rail:       params.Rail,
+		PaymentRef: params.PaymentRef,
+		LedgerSeq:  entry.Seq,
+		CreatedAt:  pgtype.Timestamptz{Time: entry.CreatedAt, Valid: true},
+	}); err != nil {
+		return wallet.Wallet{}, err
+	}
 	auditResult := fmt.Sprintf("topup %s via %s:%s", params.Amount.String(), params.Rail, params.PaymentRef)
 	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
 		AgentID:      nullableText(params.AgentID),
@@ -79,7 +194,9 @@ func (s *Store) TopupWallet(ctx context.Context, params wallet.TopupParams) (wal
 		Action:       "wallet.topup",
 		ParamsDigest: nil,
 		Result:       nullableText(auditResult),
-		CreatedAt:    ts(params.At),
+		LedgerSeq:    pgtype.Int8{Int64: entry.Seq, Valid: true},
+		WalletID:     nullableText(row.ID),
+		CreatedAt:    ts(entry.CreatedAt),
 	}); err != nil {
 		return wallet.Wallet{}, err
 	}

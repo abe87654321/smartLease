@@ -22,6 +22,10 @@ var (
 	// ErrInvalidQuery is returned for a malformed wallet transaction query
 	// (bad cursor, limit, or window).
 	ErrInvalidQuery = errors.New("wallet: invalid query")
+	// ErrPaymentConflict is returned when a payment reference (rail, payment
+	// ref) was already credited to a different wallet or with a different
+	// amount. One payment is never credited twice.
+	ErrPaymentConflict = errors.New("wallet: payment reference already credited differently")
 )
 
 const (

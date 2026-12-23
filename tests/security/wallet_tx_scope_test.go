@@ -43,7 +43,12 @@ func TestSec_WalletTransactionQueryWalletRegionCurrencyScoped(t *testing.T) {
 		"c.currency = w.currency",
 		"((l.wallet_id = w.id) or (ct.wallet_id = w.id))",
 		"c.kind in ('rental_hour','usage','credit','refund','plan_purchase')",
-		"order by c.ledger_seq desc, c.id desc",
+		"from wallet_topups t",
+		"t.wallet_id = w.id",
+		"t.region_id = w.region_id",
+		"t.currency = w.currency",
+		"t.kind = 'topup'",
+		"order by entries.ledger_seq desc, entries.id desc",
 		"limit sqlc.arg(fetch_limit)",
 	} {
 		if !strings.Contains(stmt, required) {
@@ -60,9 +65,12 @@ func TestSec_WalletTransactionQueryWalletRegionCurrencyScoped(t *testing.T) {
 			t.Errorf("ListWalletTransactions contains forbidden fragment %q", forbidden)
 		}
 	}
-	// The wallet parameter is the only wallet selector: no caller-supplied
-	// agent/lease/contract scope bypasses the wallet join.
-	if strings.Count(stmt, "sqlc.arg(wallet_id)") != 1 {
-		t.Errorf("ListWalletTransactions must reference sqlc.arg(wallet_id) exactly once")
+	// The wallet parameter is the only wallet selector in each UNION branch:
+	// no caller-supplied agent/lease/contract scope bypasses the wallet join.
+	if got := strings.Count(stmt, "sqlc.arg(wallet_id)"); got != 2 {
+		t.Errorf("ListWalletTransactions must reference sqlc.arg(wallet_id) exactly once per branch (got %d, want 2)", got)
+	}
+	if got := strings.Count(stmt, "join wallets w on w.id = sqlc.arg(wallet_id)"); got != 2 {
+		t.Errorf("ListWalletTransactions must join wallets scoped to the requested wallet in both branches (got %d, want 2)", got)
 	}
 }

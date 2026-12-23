@@ -73,6 +73,7 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		"charges",
 		"endpoint_keys",
 		"ledger_entries",
+		"wallet_topups",
 		"usage_batches",
 		"contract_proposals",
 		"sla_samples",
@@ -1336,6 +1337,56 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatalf("goose up to 44 after down: %v", err)
 	}
 	assertGooseVersion(t, ctx, db, 44)
+
+	// 0045: wallet_topups opening rows + append-only triggers + lease_app
+	// privilege revoke.
+	if err := goose.UpToContext(ctx, db, dir, 45); err != nil {
+		t.Fatalf("goose up to 45: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 45)
+	assertTableExists(t, ctx, db, "wallet_topups", true)
+	var openingRows int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM wallet_topups WHERE kind = 'opening'`).Scan(&openingRows); err != nil || openingRows == 0 {
+		t.Fatalf("0045 wallet_topups opening rows = %d err=%v, want > 0 for existing wallets", openingRows, err)
+	}
+	var wtInsert, wtUpdate, wtDelete bool
+	if err := db.QueryRowContext(ctx, `SELECT has_table_privilege('lease_app','wallet_topups','INSERT'),
+		has_table_privilege('lease_app','wallet_topups','UPDATE'),
+		has_table_privilege('lease_app','wallet_topups','DELETE')`).Scan(&wtInsert, &wtUpdate, &wtDelete); err != nil {
+		t.Fatalf("0045 wallet_topups privileges: %v", err)
+	}
+	if !wtInsert || wtUpdate || wtDelete {
+		t.Fatalf("0045 lease_app wallet_topups insert=%v update=%v delete=%v, want insert true, update/delete false", wtInsert, wtUpdate, wtDelete)
+	}
+	// A wallet inserted after the migration gets its opening row via trigger.
+	mustExec(t, ctx, db, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ('w_45_open', 'u_1', 'cn-gd', 'CNY', 12.5, 2.5)`)
+	var openAmount string
+	if err := db.QueryRowContext(ctx, `SELECT amount::text FROM wallet_topups WHERE wallet_id = 'w_45_open' AND kind = 'opening'`).Scan(&openAmount); err != nil || openAmount != "15.000000" {
+		t.Fatalf("0045 trigger opening amount = %q err=%v, want 15.000000", openAmount, err)
+	}
+	for _, q := range []string{
+		`UPDATE wallet_topups SET amount = amount WHERE wallet_id = 'w_45_open'`,
+		`DELETE FROM wallet_topups WHERE wallet_id = 'w_45_open'`,
+		`TRUNCATE wallet_topups`,
+	} {
+		if _, err := db.ExecContext(ctx, q); err == nil {
+			t.Fatalf("0045 wallet_topups accepted %q, want append-only trigger rejection", q)
+		}
+	}
+	if err := goose.DownToContext(ctx, db, dir, 44); err != nil {
+		t.Fatalf("goose down to 44: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 44)
+	assertTableExists(t, ctx, db, "wallet_topups", false)
+	var funcCount int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_proc WHERE proname = 'wallet_opening_row'`).Scan(&funcCount); err != nil || funcCount != 0 {
+		t.Fatalf("0045 down wallet_opening_row functions = %d err=%v, want 0", funcCount, err)
+	}
+	if err := goose.UpToContext(ctx, db, dir, 45); err != nil {
+		t.Fatalf("goose up to 45 after down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 45)
 
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
