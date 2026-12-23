@@ -430,23 +430,31 @@ func (h *Handler) handleAccountActionBegin(w http.ResponseWriter, r *http.Reques
 		// active status at finish as well); the Settings form is only shown
 		// for active agents anyway.
 		agentName := ""
-		if agents, aerr := h.account.AccountAgents(r.Context(), s.UserID); aerr == nil {
-			found := false
-			for _, a := range agents {
-				if a.ID == agentID {
-					found = true
-					if a.Status != "active" {
-						writeJSONError(w, http.StatusConflict, "This agent is not active. Limits can be changed when it is active.")
-						return
-					}
-					agentName = a.DisplayName
-					break
-				}
-			}
-			if !found {
-				writeJSONError(w, http.StatusNotFound, accountActionErrorPublic(http.StatusNotFound))
+		agents, aerr := h.account.AccountAgents(r.Context(), s.UserID)
+		if aerr != nil {
+			status := accountRouteStatus(aerr)
+			if status == http.StatusInternalServerError {
+				writeJSONError(w, status, "internal error")
 				return
 			}
+			writeJSONError(w, status, accountActionErrorMessage(action, aerr, status))
+			return
+		}
+		found := false
+		for _, a := range agents {
+			if a.ID == agentID {
+				found = true
+				if a.Status != "active" {
+					writeJSONError(w, http.StatusConflict, "This agent is not active. Limits can be changed when it is active.")
+					return
+				}
+				agentName = a.DisplayName
+				break
+			}
+		}
+		if !found {
+			writeJSONError(w, http.StatusNotFound, accountActionErrorPublic(http.StatusNotFound))
+			return
 		}
 		maxConcurrent, err := parseAccountInt(formFirst(r, "max_concurrent_leases", "rentals_at_once"))
 		if err != nil {

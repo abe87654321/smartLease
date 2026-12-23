@@ -42,6 +42,7 @@ type fakeAccountData struct {
 	routeUsers       []string
 	agents           []AccountAgent
 	agentsErr        error
+	agentsListErr    error
 	setLimitsCalls   []AccountLimitsInput
 	setLimitsUser    string
 	setLimitsErr     error
@@ -190,6 +191,9 @@ func (f *fakeAccountData) AccountAgents(_ context.Context, userID string) ([]Acc
 	f.routeUsers = append(f.routeUsers, userID)
 	if f.agentsErr != nil {
 		return nil, f.agentsErr
+	}
+	if f.agentsListErr != nil {
+		return nil, f.agentsListErr
 	}
 	return append([]AccountAgent(nil), f.agents...), nil
 }

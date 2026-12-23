@@ -5,12 +5,15 @@ package approval
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-webauthn/webauthn/webauthn"
 
 	"github.com/ql/compute-lease/tests/testauth"
 )
@@ -574,5 +577,73 @@ func TestAccountActionPostsRejectAgentBearer(t *testing.T) {
 	}
 	if len(ad.setLimitsCalls) != 0 {
 		t.Fatalf("agent bearer reached backend: %+v", ad.setLimitsCalls)
+	}
+}
+
+func TestAccountLimitsBeginFailsClosedWhenAgentListErrors(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	ad := &fakeAccountData{
+		wallets:       map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}},
+		agents:        limitsAgentsFake(),
+		agentsListErr: errors.New("transient list error"),
+	}
+	_, _, b := newSettingsHandler(t, &now, ad)
+	rec := postForm(t, b, "/account/action/limits/begin", limitsForm())
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("limits begin with agent list error = %d body=%s, want 500", rec.Code, rec.Body.String())
+	}
+	sess, _ := b.codec.Decode(b.cookie)
+	if sess != nil && sess.Ceremony != nil {
+		t.Fatalf("failed begin stored a ceremony: %+v", sess.Ceremony)
+	}
+	if len(ad.setLimitsCalls) != 0 {
+		t.Fatalf("failed begin reached backend: %+v", ad.setLimitsCalls)
+	}
+}
+
+func TestAccountActionAndLoginCeremoniesAreNotInterchangeable(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	ad := &fakeAccountData{
+		wallets: map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}},
+		agents:  limitsAgentsFake(),
+	}
+	_, _, b := newSettingsHandler(t, &now, ad)
+	// account_login ceremony cannot finish at an account action finish route.
+	sess, err := b.codec.Decode(b.cookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Ceremony = &Ceremony{Kind: CeremonyAccountLogin, WebAuthn: &webauthn.SessionData{Challenge: "x"}}
+	encoded, err := b.codec.Encode(sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginBrowser := &testBrowser{t: t, mux: b.mux, codec: b.codec, cookie: encoded, csrf: sess.CSRF}
+	rec := loginBrowser.request(http.MethodPost, "/account/action/limits/finish",
+		bytes.NewReader([]byte("{}")), "application/json", true)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "no account action in progress") {
+		t.Fatalf("account_login at action finish = %d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	if len(ad.setLimitsCalls) != 0 {
+		t.Fatal("account_login ceremony reached limits backend")
+	}
+	// account_action ceremony cannot finish at the sign-in finish route.
+	sess, err = b.codec.Decode(b.cookie)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.Ceremony = &Ceremony{
+		Kind: CeremonyAccountAction, UserID: "u_1", WebAuthn: &webauthn.SessionData{Challenge: "x"},
+		Account: &PendingAccountAction{Action: AccountActionLimits, AgentID: "ag_1"},
+	}
+	encoded, err = b.codec.Encode(sess)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actionBrowser := &testBrowser{t: t, mux: b.mux, codec: b.codec, cookie: encoded, csrf: sess.CSRF}
+	rec = actionBrowser.request(http.MethodPost, "/account/sign-in/finish",
+		bytes.NewReader([]byte("{}")), "application/json", true)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "no sign-in in progress") {
+		t.Fatalf("account_action at sign-in finish = %d body=%s, want 400", rec.Code, rec.Body.String())
 	}
 }
