@@ -168,6 +168,24 @@ func configFromEnv() (Config, error) {
 		}
 		interval = d
 	}
+	// B0-07 fix round 3 (N2): optional post-start healthcheck polling budget
+	// for real-mode deploys. Unset keeps the real nodeagent defaults (1s
+	// interval / 5m timeout); a provided value must be a positive duration.
+	var healthPollInterval, healthPollTimeout time.Duration
+	if raw := strings.TrimSpace(os.Getenv("NODE_HEALTH_POLL_INTERVAL")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return Config{}, errors.New("NODE_HEALTH_POLL_INTERVAL must be a positive duration")
+		}
+		healthPollInterval = d
+	}
+	if raw := strings.TrimSpace(os.Getenv("NODE_HEALTH_POLL_TIMEOUT")); raw != "" {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d <= 0 {
+			return Config{}, errors.New("NODE_HEALTH_POLL_TIMEOUT must be a positive duration")
+		}
+		healthPollTimeout = d
+	}
 	runtimeName := strings.TrimSpace(os.Getenv("NODE_RUNTIME"))
 	if runtimeName == "" {
 		runtimeName = defaultRuntime
@@ -207,6 +225,8 @@ func configFromEnv() (Config, error) {
 		CAFile:                 caFile,
 		ServerName:             strings.TrimSpace(os.Getenv("NODE_SERVER_NAME")),
 		HeartbeatInterval:      interval,
+		HealthPollInterval:     healthPollInterval,
+		HealthPollTimeout:      healthPollTimeout,
 		Runtime:                runtimeName,
 		VLLMImage:              vllmImage,
 		DockerBinary:           dockerBinary,

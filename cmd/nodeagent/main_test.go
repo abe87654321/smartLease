@@ -20,6 +20,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("NODE_KEY_FILE", "")
 	t.Setenv("NODE_CA_FILE", "")
 	t.Setenv("NODE_HEARTBEAT_INTERVAL", "")
+	t.Setenv("NODE_HEALTH_POLL_INTERVAL", "")
+	t.Setenv("NODE_HEALTH_POLL_TIMEOUT", "")
 	t.Setenv("NODE_RUNTIME", "")
 	t.Setenv("NODE_VLLM_IMAGE", "")
 	t.Setenv("NODE_DOCKER_BIN", "")
@@ -38,18 +40,34 @@ func TestConfigFromEnv(t *testing.T) {
 	if cfg.APIURL != "https://127.0.0.1:9443" || cfg.CertFile != "node.pem" ||
 		cfg.KeyFile != "node-key.pem" || cfg.CAFile != "ca.pem" ||
 		cfg.HeartbeatInterval != defaultHeartbeatInterval || cfg.Now == nil ||
+		cfg.HealthPollInterval != 0 || cfg.HealthPollTimeout != 0 ||
 		cfg.Runtime != defaultRuntime || cfg.DockerBinary != "docker" {
 		t.Fatalf("config defaults = %+v", cfg)
 	}
 
 	t.Setenv("NODE_HEARTBEAT_INTERVAL", "30s")
+	t.Setenv("NODE_HEALTH_POLL_INTERVAL", "2s")
+	t.Setenv("NODE_HEALTH_POLL_TIMEOUT", "10m")
 	t.Setenv("NODE_SERVER_NAME", "api.example.test")
 	cfg, err = configFromEnv()
 	if err != nil {
 		t.Fatalf("configFromEnv custom: %v", err)
 	}
-	if cfg.HeartbeatInterval != 30*time.Second || cfg.ServerName != "api.example.test" {
+	if cfg.HeartbeatInterval != 30*time.Second || cfg.ServerName != "api.example.test" ||
+		cfg.HealthPollInterval != 2*time.Second || cfg.HealthPollTimeout != 10*time.Minute {
 		t.Fatalf("custom config = %+v", cfg)
+	}
+	for _, bad := range []string{"garbage", "0s", "-5s"} {
+		t.Setenv("NODE_HEALTH_POLL_INTERVAL", bad)
+		if _, err := configFromEnv(); err == nil {
+			t.Errorf("configFromEnv accepted NODE_HEALTH_POLL_INTERVAL=%q", bad)
+		}
+		t.Setenv("NODE_HEALTH_POLL_INTERVAL", "")
+		t.Setenv("NODE_HEALTH_POLL_TIMEOUT", bad)
+		if _, err := configFromEnv(); err == nil {
+			t.Errorf("configFromEnv accepted NODE_HEALTH_POLL_TIMEOUT=%q", bad)
+		}
+		t.Setenv("NODE_HEALTH_POLL_TIMEOUT", "")
 	}
 
 	t.Setenv("NODE_RUNTIME", "docker")
