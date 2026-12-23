@@ -1305,6 +1305,38 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	assertGooseVersion(t, ctx, db, 43)
 
+	// 0044: benchmarks measurement-identity unique index (append-only
+	// corrections with a newer measured_at remain legal).
+	if err := goose.UpToContext(ctx, db, dir, 44); err != nil {
+		t.Fatalf("goose up to 44: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 44)
+	var benchIdentityIdx int
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_indexes
+		WHERE schemaname = 'public' AND indexname = 'benchmarks_measurement_identity_idx'`).Scan(&benchIdentityIdx); err != nil || benchIdentityIdx != 1 {
+		t.Fatalf("0044 benchmarks_measurement_identity_idx indexes = %d err=%v, want 1", benchIdentityIdx, err)
+	}
+	mustExec(t, ctx, db, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_image, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at, node_id, source)
+		VALUES ('bm_44_a', 'dgx-spark-128g', 'rc_1', 'vllm/vllm-openai', '0.11.0', 'vllm-bench-serving', 128000, 60, 1300, '2026-12-01T00:00:00Z', NULL, 'platform')`)
+	if _, err := db.ExecContext(ctx, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_image, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at, node_id, source)
+		VALUES ('bm_44_b', 'dgx-spark-128g', 'rc_1', 'vllm/vllm-openai', '0.11.0', 'vllm-bench-serving', 128000, 60, 1300, '2026-12-01T00:00:00Z', NULL, 'platform')`); err == nil {
+		t.Fatal("duplicate benchmark measurement identity was accepted, want UNIQUE violation")
+	}
+	mustExec(t, ctx, db, `INSERT INTO benchmarks (id, node_class, recipe_id, engine_image, engine_version, method, ctx_in, decode_tok_s, ttft_ms, measured_at, node_id, source)
+		VALUES ('bm_44_c', 'dgx-spark-128g', 'rc_1', 'vllm/vllm-openai', '0.11.0', 'vllm-bench-serving', 128000, 61, 1290, '2026-12-02T00:00:00Z', NULL, 'platform')`)
+	if err := goose.DownToContext(ctx, db, dir, 43); err != nil {
+		t.Fatalf("goose down to 43: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 43)
+	if err := db.QueryRowContext(ctx, `SELECT count(*)::int FROM pg_indexes
+		WHERE schemaname = 'public' AND indexname = 'benchmarks_measurement_identity_idx'`).Scan(&benchIdentityIdx); err != nil || benchIdentityIdx != 0 {
+		t.Fatalf("0044 down benchmarks_measurement_identity_idx indexes = %d err=%v, want 0", benchIdentityIdx, err)
+	}
+	if err := goose.UpToContext(ctx, db, dir, 44); err != nil {
+		t.Fatalf("goose up to 44 after down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 44)
+
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
 		t.Fatalf("goose down to 0: %v", err)
