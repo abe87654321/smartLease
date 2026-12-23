@@ -32,13 +32,14 @@ type walletAPIRequest struct {
 }
 
 type fakeWalletAPI struct {
-	mu       sync.Mutex
-	pub      ed25519.PublicKey
-	clock    *fakeClock
-	server   *httptest.Server
-	requests []walletAPIRequest
-	wallet   api.Wallet
-	disabled bool
+	mu           sync.Mutex
+	pub          ed25519.PublicKey
+	clock        *fakeClock
+	server       *httptest.Server
+	requests     []walletAPIRequest
+	wallet       api.Wallet
+	disabled     bool
+	transactions api.WalletTransactionsResponse
 }
 
 func newFakeWalletAPI(t *testing.T, clock *fakeClock) *fakeWalletAPI {
@@ -58,6 +59,7 @@ func newFakeWalletAPI(t *testing.T, clock *fakeClock) *fakeWalletAPI {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/wallet", f.handleGet)
 	mux.HandleFunc("POST /v1/wallet/topup", f.handleTopup)
+	mux.HandleFunc("GET /v1/wallet/transactions", f.handleTransactions)
 	f.server = httptest.NewServer(mux)
 	return f
 }
@@ -80,7 +82,7 @@ func (f *fakeWalletAPI) verify(w http.ResponseWriter, r *http.Request, body []by
 	}
 	f.mu.Lock()
 	f.requests = append(f.requests, walletAPIRequest{
-		method: r.Method, path: r.URL.Path, body: append([]byte(nil), body...),
+		method: r.Method, path: r.URL.RequestURI(), body: append([]byte(nil), body...),
 		authorization: r.Header.Get("Authorization"), signature: r.Header.Get("X-QL-Agent-Sig"),
 		idempotency: r.Header.Get("Idempotency-Key"),
 	})
@@ -96,6 +98,16 @@ func (f *fakeWalletAPI) handleGet(w http.ResponseWriter, r *http.Request) {
 	w2 := f.wallet
 	f.mu.Unlock()
 	writeTestJSON(w, http.StatusOK, w2)
+}
+
+func (f *fakeWalletAPI) handleTransactions(w http.ResponseWriter, r *http.Request) {
+	if !f.verify(w, r, nil) {
+		return
+	}
+	f.mu.Lock()
+	res := f.transactions
+	f.mu.Unlock()
+	writeTestJSON(w, http.StatusOK, res)
 }
 
 func (f *fakeWalletAPI) handleTopup(w http.ResponseWriter, r *http.Request) {
@@ -236,6 +248,75 @@ func TestCLIWalletGetAndTopup(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("wallet topup md missing %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestCLIWalletTransactions(t *testing.T) {
+	clock := &fakeClock{t: time.Date(2026, 12, 17, 16, 0, 0, 0, time.UTC)}
+	fake := newFakeWalletAPI(t, clock)
+	defer fake.Close()
+	next := "9:ch_3"
+	fake.transactions = api.WalletTransactionsResponse{
+		SpecVersion: api.N11,
+		NextCursor:  &next,
+		Transactions: []api.WalletTransaction{{
+			Id: "ch_3", Kind: api.WalletTransactionKindUsage,
+			Amount:    api.Money{Amount: "1.200000", Currency: "CNY"},
+			CreatedAt: time.Date(2026, 12, 17, 15, 0, 0, 0, time.UTC),
+			LedgerSeq: 10, SourceRef: func() *string { s := "ls_1"; return &s }(),
+		}, {
+			Id: "ch_2", Kind: api.WalletTransactionKindPlanPurchase,
+			Amount:    api.Money{Amount: "10.000000", Currency: "CNY"},
+			CreatedAt: time.Date(2026, 12, 17, 14, 0, 0, 0, time.UTC),
+			LedgerSeq: 9,
+		}},
+	}
+	var out, errOut bytes.Buffer
+	app := newSignedInWalletApp(t, fake, clock, &out, &errOut)
+
+	// JSON default.
+	if code := app.Run(context.Background(), []string{"--api", fake.URL(), "wallet", "tx", "--limit", "2", "--from", "24h", "--to", "2026-12-17T16:00:00Z", "--cursor", "11:ch_9"}); code != ExitOK {
+		t.Fatalf("wallet tx exit=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
+	}
+	var got api.WalletTransactionsResponse
+	if err := json.Unmarshal(out.Bytes(), &got); err != nil {
+		t.Fatalf("decode wallet tx JSON: %v (%s)", err, out.String())
+	}
+	if got.SpecVersion != api.N11 || len(got.Transactions) != 2 || got.NextCursor == nil || *got.NextCursor != next ||
+		got.Transactions[0].Id != "ch_3" || got.Transactions[0].SourceRef == nil || *got.Transactions[0].SourceRef != "ls_1" {
+		t.Fatalf("wallet tx response = %+v", got)
+	}
+	reqs := fake.takeRequests()
+	if len(reqs) != 1 || reqs[0].method != http.MethodGet || !strings.HasPrefix(reqs[0].path, "/v1/wallet/transactions?") ||
+		!strings.Contains(reqs[0].path, "limit=2") || !strings.Contains(reqs[0].path, "from=24h") ||
+		!strings.Contains(reqs[0].path, "cursor=11%3Ach_9") || reqs[0].signature == "" {
+		t.Fatalf("wallet tx requests = %+v", reqs)
+	}
+
+	// Markdown table with next cursor.
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"--api", fake.URL(), "--format", "md", "wallet", "tx"}); code != ExitOK {
+		t.Fatalf("wallet tx md exit=%d stderr=%s stdout=%s", code, errOut.String(), out.String())
+	}
+	for _, want := range []string{"# Wallet transactions", "Time (UTC)", "usage", "1.200000 CNY", "plan_purchase", "ls_1", "Next cursor: `9:ch_3`"} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("wallet tx md missing %q:\n%s", want, out.String())
+		}
+	}
+	fake.takeRequests()
+
+	// Local limit validation exits 2 without an API call.
+	for _, args := range [][]string{
+		{"wallet", "tx", "--limit", "101"},
+		{"wallet", "tx", "--limit", "-1"},
+	} {
+		errOut.Reset()
+		if code := app.Run(context.Background(), append([]string{"--api", fake.URL()}, args...)); code != ExitUsage {
+			t.Errorf("%v exit=%d, want %d (stderr=%s)", args, code, ExitUsage, errOut.String())
+		}
+	}
+	if reqs := fake.takeRequests(); len(reqs) != 0 {
+		t.Errorf("local wallet tx validation called API: %+v", reqs)
 	}
 }
 

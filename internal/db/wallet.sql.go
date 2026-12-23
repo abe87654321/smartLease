@@ -7,6 +7,8 @@ package db
 
 import (
 	"context"
+
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 const getWalletByID = `-- name: GetWalletByID :one
@@ -68,6 +70,91 @@ func (q *Queries) GetWalletByIDForUpdate(ctx context.Context, id string) (GetWal
 		&i.Held,
 	)
 	return i, err
+}
+
+const listWalletTransactions = `-- name: ListWalletTransactions :many
+SELECT c.id,
+       c.kind,
+       c.amount::text AS amount,
+       c.currency,
+       le.created_at,
+       c.ledger_seq,
+       le.ref_id AS source_ref
+FROM charges c
+JOIN wallets w ON w.id = $1
+JOIN ledger_entries le ON le.region_id = w.region_id AND le.seq = c.ledger_seq
+LEFT JOIN leases l ON l.id = c.lease_id
+LEFT JOIN contracts ct ON ct.id = c.contract_id
+WHERE c.kind IN ('rental_hour','usage','credit','refund','plan_purchase')
+  AND c.currency = w.currency
+  AND ((l.wallet_id = w.id) OR (ct.wallet_id = w.id))
+  AND ($2::timestamptz IS NULL OR le.created_at >= $2::timestamptz)
+  AND ($3::timestamptz IS NULL OR le.created_at < $3::timestamptz)
+  AND ($4::bigint = 0
+       OR c.ledger_seq < $4::bigint
+       OR (c.ledger_seq = $4::bigint AND c.id < $5::text))
+ORDER BY c.ledger_seq DESC, c.id DESC
+LIMIT $6
+`
+
+type ListWalletTransactionsParams struct {
+	WalletID   string
+	FromAt     pgtype.Timestamptz
+	ToAt       pgtype.Timestamptz
+	BeforeSeq  int64
+	BeforeID   string
+	FetchLimit int32
+}
+
+type ListWalletTransactionsRow struct {
+	ID        string
+	Kind      string
+	Amount    string
+	Currency  string
+	CreatedAt pgtype.Timestamptz
+	LedgerSeq int64
+	SourceRef string
+}
+
+// C2-05 wallet ledger transaction view: money movements of this wallet's
+// leases/contracts in the wallet's own region, newest first by
+// (ledger_seq, id) cursor. Hold/release moves between available and held and
+// are deliberately excluded. The ledger row supplies created_at and the
+// source ref (lease/contract id); topup rows join this once C2-01 records
+// topups in the ledger.
+func (q *Queries) ListWalletTransactions(ctx context.Context, arg ListWalletTransactionsParams) ([]ListWalletTransactionsRow, error) {
+	rows, err := q.db.Query(ctx, listWalletTransactions,
+		arg.WalletID,
+		arg.FromAt,
+		arg.ToAt,
+		arg.BeforeSeq,
+		arg.BeforeID,
+		arg.FetchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWalletTransactionsRow{}
+	for rows.Next() {
+		var i ListWalletTransactionsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Kind,
+			&i.Amount,
+			&i.Currency,
+			&i.CreatedAt,
+			&i.LedgerSeq,
+			&i.SourceRef,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const updateWalletBalance = `-- name: UpdateWalletBalance :one

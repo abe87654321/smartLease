@@ -44,6 +44,7 @@ type fakeAuthStore struct {
 	wallet        *wallet.Wallet
 	topupCalls    int
 	topupParams   []wallet.TopupParams
+	transactions  []wallet.Transaction
 	idem          map[string]idempotency.Record
 }
 
@@ -542,8 +543,8 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 		t.Fatalf("unauthenticated wallet status = %d body=%s", rec.Code, rec.Body.String())
 	}
 
-	// An unimplemented protected route, once authenticated and signed, still
-	// returns a spec-versioned API error (501).
+	// A protected wallet route, once authenticated and signed, returns a
+	// spec-versioned API error when the token has no resolvable wallet.
 	const token = "qla_wiring_access_token_value"
 	now := time.Now()
 	tokenHash := sha256.Sum256([]byte(token))
@@ -559,8 +560,8 @@ func TestNewHandlerWiringAndMiddleware(t *testing.T) {
 	req.Header.Set("X-QL-Agent-Sig", sig)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
-	if rec.Code != http.StatusNotImplemented {
-		t.Fatalf("wallet transactions status = %d, want 501 body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("wallet transactions status = %d, want 404 body=%s", rec.Code, rec.Body.String())
 	}
 	if !strings.Contains(rec.Body.String(), `"spec_version":"1.1"`) {
 		t.Errorf("wallet transactions error body = %s", rec.Body.String())

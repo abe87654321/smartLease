@@ -33,6 +33,33 @@ func (f *fakeAuthStore) GetWalletByID(_ context.Context, walletID string) (walle
 	return *f.wallet, nil
 }
 
+func (f *fakeAuthStore) ListWalletTransactions(_ context.Context, params wallet.ListTransactionsParams) ([]wallet.Transaction, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.wallet == nil || f.wallet.ID != params.WalletID {
+		return nil, wallet.ErrNotFound
+	}
+	out := make([]wallet.Transaction, 0, len(f.transactions))
+	for _, tx := range f.transactions {
+		if params.From != nil && tx.CreatedAt.Before(*params.From) {
+			continue
+		}
+		if params.To != nil && !tx.CreatedAt.Before(*params.To) {
+			continue
+		}
+		if params.BeforeSeq > 0 {
+			if tx.LedgerSeq > params.BeforeSeq || (tx.LedgerSeq == params.BeforeSeq && tx.ID >= params.BeforeID) {
+				continue
+			}
+		}
+		out = append(out, tx)
+	}
+	if len(out) > params.FetchLimit {
+		out = out[:params.FetchLimit]
+	}
+	return out, nil
+}
+
 func (f *fakeAuthStore) TopupWallet(_ context.Context, params wallet.TopupParams) (wallet.Wallet, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -178,6 +205,78 @@ func TestWalletGetEndpoint(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "UNAUTHENTICATED") {
 		t.Errorf("unsigned GET /v1/wallet status=%d body=%s", rec.Code, rec.Body.String())
 	}
+}
+
+func TestWalletTransactionsEndpoint(t *testing.T) {
+	env := newWalletTestEnv(t, true)
+	base := env.now.Add(-time.Hour)
+	env.store.transactions = []wallet.Transaction{
+		{ID: "ch_3", Kind: "usage", Amount: "1.200000", Currency: "CNY", CreatedAt: base.Add(time.Hour), LedgerSeq: 9, SourceRef: "ls_1"},
+		{ID: "ch_2", Kind: "plan_purchase", Amount: "10.000000", Currency: "CNY", CreatedAt: base, LedgerSeq: 8, SourceRef: "ct_1"},
+		{ID: "ch_1", Kind: "credit", Amount: "2.000000", Currency: "CNY", CreatedAt: base.Add(-time.Hour), LedgerSeq: 7, SourceRef: "ls_1"},
+	}
+
+	status, body := env.do(t, http.MethodGet, "/v1/wallet/transactions?limit=2", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("transactions status=%d body=%s", status, body)
+	}
+	var page api.WalletTransactionsResponse
+	if err := json.Unmarshal(body, &page); err != nil {
+		t.Fatalf("decode transactions: %v (%s)", err, body)
+	}
+	if page.SpecVersion != api.N11 || len(page.Transactions) != 2 || page.NextCursor == nil || *page.NextCursor != "8:ch_2" {
+		t.Fatalf("first page = %+v", page)
+	}
+	tx := page.Transactions[0]
+	if tx.Id != "ch_3" || tx.Kind != api.WalletTransactionKindUsage || tx.Amount.Amount != "1.200000" ||
+		tx.Amount.Currency != "CNY" || tx.LedgerSeq != 9 || tx.SourceRef == nil || *tx.SourceRef != "ls_1" {
+		t.Fatalf("first transaction = %+v", tx)
+	}
+	if page.Transactions[1].Kind != api.WalletTransactionKindPlanPurchase {
+		t.Fatalf("second transaction kind = %q, want plan_purchase", page.Transactions[1].Kind)
+	}
+	// Follow next_cursor: older page, no cursor on the last page.
+	status, body = env.do(t, http.MethodGet, "/v1/wallet/transactions?limit=2&cursor=8:ch_2", nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("second page status=%d body=%s", status, body)
+	}
+	var page2 api.WalletTransactionsResponse
+	if err := json.Unmarshal(body, &page2); err != nil {
+		t.Fatalf("decode second page: %v", err)
+	}
+	if len(page2.Transactions) != 1 || page2.Transactions[0].Id != "ch_1" || page2.NextCursor != nil {
+		t.Fatalf("second page = %+v", page2)
+	}
+	// Window filters (from relative duration and RFC3339 to).
+	status, body = env.do(t, http.MethodGet, "/v1/wallet/transactions?from=30m&to="+uriEscape(base.Add(30*time.Minute).Format(time.RFC3339)), nil, nil)
+	if status != http.StatusOK {
+		t.Fatalf("filtered status=%d body=%s", status, body)
+	}
+	var filtered api.WalletTransactionsResponse
+	if err := json.Unmarshal(body, &filtered); err != nil {
+		t.Fatal(err)
+	}
+	if len(filtered.Transactions) != 1 || filtered.Transactions[0].Id != "ch_2" {
+		t.Fatalf("filtered transactions = %+v", filtered)
+	}
+	// Bad query values are 400 and unauthenticated is 401.
+	for _, path := range []string{
+		"/v1/wallet/transactions?limit=0",
+		"/v1/wallet/transactions?limit=101",
+		"/v1/wallet/transactions?cursor=bad",
+		"/v1/wallet/transactions?from=not-a-time",
+		"/v1/wallet/transactions?from=2026-12-17T12:00:00Z&to=2026-12-17T11:00:00Z",
+	} {
+		status, body := env.do(t, http.MethodGet, path, nil, nil)
+		if status != http.StatusBadRequest {
+			t.Errorf("GET %s status=%d body=%s, want 400", path, status, body)
+		}
+	}
+}
+
+func uriEscape(s string) string {
+	r := strings.NewReplacer(":", "%3A", "+", "%2B")
+	return r.Replace(s)
 }
 
 func TestWalletTopupEndpoint(t *testing.T) {

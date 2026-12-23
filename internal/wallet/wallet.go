@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,6 +19,14 @@ var (
 	ErrNotFound = errors.New("wallet not found")
 	// ErrInvalidAmount is returned for a non-positive top-up amount.
 	ErrInvalidAmount = errors.New("invalid topup amount")
+	// ErrInvalidQuery is returned for a malformed wallet transaction query
+	// (bad cursor, limit, or window).
+	ErrInvalidQuery = errors.New("wallet: invalid query")
+)
+
+const (
+	defaultTransactionLimit = 50
+	maxTransactionLimit     = 100
 )
 
 // Wallet is the persisted wallet row. Balance is the spendable amount
@@ -60,10 +69,49 @@ type TopupParams struct {
 	At         time.Time
 }
 
+// Transaction is one wallet ledger transaction (money movement). Hold and
+// release entries are excluded because they move money between available and
+// held without changing the wallet total.
+type Transaction struct {
+	ID        string
+	Kind      string
+	Amount    string
+	Currency  string
+	CreatedAt time.Time
+	LedgerSeq int64
+	SourceRef string
+}
+
+// ListTransactionsParams is the store query for one wallet's transactions.
+type ListTransactionsParams struct {
+	WalletID   string
+	From       *time.Time
+	To         *time.Time
+	BeforeSeq  int64
+	BeforeID   string
+	FetchLimit int
+}
+
+// TransactionQuery is the caller input for wallet transaction listing.
+type TransactionQuery struct {
+	WalletID string
+	From     *time.Time
+	To       *time.Time
+	Cursor   string // "<ledger_seq>:<id>" from a previous page
+	Limit    int
+}
+
+// TransactionPage is one newest-first page of wallet transactions.
+type TransactionPage struct {
+	Transactions []Transaction
+	NextCursor   string
+}
+
 // Store is the persistence contract for wallets.
 type Store interface {
 	GetWalletByID(ctx context.Context, walletID string) (Wallet, error)
 	TopupWallet(ctx context.Context, params TopupParams) (Wallet, error)
+	ListWalletTransactions(ctx context.Context, params ListTransactionsParams) ([]Transaction, error)
 }
 
 // Service implements wallet reads and top-ups.
@@ -135,4 +183,62 @@ func (s *Service) Topup(ctx context.Context, walletID, agentID, idempotencyKey s
 		PaymentRef: receipt.PaymentRef,
 		At:         s.now().UTC(),
 	})
+}
+
+func parseTransactionCursor(raw string) (int64, string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0, "", nil
+	}
+	seqRaw, id, ok := strings.Cut(raw, ":")
+	if !ok || strings.TrimSpace(id) == "" {
+		return 0, "", fmt.Errorf("%w: invalid cursor", ErrInvalidQuery)
+	}
+	seq, err := strconv.ParseInt(seqRaw, 10, 64)
+	if err != nil || seq <= 0 {
+		return 0, "", fmt.Errorf("%w: invalid cursor", ErrInvalidQuery)
+	}
+	return seq, id, nil
+}
+
+// ListTransactions returns one newest-first page of the wallet's money
+// movements. The cursor is (ledger_seq, id). Hold/release entries never
+// appear; only charge rows in the wallet's region/currency and belonging to
+// the wallet's leases or contracts are returned.
+func (s *Service) ListTransactions(ctx context.Context, q TransactionQuery) (TransactionPage, error) {
+	q.WalletID = strings.TrimSpace(q.WalletID)
+	if q.WalletID == "" {
+		return TransactionPage{}, ErrNotFound
+	}
+	limit := q.Limit
+	if limit == 0 {
+		limit = defaultTransactionLimit
+	}
+	if limit < 1 || limit > maxTransactionLimit {
+		return TransactionPage{}, fmt.Errorf("%w: limit must be 1..%d", ErrInvalidQuery, maxTransactionLimit)
+	}
+	if q.From != nil && q.To != nil && !q.From.Before(*q.To) {
+		return TransactionPage{}, fmt.Errorf("%w: from must be before to", ErrInvalidQuery)
+	}
+	beforeSeq, beforeID, err := parseTransactionCursor(q.Cursor)
+	if err != nil {
+		return TransactionPage{}, err
+	}
+	rows, err := s.store.ListWalletTransactions(ctx, ListTransactionsParams{
+		WalletID: q.WalletID, From: q.From, To: q.To,
+		BeforeSeq: beforeSeq, BeforeID: beforeID, FetchLimit: limit + 1,
+	})
+	if err != nil {
+		return TransactionPage{}, err
+	}
+	hasMore := len(rows) > limit
+	if hasMore {
+		rows = rows[:limit]
+	}
+	page := TransactionPage{Transactions: rows}
+	if hasMore && len(rows) > 0 {
+		last := rows[len(rows)-1]
+		page.NextCursor = fmt.Sprintf("%d:%s", last.LedgerSeq, last.ID)
+	}
+	return page, nil
 }

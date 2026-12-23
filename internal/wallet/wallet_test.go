@@ -12,11 +12,12 @@ import (
 )
 
 type fakeStore struct {
-	wallet      Wallet
-	getErr      error
-	topupErr    error
-	topupParams []TopupParams
-	topups      int
+	wallet       Wallet
+	getErr       error
+	topupErr     error
+	topupParams  []TopupParams
+	topups       int
+	transactions []Transaction
 }
 
 func (f *fakeStore) GetWalletByID(_ context.Context, walletID string) (Wallet, error) {
@@ -27,6 +28,31 @@ func (f *fakeStore) GetWalletByID(_ context.Context, walletID string) (Wallet, e
 		return Wallet{}, ErrNotFound
 	}
 	return f.wallet, nil
+}
+
+func (f *fakeStore) ListWalletTransactions(_ context.Context, params ListTransactionsParams) ([]Transaction, error) {
+	if f.wallet.ID != params.WalletID {
+		return nil, ErrNotFound
+	}
+	out := make([]Transaction, 0, len(f.transactions))
+	for _, tx := range f.transactions {
+		if params.From != nil && tx.CreatedAt.Before(*params.From) {
+			continue
+		}
+		if params.To != nil && !tx.CreatedAt.Before(*params.To) {
+			continue
+		}
+		if params.BeforeSeq > 0 {
+			if tx.LedgerSeq > params.BeforeSeq || (tx.LedgerSeq == params.BeforeSeq && tx.ID >= params.BeforeID) {
+				continue
+			}
+		}
+		out = append(out, tx)
+	}
+	if len(out) > params.FetchLimit {
+		out = out[:params.FetchLimit]
+	}
+	return out, nil
 }
 
 func (f *fakeStore) TopupWallet(_ context.Context, params TopupParams) (Wallet, error) {
@@ -222,6 +248,69 @@ func TestServiceTopupRejections(t *testing.T) {
 			t.Fatal("Topup succeeded on store error")
 		}
 	})
+}
+
+func TestServiceListTransactions(t *testing.T) {
+	base := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	store := &fakeStore{
+		wallet: Wallet{ID: "w_1", UserID: "u_1", RegionID: "cn-gd", Currency: "CNY", Balance: "50.000000"},
+		transactions: []Transaction{
+			{ID: "ch_5", Kind: "usage", Amount: "1.200000", Currency: "CNY", CreatedAt: base, LedgerSeq: 9, SourceRef: "ls_1"},
+			{ID: "ch_4b", Kind: "credit", Amount: "2.000000", Currency: "CNY", CreatedAt: base.Add(-time.Hour), LedgerSeq: 8, SourceRef: "ls_1"},
+			{ID: "ch_4a", Kind: "refund", Amount: "3.000000", Currency: "CNY", CreatedAt: base.Add(-2 * time.Hour), LedgerSeq: 8, SourceRef: "ct_1"},
+			{ID: "ch_3", Kind: "rental_hour", Amount: "69.000000", Currency: "CNY", CreatedAt: base.Add(-3 * time.Hour), LedgerSeq: 7, SourceRef: "ls_1"},
+			{ID: "ch_2", Kind: "plan_purchase", Amount: "10.000000", Currency: "CNY", CreatedAt: base.Add(-4 * time.Hour), LedgerSeq: 6, SourceRef: "ct_1"},
+		},
+	}
+	svc, err := NewService(store, &countingRail{inner: payments.NewFake(nil)}, nil)
+	if err != nil {
+		t.Fatalf("NewService: %v", err)
+	}
+	page, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: "w_1", Limit: 2})
+	if err != nil {
+		t.Fatalf("ListTransactions: %v", err)
+	}
+	if len(page.Transactions) != 2 || page.Transactions[0].ID != "ch_5" || page.Transactions[1].ID != "ch_4b" ||
+		page.NextCursor != "8:ch_4b" {
+		t.Fatalf("first page = %+v", page)
+	}
+	page2, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: "w_1", Limit: 2, Cursor: page.NextCursor})
+	if err != nil {
+		t.Fatalf("ListTransactions page 2: %v", err)
+	}
+	if len(page2.Transactions) != 2 || page2.Transactions[0].ID != "ch_4a" || page2.Transactions[1].ID != "ch_3" ||
+		page2.NextCursor != "7:ch_3" {
+		t.Fatalf("second page = %+v", page2)
+	}
+	page3, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: "w_1", Limit: 2, Cursor: page2.NextCursor})
+	if err != nil || len(page3.Transactions) != 1 || page3.Transactions[0].ID != "ch_2" || page3.NextCursor != "" {
+		t.Fatalf("third page = %+v err=%v", page3, err)
+	}
+	// from/to filters; from/to are half-open [from, to).
+	from := base.Add(-2 * time.Hour)
+	to := base.Add(-time.Hour)
+	filtered, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: "w_1", From: &from, To: &to})
+	if err != nil || len(filtered.Transactions) != 1 || filtered.Transactions[0].ID != "ch_4a" {
+		t.Fatalf("filtered page = %+v err=%v", filtered, err)
+	}
+	// Default limit is 50, and a negative/zero limit is rejected except zero (=default).
+	if _, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: "w_1", Limit: -1}); !errors.Is(err, ErrInvalidQuery) {
+		t.Fatalf("negative limit err = %v, want ErrInvalidQuery", err)
+	}
+	if _, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: "w_1", Limit: 101}); !errors.Is(err, ErrInvalidQuery) {
+		t.Fatalf("large limit err = %v, want ErrInvalidQuery", err)
+	}
+	if _, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: "w_1", Cursor: "bad"}); !errors.Is(err, ErrInvalidQuery) {
+		t.Fatalf("bad cursor err = %v, want ErrInvalidQuery", err)
+	}
+	badFrom := base
+	badTo := base
+	if _, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: "w_1", From: &badFrom, To: &badTo}); !errors.Is(err, ErrInvalidQuery) {
+		t.Fatalf("from>=to err = %v, want ErrInvalidQuery", err)
+	}
+	if _, err := svc.ListTransactions(context.Background(), TransactionQuery{WalletID: ""}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("blank wallet err = %v, want ErrNotFound", err)
+	}
 }
 
 func TestNewServiceValidation(t *testing.T) {

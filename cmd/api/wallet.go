@@ -2,8 +2,12 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
@@ -12,6 +16,8 @@ import (
 	"github.com/ql/compute-lease/internal/payments"
 	"github.com/ql/compute-lease/internal/wallet"
 )
+
+var walletRelativeDurationPattern = regexp.MustCompile(`^([0-9]{1,4})([mhdw])$`)
 
 func apiWallet(w wallet.Wallet) (api.Wallet, error) {
 	balance, held, available, err := w.Amounts()
@@ -102,12 +108,134 @@ func (s *apiServer) TopupWallet(w http.ResponseWriter, r *http.Request, params a
 	writeJSON(w, http.StatusOK, out)
 }
 
+func parseWalletTxTime(raw string) (time.Time, error) {
+	parsed, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(raw))
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: timestamps must be RFC 3339", wallet.ErrInvalidQuery)
+	}
+	return parsed.UTC(), nil
+}
+
+func parseWalletTxRelative(raw string) (time.Duration, bool, error) {
+	m := walletRelativeDurationPattern.FindStringSubmatch(strings.TrimSpace(raw))
+	if m == nil {
+		return 0, false, nil
+	}
+	n, err := strconv.Atoi(m[1])
+	if err != nil || n <= 0 {
+		return 0, true, fmt.Errorf("%w: relative duration must be positive", wallet.ErrInvalidQuery)
+	}
+	switch m[2] {
+	case "m":
+		return time.Duration(n) * time.Minute, true, nil
+	case "h":
+		return time.Duration(n) * time.Hour, true, nil
+	case "d":
+		return time.Duration(n) * 24 * time.Hour, true, nil
+	case "w":
+		return time.Duration(n) * 7 * 24 * time.Hour, true, nil
+	default:
+		return 0, true, fmt.Errorf("%w: invalid relative duration unit", wallet.ErrInvalidQuery)
+	}
+}
+
+// ListWalletTransactions implements GET /v1/wallet/transactions. It returns
+// the authenticated agent wallet's money movements newest first; hold and
+// release entries are excluded (they do not change the wallet total).
+func (s *apiServer) ListWalletTransactions(w http.ResponseWriter, r *http.Request, params api.ListWalletTransactionsParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if s.wallets == nil {
+		apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+		return
+	}
+	now := s.clock().UTC()
+	var fromPtr, toPtr *time.Time
+	if params.To != nil && strings.TrimSpace(string(*params.To)) != "" {
+		to, err := parseWalletTxTime(string(*params.To))
+		if err != nil {
+			writeWalletError(w, err)
+			return
+		}
+		toPtr = &to
+	}
+	if params.From != nil && strings.TrimSpace(string(*params.From)) != "" {
+		raw := strings.TrimSpace(string(*params.From))
+		if d, rel, err := parseWalletTxRelative(raw); err != nil {
+			writeWalletError(w, err)
+			return
+		} else if rel {
+			anchor := now
+			if toPtr != nil {
+				anchor = *toPtr
+			}
+			from := anchor.Add(-d)
+			fromPtr = &from
+		} else {
+			from, err := parseWalletTxTime(raw)
+			if err != nil {
+				writeWalletError(w, err)
+				return
+			}
+			fromPtr = &from
+		}
+	}
+	limit := 0
+	if params.Limit != nil {
+		limit = int(*params.Limit)
+		if limit < 1 || limit > 100 {
+			writeWalletError(w, wallet.ErrInvalidQuery)
+			return
+		}
+	}
+	cursor := ""
+	if params.Cursor != nil {
+		cursor = string(*params.Cursor)
+	}
+	page, err := s.wallets.ListTransactions(r.Context(), wallet.TransactionQuery{
+		WalletID: p.WalletID, From: fromPtr, To: toPtr, Cursor: cursor, Limit: limit,
+	})
+	if err != nil {
+		writeWalletError(w, err)
+		return
+	}
+	out := api.WalletTransactionsResponse{
+		SpecVersion:  api.N11,
+		Transactions: make([]api.WalletTransaction, 0, len(page.Transactions)),
+	}
+	for _, tx := range page.Transactions {
+		item := api.WalletTransaction{
+			Id:        tx.ID,
+			Kind:      api.WalletTransactionKind(tx.Kind),
+			Amount:    api.Money{Amount: tx.Amount, Currency: tx.Currency},
+			CreatedAt: tx.CreatedAt,
+			LedgerSeq: tx.LedgerSeq,
+		}
+		if strings.TrimSpace(tx.SourceRef) != "" {
+			ref := tx.SourceRef
+			item.SourceRef = &ref
+		}
+		out.Transactions = append(out.Transactions, item)
+	}
+	if page.NextCursor != "" {
+		next := page.NextCursor
+		out.NextCursor = &next
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, out)
+}
+
 func writeWalletError(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, money.ErrCurrencyMismatch), errors.Is(err, money.ErrInvalidCurrency):
 		apierr.WriteError(w, apierr.New(apierr.CodeRegionMismatch, "top-up currency does not match the wallet currency"))
 	case errors.Is(err, wallet.ErrInvalidAmount), errors.Is(err, payments.ErrInvalidTopup):
 		apierr.WriteError(w, badRequest("invalid top-up amount"))
+	case errors.Is(err, wallet.ErrInvalidQuery):
+		apierr.WriteError(w, badRequest("invalid transaction query"))
 	case errors.Is(err, wallet.ErrNotFound):
 		e := apierr.New(apierr.CodeInternal, "wallet not found")
 		e.HTTP = http.StatusNotFound

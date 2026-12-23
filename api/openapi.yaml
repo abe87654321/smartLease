@@ -2038,10 +2038,17 @@ paths:
       tags: [wallet]
       operationId: listWalletTransactions
       summary: List wallet ledger transactions
+      description: |
+        Newest-first wallet ledger transactions (money movements only) for the
+        authenticated agent's wallet. Hold and release entries move money
+        between available and on hold and change nothing in the total, so they
+        are never returned. The cursor is (ledger_seq, id); pass next_cursor
+        back as cursor to read older pages.
       parameters:
         - $ref: '#/components/parameters/FromQuery'
         - $ref: '#/components/parameters/ToQuery'
         - $ref: '#/components/parameters/LimitQuery'
+        - $ref: '#/components/parameters/CursorQuery'
       responses:
         '200':
           description: Wallet transactions
@@ -3180,6 +3187,13 @@ components:
         minimum: 1
         maximum: 100
         default: 50
+    CursorQuery:
+      name: cursor
+      in: query
+      required: false
+      description: Opaque (ledger_seq, id) cursor from a previous next_cursor; returns older entries
+      schema:
+        type: string
     FormatQuery:
       name: format
       in: query
@@ -4818,7 +4832,7 @@ components:
           type: string
         kind:
           type: string
-          enum: [topup, rental_hour, usage, credit, refund, hold, release]
+          enum: [topup, rental_hour, usage, credit, refund, hold, release, plan_purchase]
         amount:
           $ref: '#/components/schemas/Money'
         created_at:
@@ -4826,6 +4840,7 @@ components:
           format: date-time
         ledger_seq:
           type: integer
+          format: int64
           minimum: 1
         source_ref:
           type: string

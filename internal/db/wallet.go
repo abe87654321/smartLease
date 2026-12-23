@@ -6,6 +6,7 @@ import (
 	"fmt"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/wallet"
@@ -93,4 +94,37 @@ func (s *Store) TopupWallet(ctx context.Context, params wallet.TopupParams) (wal
 		Balance:  updated.Balance,
 		Held:     updated.Held,
 	}, nil
+}
+
+// ListWalletTransactions implements wallet.Store. It reads charge rows joined
+// to their regional ledger entry, scoped to the wallet's leases/contracts,
+// region and currency; newest first by (ledger_seq, id).
+func (s *Store) ListWalletTransactions(ctx context.Context, params wallet.ListTransactionsParams) ([]wallet.Transaction, error) {
+	from, to := pgtype.Timestamptz{}, pgtype.Timestamptz{}
+	if params.From != nil {
+		from = pgtype.Timestamptz{Time: params.From.UTC(), Valid: true}
+	}
+	if params.To != nil {
+		to = pgtype.Timestamptz{Time: params.To.UTC(), Valid: true}
+	}
+	rows, err := s.q.ListWalletTransactions(ctx, ListWalletTransactionsParams{
+		WalletID: params.WalletID, FromAt: from, ToAt: to,
+		BeforeSeq: params.BeforeSeq, BeforeID: params.BeforeID,
+		FetchLimit: int32(params.FetchLimit),
+	})
+	if err != nil {
+		return nil, err
+	}
+	out := make([]wallet.Transaction, 0, len(rows))
+	for _, row := range rows {
+		tx := wallet.Transaction{
+			ID: row.ID, Kind: row.Kind, Amount: row.Amount, Currency: row.Currency,
+			LedgerSeq: row.LedgerSeq, SourceRef: row.SourceRef,
+		}
+		if row.CreatedAt.Valid {
+			tx.CreatedAt = row.CreatedAt.Time.UTC()
+		}
+		out = append(out, tx)
+	}
+	return out, nil
 }

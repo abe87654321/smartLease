@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/spf13/cobra"
@@ -65,6 +66,29 @@ func (c *Client) TopupWallet(ctx context.Context, amount api.Money) (*api.Wallet
 		return nil, &apiError{Status: status, Body: body}
 	}
 	var out api.Wallet
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	return &out, nil
+}
+
+// ListWalletTransactions calls GET /v1/wallet/transactions for the current
+// agent's wallet.
+func (c *Client) ListWalletTransactions(ctx context.Context, params api.ListWalletTransactionsParams) (*api.WalletTransactionsResponse, error) {
+	creds, err := c.loadCredentials()
+	if err != nil {
+		return nil, err
+	}
+	status, body, err := c.authedCall(ctx, &creds, func(ed api.RequestEditorFn) (*http.Response, error) {
+		return c.http.ListWalletTransactions(ctx, &params, ed)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if status != http.StatusOK {
+		return nil, &apiError{Status: status, Body: body}
+	}
+	var out api.WalletTransactionsResponse
 	if err := json.Unmarshal(body, &out); err != nil {
 		return nil, &apiError{Status: status, Body: body}
 	}
@@ -144,8 +168,93 @@ func (a *App) newWalletCommand(opts *globalOptions) *cobra.Command {
 	}
 	topupCmd.Flags().StringVar(&amount, "amount", "", "amount to top up, e.g. 100.00")
 
-	walletCmd.AddCommand(getCmd, topupCmd)
+	var (
+		txFrom   string
+		txTo     string
+		txCursor string
+		txLimit  int
+	)
+	txCmd := &cobra.Command{
+		Use:   "tx",
+		Short: "List wallet ledger transactions (newest first)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			format, err := opts.resolvedFormat()
+			if err != nil {
+				return err
+			}
+			params := api.ListWalletTransactionsParams{}
+			if strings.TrimSpace(txFrom) != "" {
+				v := api.FromQuery(strings.TrimSpace(txFrom))
+				params.From = &v
+			}
+			if strings.TrimSpace(txTo) != "" {
+				v := api.ToQuery(strings.TrimSpace(txTo))
+				params.To = &v
+			}
+			if strings.TrimSpace(txCursor) != "" {
+				v := api.CursorQuery(strings.TrimSpace(txCursor))
+				params.Cursor = &v
+			}
+			if txLimit < 0 || txLimit > 100 {
+				return errors.New("--limit must be between 1 and 100")
+			}
+			if txLimit > 0 {
+				v := api.LimitQuery(txLimit)
+				params.Limit = &v
+			}
+			client, err := a.newClient(*opts)
+			if err != nil {
+				return err
+			}
+			res, err := client.ListWalletTransactions(cmd.Context(), params)
+			if err != nil {
+				return a.fail(err)
+			}
+			return a.writeWalletTransactions(format, res)
+		},
+	}
+	txCmd.Flags().StringVar(&txFrom, "from", "", "start of window (RFC 3339 or relative duration like 24h/7d)")
+	txCmd.Flags().StringVar(&txTo, "to", "", "end of window (RFC 3339)")
+	txCmd.Flags().StringVar(&txCursor, "cursor", "", "cursor from a previous next_cursor")
+	txCmd.Flags().IntVar(&txLimit, "limit", 0, "page size 1..100 (default 50)")
+
+	walletCmd.AddCommand(getCmd, topupCmd, txCmd)
 	return walletCmd
+}
+
+func (a *App) writeWalletTransactions(format string, res *api.WalletTransactionsResponse) error {
+	if format == "md" {
+		var b strings.Builder
+		b.WriteString("# Wallet transactions\n\n")
+		if len(res.Transactions) == 0 {
+			b.WriteString("No transactions.\n")
+		} else {
+			b.WriteString("| Time (UTC) | Kind | Amount | Ledger seq | Source ref |\n")
+			b.WriteString("|---|---|---|---|---|\n")
+			for _, tx := range res.Transactions {
+				fmt.Fprintf(&b, "| %s | %s | %s | %d | %s |\n",
+					mdCell(tx.CreatedAt.UTC().Format(time.RFC3339)),
+					mdCell(string(tx.Kind)),
+					quoteMoney(tx.Amount),
+					tx.LedgerSeq,
+					mdCell(derefStringPtr(tx.SourceRef)))
+			}
+		}
+		if res.NextCursor != nil && *res.NextCursor != "" {
+			fmt.Fprintf(&b, "\nNext cursor: `%s`\n", mdCell(*res.NextCursor))
+		}
+		_, err := io.WriteString(a.Stdout, b.String())
+		return err
+	}
+	return writeJSONLine(a.Stdout, res)
+}
+
+func derefStringPtr(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
 }
 
 func (a *App) writeWallet(format, heading string, w *api.Wallet) error {

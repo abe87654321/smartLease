@@ -718,12 +718,6 @@ func tokenResponse(tok auth.TokenGrant) api.TokenResponse {
 	}
 }
 
-func (s *apiServer) notImplemented(w http.ResponseWriter) {
-	e := apierr.New(apierr.CodeInternal, "not implemented")
-	e.HTTP = http.StatusNotImplemented
-	apierr.Write(w, e)
-}
-
 // ListAgents implements GET /v1/auth/agents.
 func (s *apiServer) ListAgents(w http.ResponseWriter, r *http.Request) {
 	p, ok := auth.PrincipalFromContext(r.Context())
@@ -776,9 +770,4 @@ func (s *apiServer) RevokeAgent(w http.ResponseWriter, r *http.Request, id api.A
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
-}
-
-// Remaining v1 routes are implemented in later tasks.
-func (s *apiServer) ListWalletTransactions(w http.ResponseWriter, r *http.Request, params api.ListWalletTransactionsParams) {
-	s.notImplemented(w)
 }
