@@ -133,14 +133,18 @@ type Config struct {
 	// ProvisioningTimeout is how long a lease may stay in provisioning before
 	// the lease timer fails it and releases the hold in full (env
 	// LEASE_PROVISIONING_TIMEOUT, default 30 minutes).
-	ProvisioningTimeout     time.Duration
-	EventsRetentionInterval time.Duration
-	WebhookInterval         time.Duration
-	SLAProbeInterval        time.Duration
-	SLASettleInterval       time.Duration
-	MigrationOfferInterval  time.Duration
-	GCInterval              time.Duration
-	LedgerVerifyInterval    time.Duration
+	ProvisioningTimeout time.Duration
+	// UsageDeadLetterMaxAttempts is how many permanent poison failures a usage
+	// batch may accumulate before dead-lettering (env
+	// USAGE_DEAD_LETTER_MAX_ATTEMPTS, default 5).
+	UsageDeadLetterMaxAttempts int
+	EventsRetentionInterval    time.Duration
+	WebhookInterval            time.Duration
+	SLAProbeInterval           time.Duration
+	SLASettleInterval          time.Duration
+	MigrationOfferInterval     time.Duration
+	GCInterval                 time.Duration
+	LedgerVerifyInterval       time.Duration
 	// PlanExpireInterval is the plan.expire (B2-06) settlement job cadence.
 	PlanExpireInterval time.Duration
 	// PlanGuaranteeInterval is the plan.guarantee (B2-07) throughput
@@ -287,6 +291,14 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	usageDeadLetterMaxAttempts := billing.DefaultUsageDeadLetterMaxAttempts
+	if raw := strings.TrimSpace(os.Getenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS")); raw != "" {
+		n, err := strconv.Atoi(raw)
+		if err != nil || n < 1 {
+			return Config{}, errors.New("USAGE_DEAD_LETTER_MAX_ATTEMPTS must be a positive integer")
+		}
+		usageDeadLetterMaxAttempts = n
+	}
 	eventsRetentionInterval, err := parsePositiveDuration("EVENTS_RETENTION_INTERVAL", os.Getenv("EVENTS_RETENTION_INTERVAL"), defaultEventsRetentionInterval)
 	if err != nil {
 		return Config{}, err
@@ -404,41 +416,42 @@ func configFromEnv() (Config, error) {
 		return Config{}, err
 	}
 	return Config{
-		DatabaseURL:              dsn,
-		AppBaseURL:               appBase,
-		EndpointDomain:           strings.TrimSpace(os.Getenv("ENDPOINT_DOMAIN")),
-		PlatformSigner:           platformSigner,
-		WebhookSecretCipher:      webhookSecretCipher,
-		Interval:                 interval,
-		UsageInterval:            usageInterval,
-		RenewalInterval:          renewalInterval,
-		LeaseTimerInterval:       leaseTimerInterval,
-		ConfirmExpireInterval:    confirmationsExpireInterval,
-		NodeOfflineTimeout:       nodeOfflineTimeout,
-		ProvisioningTimeout:      provisioningTimeout,
-		EventsRetentionInterval:  eventsRetentionInterval,
-		WebhookInterval:          webhookInterval,
-		SLAProbeInterval:         slaProbeInterval,
-		SLASettleInterval:        slaSettleInterval,
-		MigrationOfferInterval:   migrationOfferInterval,
-		GCInterval:               gcInterval,
-		LedgerVerifyInterval:     ledgerVerifyInterval,
-		PlanExpireInterval:       planExpireInterval,
-		PlanGuaranteeInterval:    planGuaranteeInterval,
-		CalendarDrainInterval:    calendarDrainInterval,
-		CalendarDrainLead:        calendarDrainLead,
-		LessorReputationInterval: lessorReputationInterval,
-		NodeRetireInterval:       nodeRetireInterval,
-		RetirementNoticeDays:     nodeRetirementNotice,
-		OwnerRevenueShareBPS:     ownerRevenueShareBPS,
-		MarketDataImport:         marketDataImport,
-		MarketDataImportInterval: marketDataImportInterval,
-		PerfEnabled:              perfEnabled,
-		PerfHealthInterval:       perfHealthInterval,
-		PerfScoreInterval:        perfScoreInterval,
-		PerfRetentionInterval:    perfRetentionInterval,
-		Now:                      time.Now,
-		Logger:                   slog.Default(),
+		DatabaseURL:                dsn,
+		AppBaseURL:                 appBase,
+		EndpointDomain:             strings.TrimSpace(os.Getenv("ENDPOINT_DOMAIN")),
+		PlatformSigner:             platformSigner,
+		WebhookSecretCipher:        webhookSecretCipher,
+		Interval:                   interval,
+		UsageInterval:              usageInterval,
+		RenewalInterval:            renewalInterval,
+		LeaseTimerInterval:         leaseTimerInterval,
+		ConfirmExpireInterval:      confirmationsExpireInterval,
+		NodeOfflineTimeout:         nodeOfflineTimeout,
+		ProvisioningTimeout:        provisioningTimeout,
+		UsageDeadLetterMaxAttempts: usageDeadLetterMaxAttempts,
+		EventsRetentionInterval:    eventsRetentionInterval,
+		WebhookInterval:            webhookInterval,
+		SLAProbeInterval:           slaProbeInterval,
+		SLASettleInterval:          slaSettleInterval,
+		MigrationOfferInterval:     migrationOfferInterval,
+		GCInterval:                 gcInterval,
+		LedgerVerifyInterval:       ledgerVerifyInterval,
+		PlanExpireInterval:         planExpireInterval,
+		PlanGuaranteeInterval:      planGuaranteeInterval,
+		CalendarDrainInterval:      calendarDrainInterval,
+		CalendarDrainLead:          calendarDrainLead,
+		LessorReputationInterval:   lessorReputationInterval,
+		NodeRetireInterval:         nodeRetireInterval,
+		RetirementNoticeDays:       nodeRetirementNotice,
+		OwnerRevenueShareBPS:       ownerRevenueShareBPS,
+		MarketDataImport:           marketDataImport,
+		MarketDataImportInterval:   marketDataImportInterval,
+		PerfEnabled:                perfEnabled,
+		PerfHealthInterval:         perfHealthInterval,
+		PerfScoreInterval:          perfScoreInterval,
+		PerfRetentionInterval:      perfRetentionInterval,
+		Now:                        time.Now,
+		Logger:                     slog.Default(),
 	}, nil
 }
 
@@ -548,7 +561,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	billingSvc, err := billing.NewService(pool, catalog, billing.Config{
 		Now: cfg.Now, PlatformSigner: cfg.PlatformSigner,
-		OwnerRevenueShareBPS: cfg.OwnerRevenueShareBPS,
+		OwnerRevenueShareBPS:       cfg.OwnerRevenueShareBPS,
+		UsageDeadLetterMaxAttempts: cfg.UsageDeadLetterMaxAttempts,
 	})
 	if err != nil {
 		return err

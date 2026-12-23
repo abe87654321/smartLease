@@ -52,6 +52,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("CONFIRMATIONS_EXPIRE_INTERVAL", "")
 	t.Setenv("NODE_OFFLINE_TIMEOUT", "")
 	t.Setenv("LEASE_PROVISIONING_TIMEOUT", "")
+	t.Setenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS", "")
 	t.Setenv("EVENTS_RETENTION_INTERVAL", "")
 	t.Setenv("WEBHOOK_INTERVAL", "")
 	t.Setenv("SLA_PROBE_INTERVAL", "")
@@ -85,6 +86,7 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.ConfirmExpireInterval != defaultConfirmExpireInterval ||
 		cfg.NodeOfflineTimeout != defaultNodeOfflineTimeout ||
 		cfg.ProvisioningTimeout != defaultProvisioningTimeout ||
+		cfg.UsageDeadLetterMaxAttempts != billing.DefaultUsageDeadLetterMaxAttempts ||
 		cfg.EventsRetentionInterval != defaultEventsRetentionInterval ||
 		cfg.WebhookInterval != defaultWebhookInterval ||
 		cfg.SLAProbeInterval != defaultSLAProbeInterval ||
@@ -118,6 +120,7 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("CONFIRMATIONS_EXPIRE_INTERVAL", "25s")
 	t.Setenv("NODE_OFFLINE_TIMEOUT", "3m")
 	t.Setenv("LEASE_PROVISIONING_TIMEOUT", "45m")
+	t.Setenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS", "7")
 	t.Setenv("EVENTS_RETENTION_INTERVAL", "10m")
 	t.Setenv("WEBHOOK_INTERVAL", "2s")
 	t.Setenv("SLA_PROBE_INTERVAL", "45s")
@@ -146,7 +149,7 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatalf("configFromEnv custom: %v", err)
 	}
 	if cfg.Interval != 30*time.Second || cfg.UsageInterval != 45*time.Second || cfg.RenewalInterval != 2*time.Minute ||
-		cfg.LeaseTimerInterval != 15*time.Second || cfg.ConfirmExpireInterval != 25*time.Second || cfg.NodeOfflineTimeout != 3*time.Minute || cfg.ProvisioningTimeout != 45*time.Minute || cfg.EventsRetentionInterval != 10*time.Minute ||
+		cfg.LeaseTimerInterval != 15*time.Second || cfg.ConfirmExpireInterval != 25*time.Second || cfg.NodeOfflineTimeout != 3*time.Minute || cfg.ProvisioningTimeout != 45*time.Minute || cfg.UsageDeadLetterMaxAttempts != 7 || cfg.EventsRetentionInterval != 10*time.Minute ||
 		cfg.WebhookInterval != 2*time.Second ||
 		cfg.SLAProbeInterval != 45*time.Second || cfg.SLASettleInterval != 90*time.Second ||
 		cfg.MigrationOfferInterval != 2*time.Minute ||
@@ -235,6 +238,7 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("CONFIRMATIONS_EXPIRE_INTERVAL", "")
 			t.Setenv("NODE_OFFLINE_TIMEOUT", "")
 			t.Setenv("LEASE_PROVISIONING_TIMEOUT", "")
+			t.Setenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS", "")
 			t.Setenv("EVENTS_RETENTION_INTERVAL", "")
 			t.Setenv("WEBHOOK_INTERVAL", "")
 			t.Setenv("SLA_PROBE_INTERVAL", "")
@@ -268,13 +272,15 @@ func TestConfigFromEnv(t *testing.T) {
 	// OWNER_REVENUE_SHARE_BPS is an integer in 0..10000 (both endpoints
 	// legal — 0 turns the split off, it is NOT an unset sentinel).
 	for env, bads := range map[string][]string{
-		"NODE_RETIREMENT_NOTICE_DAYS": {"0", "-3", "garbage", "2.5"},
-		"OWNER_REVENUE_SHARE_BPS":     {"-1", "10001", "garbage"},
+		"NODE_RETIREMENT_NOTICE_DAYS":    {"0", "-3", "garbage", "2.5"},
+		"OWNER_REVENUE_SHARE_BPS":        {"-1", "10001", "garbage"},
+		"USAGE_DEAD_LETTER_MAX_ATTEMPTS": {"0", "-3", "garbage", "2.5"},
 	} {
 		for _, bad := range bads {
 			t.Setenv("NODE_RETIRE_INTERVAL", "")
 			t.Setenv("NODE_RETIREMENT_NOTICE_DAYS", "")
 			t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
+			t.Setenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS", "")
 			t.Setenv("MARKETDATA_IMPORT", "")
 			t.Setenv(env, bad)
 			if _, err := configFromEnv(); err == nil {

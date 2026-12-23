@@ -45,6 +45,28 @@ func (s *Service) RunUsageIngest(ctx context.Context) ([]UsageIngestResult, erro
 			if errors.Is(err, ErrUsageBatchAlreadyIngested) {
 				continue
 			}
+			// Permanently poison batches (bad batch data, missing/tampered
+			// contract or lease, wrong region/currency) are counted and
+			// dead-lettered after a bounded number of attempts so they stop
+			// retrying and block the tick forever. Transient DB/context errors
+			// are never dead-lettered.
+			if reason, permanent := usageDeadLetterReason(err); permanent {
+				failure, recErr := db.New(s.db).RecordUsageBatchFailure(ctx, db.RecordUsageBatchFailureParams{
+					NodeID: batch.NodeID, BatchID: batch.BatchID,
+					MaxAttempts: int32(s.usageDeadLetterMax),
+					Now:         ts(now),
+					Reason:      reason,
+				})
+				if recErr != nil {
+					errs = append(errs, fmt.Errorf("usage batch %s/%s: record failure: %w", batch.NodeID, batch.BatchID, recErr))
+					continue
+				}
+				if failure.DeadLettered {
+					errs = append(errs, fmt.Errorf("usage batch %s/%s dead-lettered after %d attempts (%s): %w",
+						batch.NodeID, batch.BatchID, failure.IngestAttempts, reason, err))
+					continue
+				}
+			}
 			errs = append(errs, fmt.Errorf("usage batch %s/%s: %w", batch.NodeID, batch.BatchID, err))
 			continue
 		}
@@ -61,6 +83,36 @@ func (s *Service) RunUsageIngest(ctx context.Context) ([]UsageIngestResult, erro
 // ErrUsageBatchAlreadyIngested is an internal sentinel for a batch claimed or
 // processed concurrently; it is not returned to callers.
 var ErrUsageBatchAlreadyIngested = errors.New("billing: usage batch already ingested")
+
+// usageDeadLetterReason classifies a usage ingest error as a permanent poison
+// batch (returns a server-owned reason code) or transient (false: retried
+// without incrementing the dead-letter attempt counter).
+func usageDeadLetterReason(err error) (string, bool) {
+	switch {
+	case errors.Is(err, ErrInvalidInput):
+		return "INVALID_BATCH", true
+	case errors.Is(err, ErrContractNotFound):
+		return "CONTRACT_NOT_FOUND", true
+	case errors.Is(err, ErrContractInvalid):
+		return "CONTRACT_INVALID", true
+	case errors.Is(err, ErrLeaseNotFound):
+		return "LEASE_NOT_FOUND", true
+	case errors.Is(err, ErrWalletNotFound):
+		return "WALLET_NOT_FOUND", true
+	case errors.Is(err, ErrAgentNotFound):
+		return "AGENT_NOT_FOUND", true
+	case errors.Is(err, ErrHoldState):
+		return "HOLD_STATE", true
+	case errors.Is(err, ErrInsufficientBalance):
+		return "INSUFFICIENT_BALANCE", true
+	case errors.Is(err, region.ErrRegionMismatch):
+		return "REGION_MISMATCH", true
+	case errors.Is(err, money.ErrCurrencyMismatch), errors.Is(err, money.ErrInvalidCurrency):
+		return "CURRENCY_MISMATCH", true
+	default:
+		return "", false
+	}
+}
 
 func (s *Service) ingestUsageBatch(ctx context.Context, nodeID, batchID string, now time.Time) (*UsageIngestResult, error) {
 	tx, err := s.db.Begin(ctx)

@@ -72,15 +72,25 @@ type Config struct {
 	// today's behaviour (the platform keeps 100 %); every process entry
 	// point passes it explicitly — zero means 0 %, never "use the default".
 	OwnerRevenueShareBPS int
+	// UsageDeadLetterMaxAttempts is how many permanent (poison) failures a
+	// usage batch may accumulate before it is dead-lettered so it stops
+	// retrying every tick (transient DB/context errors never increment the
+	// attempt count). <= 0 uses DefaultUsageDeadLetterMaxAttempts.
+	UsageDeadLetterMaxAttempts int
 }
+
+// DefaultUsageDeadLetterMaxAttempts is the default permanent-failure budget
+// before a poison usage batch is dead-lettered.
+const DefaultUsageDeadLetterMaxAttempts = 5
 
 // Service runs hourly billing, period close and cancel settlement.
 type Service struct {
-	db            DB
-	catalog       *pricing.Catalog
-	signer        contract.Signer
-	now           func() time.Time
-	ownerShareBPS int
+	db                 DB
+	catalog            *pricing.Catalog
+	signer             contract.Signer
+	now                func() time.Time
+	ownerShareBPS      int
+	usageDeadLetterMax int
 }
 
 // NewService validates dependencies and builds the billing service.
@@ -97,7 +107,13 @@ func NewService(database DB, catalog *pricing.Catalog, cfg Config) (*Service, er
 	if err := ValidateOwnerRevenueShareBPS(cfg.OwnerRevenueShareBPS); err != nil {
 		return nil, err
 	}
-	return &Service{db: database, catalog: catalog, signer: cfg.PlatformSigner, now: cfg.Now, ownerShareBPS: cfg.OwnerRevenueShareBPS}, nil
+	if cfg.UsageDeadLetterMaxAttempts <= 0 {
+		cfg.UsageDeadLetterMaxAttempts = DefaultUsageDeadLetterMaxAttempts
+	}
+	return &Service{
+		db: database, catalog: catalog, signer: cfg.PlatformSigner, now: cfg.Now,
+		ownerShareBPS: cfg.OwnerRevenueShareBPS, usageDeadLetterMax: cfg.UsageDeadLetterMaxAttempts,
+	}, nil
 }
 
 // Settlement reports the charges captured and hold amount released for one

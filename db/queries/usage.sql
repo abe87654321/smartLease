@@ -39,6 +39,7 @@ ON CONFLICT (node_id, batch_id) DO NOTHING;
 SELECT node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 FROM usage_batches
 WHERE ingested_at IS NULL
+  AND dead_lettered_at IS NULL
 ORDER BY window_start ASC, node_id ASC, batch_id ASC
 LIMIT sqlc.arg(limit_count)::int;
 
@@ -48,7 +49,27 @@ FROM usage_batches
 WHERE node_id = $1
   AND batch_id = $2
   AND ingested_at IS NULL
+  AND dead_lettered_at IS NULL
 FOR UPDATE SKIP LOCKED;
+
+-- name: RecordUsageBatchFailure :one
+-- Dead-letter tracking for permanently poison usage batches (billing
+-- classifies only permanent errors; transient errors never call this).
+UPDATE usage_batches
+SET ingest_attempts = ingest_attempts + 1,
+    dead_lettered_at = CASE
+        WHEN ingest_attempts + 1 >= sqlc.arg(max_attempts)::int THEN sqlc.arg(now)::timestamptz
+        ELSE dead_lettered_at
+    END,
+    dead_letter_reason = CASE
+        WHEN ingest_attempts + 1 >= sqlc.arg(max_attempts)::int THEN sqlc.arg(reason)::text
+        ELSE dead_letter_reason
+    END
+WHERE node_id = $1
+  AND batch_id = $2
+  AND ingested_at IS NULL
+  AND dead_lettered_at IS NULL
+RETURNING ingest_attempts, (dead_lettered_at IS NOT NULL)::boolean AS dead_lettered;
 
 -- name: MarkUsageBatchIngested :execrows
 UPDATE usage_batches

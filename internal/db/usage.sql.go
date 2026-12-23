@@ -82,6 +82,7 @@ FROM usage_batches
 WHERE node_id = $1
   AND batch_id = $2
   AND ingested_at IS NULL
+  AND dead_lettered_at IS NULL
 FOR UPDATE SKIP LOCKED
 `
 
@@ -323,6 +324,7 @@ const listPendingUsageBatches = `-- name: ListPendingUsageBatches :many
 SELECT node_id, batch_id, lease_id, contract_id, session_id, tokens_in, tokens_out, tokens_cache, window_start, window_end
 FROM usage_batches
 WHERE ingested_at IS NULL
+  AND dead_lettered_at IS NULL
 ORDER BY window_start ASC, node_id ASC, batch_id ASC
 LIMIT $1::int
 `
@@ -404,6 +406,52 @@ func (q *Queries) MarkUsageBatchIngested(ctx context.Context, arg MarkUsageBatch
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const recordUsageBatchFailure = `-- name: RecordUsageBatchFailure :one
+UPDATE usage_batches
+SET ingest_attempts = ingest_attempts + 1,
+    dead_lettered_at = CASE
+        WHEN ingest_attempts + 1 >= $3::int THEN $4::timestamptz
+        ELSE dead_lettered_at
+    END,
+    dead_letter_reason = CASE
+        WHEN ingest_attempts + 1 >= $3::int THEN $5::text
+        ELSE dead_letter_reason
+    END
+WHERE node_id = $1
+  AND batch_id = $2
+  AND ingested_at IS NULL
+  AND dead_lettered_at IS NULL
+RETURNING ingest_attempts, (dead_lettered_at IS NOT NULL)::boolean AS dead_lettered
+`
+
+type RecordUsageBatchFailureParams struct {
+	NodeID      string
+	BatchID     string
+	MaxAttempts int32
+	Now         pgtype.Timestamptz
+	Reason      string
+}
+
+type RecordUsageBatchFailureRow struct {
+	IngestAttempts int32
+	DeadLettered   bool
+}
+
+// Dead-letter tracking for permanently poison usage batches (billing
+// classifies only permanent errors; transient errors never call this).
+func (q *Queries) RecordUsageBatchFailure(ctx context.Context, arg RecordUsageBatchFailureParams) (RecordUsageBatchFailureRow, error) {
+	row := q.db.QueryRow(ctx, recordUsageBatchFailure,
+		arg.NodeID,
+		arg.BatchID,
+		arg.MaxAttempts,
+		arg.Now,
+		arg.Reason,
+	)
+	var i RecordUsageBatchFailureRow
+	err := row.Scan(&i.IngestAttempts, &i.DeadLettered)
+	return i, err
 }
 
 const setLeaseUsageThrottled = `-- name: SetLeaseUsageThrottled :exec

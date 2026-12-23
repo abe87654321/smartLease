@@ -1220,6 +1220,29 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	assertGooseVersion(t, ctx, db, 39)
 
+	// 0040: usage ingest dead-letter columns + constraints.
+	if err := goose.UpToContext(ctx, db, dir, 40); err != nil {
+		t.Fatalf("goose up to 40: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 40)
+	var deadLetterCols int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'usage_batches' AND column_name IN ('ingest_attempts','dead_lettered_at','dead_letter_reason')`).Scan(&deadLetterCols); err != nil || deadLetterCols != 3 {
+		t.Fatalf("0040 dead-letter columns = %d err=%v, want 3", deadLetterCols, err)
+	}
+	if err := goose.DownToContext(ctx, db, dir, 39); err != nil {
+		t.Fatalf("goose down to 39: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 39)
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'usage_batches' AND column_name IN ('ingest_attempts','dead_lettered_at','dead_letter_reason')`).Scan(&deadLetterCols); err != nil || deadLetterCols != 0 {
+		t.Fatalf("0040 down dead-letter columns = %d err=%v, want 0", deadLetterCols, err)
+	}
+	if err := goose.UpToContext(ctx, db, dir, 40); err != nil {
+		t.Fatalf("goose up to 40 after down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 40)
+
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
 		t.Fatalf("goose down to 0: %v", err)
