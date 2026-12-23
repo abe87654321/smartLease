@@ -2,13 +2,15 @@ package db
 
 import (
 	"context"
+	"time"
 
 	"github.com/ql/compute-lease/internal/audit"
 )
 
 // ListAuditEntries implements audit.Store: wallet-scoped audit reads ordered
 // by monotonic audit_log id. Wallet membership is enforced in SQL via the
-// owning agent's wallet or, for agent-less owner actions, the wallet's user.
+// owning agent's wallet or an explicit audit_log.wallet_id (owner/system rows
+// without an acting agent; migration 0042). Rows with neither stay excluded.
 func (s *Store) ListAuditEntries(ctx context.Context, p audit.ListParams) ([]audit.Entry, error) {
 	if p.FetchLimit <= 0 {
 		return nil, nil
@@ -46,6 +48,11 @@ func (s *Store) ListAuditEntries(ctx context.Context, p audit.ListParams) ([]aud
 		out = append(out, entry)
 	}
 	return out, nil
+}
+
+// DeleteAuditLogBefore prunes audit rows older than cutoff (retention worker).
+func (s *Store) DeleteAuditLogBefore(ctx context.Context, cutoff time.Time) (int64, error) {
+	return s.q.DeleteAuditLogBefore(ctx, ts(cutoff))
 }
 
 var _ audit.Store = (*Store)(nil)

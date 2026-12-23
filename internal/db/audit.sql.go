@@ -11,13 +11,29 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const deleteAuditLogBefore = `-- name: DeleteAuditLogBefore :execrows
+DELETE FROM audit_log
+WHERE created_at < $1::timestamptz
+`
+
+func (q *Queries) DeleteAuditLogBefore(ctx context.Context, cutoff pgtype.Timestamptz) (int64, error) {
+	result, err := q.db.Exec(ctx, deleteAuditLogBefore, cutoff)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const listAuditEntriesForWallet = `-- name: ListAuditEntriesForWallet :many
 
 SELECT a.id, a.agent_id, a.action, a.params_digest, a.result, a.ledger_seq, a.created_at
 FROM audit_log a
-WHERE EXISTS (
-    SELECT 1 FROM agents ag
-    WHERE ag.id = a.agent_id AND ag.wallet_id = $1
+WHERE (
+    a.wallet_id = $1::text
+    OR EXISTS (
+        SELECT 1 FROM agents ag
+        WHERE ag.id = a.agent_id AND ag.wallet_id = $1::text
+    )
   )
   AND a.created_at >= $2::timestamptz
   AND ($3::text IS NULL OR a.agent_id = $3::text)
@@ -45,10 +61,10 @@ type ListAuditEntriesForWalletRow struct {
 }
 
 // Wallet-scoped audit log reads. Rows belong to a wallet through their acting
-// agent (agents.wallet_id), which also pins the wallet's region (hard rule 10).
-// Agent-less rows (global admin/owner actions) cannot be region-attributed from
-// audit_log alone and are excluded. The optional agent filter is ANDed inside
-// the wallet scope so it cannot be used as a cross-wallet oracle.
+// agent (agents.wallet_id), which also pins the wallet's region (hard rule 10),
+// or through an explicit audit_log.wallet_id for owner/system actions with no
+// acting agent (migration 0042). The optional agent filter is ANDed inside the
+// wallet scope so it cannot be used as a cross-wallet oracle.
 func (q *Queries) ListAuditEntriesForWallet(ctx context.Context, arg ListAuditEntriesForWalletParams) ([]ListAuditEntriesForWalletRow, error) {
 	rows, err := q.db.Query(ctx, listAuditEntriesForWallet,
 		arg.WalletID,

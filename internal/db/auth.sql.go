@@ -533,7 +533,7 @@ func (q *Queries) InsertAgent(ctx context.Context, arg InsertAgentParams) error 
 }
 
 const insertAuditLog = `-- name: InsertAuditLog :exec
-INSERT INTO audit_log (agent_id, user_id, action, params_digest, result, ledger_seq, created_at)
+INSERT INTO audit_log (agent_id, user_id, action, params_digest, result, ledger_seq, wallet_id, created_at)
 VALUES (
     $1,
     $2,
@@ -541,7 +541,8 @@ VALUES (
     $4,
     $5,
     $6,
-    $7
+    $7,
+    $8
 )
 `
 
@@ -552,6 +553,7 @@ type InsertAuditLogParams struct {
 	ParamsDigest []byte
 	Result       pgtype.Text
 	LedgerSeq    pgtype.Int8
+	WalletID     pgtype.Text
 	CreatedAt    pgtype.Timestamptz
 }
 
@@ -563,6 +565,7 @@ func (q *Queries) InsertAuditLog(ctx context.Context, arg InsertAuditLogParams) 
 		arg.ParamsDigest,
 		arg.Result,
 		arg.LedgerSeq,
+		arg.WalletID,
 		arg.CreatedAt,
 	)
 	return err

@@ -41,6 +41,8 @@ const (
 	defaultConfirmExpireInterval   = time.Minute
 	defaultNodeOfflineTimeout      = 2 * time.Minute
 	defaultProvisioningTimeout     = 30 * time.Minute
+	defaultAuditRetentionDays      = 365
+	defaultAuditPruneInterval      = 24 * time.Hour
 	defaultRenewalInterval         = 5 * time.Minute
 	defaultLeaseTimerInterval      = time.Minute
 	defaultEventsRetentionInterval = time.Hour
@@ -65,6 +67,7 @@ const (
 	leaseTimerJobLockKey           = "worker:lease.timers"
 	confirmExpireJobLockKey        = "worker:confirmations.expire"
 	eventsRetentionJobLockKey      = "worker:events.retention"
+	auditPruneJobLockKey           = "worker:audit.prune"
 	webhookJobLockKey              = "worker:events.webhooks"
 	slaProbeJobLockKey             = "worker:sla.probe"
 	slaSettleJobLockKey            = "worker:sla.settle"
@@ -138,13 +141,20 @@ type Config struct {
 	// batch may accumulate before dead-lettering (env
 	// USAGE_DEAD_LETTER_MAX_ATTEMPTS, default 5).
 	UsageDeadLetterMaxAttempts int
-	EventsRetentionInterval    time.Duration
-	WebhookInterval            time.Duration
-	SLAProbeInterval           time.Duration
-	SLASettleInterval          time.Duration
-	MigrationOfferInterval     time.Duration
-	GCInterval                 time.Duration
-	LedgerVerifyInterval       time.Duration
+	// AuditRetentionDays is how many days audit_log rows are kept before the
+	// audit.prune worker deletes them (env AUDIT_RETENTION_DAYS, default 365;
+	// final retention period remains an owner §12 decision).
+	AuditRetentionDays int
+	// AuditPruneInterval is the audit.prune job cadence (env
+	// AUDIT_PRUNE_INTERVAL, default 24h).
+	AuditPruneInterval      time.Duration
+	EventsRetentionInterval time.Duration
+	WebhookInterval         time.Duration
+	SLAProbeInterval        time.Duration
+	SLASettleInterval       time.Duration
+	MigrationOfferInterval  time.Duration
+	GCInterval              time.Duration
+	LedgerVerifyInterval    time.Duration
 	// PlanExpireInterval is the plan.expire (B2-06) settlement job cadence.
 	PlanExpireInterval time.Duration
 	// PlanGuaranteeInterval is the plan.guarantee (B2-07) throughput
@@ -299,6 +309,18 @@ func configFromEnv() (Config, error) {
 		}
 		usageDeadLetterMaxAttempts = n
 	}
+	auditRetentionDays := defaultAuditRetentionDays
+	if raw := strings.TrimSpace(os.Getenv("AUDIT_RETENTION_DAYS")); raw != "" {
+		days, err := strconv.Atoi(raw)
+		if err != nil || days < 1 {
+			return Config{}, errors.New("AUDIT_RETENTION_DAYS must be a positive integer")
+		}
+		auditRetentionDays = days
+	}
+	auditPruneInterval, err := parsePositiveDuration("AUDIT_PRUNE_INTERVAL", os.Getenv("AUDIT_PRUNE_INTERVAL"), defaultAuditPruneInterval)
+	if err != nil {
+		return Config{}, err
+	}
 	eventsRetentionInterval, err := parsePositiveDuration("EVENTS_RETENTION_INTERVAL", os.Getenv("EVENTS_RETENTION_INTERVAL"), defaultEventsRetentionInterval)
 	if err != nil {
 		return Config{}, err
@@ -429,6 +451,8 @@ func configFromEnv() (Config, error) {
 		NodeOfflineTimeout:         nodeOfflineTimeout,
 		ProvisioningTimeout:        provisioningTimeout,
 		UsageDeadLetterMaxAttempts: usageDeadLetterMaxAttempts,
+		AuditRetentionDays:         auditRetentionDays,
+		AuditPruneInterval:         auditPruneInterval,
 		EventsRetentionInterval:    eventsRetentionInterval,
 		WebhookInterval:            webhookInterval,
 		SLAProbeInterval:           slaProbeInterval,
@@ -485,6 +509,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.ProvisioningTimeout <= 0 {
 		cfg.ProvisioningTimeout = defaultProvisioningTimeout
+	}
+	if cfg.AuditRetentionDays <= 0 {
+		cfg.AuditRetentionDays = defaultAuditRetentionDays
+	}
+	if cfg.AuditPruneInterval <= 0 {
+		cfg.AuditPruneInterval = defaultAuditPruneInterval
 	}
 	if cfg.EventsRetentionInterval <= 0 {
 		cfg.EventsRetentionInterval = defaultEventsRetentionInterval
@@ -622,6 +652,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"node_offline_timeout", cfg.NodeOfflineTimeout.String(),
 		"lease_provisioning_timeout", cfg.ProvisioningTimeout.String(),
 		"events_retention_interval", cfg.EventsRetentionInterval.String(),
+		"audit_retention_days", cfg.AuditRetentionDays,
+		"audit_prune_interval", cfg.AuditPruneInterval.String(),
 		"webhook_interval", cfg.WebhookInterval.String(),
 		"sla_probe_interval", cfg.SLAProbeInterval.String(),
 		"sla_settle_interval", cfg.SLASettleInterval.String(),
@@ -656,6 +688,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		}
 		if err := runEventsRetentionTick(ctx, pool, eventsSvc, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("events.retention failed", "error", err)
+		}
+		if err := runAuditPruneTick(ctx, pool, store, cfg.AuditRetentionDays, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("audit.prune failed", "error", err)
 		}
 		if err := runWebhookTick(ctx, pool, webhookSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("events.webhooks failed", "error", err)
@@ -720,6 +755,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer confirmationsExpireTicker.Stop()
 	eventsRetentionTicker := time.NewTicker(cfg.EventsRetentionInterval)
 	defer eventsRetentionTicker.Stop()
+	auditPruneTicker := time.NewTicker(cfg.AuditPruneInterval)
+	defer auditPruneTicker.Stop()
 	webhookTicker := time.NewTicker(cfg.WebhookInterval)
 	defer webhookTicker.Stop()
 	slaProbeTicker := time.NewTicker(cfg.SLAProbeInterval)
@@ -797,6 +834,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-eventsRetentionTicker.C:
 			if err := runEventsRetentionTick(ctx, pool, eventsSvc, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("events.retention failed", "error", err)
+			}
+		case <-auditPruneTicker.C:
+			if err := runAuditPruneTick(ctx, pool, store, cfg.AuditRetentionDays, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("audit.prune failed", "error", err)
 			}
 		case <-webhookTicker.C:
 			if err := runWebhookTick(ctx, pool, webhookSvc, cfg.Logger); err != nil && ctx.Err() == nil {
@@ -1139,6 +1180,28 @@ func runWebhookTick(ctx context.Context, pool *pgxpool.Pool, svc *eventbus.Webho
 				"error", err)
 		}
 		return err
+	})
+}
+
+// runAuditPruneTick deletes audit_log rows older than AUDIT_RETENTION_DAYS
+// (default 365 days) under the worker:audit.prune advisory lock.
+func runAuditPruneTick(ctx context.Context, pool *pgxpool.Pool, store *db.Store, retentionDays int, now time.Time, logger *slog.Logger) error {
+	if retentionDays < 1 {
+		retentionDays = defaultAuditRetentionDays
+	}
+	return runJobWithLock(ctx, pool, auditPruneJobLockKey, logger, func(ctx context.Context) error {
+		cutoff := now.UTC().AddDate(0, 0, -retentionDays)
+		deleted, err := store.DeleteAuditLogBefore(ctx, cutoff)
+		if err != nil {
+			return fmt.Errorf("audit.prune: %w", err)
+		}
+		if deleted > 0 {
+			logger.Info("audit.prune deleted rows",
+				"deleted", deleted,
+				"cutoff", cutoff.Format(time.RFC3339),
+				"retention_days", retentionDays)
+		}
+		return nil
 	})
 }
 

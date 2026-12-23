@@ -158,7 +158,7 @@ INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
 VALUES ($1, $2, $3, $4, $5, $6);
 
 -- name: InsertAuditLog :exec
-INSERT INTO audit_log (agent_id, user_id, action, params_digest, result, ledger_seq, created_at)
+INSERT INTO audit_log (agent_id, user_id, action, params_digest, result, ledger_seq, wallet_id, created_at)
 VALUES (
     sqlc.narg('agent_id'),
     sqlc.narg('user_id'),
@@ -166,6 +166,7 @@ VALUES (
     sqlc.narg('params_digest'),
     sqlc.narg('result'),
     sqlc.narg('ledger_seq'),
+    sqlc.narg('wallet_id'),
     sqlc.arg('created_at')
 );
 

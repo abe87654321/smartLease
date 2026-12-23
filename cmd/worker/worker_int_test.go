@@ -222,6 +222,58 @@ func TestInt_RunEventsRetentionTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 	}
 }
 
+func TestInt_RunAuditPruneTickPrunesOldAndSkipsWhenLocked(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	store := db.NewStore(pool)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock connection: %v", err)
+	}
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, auditPruneJobLockKey).Scan(&locked); err != nil {
+		t.Fatalf("acquire test advisory lock: %v", err)
+	}
+	if !locked {
+		t.Fatal("test advisory lock was not acquired")
+	}
+	if err := runAuditPruneTick(ctx, pool, store, 30, now, logger); err != nil {
+		t.Fatalf("runAuditPruneTick while locked: %v", err)
+	}
+	if !strings.Contains(buf.String(), "audit.prune skipped") {
+		t.Fatalf("locked tick did not log skip: %s", buf.String())
+	}
+	var unlocked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_advisory_unlock(hashtextextended($1, 0))`, auditPruneJobLockKey).Scan(&unlocked); err != nil {
+		t.Fatalf("release test advisory lock: %v", err)
+	}
+	if !unlocked {
+		t.Fatal("test advisory lock was not released")
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO audit_log (action, result, created_at)
+		VALUES ('audit.prune.old', 'old', $1), ('audit.prune.new', 'new', $2)`,
+		now.Add(-31*24*time.Hour), now.Add(-time.Hour)); err != nil {
+		t.Fatalf("seed audit rows: %v", err)
+	}
+	buf.Reset()
+	if err := runAuditPruneTick(ctx, pool, store, 30, now, logger); err != nil {
+		t.Fatalf("runAuditPruneTick unlocked: %v", err)
+	}
+	var oldCount, newCount int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'audit.prune.old'`).Scan(&oldCount); err != nil || oldCount != 0 {
+		t.Fatalf("old audit rows = %d err=%v, want 0", oldCount, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'audit.prune.new'`).Scan(&newCount); err != nil || newCount != 1 {
+		t.Fatalf("new audit rows = %d err=%v, want 1", newCount, err)
+	}
+}
+
 func TestInt_RunWebhookTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 	ctx := context.Background()
 	pool := openWorkerTestPool(t)

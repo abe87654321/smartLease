@@ -1266,6 +1266,29 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	assertGooseVersion(t, ctx, db, 41)
 
+	// 0042: audit_log wallet_id scope column + index.
+	if err := goose.UpToContext(ctx, db, dir, 42); err != nil {
+		t.Fatalf("goose up to 42: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 42)
+	var auditWalletCol int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'audit_log' AND column_name = 'wallet_id'`).Scan(&auditWalletCol); err != nil || auditWalletCol != 1 {
+		t.Fatalf("0042 audit_log.wallet_id columns = %d err=%v, want 1", auditWalletCol, err)
+	}
+	if err := goose.DownToContext(ctx, db, dir, 41); err != nil {
+		t.Fatalf("goose down to 41: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 41)
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM information_schema.columns
+		WHERE table_name = 'audit_log' AND column_name = 'wallet_id'`).Scan(&auditWalletCol); err != nil || auditWalletCol != 0 {
+		t.Fatalf("0042 down audit_log.wallet_id columns = %d err=%v, want 0", auditWalletCol, err)
+	}
+	if err := goose.UpToContext(ctx, db, dir, 42); err != nil {
+		t.Fatalf("goose up to 42 after down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 42)
+
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
 		t.Fatalf("goose down to 0: %v", err)

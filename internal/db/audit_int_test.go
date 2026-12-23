@@ -15,6 +15,85 @@ import (
 // be region-attributed and could belong to another region of the same user),
 // and global admin rows never appear. Agent filters stay inside the wallet,
 // and since/after/limit pagination work against Postgres timestamps.
+func TestInt_AuditWalletIdRowsAndRetentionPrune(t *testing.T) {
+	ctx := context.Background()
+	pool := openPolicyTestPool(t)
+	suffix := fmt.Sprintf("audw_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT (id) DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	uA, uB := "u_"+suffix, "ub_"+suffix
+	wA, wB := "w_"+suffix, "wb_"+suffix
+	agA := "ag_" + suffix
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := pool.Exec(ctx, q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+	exec(`INSERT INTO users (id, created_at) VALUES ($1, $2), ($3, $2)`, uA, now, uB)
+	exec(`INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES
+		($1, $2, 'cn-gd', 'CNY', 100, 0), ($3, $4, 'cn-gd', 'CNY', 100, 0)`, wA, uA, wB, uB)
+	exec(`INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'a', '\x01', $3, 'active', $4)`, agA, wA, "fp_"+suffix, now)
+
+	insert := func(agentID, walletID *string, action string, createdAt time.Time) int64 {
+		t.Helper()
+		var id int64
+		if err := pool.QueryRow(ctx, `INSERT INTO audit_log
+			(agent_id, action, result, wallet_id, created_at)
+			VALUES ($1, $2, 'ok', $3, $4) RETURNING id`,
+			agentID, action, walletID, createdAt).Scan(&id); err != nil {
+			t.Fatalf("insert audit %s: %v", action, err)
+		}
+		return id
+	}
+	idAgent := insert(&agA, nil, "lease.signed", now.Add(-time.Hour))
+	idWalletOnly := insert(nil, &wA, "wallet.system_adjustment", now.Add(-2*time.Hour))
+	idOtherWallet := insert(nil, &wB, "wallet.system_adjustment", now.Add(-90*time.Minute))
+	idOld := insert(nil, &wA, "audit.old", now.Add(-400*24*time.Hour))
+	idGlobal := insert(nil, nil, "node.offline", now.Add(-30*time.Minute))
+
+	svc, err := audit.NewService(NewStore(pool), audit.Config{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, err := svc.List(ctx, audit.Query{WalletID: wA, Since: "30d"})
+	if err != nil {
+		t.Fatalf("List wallet A: %v", err)
+	}
+	var got []int64
+	for _, e := range page.Entries {
+		got = append(got, e.ID)
+	}
+	if len(got) != 2 || got[0] != idAgent || got[1] != idWalletOnly {
+		t.Fatalf("wallet A wallet_id-scoped rows = %v, want [%d %d] (agent + wallet_id row only)", got, idAgent, idWalletOnly)
+	}
+	for _, e := range page.Entries {
+		if e.ID == idOtherWallet || e.ID == idGlobal || e.ID == idOld {
+			t.Fatalf("unexpected audit row leaked: %+v", e)
+		}
+	}
+
+	store := NewStore(pool)
+	deleted, err := store.DeleteAuditLogBefore(ctx, now.AddDate(0, 0, -365))
+	if err != nil {
+		t.Fatalf("DeleteAuditLogBefore: %v", err)
+	}
+	if deleted < 1 {
+		t.Fatalf("deleted audit rows = %d, want >= 1 (the 400-day-old row)", deleted)
+	}
+	var oldLeft, newLeft int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE id = $1`, idOld).Scan(&oldLeft); err != nil || oldLeft != 0 {
+		t.Fatalf("old audit row after prune = %d err=%v, want 0", oldLeft, err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE id IN ($1, $2, $3, $4)`, idAgent, idWalletOnly, idOtherWallet, idGlobal).Scan(&newLeft); err != nil || newLeft != 4 {
+		t.Fatalf("new audit rows after prune = %d err=%v, want 4", newLeft, err)
+	}
+}
+
 func TestInt_AuditListWalletScoped(t *testing.T) {
 	ctx := context.Background()
 	pool := openPolicyTestPool(t)
