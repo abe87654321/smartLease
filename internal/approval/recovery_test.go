@@ -315,8 +315,25 @@ func TestRecoveryHandlersFlowAndCodes(t *testing.T) {
 	if rec.Code != http.StatusUnauthorized {
 		t.Fatalf("reused recovery code = %d body=%s, want 401", rec.Code, rec.Body.String())
 	}
-	// Signed-in user can regenerate codes; unsigned request is 401.
+	// Signed-in user can regenerate codes only after a fresh passkey check
+	// (C4-04): posting directly without the assertion ceremony is refused.
 	rec = b.request(http.MethodPost, "/link/recovery/codes", strings.NewReader(`{}`), "application/json", true)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "passkey confirmation required") {
+		t.Fatalf("recovery codes without passkey check = %d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	rec = b.request(http.MethodPost, "/link/recovery/codes/begin", strings.NewReader(`{}`), "application/json", true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /link/recovery/codes/begin = %d body=%s", rec.Code, rec.Body.String())
+	}
+	regenChallenge, err := testauth.ParseRequestOptions(rec.Body.Bytes())
+	if err != nil {
+		t.Fatalf("parse recovery codes assertion options: %v", err)
+	}
+	regenAssertion, err := auth1.AssertionResponse(regenChallenge, []byte(userID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec = b.request(http.MethodPost, "/link/recovery/codes", bytes.NewReader(regenAssertion), "application/json", true)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("POST /link/recovery/codes = %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -326,6 +343,17 @@ func TestRecoveryHandlersFlowAndCodes(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &gen); err != nil || len(gen.RecoveryCodes) != RecoveryCodeCount {
 		t.Fatalf("regenerate body = %s err=%v", rec.Body.String(), err)
 	}
+	sessAfterRegen, err := b.codec.Decode(b.cookie)
+	if err != nil || sessAfterRegen.Ceremony != nil {
+		t.Fatalf("recovery codes ceremony after finish = %+v err=%v, want cleared", sessAfterRegen, err)
+	}
+	// Plaintext codes are never in the session cookie.
+	for _, code := range gen.RecoveryCodes {
+		if strings.Contains(b.cookie, code) {
+			t.Fatal("recovery code leaked into session cookie")
+		}
+	}
+	_ = sess
 	// The replaced unused codes are invalid now; the new code works.
 	rec = b3.request(http.MethodPost, "/link/passkey/recover/begin",
 		strings.NewReader(`{"code":"`+regOut.RecoveryCodes[1]+`"}`), "application/json", true)

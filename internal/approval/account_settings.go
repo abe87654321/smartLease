@@ -9,6 +9,9 @@ package approval
 // the expected state atomically in the backend store.
 
 import (
+	"bytes"
+	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +22,7 @@ import (
 	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/shopspring/decimal"
 
+	"github.com/ql/compute-lease/internal/auth"
 	"github.com/ql/compute-lease/internal/policy"
 )
 
@@ -99,6 +103,13 @@ type accountAgentView struct {
 	RenewalModeLabel  string
 	MaxCostPerRenewal string
 	RunningLeases     []accountRunningLeaseView
+}
+
+type accountPasskeyView struct {
+	Index     int
+	ID        string
+	Added     string
+	CanRemove bool
 }
 
 type accountActionPreview struct {
@@ -261,6 +272,78 @@ func buildLimitsPreview(cur AccountAgentLimits, agentName string, pending *Pendi
 		AgentName: agentName, AgentNameUntrusted: true, Currency: currency,
 		Rows: rows,
 		Note: "Everything else in the policy (top-up, notifications, confirmations and renewal details) stays the same. New limits apply to new spending. Rentals that are already running continue to their end date.",
+	}
+}
+
+func (h *Handler) accountPasskeyViews(ctx context.Context, userID string) ([]accountPasskeyView, int, error) {
+	passkeys, err := h.svc.ListPasskeys(ctx, userID)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			passkeys = nil
+		} else {
+			return nil, 0, err
+		}
+	}
+	unused, _, err := h.svc.RecoveryCodeState(ctx, userID)
+	if err != nil {
+		if errors.Is(err, auth.ErrNotFound) {
+			unused = 0
+		} else {
+			return nil, 0, err
+		}
+	}
+	out := make([]accountPasskeyView, 0, len(passkeys))
+	for i, pk := range passkeys {
+		added := ""
+		if !pk.CreatedAt.IsZero() {
+			added = pk.CreatedAt.UTC().Format("2006-01-02")
+		}
+		out = append(out, accountPasskeyView{
+			Index: i + 1, ID: base64.RawURLEncoding.EncodeToString(pk.ID),
+			Added: added, CanRemove: len(passkeys) > 1,
+		})
+	}
+	return out, unused, nil
+}
+
+func decodePasskeyID(raw string) ([]byte, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, false
+	}
+	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding} {
+		if b, err := enc.DecodeString(raw); err == nil && len(b) > 0 {
+			return b, true
+		}
+	}
+	return nil, false
+}
+
+func accountActionErrorMessage(action string, err error, status int) string {
+	switch {
+	case status == http.StatusNotFound && action == AccountActionPasskeyRemove:
+		return "That passkey was not found."
+	case status == http.StatusConflict && action == AccountActionPasskeyRemove:
+		return "The last passkey cannot be removed."
+	case status == http.StatusConflict && action == AccountActionRecoveryCodes:
+		return "The recovery codes changed. Reload the page and try again."
+	case status == http.StatusNotFound && action == AccountActionDisconnect:
+		return "That agent was not found."
+	default:
+		return accountActionErrorPublic(status)
+	}
+}
+
+func mapAccountPasskeyError(err error) error {
+	switch {
+	case errors.Is(err, ErrPasskeyNotFound), errors.Is(err, auth.ErrNotFound):
+		return ErrConsoleNotFound
+	case errors.Is(err, ErrLastPasskey), errors.Is(err, ErrRecoveryCodesChanged):
+		return ErrConsoleConflict
+	case errors.Is(err, ErrInvalidInput):
+		return ErrConsoleInvalid
+	default:
+		return err
 	}
 }
 
@@ -436,6 +519,126 @@ func (h *Handler) handleAccountActionBegin(w http.ResponseWriter, r *http.Reques
 			CredentialAssertion: assertion,
 			Preview:             buildDisconnectPreview(*target),
 		})
+	case AccountActionPasskeyRemove:
+		rawID := formFirst(r, "passkey_id")
+		passkeyID, ok := decodePasskeyID(rawID)
+		if !ok {
+			writeJSONError(w, http.StatusBadRequest, "passkey id required")
+			return
+		}
+		passkeys, err := h.svc.ListPasskeys(r.Context(), s.UserID)
+		if err != nil {
+			status := accountRouteStatus(mapAccountPasskeyError(err))
+			writeJSONError(w, status, accountActionErrorMessage(action, err, status))
+			return
+		}
+		targetIdx := -1
+		for i, pk := range passkeys {
+			if bytes.Equal(pk.ID, passkeyID) {
+				targetIdx = i
+				break
+			}
+		}
+		if targetIdx < 0 {
+			writeJSONError(w, http.StatusNotFound, "That passkey was not found.")
+			return
+		}
+		if len(passkeys) <= 1 {
+			writeJSONError(w, http.StatusConflict, "The last passkey cannot be removed.")
+			return
+		}
+		added := ""
+		if !passkeys[targetIdx].CreatedAt.IsZero() {
+			added = passkeys[targetIdx].CreatedAt.UTC().Format("2006-01-02")
+		}
+		pending := &PendingAccountAction{
+			Action: AccountActionPasskeyRemove, PasskeyID: base64.RawURLEncoding.EncodeToString(passkeyID),
+		}
+		assertion, sd, err := h.svc.StartAssertion(r.Context(), s.UserID)
+		if err != nil {
+			status := approvalErrorStatus(err)
+			writeJSONError(w, status, publicErrorMessage(status, err))
+			return
+		}
+		s.Ceremony = &Ceremony{
+			Kind: CeremonyAccountAction, UserID: s.UserID, WebAuthn: sd, Account: pending,
+		}
+		if err := h.saveSession(w, s); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		bullets := []string{}
+		if added != "" {
+			bullets = append(bullets, "Passkey added "+added+" will be removed.")
+		} else {
+			bullets = append(bullets, "This passkey will be removed.")
+		}
+		bullets = append(bullets, "You can still sign in with your other passkey(s).")
+		writeJSON(w, http.StatusOK, accountActionBeginResponse{
+			CredentialAssertion: assertion,
+			Preview: accountActionPreview{
+				Action: AccountActionPasskeyRemove, Title: "Remove passkey", Bullets: bullets,
+			},
+		})
+	case AccountActionPasskeyAdd:
+		pending := &PendingAccountAction{Action: AccountActionPasskeyAdd}
+		assertion, sd, err := h.svc.StartAssertion(r.Context(), s.UserID)
+		if err != nil {
+			status := approvalErrorStatus(err)
+			writeJSONError(w, status, publicErrorMessage(status, err))
+			return
+		}
+		s.Ceremony = &Ceremony{
+			Kind: CeremonyAccountAction, UserID: s.UserID, WebAuthn: sd, Account: pending,
+		}
+		if err := h.saveSession(w, s); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, accountActionBeginResponse{
+			CredentialAssertion: assertion,
+			Preview: accountActionPreview{
+				Action: AccountActionPasskeyAdd, Title: "Add a passkey",
+				Bullets: []string{
+					"Confirm with your current passkey, then register the new passkey on this device.",
+					"The new passkey is added to this account; your existing passkeys stay until you remove them.",
+				},
+			},
+		})
+	case AccountActionRecoveryCodes:
+		unused, highest, err := h.svc.RecoveryCodeState(r.Context(), s.UserID)
+		if err != nil {
+			status := accountRouteStatus(mapAccountPasskeyError(err))
+			writeJSONError(w, status, accountActionErrorMessage(action, err, status))
+			return
+		}
+		pending := &PendingAccountAction{
+			Action: AccountActionRecoveryCodes, RecoveryHighestID: highest,
+		}
+		assertion, sd, err := h.svc.StartAssertion(r.Context(), s.UserID)
+		if err != nil {
+			status := approvalErrorStatus(err)
+			writeJSONError(w, status, publicErrorMessage(status, err))
+			return
+		}
+		s.Ceremony = &Ceremony{
+			Kind: CeremonyAccountAction, UserID: s.UserID, WebAuthn: sd, Account: pending,
+		}
+		if err := h.saveSession(w, s); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, accountActionBeginResponse{
+			CredentialAssertion: assertion,
+			Preview: accountActionPreview{
+				Action: AccountActionRecoveryCodes, Title: "Create new recovery codes",
+				Rows: []accountPreviewRow{{
+					Label: "Unused recovery codes", Old: strconv.Itoa(unused),
+					New: strconv.Itoa(RecoveryCodeCount),
+				}},
+				Note: "New codes replace every unused old code and are shown once after you confirm with your passkey. They are never shown again on a later page.",
+			},
+		})
 	default:
 		writeJSONError(w, http.StatusBadRequest, "unknown account action")
 	}
@@ -451,6 +654,30 @@ func (h *Handler) handleAccountActionFinish(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	action := strings.TrimSpace(r.PathValue("action"))
+	// passkey_add step 2: registration ceremony of its own for the same user.
+	if action == AccountActionPasskeyAdd && s.UserID != "" && s.Ceremony != nil &&
+		s.Ceremony.Kind == CeremonyAccountPasskeyAdd && s.Ceremony.WebAuthn != nil &&
+		s.Ceremony.UserID == s.UserID {
+		if exp := s.Ceremony.WebAuthn.Expires; !exp.IsZero() && !h.svc.Now().Before(exp) {
+			writeJSONError(w, http.StatusBadRequest, "passkey registration expired")
+			return
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+		if _, err := h.svc.FinishAdditionalPasskeyRegistration(r.Context(), s.UserID, *s.Ceremony.WebAuthn, r); err != nil {
+			status := approvalErrorStatus(err)
+			writeJSONError(w, status, publicErrorMessage(status, err))
+			return
+		}
+		s.Ceremony = nil
+		if err := h.saveSession(w, s); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "ok", "action": action, "next": "/account/settings",
+		})
+		return
+	}
 	if s.UserID == "" || s.Ceremony == nil || s.Ceremony.Kind != CeremonyAccountAction ||
 		s.Ceremony.WebAuthn == nil || s.Ceremony.UserID != s.UserID ||
 		s.Ceremony.Account == nil || s.Ceremony.Account.Action != action {
@@ -464,11 +691,32 @@ func (h *Handler) handleAccountActionFinish(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	pending := s.Ceremony.Account
+	if pending.Action == AccountActionPasskeyAdd {
+		creation, sd, err := h.svc.StartAdditionalPasskeyRegistration(r.Context(), s.UserID)
+		if err != nil {
+			s.Ceremony = nil
+			_ = h.saveSession(w, s)
+			status := approvalErrorStatus(err)
+			writeJSONError(w, status, publicErrorMessage(status, err))
+			return
+		}
+		s.Ceremony = &Ceremony{
+			Kind: CeremonyAccountPasskeyAdd, UserID: s.UserID, WebAuthn: sd,
+		}
+		if err := h.saveSession(w, s); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "internal error")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status": "passkey_registration", "creation": creation,
+		})
+		return
+	}
 	// The ceremony is single-use from this response on; the backend re-checks
 	// its expected state inside the write transaction so a replayed old cookie
 	// cannot apply the change twice.
 	s.Ceremony = nil
-	err := h.runAccountAction(r, s.UserID, pending)
+	extra, err := h.runAccountAction(r, s.UserID, pending)
 	if err != nil {
 		_ = h.saveSession(w, s)
 		status := accountRouteStatus(err)
@@ -476,19 +724,23 @@ func (h *Handler) handleAccountActionFinish(w http.ResponseWriter, r *http.Reque
 			writeJSONError(w, status, "internal error")
 			return
 		}
-		writeJSONError(w, status, accountActionErrorPublic(status))
+		writeJSONError(w, status, accountActionErrorMessage(action, err, status))
 		return
 	}
 	if err := h.saveSession(w, s); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{
+	resp := map[string]any{
 		"status": "ok", "action": action, "next": "/account/settings",
-	})
+	}
+	for k, v := range extra {
+		resp[k] = v
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
-func (h *Handler) runAccountAction(r *http.Request, userID string, pending *PendingAccountAction) error {
+func (h *Handler) runAccountAction(r *http.Request, userID string, pending *PendingAccountAction) (map[string]any, error) {
 	ctx := r.Context()
 	switch pending.Action {
 	case AccountActionLimits:
@@ -501,10 +753,25 @@ func (h *Handler) runAccountAction(r *http.Request, userID string, pending *Pend
 			RenewalMode:            pending.RenewalMode,
 			ExpectedVersion:        pending.ExpectedVersion,
 		})
-		return err
+		return nil, err
 	case AccountActionDisconnect:
-		return h.account.AccountDisconnectAgent(ctx, userID, pending.AgentID)
+		return nil, h.account.AccountDisconnectAgent(ctx, userID, pending.AgentID)
+	case AccountActionPasskeyRemove:
+		passkeyID, ok := decodePasskeyID(pending.PasskeyID)
+		if !ok {
+			return nil, ErrConsoleInvalid
+		}
+		if err := h.svc.RemovePasskey(ctx, userID, passkeyID); err != nil {
+			return nil, mapAccountPasskeyError(err)
+		}
+		return nil, nil
+	case AccountActionRecoveryCodes:
+		codes, err := h.svc.RotateRecoveryCodes(ctx, userID, pending.RecoveryHighestID)
+		if err != nil {
+			return nil, mapAccountPasskeyError(err)
+		}
+		return map[string]any{"recovery_codes": codes}, nil
 	default:
-		return errors.New("approval: unknown account action")
+		return nil, errors.New("approval: unknown account action")
 	}
 }

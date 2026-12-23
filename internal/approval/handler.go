@@ -108,6 +108,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /link/recover", h.wrap(h.handleRecoverPage))
 	mux.HandleFunc("POST /link/passkey/recover/begin", h.wrap(h.handleRecoverBegin))
 	mux.HandleFunc("POST /link/passkey/recover/finish", h.wrap(h.handleRecoverFinish))
+	mux.HandleFunc("POST /link/recovery/codes/begin", h.wrap(h.handleRecoveryCodesBegin))
 	mux.HandleFunc("POST /link/recovery/codes", h.wrap(h.handleRecoveryCodes))
 	mux.HandleFunc("GET /link/approve", h.wrap(h.handleApprovePage))
 	mux.HandleFunc("POST /link/approve/begin", h.wrap(h.handleApproveBegin))
@@ -620,9 +621,38 @@ func (h *Handler) handleRecoverFinish(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"next": next})
 }
 
+// handleRecoveryCodesBegin starts the fresh passkey check required in front
+// of the legacy /link recovery-code regeneration route (C4-04).
+func (h *Handler) handleRecoveryCodesBegin(w http.ResponseWriter, r *http.Request) {
+	s, ok := h.begin(w, r)
+	if !ok {
+		return
+	}
+	if !requireHeaderCSRF(w, r, s) {
+		return
+	}
+	if s.UserID == "" {
+		writeJSONError(w, http.StatusUnauthorized, "sign in required")
+		return
+	}
+	assertion, sd, err := h.svc.StartAssertion(r.Context(), s.UserID)
+	if err != nil {
+		status := approvalErrorStatus(err)
+		writeJSONError(w, status, publicErrorMessage(status, err))
+		return
+	}
+	s.Ceremony = &Ceremony{Kind: CeremonyRecoveryCodes, UserID: s.UserID, WebAuthn: sd}
+	if err := h.saveSession(w, s); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal error")
+		return
+	}
+	writeJSON(w, http.StatusOK, assertion)
+}
+
 // handleRecoveryCodes issues fresh recovery codes for the signed-in user
-// (passkey session + CSRF required). Plaintext is returned once; old unused
-// codes are revoked in the same transaction.
+// only after a fresh passkey assertion (CeremonyRecoveryCodes) succeeds.
+// Plaintext is returned once; old unused codes are revoked in the same
+// transaction; codes are never stored in the session cookie.
 func (h *Handler) handleRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 	s, ok := h.begin(w, r)
 	if !ok {
@@ -635,6 +665,17 @@ func (h *Handler) handleRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnauthorized, "sign in required")
 		return
 	}
+	if s.Ceremony == nil || s.Ceremony.Kind != CeremonyRecoveryCodes ||
+		s.Ceremony.WebAuthn == nil || s.Ceremony.UserID != s.UserID {
+		writeJSONError(w, http.StatusBadRequest, "passkey confirmation required")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	if err := h.svc.FinishAssertion(r.Context(), s.UserID, *s.Ceremony.WebAuthn, r); err != nil {
+		status := approvalErrorStatus(err)
+		writeJSONError(w, status, publicErrorMessage(status, err))
+		return
+	}
 	codes, err := h.svc.SetRecoveryCodes(r.Context(), s.UserID)
 	if err != nil {
 		if errors.Is(err, auth.ErrNotFound) {
@@ -643,6 +684,11 @@ func (h *Handler) handleRecoveryCodes(w http.ResponseWriter, r *http.Request) {
 		}
 		status := approvalErrorStatus(err)
 		writeJSONError(w, status, publicErrorMessage(status, err))
+		return
+	}
+	s.Ceremony = nil
+	if err := h.saveSession(w, s); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "internal error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})

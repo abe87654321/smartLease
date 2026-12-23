@@ -51,6 +51,13 @@ const (
 	// passkey add/remove, recovery codes. The validated form values and
 	// expected state live in the signed session ceremony; finish runs them.
 	CeremonyAccountAction = "account_action"
+	// CeremonyAccountPasskeyAdd is the second step of account action
+	// passkey_add: a registration ceremony for the same signed-in user after
+	// the fresh passkey assertion succeeded.
+	CeremonyAccountPasskeyAdd = "account_passkey_add"
+	// CeremonyRecoveryCodes is the legacy /link fresh-passkey step-up in
+	// front of POST /link/recovery/codes.
+	CeremonyRecoveryCodes = "recovery_codes"
 )
 
 // Account console action names (section 6.2 step-up targets).

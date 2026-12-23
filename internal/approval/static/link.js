@@ -197,8 +197,22 @@
   var regenBtn = document.getElementById("regen-codes-btn");
   if (regenBtn) {
     regenBtn.addEventListener("click", function () {
-      setStatus("Generating recovery codes…");
-      postJSON("/link/recovery/codes", {})
+      regenBtn.disabled = true;
+      setStatus("Confirm with your passkey…");
+      postJSON("/link/recovery/codes/begin", {})
+        .then(function (options) {
+          var pk = options.publicKey;
+          pk.challenge = b64ToBuf(pk.challenge);
+          if (pk.allowCredentials) {
+            pk.allowCredentials = pk.allowCredentials.map(function (c) {
+              return Object.assign({}, c, { id: b64ToBuf(c.id) });
+            });
+          }
+          return navigator.credentials.get({ publicKey: pk });
+        })
+        .then(function (cred) {
+          return postJSON("/link/recovery/codes", credentialToJSON(cred));
+        })
         .then(function (result) {
           var pre = document.getElementById("regen-codes");
           if (pre) {
@@ -206,9 +220,11 @@
             pre.hidden = false;
           }
           setStatus("Save these recovery codes now; they will not be shown again.");
+          regenBtn.disabled = false;
         })
         .catch(function (err) {
           setStatus("Could not generate recovery codes: " + err.message);
+          regenBtn.disabled = false;
         });
     });
   }

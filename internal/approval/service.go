@@ -37,7 +37,22 @@ var (
 	// ErrRecoveryCodeInvalid is the generic, no-oracle error for an unknown,
 	// malformed, already-used or otherwise unusable recovery code.
 	ErrRecoveryCodeInvalid = errors.New("recovery code invalid")
+	// ErrPasskeyNotFound is returned when a passkey id does not belong to the
+	// signed-in user (same answer as unknown; no oracle).
+	ErrPasskeyNotFound = errors.New("passkey not found")
+	// ErrLastPasskey is returned when removing the only remaining passkey.
+	ErrLastPasskey = errors.New("cannot remove the last passkey")
+	// ErrRecoveryCodesChanged is returned when recovery codes changed after
+	// the owner's fresh-passkey step-up began (expected highest id mismatch).
+	ErrRecoveryCodesChanged = errors.New("recovery codes changed")
 )
+
+// PasskeyInfo is the non-secret metadata of one user's passkey shown on the
+// account Settings page (never public key or credential material).
+type PasskeyInfo struct {
+	ID        []byte
+	CreatedAt time.Time
+}
 
 // RecoveryCodeCount is the number of one-time recovery codes issued per
 // generation (shown once, stored only as SHA-256 hashes).
@@ -110,6 +125,24 @@ type Store interface {
 	// SetRecoveryCodes atomically revokes the user's unused recovery codes
 	// and stores the new hashes (AUTH-X). It never stores plaintext codes.
 	SetRecoveryCodes(ctx context.Context, userID string, recoveryCodeHashes [][]byte, now time.Time) error
+	// RotateRecoveryCodes checks the highest recovery_codes.id under the user
+	// row lock first (expectedHighestID), then performs the same revoke+insert
+	// logic as SetRecoveryCodes. A changed id is ErrRecoveryCodesChanged.
+	RotateRecoveryCodes(ctx context.Context, userID string, expectedHighestID int64, recoveryCodeHashes [][]byte, now time.Time) error
+	// CountUnusedRecoveryCodes returns how many unused recovery codes the user
+	// has (plaintext never stored or returned).
+	CountUnusedRecoveryCodes(ctx context.Context, userID string) (int, error)
+	// HighestRecoveryCodeID returns the user's highest recovery_codes.id
+	// (0 when none).
+	HighestRecoveryCodeID(ctx context.Context, userID string) (int64, error)
+	// ListPasskeysForUser returns non-secret passkey metadata for Settings.
+	ListPasskeysForUser(ctx context.Context, userID string) ([]PasskeyInfo, error)
+	// AddPasskeyForUser stores an additional passkey for an existing user
+	// (registration with exclusions) and writes an audit line.
+	AddPasskeyForUser(ctx context.Context, userID string, cred webauthn.Credential, now time.Time) error
+	// RemovePasskeyForUser locks the user row, refuses removing the last
+	// passkey, deletes the matching passkey and writes an audit line.
+	RemovePasskeyForUser(ctx context.Context, userID string, passkeyID []byte, now time.Time) error
 	// LookupActiveRecoveryCodeByHash returns an unused code's row metadata, or
 	// ErrRecoveryCodeInvalid when none matches (no oracle).
 	LookupActiveRecoveryCodeByHash(ctx context.Context, codeHash []byte) (RecoveryCode, error)
@@ -254,6 +287,106 @@ func (s *Service) SetRecoveryCodes(ctx context.Context, userID string) ([]string
 		return nil, err
 	}
 	return codes, nil
+}
+
+// RotateRecoveryCodes issues fresh recovery codes only if the user's highest
+// recovery_codes.id still equals expectedHighestID (checked under the user
+// row lock in the store). Plaintext is returned once; only hashes are stored.
+func (s *Service) RotateRecoveryCodes(ctx context.Context, userID string, expectedHighestID int64) ([]string, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, fmt.Errorf("%w: user id is required", ErrInvalidInput)
+	}
+	if expectedHighestID < 0 {
+		return nil, fmt.Errorf("%w: expected id must be non-negative", ErrInvalidInput)
+	}
+	codes, hashes, err := generateRecoveryCodes(RecoveryCodeCount)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.store.RotateRecoveryCodes(ctx, userID, expectedHighestID, hashes, s.cfg.Now()); err != nil {
+		return nil, err
+	}
+	return codes, nil
+}
+
+// RecoveryCodeState returns the count of unused codes and the current highest
+// recovery_codes.id (expected state for the recovery_codes action).
+func (s *Service) RecoveryCodeState(ctx context.Context, userID string) (int, int64, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return 0, 0, fmt.Errorf("%w: user id is required", ErrInvalidInput)
+	}
+	count, err := s.store.CountUnusedRecoveryCodes(ctx, userID)
+	if err != nil {
+		return 0, 0, err
+	}
+	highest, err := s.store.HighestRecoveryCodeID(ctx, userID)
+	if err != nil {
+		return 0, 0, err
+	}
+	return count, highest, nil
+}
+
+// ListPasskeys returns the user's non-secret passkey metadata.
+func (s *Service) ListPasskeys(ctx context.Context, userID string) ([]PasskeyInfo, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, fmt.Errorf("%w: user id is required", ErrInvalidInput)
+	}
+	return s.store.ListPasskeysForUser(ctx, userID)
+}
+
+// StartAdditionalPasskeyRegistration begins adding another passkey to an
+// existing user, excluding already-registered credentials (C4-04).
+func (s *Service) StartAdditionalPasskeyRegistration(ctx context.Context, userID string) (*protocol.CredentialCreation, *webauthn.SessionData, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, nil, fmt.Errorf("%w: user id is required", ErrInvalidInput)
+	}
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		return nil, nil, err
+	}
+	creation, sd, err := s.wa.BeginRegistration(user,
+		webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementRequired),
+		webauthn.WithExclusions(webauthn.Credentials(user.Credentials).CredentialDescriptors()),
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("%w: %v", ErrPasskeyRejected, err)
+	}
+	return creation, sd, nil
+}
+
+// FinishAdditionalPasskeyRegistration verifies an additional passkey
+// attestation and stores it for the existing user with an audit line.
+func (s *Service) FinishAdditionalPasskeyRegistration(ctx context.Context, userID string, sd webauthn.SessionData, r *http.Request) (*webauthn.Credential, error) {
+	userID = strings.TrimSpace(userID)
+	if userID == "" {
+		return nil, fmt.Errorf("%w: user id is required", ErrInvalidInput)
+	}
+	user, err := s.store.GetUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	cred, err := s.wa.FinishRegistration(user, sd, r)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrPasskeyRejected, err)
+	}
+	if err := s.store.AddPasskeyForUser(ctx, userID, *cred, s.cfg.Now()); err != nil {
+		return nil, err
+	}
+	return cred, nil
+}
+
+// RemovePasskey removes one passkey owned by userID; the store refuses the
+// last passkey and returns ErrPasskeyNotFound for unknown/other-user ids.
+func (s *Service) RemovePasskey(ctx context.Context, userID string, passkeyID []byte) error {
+	userID = strings.TrimSpace(userID)
+	if userID == "" || len(passkeyID) == 0 {
+		return ErrPasskeyNotFound
+	}
+	return s.store.RemovePasskeyForUser(ctx, userID, passkeyID, s.cfg.Now())
 }
 
 // recoveryCodeEntropyBytes gives 96 random bits per recovery code (20

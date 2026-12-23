@@ -66,12 +66,18 @@
     var response = {
       clientDataJSON: bufToB64(cred.response.clientDataJSON)
     };
+    if (cred.response.attestationObject) {
+      response.attestationObject = bufToB64(cred.response.attestationObject);
+    }
     if (cred.response.authenticatorData) {
       response.authenticatorData = bufToB64(cred.response.authenticatorData);
       response.signature = bufToB64(cred.response.signature);
       if (cred.response.userHandle) {
         response.userHandle = bufToB64(cred.response.userHandle);
       }
+    }
+    if (cred.response.getTransports) {
+      response.transports = cred.response.getTransports();
     }
     return {
       id: bufToB64(cred.rawId),
@@ -91,6 +97,20 @@
       });
     }
     return navigator.credentials.get({ publicKey: pk });
+  }
+
+  function prepareCreation(creation) {
+    var pk = creation.publicKey;
+    pk.challenge = b64ToBuf(pk.challenge);
+    if (pk.user && pk.user.id) {
+      pk.user.id = b64ToBuf(pk.user.id);
+    }
+    if (pk.excludeCredentials) {
+      pk.excludeCredentials = pk.excludeCredentials.map(function (c) {
+        return Object.assign({}, c, { id: b64ToBuf(c.id) });
+      });
+    }
+    return navigator.credentials.create({ publicKey: pk });
   }
 
   var printBtn = document.getElementById("print-btn");
@@ -209,7 +229,27 @@
         .then(function (cred) {
           return post(base + "/finish", JSON.stringify(credentialToJSON(cred)), "application/json");
         })
-        .then(function () {
+        .then(function (result) {
+          if (result && result.status === "passkey_registration" && result.creation) {
+            setStatus("Registering your new passkey…");
+            return prepareCreation(result.creation).then(function (regCred) {
+              return post(base + "/finish", JSON.stringify(credentialToJSON(regCred)), "application/json");
+            }).then(function () {
+              window.location.reload();
+            });
+          }
+          if (result && result.recovery_codes && result.recovery_codes.length > 0) {
+            clearElement(box);
+            box.hidden = false;
+            box.appendChild(textEl("h2", "New recovery codes"));
+            box.appendChild(textEl("p", "Save these recovery codes now. They will not be shown again.", "notice"));
+            box.appendChild(textEl("pre", result.recovery_codes.join("\n"), "recovery-codes-pre"));
+            setStatus("New recovery codes shown once. Save them now.");
+            if (actionButton) {
+              actionButton.disabled = false;
+            }
+            return;
+          }
           window.location.reload();
         })
         .catch(function (err) {

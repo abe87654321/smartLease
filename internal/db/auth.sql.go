@@ -50,6 +50,20 @@ func (q *Queries) ConsumeRecoveryCode(ctx context.Context, arg ConsumeRecoveryCo
 	return result.RowsAffected(), nil
 }
 
+const countUnusedRecoveryCodesForUser = `-- name: CountUnusedRecoveryCodesForUser :one
+SELECT count(*)::bigint AS count
+FROM recovery_codes
+WHERE user_id = $1 AND used_at IS NULL
+`
+
+// C4-04: Settings shows how many unused recovery codes remain.
+func (q *Queries) CountUnusedRecoveryCodesForUser(ctx context.Context, userID string) (int64, error) {
+	row := q.db.QueryRow(ctx, countUnusedRecoveryCodesForUser, userID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const deleteExpiredNonces = `-- name: DeleteExpiredNonces :execrows
 DELETE FROM request_nonces
 WHERE seen_at < $1
@@ -57,6 +71,26 @@ WHERE seen_at < $1
 
 func (q *Queries) DeleteExpiredNonces(ctx context.Context, seenAt pgtype.Timestamptz) (int64, error) {
 	result, err := q.db.Exec(ctx, deleteExpiredNonces, seenAt)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const deletePasskeyByUser = `-- name: DeletePasskeyByUser :execrows
+DELETE FROM passkeys
+WHERE id = $1 AND user_id = $2
+`
+
+type DeletePasskeyByUserParams struct {
+	ID     []byte
+	UserID string
+}
+
+// C4-04: removing one passkey of a user (caller locks the user row first and
+// refuses the last passkey).
+func (q *Queries) DeletePasskeyByUser(ctx context.Context, arg DeletePasskeyByUserParams) (int64, error) {
+	result, err := q.db.Exec(ctx, deletePasskeyByUser, arg.ID, arg.UserID)
 	if err != nil {
 		return 0, err
 	}
@@ -480,6 +514,21 @@ func (q *Queries) GetWalletForUser(ctx context.Context, arg GetWalletForUserPara
 		&i.Held,
 	)
 	return i, err
+}
+
+const highestRecoveryCodeIDForUser = `-- name: HighestRecoveryCodeIDForUser :one
+SELECT COALESCE(max(id), 0)::bigint AS highest_id
+FROM recovery_codes
+WHERE user_id = $1
+`
+
+// C4-04: expected state for the recovery_codes account action; checked under
+// the user row lock before rotating codes.
+func (q *Queries) HighestRecoveryCodeIDForUser(ctx context.Context, userID string) (int64, error) {
+	row := q.db.QueryRow(ctx, highestRecoveryCodeIDForUser, userID)
+	var highest_id int64
+	err := row.Scan(&highest_id)
+	return highest_id, err
 }
 
 const insertAccessToken = `-- name: InsertAccessToken :exec

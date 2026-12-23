@@ -326,6 +326,24 @@ func (stubApprovalStore) ApproveConfirmation(context.Context, approval.ApproveCo
 func (stubApprovalStore) ConsumeHumanToken(context.Context, approval.ConsumeHumanTokenParams) (approval.Confirmation, error) {
 	return approval.Confirmation{}, errors.New("not implemented")
 }
+func (stubApprovalStore) RotateRecoveryCodes(context.Context, string, int64, [][]byte, time.Time) error {
+	return errors.New("not implemented")
+}
+func (stubApprovalStore) CountUnusedRecoveryCodes(context.Context, string) (int, error) {
+	return 0, nil
+}
+func (stubApprovalStore) HighestRecoveryCodeID(context.Context, string) (int64, error) {
+	return 0, nil
+}
+func (stubApprovalStore) ListPasskeysForUser(context.Context, string) ([]approval.PasskeyInfo, error) {
+	return nil, nil
+}
+func (stubApprovalStore) AddPasskeyForUser(context.Context, string, webauthn.Credential, time.Time) error {
+	return errors.New("not implemented")
+}
+func (stubApprovalStore) RemovePasskeyForUser(context.Context, string, []byte, time.Time) error {
+	return errors.New("not implemented")
+}
 
 type stubPolicyStore struct{}
 

@@ -361,6 +361,20 @@ td {
   gap: 0.5rem;
   margin-top: 0.75rem;
 }
+.passkeys {
+  padding-left: 1.25rem;
+}
+.passkeys li {
+  margin: 0.5rem 0;
+}
+.passkeys form {
+  margin-left: 0.5rem;
+}
+.recovery-codes-pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+}
 .disconnect-form {
   border: 1px solid var(--line);
   border-radius: 8px;

@@ -237,3 +237,22 @@ WHERE id = $1 AND user_id = $2;
 -- name: InsertAgent :exec
 INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
 VALUES ($1, $2, $3, $4, $5, $6, $7);
+
+-- name: DeletePasskeyByUser :execrows
+-- C4-04: removing one passkey of a user (caller locks the user row first and
+-- refuses the last passkey).
+DELETE FROM passkeys
+WHERE id = $1 AND user_id = $2;
+
+-- name: CountUnusedRecoveryCodesForUser :one
+-- C4-04: Settings shows how many unused recovery codes remain.
+SELECT count(*)::bigint AS count
+FROM recovery_codes
+WHERE user_id = $1 AND used_at IS NULL;
+
+-- name: HighestRecoveryCodeIDForUser :one
+-- C4-04: expected state for the recovery_codes account action; checked under
+-- the user row lock before rotating codes.
+SELECT COALESCE(max(id), 0)::bigint AS highest_id
+FROM recovery_codes
+WHERE user_id = $1;

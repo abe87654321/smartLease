@@ -43,35 +43,38 @@ type fakeRecoveryCode struct {
 }
 
 type fakeApprovalStore struct {
-	mu            sync.Mutex
-	users         map[string]*User
-	wallets       map[string][]Wallet
-	device        map[string]auth.DeviceRequest
-	approved      []ApproveParams
-	confirmations map[string]Confirmation
-	humanTokens   map[string]fakeHumanToken
-	recoveryCodes map[string]*fakeRecoveryCode // key hex(hash)
-	nextRecovery  int64
+	mu             sync.Mutex
+	users          map[string]*User
+	wallets        map[string][]Wallet
+	device         map[string]auth.DeviceRequest
+	approved       []ApproveParams
+	confirmations  map[string]Confirmation
+	humanTokens    map[string]fakeHumanToken
+	recoveryCodes  map[string]*fakeRecoveryCode // key hex(hash)
+	passkeyCreated map[string]time.Time         // key string(cred.ID)
+	nextRecovery   int64
 }
 
 func newFakeApprovalStore() *fakeApprovalStore {
 	return &fakeApprovalStore{
-		users:         make(map[string]*User),
-		wallets:       make(map[string][]Wallet),
-		device:        make(map[string]auth.DeviceRequest),
-		confirmations: make(map[string]Confirmation),
-		humanTokens:   make(map[string]fakeHumanToken),
-		recoveryCodes: make(map[string]*fakeRecoveryCode),
+		users:          make(map[string]*User),
+		wallets:        make(map[string][]Wallet),
+		device:         make(map[string]auth.DeviceRequest),
+		confirmations:  make(map[string]Confirmation),
+		humanTokens:    make(map[string]fakeHumanToken),
+		recoveryCodes:  make(map[string]*fakeRecoveryCode),
+		passkeyCreated: make(map[string]time.Time),
 	}
 }
 
-func (f *fakeApprovalStore) CreateUserWithPasskey(_ context.Context, userID string, cred webauthn.Credential, recoveryCodeHashes [][]byte, _ time.Time) error {
+func (f *fakeApprovalStore) CreateUserWithPasskey(_ context.Context, userID string, cred webauthn.Credential, recoveryCodeHashes [][]byte, createdAt time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, ok := f.users[userID]; ok {
 		return errors.New("duplicate user")
 	}
 	f.users[userID] = &User{ID: userID, Credentials: []webauthn.Credential{cred}}
+	f.passkeyCreated[string(cred.ID)] = createdAt
 	for _, h := range recoveryCodeHashes {
 		f.nextRecovery++
 		f.recoveryCodes[hex.EncodeToString(h)] = &fakeRecoveryCode{id: f.nextRecovery, userID: userID, hash: hex.EncodeToString(h)}
@@ -79,9 +82,7 @@ func (f *fakeApprovalStore) CreateUserWithPasskey(_ context.Context, userID stri
 	return nil
 }
 
-func (f *fakeApprovalStore) SetRecoveryCodes(_ context.Context, userID string, hashes [][]byte, _ time.Time) error {
-	f.mu.Lock()
-	defer f.mu.Unlock()
+func (f *fakeApprovalStore) rotateRecoveryLocked(userID string, hashes [][]byte) error {
 	if _, ok := f.users[userID]; !ok {
 		return auth.ErrNotFound
 	}
@@ -97,6 +98,103 @@ func (f *fakeApprovalStore) SetRecoveryCodes(_ context.Context, userID string, h
 	return nil
 }
 
+func (f *fakeApprovalStore) SetRecoveryCodes(_ context.Context, userID string, hashes [][]byte, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rotateRecoveryLocked(userID, hashes)
+}
+
+func (f *fakeApprovalStore) RotateRecoveryCodes(_ context.Context, userID string, expectedHighestID int64, hashes [][]byte, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var highest int64
+	for _, rc := range f.recoveryCodes {
+		if rc.userID == userID && rc.id > highest {
+			highest = rc.id
+		}
+	}
+	if highest != expectedHighestID {
+		return ErrRecoveryCodesChanged
+	}
+	return f.rotateRecoveryLocked(userID, hashes)
+}
+
+func (f *fakeApprovalStore) CountUnusedRecoveryCodes(_ context.Context, userID string) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, rc := range f.recoveryCodes {
+		if rc.userID == userID && !rc.used {
+			n++
+		}
+	}
+	return n, nil
+}
+
+func (f *fakeApprovalStore) HighestRecoveryCodeID(_ context.Context, userID string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var highest int64
+	for _, rc := range f.recoveryCodes {
+		if rc.userID == userID && rc.id > highest {
+			highest = rc.id
+		}
+	}
+	return highest, nil
+}
+
+func (f *fakeApprovalStore) ListPasskeysForUser(_ context.Context, userID string) ([]PasskeyInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := []PasskeyInfo{}
+	u, ok := f.users[userID]
+	if !ok {
+		return out, nil
+	}
+	for _, cred := range u.Credentials {
+		out = append(out, PasskeyInfo{
+			ID: append([]byte(nil), cred.ID...), CreatedAt: f.passkeyCreated[string(cred.ID)],
+		})
+	}
+	return out, nil
+}
+
+func (f *fakeApprovalStore) AddPasskeyForUser(_ context.Context, userID string, cred webauthn.Credential, now time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok {
+		return auth.ErrNotFound
+	}
+	u.Credentials = append(u.Credentials, cred)
+	f.passkeyCreated[string(cred.ID)] = now
+	return nil
+}
+
+func (f *fakeApprovalStore) RemovePasskeyForUser(_ context.Context, userID string, passkeyID []byte, _ time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	u, ok := f.users[userID]
+	if !ok {
+		return auth.ErrNotFound
+	}
+	idx := -1
+	for i, cred := range u.Credentials {
+		if bytes.Equal(cred.ID, passkeyID) {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return ErrPasskeyNotFound
+	}
+	if len(u.Credentials) <= 1 {
+		return ErrLastPasskey
+	}
+	u.Credentials = append(u.Credentials[:idx], u.Credentials[idx+1:]...)
+	return nil
+}
+
 func (f *fakeApprovalStore) LookupActiveRecoveryCodeByHash(_ context.Context, codeHash []byte) (RecoveryCode, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -107,7 +205,7 @@ func (f *fakeApprovalStore) LookupActiveRecoveryCodeByHash(_ context.Context, co
 	return RecoveryCode{ID: rc.id, UserID: rc.userID}, nil
 }
 
-func (f *fakeApprovalStore) ConsumeRecoveryCodeAndAddPasskey(_ context.Context, userID string, codeID int64, cred webauthn.Credential, _ time.Time) error {
+func (f *fakeApprovalStore) ConsumeRecoveryCodeAndAddPasskey(_ context.Context, userID string, codeID int64, cred webauthn.Credential, now time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	var found *fakeRecoveryCode
@@ -126,6 +224,7 @@ func (f *fakeApprovalStore) ConsumeRecoveryCodeAndAddPasskey(_ context.Context, 
 	}
 	found.used = true
 	u.Credentials = append(u.Credentials, cred)
+	f.passkeyCreated[string(cred.ID)] = now
 	return nil
 }
 

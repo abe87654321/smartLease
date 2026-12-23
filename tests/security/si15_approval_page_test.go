@@ -77,6 +77,24 @@ func (s *si15Store) ApproveConfirmation(context.Context, approval.ApproveConfirm
 func (s *si15Store) ConsumeHumanToken(context.Context, approval.ConsumeHumanTokenParams) (approval.Confirmation, error) {
 	return approval.Confirmation{}, errors.New("unused")
 }
+func (s *si15Store) RotateRecoveryCodes(context.Context, string, int64, [][]byte, time.Time) error {
+	return errors.New("unused")
+}
+func (s *si15Store) CountUnusedRecoveryCodes(context.Context, string) (int, error) {
+	return 0, nil
+}
+func (s *si15Store) HighestRecoveryCodeID(context.Context, string) (int64, error) {
+	return 0, nil
+}
+func (s *si15Store) ListPasskeysForUser(context.Context, string) ([]approval.PasskeyInfo, error) {
+	return nil, nil
+}
+func (s *si15Store) AddPasskeyForUser(context.Context, string, webauthn.Credential, time.Time) error {
+	return errors.New("unused")
+}
+func (s *si15Store) RemovePasskeyForUser(context.Context, string, []byte, time.Time) error {
+	return errors.New("unused")
+}
 
 // SI-15: approval pages contain no agent-supplied text except the display
 // name, HTML-escaped and labelled as chosen by the agent; page security

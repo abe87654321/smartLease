@@ -1,6 +1,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -551,6 +552,17 @@ func insertRecoveryHashes(ctx context.Context, q *Queries, userID string, hashes
 // SetRecoveryCodes implements approval.Store atomically: revoke every unused
 // old code and insert the new hashes, plus one audit row (no code material).
 func (s *Store) SetRecoveryCodes(ctx context.Context, userID string, recoveryCodeHashes [][]byte, now time.Time) error {
+	return s.rotateRecoveryCodes(ctx, userID, nil, recoveryCodeHashes, now)
+}
+
+// RotateRecoveryCodes checks the highest recovery_codes.id under the user row
+// lock before applying the same revoke+insert logic as SetRecoveryCodes
+// (C4-04 expected state).
+func (s *Store) RotateRecoveryCodes(ctx context.Context, userID string, expectedHighestID int64, recoveryCodeHashes [][]byte, now time.Time) error {
+	return s.rotateRecoveryCodes(ctx, userID, &expectedHighestID, recoveryCodeHashes, now)
+}
+
+func (s *Store) rotateRecoveryCodes(ctx context.Context, userID string, expectedHighestID *int64, recoveryCodeHashes [][]byte, now time.Time) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
@@ -565,6 +577,15 @@ func (s *Store) SetRecoveryCodes(ctx context.Context, userID string, recoveryCod
 		}
 		return err
 	}
+	if expectedHighestID != nil {
+		highest, err := q.HighestRecoveryCodeIDForUser(ctx, userID)
+		if err != nil {
+			return err
+		}
+		if highest != *expectedHighestID {
+			return approval.ErrRecoveryCodesChanged
+		}
+	}
 	if _, err := q.RevokeUnusedRecoveryCodes(ctx, RevokeUnusedRecoveryCodesParams{
 		Now: ts(now), UserID: userID,
 	}); err != nil {
@@ -577,6 +598,125 @@ func (s *Store) SetRecoveryCodes(ctx context.Context, userID string, recoveryCod
 		UserID:    nullableText(userID),
 		Action:    "user.recovery_codes_issued",
 		Result:    nullableText("issued"),
+		CreatedAt: ts(now),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// CountUnusedRecoveryCodes implements approval.Store (C4-04 Settings).
+func (s *Store) CountUnusedRecoveryCodes(ctx context.Context, userID string) (int, error) {
+	n, err := s.q.CountUnusedRecoveryCodesForUser(ctx, userID)
+	if err != nil {
+		return 0, err
+	}
+	return int(n), nil
+}
+
+// HighestRecoveryCodeID implements approval.Store (C4-04 expected state).
+func (s *Store) HighestRecoveryCodeID(ctx context.Context, userID string) (int64, error) {
+	return s.q.HighestRecoveryCodeIDForUser(ctx, userID)
+}
+
+// ListPasskeysForUser implements approval.Store: non-secret passkey metadata.
+func (s *Store) ListPasskeysForUser(ctx context.Context, userID string) ([]approval.PasskeyInfo, error) {
+	rows, err := s.q.ListPasskeysByUser(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]approval.PasskeyInfo, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, approval.PasskeyInfo{
+			ID: append([]byte(nil), row.ID...), CreatedAt: timeFrom(row.CreatedAt),
+		})
+	}
+	return out, nil
+}
+
+// AddPasskeyForUser implements approval.Store: additional passkey for an
+// existing user, locking the user row and writing one audit line.
+func (s *Store) AddPasskeyForUser(ctx context.Context, userID string, cred webauthn.Credential, now time.Time) error {
+	credJSON, err := json.Marshal(cred)
+	if err != nil {
+		return err
+	}
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+	if _, err := q.GetUserForUpdate(ctx, userID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.ErrNotFound
+		}
+		return err
+	}
+	if err := q.InsertPasskey(ctx, InsertPasskeyParams{
+		ID:         cred.ID,
+		UserID:     userID,
+		PublicKey:  cred.PublicKey,
+		SignCount:  int64(cred.Authenticator.SignCount),
+		CreatedAt:  ts(now),
+		Credential: credJSON,
+	}); err != nil {
+		return err
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		UserID:    nullableText(userID),
+		Action:    "user.passkey_added",
+		Result:    nullableText("passkey_added"),
+		CreatedAt: ts(now),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+// RemovePasskeyForUser implements approval.Store: lock the user row, count
+// passkeys, refuse the last one, delete the matching passkey and audit.
+func (s *Store) RemovePasskeyForUser(ctx context.Context, userID string, passkeyID []byte, now time.Time) error {
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := s.q.WithTx(tx)
+	if _, err := q.GetUserForUpdate(ctx, userID); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return auth.ErrNotFound
+		}
+		return err
+	}
+	rows, err := q.ListPasskeysByUser(ctx, userID)
+	if err != nil {
+		return err
+	}
+	var target []byte
+	for _, pk := range rows {
+		if bytes.Equal(pk.ID, passkeyID) {
+			target = append([]byte(nil), pk.ID...)
+			break
+		}
+	}
+	if target == nil {
+		return approval.ErrPasskeyNotFound
+	}
+	if len(rows) <= 1 {
+		return approval.ErrLastPasskey
+	}
+	deleted, err := q.DeletePasskeyByUser(ctx, DeletePasskeyByUserParams{ID: target, UserID: userID})
+	if err != nil {
+		return err
+	}
+	if deleted != 1 {
+		return approval.ErrPasskeyNotFound
+	}
+	if err := q.InsertAuditLog(ctx, InsertAuditLogParams{
+		UserID:    nullableText(userID),
+		Action:    "user.passkey_removed",
+		Result:    nullableText("removed"),
 		CreatedAt: ts(now),
 	}); err != nil {
 		return err
