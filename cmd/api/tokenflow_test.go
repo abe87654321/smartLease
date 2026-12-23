@@ -712,6 +712,16 @@ func TestCreateTokenSessionEndpoint(t *testing.T) {
 		Reasons: []router.Reason{
 			{Text: "no fresh benchmark for this node class; strongest ranking degraded", LessorName: "Acme GPU", Untrusted: true},
 		},
+		OfferID:         "of_lessor_b",
+		Provider:        tokenflow.RouteProviderView{Text: "Lessor B", Untrusted: true},
+		BoardSnapshotID: 42,
+		Change: &tokenflow.RouteChangeView{
+			ID: 7, At: env.now, Kind: "provider_selected",
+			Actor:     tokenflow.RouteActorView{Kind: "system"},
+			To:        &tokenflow.RouteOfferRefView{OfferID: "of_lessor_b", Provider: &tokenflow.RouteProviderView{Text: "Lessor B", Untrusted: true}},
+			Reason:    tokenflow.RouteReasonView{Code: "first_session", Text: `First session for this contract. Lessor B was selected by the rule "cheapest".`, Params: map[string]string{"to": "Lessor B", "strategy": "cheapest"}, Untrusted: true},
+			SessionID: "ts_1", SnapshotID: 42,
+		},
 	}
 	raw, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_s3cr3t"})
 	rec := env.doRec(t, http.MethodPost, "/v1/token/sessions", raw, map[string]string{"Idempotency-Key": "ag_tokenflow:session-1"})
@@ -728,7 +738,7 @@ func TestCreateTokenSessionEndpoint(t *testing.T) {
 	// The response is exactly the DESIGN §3.5 field set plus the additive
 	// B4-02 routing fields (plus spec_version).
 	want := []string{"spec_version", "session_id", "contract_id", "node_url", "session_key", "model", "expires_at", "session_ttl_seconds",
-		"strategy", "score_components", "reasons"}
+		"strategy", "score_components", "reasons", "offer_id", "provider", "board_snapshot_id", "change"}
 	for _, k := range want {
 		if _, ok := resp[k]; !ok {
 			t.Fatalf("response missing %s: %v", k, resp)
@@ -766,6 +776,19 @@ func TestCreateTokenSessionEndpoint(t *testing.T) {
 	if r0["lessor_display_name"] != "Acme GPU" || r0["untrusted"] != true {
 		t.Fatalf("reason = %v, want the agent-supplied lessor name labelled untrusted", r0)
 	}
+	// B5-12 response additions: offer id, provider Note, snapshot id and the
+	// trail entry (null when unchanged).
+	if resp["offer_id"] != "of_lessor_b" || resp["board_snapshot_id"] != float64(42) {
+		t.Fatalf("offer/snapshot = %v/%v", resp["offer_id"], resp["board_snapshot_id"])
+	}
+	prov, _ := resp["provider"].(map[string]any)
+	if prov["text"] != "Lessor B" || prov["untrusted"] != true {
+		t.Fatalf("provider = %v, want Lessor B untrusted", prov)
+	}
+	change, _ := resp["change"].(map[string]any)
+	if change["id"] != "rc_7" || change["kind"] != "provider_selected" || change["session_id"] != "ts_1" {
+		t.Fatalf("change = %v", change)
+	}
 	if len(env.svc.sessionInputs) != 1 {
 		t.Fatalf("session calls = %d, want 1", len(env.svc.sessionInputs))
 	}
@@ -773,6 +796,59 @@ func TestCreateTokenSessionEndpoint(t *testing.T) {
 	if in.AgentID != "ag_tokenflow" || in.WalletID != "w_tokenflow" ||
 		in.PoolKey != "qlk_cn-gd_s3cr3t" || in.TTL != nil {
 		t.Fatalf("session input = %+v (TTL must be nil: default applies in the service)", in)
+	}
+}
+
+// TestCreateTokenSessionOfferFallbackRequest pins the additive B5-12
+// request fields: offer_id (trimmed, 1..64) and fallback pass through to
+// the service with the requested strategy; an empty offer_id is a 400
+// without a service call.
+func TestCreateTokenSessionOfferFallbackRequest(t *testing.T) {
+	env := newTokenFlowTestEnv(t)
+	key := "qls_cn-gd_OFFER_" + strings.Repeat("C", 32)
+	env.svc.sessionResult = tokenflow.SessionResult{
+		SessionID: "ts_offer", ContractID: "ct_flow1", PoolKeyID: "ek_1", DeploymentID: "pd_1",
+		NodeURL: "https://pd-1.cn-gd.ep.ql.example", SessionKey: key,
+		Last4: key[len(key)-4:], Model: "DeepSeek-V4.1-Flash", Region: "cn-gd",
+		CreatedAt: env.now, ExpiresAt: env.now.Add(time.Hour), TTLSeconds: 3600,
+		Strategy: "pinned", OfferID: "of_lessor_b",
+		Provider: tokenflow.RouteProviderView{Text: "Lessor B", Untrusted: true},
+	}
+	path := "/v1/token/sessions"
+	raw, _ := json.Marshal(map[string]any{
+		"pool_key": "qlk_cn-gd_offer",
+		"offer_id": "  of_lessor_b  ",
+		"fallback": "next_best",
+		"strategy": "fastest",
+	})
+	status, body := env.do(t, http.MethodPost, path, raw, map[string]string{"Idempotency-Key": "ag_tokenflow:session-offer"})
+	if status != http.StatusCreated {
+		t.Fatalf("offer request status=%d body=%s", status, body)
+	}
+	if len(env.svc.sessionInputs) != 1 {
+		t.Fatalf("session calls = %d, want 1", len(env.svc.sessionInputs))
+	}
+	in := env.svc.sessionInputs[0]
+	if in.OfferID != "of_lessor_b" || in.Fallback != "next_best" || in.Strategy != "fastest" {
+		t.Fatalf("session input offer/fallback/strategy = %q/%q/%q", in.OfferID, in.Fallback, in.Strategy)
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(body, &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp["strategy"] != "pinned" || resp["offer_id"] != "of_lessor_b" {
+		t.Fatalf("response strategy/offer = %v/%v", resp["strategy"], resp["offer_id"])
+	}
+	if resp["board_snapshot_id"] != nil || resp["change"] != nil {
+		t.Fatalf("response board_snapshot/change = %v/%v, want null", resp["board_snapshot_id"], resp["change"])
+	}
+
+	// An explicit empty offer_id is an input error, never a silent "absent".
+	before := len(env.svc.sessionInputs)
+	emptyRaw, _ := json.Marshal(map[string]any{"pool_key": "qlk_cn-gd_offer", "offer_id": "   "})
+	status, body = env.do(t, http.MethodPost, path, emptyRaw, map[string]string{"Idempotency-Key": "ag_tokenflow:session-offer-empty"})
+	if status != http.StatusBadRequest || len(env.svc.sessionInputs) != before {
+		t.Fatalf("empty offer_id status=%d body=%s calls=%d, want 400 without service call", status, body, len(env.svc.sessionInputs))
 	}
 }
 
@@ -837,6 +913,8 @@ func TestCreateTokenSessionErrorMapping(t *testing.T) {
 		{"plan contract kind", tokenflow.ErrSessionContractKind, http.StatusConflict, apierr.CodeInvalidStateTransition},
 		{"plan at max concurrency", tokenflow.ErrPlanConcurrentLimitExceeded, http.StatusConflict, apierr.CodeNoCapacity},
 		{"plan expired or refunded", tokenflow.ErrPlanNotServiceable, http.StatusConflict, apierr.CodeInvalidStateTransition},
+		{"choice locked by owner", tokenflow.ErrPreferenceLocked, http.StatusForbidden, apierr.CodeHumanApprovalRequired},
+		{"pinned unavailable", tokenflow.ErrPinnedUnavailable, http.StatusConflict, apierr.CodeNoCapacity},
 		{"no capacity", tokenflow.ErrNoCapacity, http.StatusServiceUnavailable, apierr.CodeNoCapacity},
 		{"region mismatch", &region.RegionMismatchError{Expected: "cn-gd", Got: "us-east"}, http.StatusUnprocessableEntity, apierr.CodeRegionMismatch},
 		{"currency mismatch", &money.CurrencyMismatchError{Expected: "CNY", Got: "USD"}, http.StatusUnprocessableEntity, apierr.CodeRegionMismatch},

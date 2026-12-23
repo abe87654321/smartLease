@@ -298,6 +298,42 @@ func (q *Queries) InsertPerfSample(ctx context.Context, arg InsertPerfSamplePara
 	return result.RowsAffected(), nil
 }
 
+const listBusyDeploymentsForIDs = `-- name: ListBusyDeploymentsForIDs :many
+SELECT DISTINCT deployment_id
+FROM gateway_outcomes
+WHERE deployment_id = ANY($1::text[])
+  AND too_busy_count > 0
+  AND window_end >= $2::timestamptz
+ORDER BY deployment_id
+`
+
+type ListBusyDeploymentsForIDsParams struct {
+	DeploymentIds []string
+	Since         pgtype.Timestamptz
+}
+
+// B5-12 fastest "not busy": deployments that refused a real request as too
+// busy (gateway_outcomes.too_busy_count) in the last 5 minutes.
+func (q *Queries) ListBusyDeploymentsForIDs(ctx context.Context, arg ListBusyDeploymentsForIDsParams) ([]string, error) {
+	rows, err := q.db.Query(ctx, listBusyDeploymentsForIDs, arg.DeploymentIds, arg.Since)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var deployment_id string
+		if err := rows.Scan(&deployment_id); err != nil {
+			return nil, err
+		}
+		items = append(items, deployment_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listDeploymentsForPerfHealth = `-- name: ListDeploymentsForPerfHealth :many
 SELECT pd.id AS deployment_id, pd.node_id, pd.region_id, pd.recipe_id, pd.model,
        (dh.deployment_id IS NOT NULL)::boolean AS health_known,
@@ -368,6 +404,41 @@ func (q *Queries) ListDeploymentsForPerfHealth(ctx context.Context) ([]ListDeplo
 			&i.LastChatFailed,
 			&i.LastTwoChatFailed,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listDownDeploymentsForIDs = `-- name: ListDownDeploymentsForIDs :many
+SELECT deployment_id, changed_at
+FROM deployment_health
+WHERE deployment_id = ANY($1::text[])
+  AND up = false
+ORDER BY deployment_id
+`
+
+type ListDownDeploymentsForIDsRow struct {
+	DeploymentID string
+	ChangedAt    pgtype.Timestamptz
+}
+
+// B5-12 fastest/pinned "not down": current deployment_health rows that are
+// down for the candidate deployment ids.
+func (q *Queries) ListDownDeploymentsForIDs(ctx context.Context, deploymentIds []string) ([]ListDownDeploymentsForIDsRow, error) {
+	rows, err := q.db.Query(ctx, listDownDeploymentsForIDs, deploymentIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListDownDeploymentsForIDsRow{}
+	for rows.Next() {
+		var i ListDownDeploymentsForIDsRow
+		if err := rows.Scan(&i.DeploymentID, &i.ChangedAt); err != nil {
 			return nil, err
 		}
 		items = append(items, i)

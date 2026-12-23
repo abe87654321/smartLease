@@ -29,6 +29,9 @@ func TestCreateSessionAimedDeployment(t *testing.T) {
 		tx := &recordingTx{rows: []pgx.Row{
 			lockedContractRow("ct_1", tokencontract.KindFlow, true),
 			lockedKeyRow("ek_1", "ct_1", false, false, now),
+			queuedRow{err: pgx.ErrNoRows}, // no route preference
+			queuedRow{err: pgx.ErrNoRows}, // no board snapshot
+			queuedRow{err: pgx.ErrNoRows}, // no previous session offer
 			admissionContextRow("nd_b", "cn-gd"),
 		}, queryRows: []pgx.Rows{emptyCalendarRows()}}
 		svc := newSessionUnitService(t, recordingBeginner{tx}, &stubPoolKeys{lookup: lookup},
@@ -44,6 +47,11 @@ func TestCreateSessionAimedDeployment(t *testing.T) {
 		}
 		if res.DeploymentID != "pd_b" {
 			t.Fatalf("deployment = %q, want pd_b (aimed)", res.DeploymentID)
+		}
+		for _, sql := range tx.sqls {
+			if contains(sql, "INSERT INTO route_changes") {
+				t.Fatal("aimed probe session wrote a route trail row")
+			}
 		}
 		for _, args := range tx.args {
 			for _, arg := range args {
@@ -73,6 +81,9 @@ func TestCreateSessionAimedDeployment(t *testing.T) {
 		tx := &recordingTx{rows: []pgx.Row{
 			lockedContractRow("ct_1", tokencontract.KindFlow, true),
 			lockedKeyRow("ek_1", "ct_1", false, false, now),
+			queuedRow{err: pgx.ErrNoRows},
+			queuedRow{err: pgx.ErrNoRows},
+			queuedRow{err: pgx.ErrNoRows},
 			admissionContextRowFull("nd_b", "cn-gd", "active", "u_b", "community", false),
 		}, queryRows: []pgx.Rows{
 			selfUseWindowRows("nd_b", now.Add(-time.Minute), now.Add(30*time.Minute)),

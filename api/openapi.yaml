@@ -5902,9 +5902,18 @@ components:
           description: Session lifetime in seconds. Default 3600 (1 hour); allowed 60..86400.
         strategy:
           type: string
-          enum: [cheapest, best_value, strongest]
+          enum: [cheapest, best_value, strongest, fastest]
           default: cheapest
-          description: "Strategy that selects the session's pool deployment (additive, v1.2 Tier 4). The choice is session-sticky: it applies at creation only and the session's deployment never changes for its TTL. cheapest = lowest time-of-use-adjusted per-1k output price (default); strongest = benchmark decode throughput (lexicographic decode desc, ttft asc; no fresh benchmark degrades to the end of the ranking); best_value = weighted composite of price, decode throughput, lessor reputation and uptime (missing terms are re-weighted proportionally, never disqualifying)."
+          description: "Strategy that selects the session's pool deployment (additive, v1.2 Tier 4; strongest/best_value/cheapest B4; fastest B5-12). The choice is session-sticky: it applies at creation only and the session's deployment never changes for its TTL. cheapest = lowest time-of-use-adjusted per-1k output price (default); strongest = benchmark decode throughput (lexicographic decode desc, ttft asc; no fresh benchmark degrades to the end of the ranking); best_value = weighted composite of price, decode throughput, lessor reputation and uptime (missing terms are re-weighted proportionally, never disqualifying); fastest = live billboard order (not down, ranked, best set, previous offer, not busy, spread, deployment id). pinned is never accepted from a request."
+        offer_id:
+          type: string
+          minLength: 1
+          maxLength: 64
+          description: "Optional requested provider offer id (additive, B5-12). Takes precedence over strategy and the saved choice. With fallback stop (the default when offer_id is given) an unavailable requested offer returns 409 NO_CAPACITY and logs pinned_unavailable; next_best continues as auto."
+        fallback:
+          type: string
+          enum: [next_best, stop]
+          description: "Optional fallback when a pinned or requested offer cannot accept the session (additive, B5-12). Defaults to the saved choice fallback, or stop for a request offer_id without a saved choice."
         deployment_id:
           type: string
           minLength: 1
@@ -5938,8 +5947,24 @@ components:
           description: Effective session lifetime applied to expires_at.
         strategy:
           type: string
-          enum: [cheapest, best_value, strongest]
-          description: "The strategy that selected the session's deployment (additive, v1.2 Tier 4). Always one of the three values: an omitted request strategy resolves to cheapest."
+          enum: [cheapest, best_value, strongest, fastest, pinned]
+          description: "The strategy that selected the session's deployment (additive, v1.2 Tier 4; fastest/pinned B5-12). An omitted request strategy with no saved choice resolves to cheapest."
+        offer_id:
+          type: string
+          description: "The selected deployment's provider offer id (additive, B5-12)."
+        provider:
+          $ref: '#/components/schemas/Note'
+        board_snapshot_id:
+          oneOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+          description: "Fresh board snapshot loaded for session routing, or null when no fresh snapshot was available (additive, B5-12)."
+        change:
+          oneOf:
+            - $ref: '#/components/schemas/RouteChange'
+            - type: 'null'
+          description: "The route_changes trail entry written for this session, or null when the provider did not change (additive, B5-12)."
         score_components:
           type: array
           description: The exact-decimal top-3 score snapshot of the selection, in rank order (additive, v1.2 Tier 4). No key material; exact decimal strings only.

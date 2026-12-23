@@ -306,11 +306,25 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 	if req.Strategy != nil {
 		strategy = string(*req.Strategy)
 	}
+	var offerID, fallback string
+	if req.OfferId != nil {
+		trimmed := strings.TrimSpace(*req.OfferId)
+		if trimmed == "" || len(trimmed) > 64 {
+			apierr.WriteError(w, badRequest("offer_id must be 1..64 characters"))
+			return
+		}
+		offerID = trimmed
+	}
+	if req.Fallback != nil {
+		fallback = strings.TrimSpace(string(*req.Fallback))
+	}
 	res, err := s.tokenflow.CreateSession(r.Context(), tokenflow.SessionInput{
 		AgentID:      p.AgentID,
 		WalletID:     p.WalletID,
 		PoolKey:      poolKey,
 		Strategy:     strategy,
+		OfferID:      offerID,
+		Fallback:     fallback,
 		TTL:          ttl,
 		DeploymentID: targetDeploymentID,
 	})
@@ -345,6 +359,18 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 		reasons = append(reasons, ar)
 	}
 	respStrategy := api.TokenSessionResponseStrategy(res.Strategy)
+	var boardSnapshotID *int64
+	if res.BoardSnapshotID > 0 {
+		snap := res.BoardSnapshotID
+		boardSnapshotID = &snap
+	}
+	var change *api.RouteChange
+	if res.Change != nil {
+		c := routeChangeToAPI(*res.Change)
+		change = &c
+	}
+	provider := api.Note{Text: res.Provider.Text, Untrusted: res.Provider.Untrusted}
+	respOfferID := res.OfferID
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusCreated, api.TokenSessionResponse{
 		SpecVersion:       api.N11,
@@ -358,6 +384,10 @@ func (s *apiServer) CreateTokenSession(w http.ResponseWriter, r *http.Request, p
 		Strategy:          &respStrategy,
 		ScoreComponents:   &scoreComponents,
 		Reasons:           &reasons,
+		OfferId:           &respOfferID,
+		Provider:          &provider,
+		BoardSnapshotId:   boardSnapshotID,
+		Change:            change,
 	})
 }
 
@@ -377,6 +407,12 @@ func writeTokenFlowSessionError(w http.ResponseWriter, err error) {
 		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "pool key rejected"))
 	case errors.Is(err, endpointkeys.ErrAgentNotActive):
 		apierr.WriteError(w, apierr.New(apierr.CodeAgentFrozen, "agent is not active"))
+	case errors.Is(err, tokenflow.ErrPreferenceLocked):
+		apierr.WriteError(w, apierr.New(apierr.CodeHumanApprovalRequired, "route choice is locked by the owner; only the owner web page can change it"))
+	case errors.Is(err, tokenflow.ErrPinnedUnavailable):
+		e := apierr.New(apierr.CodeNoCapacity, "no session was opened: the pinned or requested offer could not accept it and the saved choice says to stop", "choose another provider or change the route preference")
+		e.HTTP = http.StatusConflict
+		apierr.Write(w, e)
 	case errors.Is(err, tokenflow.ErrSessionContractKind):
 		apierr.WriteError(w, apierr.New(apierr.CodeInvalidStateTransition, "token contract kind does not support token sessions"))
 	case errors.Is(err, tokenflow.ErrPlanConcurrentLimitExceeded):

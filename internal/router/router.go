@@ -28,6 +28,14 @@ const (
 	// relative decode_max and proportional exact-rational redistribution of
 	// missing terms.
 	StrategyBestValue Strategy = "best_value"
+	// StrategyFastest follows the live billboard snapshot: not down, ranked
+	// before unranked, lower tier, Preferred first within the best set, not
+	// busy, spread, deployment id (B5-12). With no snapshot it falls back to
+	// spread + deployment id and reports "live ranking unavailable".
+	StrategyFastest Strategy = "fastest"
+	// StrategyPinned applies the same order over a filtered candidate set
+	// (one provider offer). It is never accepted from a request.
+	StrategyPinned Strategy = "pinned"
 )
 
 // ParseStrategy normalizes a raw strategy request value: empty selects the
@@ -37,7 +45,7 @@ func ParseStrategy(raw string) (Strategy, error) {
 	switch s := Strategy(strings.TrimSpace(raw)); s {
 	case "":
 		return StrategyCheapest, nil
-	case StrategyCheapest, StrategyStrongest, StrategyBestValue:
+	case StrategyCheapest, StrategyStrongest, StrategyBestValue, StrategyFastest:
 		return s, nil
 	default:
 		return "", fmt.Errorf("%w: unknown strategy %q", ErrInvalidInput, raw)
@@ -128,6 +136,16 @@ type Candidate struct {
 	Windows []lessor.CalendarWindow
 }
 
+// BoardView is the billboard snapshot the user sees (B5-12). nil means no
+// fresh snapshot (none or stale).
+type BoardView struct {
+	SnapshotID int64
+	Tier       map[string]int  // deployment id -> 0 best set, 1.. rank, absent = unranked
+	Down       map[string]bool // deployment id -> down
+	Busy       map[string]bool // deployment id -> refused a request as too busy in the last 5 minutes
+	Preferred  map[string]bool // deployment id -> belongs to the contract's previous offer
+}
+
 // SelectInput requests one deployment selection.
 type SelectInput struct {
 	Region   string
@@ -158,6 +176,8 @@ type SelectInput struct {
 	// so equal offers share the load ("" keeps the deployment-id order; the
 	// session path passes the contract id so one contract stays sticky).
 	SpreadKey string
+	// Board is the billboard snapshot the user sees. nil = none or stale.
+	Board *BoardView
 	// Candidates are the active pool deployments in ANY order (the router
 	// sorts by deployment id; the deterministic order is its own).
 	Candidates []Candidate
@@ -191,6 +211,14 @@ type SelectResult struct {
 	ScoreComponents []ScoreComponent
 	// Reasons explains the winner's degradations (empty when fully scored).
 	Reasons []Reason
+	// ProviderName is the selected offer's provider display label (Platform
+	// or a lessor display name; agent-supplied when ProviderUntrusted).
+	ProviderName      string
+	ProviderUntrusted bool
+	// AdmittedDeploymentIDs lists the deployments that passed admission for
+	// this selection (used by the session route trail to detect a previous
+	// offer that could not accept the session). Server-internal only.
+	AdmittedDeploymentIDs []string
 }
 
 // Select admits (then ranks) the candidates per §6.18. See the package doc
@@ -265,7 +293,7 @@ func selectInputOK(in *SelectInput) error {
 		in.Strategy = StrategyCheapest
 	}
 	switch in.Strategy {
-	case StrategyCheapest, StrategyStrongest, StrategyBestValue:
+	case StrategyCheapest, StrategyStrongest, StrategyBestValue, StrategyFastest, StrategyPinned:
 	default:
 		return fmt.Errorf("%w: unknown strategy %q", ErrInvalidInput, in.Strategy)
 	}

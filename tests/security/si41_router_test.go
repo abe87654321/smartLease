@@ -296,6 +296,12 @@ func TestSec_SI41_DeterministicOrderAndTieBreak(t *testing.T) {
 	if !strings.Contains(strongest, "return a.cand.DeploymentID < b.cand.DeploymentID") {
 		t.Error("lessStrongest must end on the deployment-id tie-break")
 	}
+	// B5-12: the billboard comparator ends on the deployment-id tie-break
+	// and reports the degraded live-ranking reason when Board is nil.
+	fastest := si35FuncBody(score, "func lessFastest(")
+	if !strings.Contains(fastest, "return aID < bID") || !strings.Contains(fastest, "if board == nil") {
+		t.Error("lessFastest must order by spread then deployment id with no board and end on the deployment-id tie-break")
+	}
 	if !strings.Contains(score, "return scored[i].cand.DeploymentID < scored[j].cand.DeploymentID") {
 		t.Error("the best_value sort must end on the deployment-id tie-break")
 	}
@@ -312,7 +318,7 @@ func TestSec_SI41_DeterministicOrderAndTieBreak(t *testing.T) {
 	// strategy (all terms missing → the id tie-break decides).
 	rtr := si41Router(t)
 	ctx := context.Background()
-	for _, strategy := range []router.Strategy{router.StrategyCheapest, router.StrategyStrongest, router.StrategyBestValue} {
+	for _, strategy := range []router.Strategy{router.StrategyCheapest, router.StrategyStrongest, router.StrategyBestValue, router.StrategyFastest, router.StrategyPinned} {
 		for _, order := range [][]router.Candidate{
 			{si41Cand("pd_b"), si41Cand("pd_a"), si41Cand("pd_c")},
 			{si41Cand("pd_c"), si41Cand("pd_a"), si41Cand("pd_b")},
@@ -344,9 +350,17 @@ func TestSec_SI41_CapacitySplitAndThrottledPlan(t *testing.T) {
 	}
 	// Candidates existed but the router admits none → ErrCalendarNoCapacity
 	// (409) — the handler splits the ONE router sentinel.
-	rtrErr := strings.Index(body, "errors.Is(err, router.ErrNoCapacity)")
-	if rtrErr < 0 || !strings.Contains(body[rtrErr:rtrErr+400], "return SessionResult{}, ErrCalendarNoCapacity") {
+	// The pinned/requested branch maps the same router sentinel to the
+	// B5-12 pinned_unavailable refusal (ErrPinnedUnavailable, 409 at the API)
+	// without opening a session.
+	rtrErr := strings.Index(body, "case errors.Is(err, router.ErrNoCapacity):")
+	if rtrErr < 0 || !strings.Contains(body[rtrErr:rtrErr+120], "return ErrCalendarNoCapacity") {
 		t.Error("sessions.go: router.ErrNoCapacity must map to ErrCalendarNoCapacity (409)")
+	}
+	pinErr := strings.Index(body, "if errors.Is(err, router.ErrNoCapacity) {")
+	if pinErr < 0 || !strings.Contains(body[pinErr:pinErr+160], "pinnedUnavailable = true") ||
+		!strings.Contains(body, "return SessionResult{}, ErrPinnedUnavailable") {
+		t.Error("sessions.go: the pinned/requested branch must map router.ErrNoCapacity to pinned_unavailable (409 NO_CAPACITY)")
 	}
 	// All node rows vanished under the lock → also the 409 (a deployment
 	// DID exist when listed).
@@ -532,8 +546,29 @@ func TestSec_SI41_RouteAuthAndServerOwnedConfig(t *testing.T) {
 	if s, err := router.ParseStrategy(""); err != nil || s != router.StrategyCheapest {
 		t.Fatalf("ParseStrategy(\"\") = %q, %v; want cheapest", s, err)
 	}
-	if _, err := router.ParseStrategy("fastest"); !errors.Is(err, router.ErrInvalidInput) {
-		t.Fatalf("ParseStrategy(\"fastest\") err = %v, want ErrInvalidInput", err)
+	if s, err := router.ParseStrategy("fastest"); err != nil || s != router.StrategyFastest {
+		t.Fatalf("ParseStrategy(\"fastest\") = %q, %v; want fastest", s, err)
+	}
+	// B5-12: pinned is a server-only strategy and is never accepted from a
+	// request; unknown values remain input errors.
+	for _, raw := range []string{"pinned", "unknown"} {
+		if _, err := router.ParseStrategy(raw); !errors.Is(err, router.ErrInvalidInput) {
+			t.Fatalf("ParseStrategy(%q) err = %v, want ErrInvalidInput", raw, err)
+		}
+	}
+	// The request enum must carry fastest and never pinned.
+	reqEnum := si41Read(t, "api/openapi.yaml")
+	startReq := strings.Index(reqEnum, "    TokenSessionCreateRequest:")
+	if startReq < 0 {
+		t.Fatal("openapi.yaml: TokenSessionCreateRequest missing")
+	}
+	endReq := strings.Index(reqEnum[startReq:], "\n    TokenSessionResponse:")
+	if endReq < 0 {
+		t.Fatal("openapi.yaml: TokenSessionCreateRequest boundary unreadable")
+	}
+	reqBody := reqEnum[startReq : startReq+endReq]
+	if !strings.Contains(reqBody, "enum: [cheapest, best_value, strongest, fastest]") {
+		t.Error("TokenSessionCreateRequest strategy enum must accept fastest and never pinned")
 	}
 }
 

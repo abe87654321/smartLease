@@ -37,6 +37,7 @@ import (
 	"github.com/ql/compute-lease/internal/db"
 	"github.com/ql/compute-lease/internal/endpointkeys"
 	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/routelog"
 	"github.com/ql/compute-lease/internal/router"
 	"github.com/ql/compute-lease/internal/tokencontract"
 )
@@ -88,6 +89,9 @@ var (
 	// the pool key lookup or deployment lister (misconfiguration, fails
 	// closed with 500).
 	ErrSessionNotConfigured = errors.New("tokenflow: session resolution is not configured")
+	// ErrPinnedUnavailable is returned when a pinned or requested offer
+	// cannot accept the session and its fallback is stop (409 NO_CAPACITY).
+	ErrPinnedUnavailable = errors.New("tokenflow: pinned or requested offer could not accept the session")
 )
 
 // PoolKeyLookup resolves an active pool key by its SHA-256 hash together with
@@ -177,6 +181,12 @@ type SessionInput struct {
 	// perf prober only, enforced at the API boundary). The list is filtered
 	// to this deployment before admission/routing; admission still applies.
 	DeploymentID string
+	// OfferID optionally requests one provider offer (B5-12). It takes
+	// precedence over Strategy and the saved route choice.
+	OfferID string
+	// Fallback is the pinned/requested fallback ("next_best" | "stop");
+	// empty uses the saved choice fallback, or stop for a request OfferID.
+	Fallback string
 }
 
 // SessionResult is returned once from session resolution. SessionKey is the
@@ -206,6 +216,17 @@ type SessionResult struct {
 	// (hard rule 7: templates only; an agent-supplied lessor name carries
 	// Untrusted).
 	Reasons []router.Reason
+	// OfferID is the selected deployment's provider offer id (B5-12).
+	OfferID string
+	// Provider is the selected offer's provider label (lessor names are
+	// third-party text and carry Untrusted).
+	Provider RouteProviderView
+	// BoardSnapshotID is the fresh board snapshot used for routing, or 0
+	// when none was used.
+	BoardSnapshotID int64
+	// Change is the route_changes trail entry written for this session, or
+	// nil when the provider did not change.
+	Change *RouteChangeView
 }
 
 // LogValue keeps slog from printing the plaintext session key.
@@ -242,6 +263,10 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	in.AgentID = strings.TrimSpace(in.AgentID)
 	in.WalletID = strings.TrimSpace(in.WalletID)
 	in.PoolKey = strings.TrimSpace(in.PoolKey)
+	// B5-06 aiming: probe sessions write no route trail rows and never
+	// count as the contract's previous provider (their session row stores
+	// offer_id NULL, which GetPreviousSessionOffer skips).
+	aimed := strings.TrimSpace(in.DeploymentID) != ""
 	if in.AgentID == "" || in.WalletID == "" || in.PoolKey == "" {
 		return SessionResult{}, fmt.Errorf("%w: agent_id, wallet_id and pool_key are required", ErrInvalidInput)
 	}
@@ -250,12 +275,19 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	if !strings.HasPrefix(in.PoolKey, endpointkeys.KeyPrefix) {
 		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
 	}
-	// B4-02: the routing strategy is a client choice (default cheapest). It
-	// is an INPUT error (400), never a capacity condition, so it is parsed
-	// before any database access.
-	strategy, err := router.ParseStrategy(in.Strategy)
+	// B4-02/B5-12: the routing strategy is a client choice (default
+	// cheapest). It is an INPUT error (400), never a capacity condition, so
+	// it is parsed before any database access. ParseStrategy accepts fastest
+	// from a request and never pinned.
+	requestedStrategy, err := router.ParseStrategy(in.Strategy)
 	if err != nil {
 		return SessionResult{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+	}
+	requestHasStrategy := strings.TrimSpace(in.Strategy) != ""
+	requestOfferID := strings.TrimSpace(in.OfferID)
+	requestFallback := strings.TrimSpace(in.Fallback)
+	if requestFallback != "" && requestFallback != preferenceFallbackNextBest && requestFallback != preferenceFallbackStop {
+		return SessionResult{}, fmt.Errorf("%w: fallback must be next_best or stop", ErrInvalidInput)
 	}
 	ttl := DefaultSessionTTL
 	if in.TTL != nil {
@@ -445,6 +477,92 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		return SessionResult{}, endpointkeys.ErrPoolKeyNotFound
 	}
 
+	// B5-12: read the saved route choice after the contract row lock, then
+	// the fresh board snapshot and the previous session offer. Reads are
+	// after the contract/plan/key locks and before the node-row locks, so
+	// the established lock order is unchanged.
+	var savedPref *db.RoutePreference
+	prefRow, prefErr := q.GetRoutePreference(ctx, lookup.ContractID)
+	if prefErr == nil {
+		savedPref = &prefRow
+	} else if !errors.Is(prefErr, pgx.ErrNoRows) {
+		return SessionResult{}, prefErr
+	}
+	requestType := preferenceRequestChat
+	if savedPref != nil && savedPref.RequestType != "" {
+		requestType = savedPref.RequestType
+	}
+	boardInfo := loadSessionBoardInfo(ctx, q, lookup.RegionID, contract.Workload.RecipeID, requestType, now)
+	prevOfferID, prevDeploymentID := "", ""
+	prevRow, prevErr := q.GetPreviousSessionOffer(ctx, lookup.ContractID)
+	if prevErr == nil {
+		if prevRow.OfferID.Valid {
+			prevOfferID = prevRow.OfferID.String
+		}
+		prevDeploymentID = prevRow.DeploymentID
+	} else if !errors.Is(prevErr, pgx.ErrNoRows) {
+		return SessionResult{}, prevErr
+	}
+
+	// 8.3: a locked saved choice refuses an explicit conflicting override
+	// with 403 HUMAN_APPROVAL_REQUIRED and logs switch_refused/choice_locked
+	// in a new short transaction after the main transaction rolls back.
+	if savedPref != nil && savedPref.OwnerLocked {
+		differs := false
+		targetOffer := ""
+		requestedStrategyLabel := ""
+		if requestOfferID != "" {
+			if savedPref.Mode != PreferenceModePinned || !savedPref.OfferID.Valid || savedPref.OfferID.String != requestOfferID {
+				differs = true
+			}
+			targetOffer = requestOfferID
+		}
+		if requestHasStrategy {
+			if savedPref.Mode != PreferenceModeAuto || requestedStrategy != router.StrategyFastest {
+				differs = true
+			}
+			if targetOffer == "" {
+				if requestedStrategy == router.StrategyFastest {
+					requestedStrategyLabel = "the best provider"
+				} else {
+					requestedStrategyLabel = string(requestedStrategy)
+				}
+			}
+		}
+		if differs {
+			before := preferenceRow(*savedPref)
+			fromOffer := ""
+			if savedPref.OfferID.Valid {
+				fromOffer = savedPref.OfferID.String
+			}
+			if !aimed && (!hasProviderLabel(boardInfo, targetOffer) || !hasProviderLabel(boardInfo, fromOffer)) {
+				hydrateSessionProviderLabels(ctx, q, boardInfo, lookup.RegionID, contract.Workload.RecipeID)
+			}
+			targetName := requestedStrategyLabel
+			if targetOffer != "" {
+				targetName = providerLabelForOffer(boardInfo, targetOffer).Text
+			}
+			toProvider := RouteProviderView{Text: targetName}
+			if targetOffer != "" {
+				toProvider = providerLabelForOffer(boardInfo, targetOffer)
+			}
+			_ = tx.Rollback(ctx)
+			if !aimed {
+				spec := sessionTrailSpec{
+					kind: "switch_refused", code: "choice_locked",
+					params:    map[string]string{"to": targetName},
+					fromOffer: fromOffer, toOffer: targetOffer,
+					fromProvider: providerLabelForOffer(boardInfo, fromOffer), toProvider: toProvider,
+					actorKind: "agent", actorID: in.AgentID, before: &before, snapshotID: boardInfo.snapshotID,
+				}
+				if err := s.recordSessionRefusal(ctx, lookup.ContractID, lookup.WalletID, lookup.RegionID, in.AgentID, now, spec); err != nil {
+					return SessionResult{}, err
+				}
+			}
+			return SessionResult{}, ErrPreferenceLocked
+		}
+	}
+
 	// B4-02 (§6.18, over the B3-04 calendar gate): the strategy router.
 	// EVERY candidate node row is locked FOR UPDATE before any selection
 	// (deterministic deployment-id order, the same order the router's
@@ -495,47 +613,147 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	if len(cands) == 0 {
 		return SessionResult{}, ErrCalendarNoCapacity
 	}
-	selection, err := s.router.Select(ctx, router.SelectInput{
-		Region:   lookup.RegionID,
-		RecipeID: contract.Workload.RecipeID,
-		Model:    contract.Workload.Model,
-		Strategy: strategy,
-		// The contract kind drives the plan serviceability mirror; the
-		// locked plan_quotas row above is authoritative, this is the
-		// router's defensive copy of the same predicate.
-		ContractKind: ctr.Kind,
-		PlanState:    planState,
-		// Today's token contracts carry no data class term; the §9.3
-		// confidential gate stays live and pinned (an empty class never
-		// triggers it — SI-41).
-		DataClass:      "",
-		CtxIn:          contract.Workload.CtxIn,
-		UsagePriceRef:  contract.Pricing.Usage.PriceRef,
-		Now:            now,
-		WindowEnd:      expiresAt,
-		RegionLocation: regLoc,
-		// One contract keeps the same provider among equal candidates.
-		SpreadKey:  lookup.ContractID,
-		Candidates: cands,
-	})
-	if err != nil {
+	// B5-12: resolve the rule (offer_id > strategy > saved choice >
+	// cheapest), load the board ranking inputs for the locked candidates,
+	// and select. Board/down/busy reads degrade to no board; the trail write
+	// below does not (it fails the session).
+	useRequestOffer := requestOfferID != ""
+	useRequestStrategy := !useRequestOffer && requestHasStrategy
+	savedPinnedOffer := ""
+	pinnedSource := ""
+	if useRequestOffer {
+		pinnedSource = "request"
+	} else if !useRequestStrategy && savedPref != nil && savedPref.Mode == PreferenceModePinned && savedPref.OfferID.Valid {
+		savedPinnedOffer = savedPref.OfferID.String
+		pinnedSource = "saved"
+	}
+	pinnedOffer := requestOfferID
+	if pinnedOffer == "" {
+		pinnedOffer = savedPinnedOffer
+	}
+	depIDs := make([]string, 0, len(cands))
+	for _, c := range cands {
+		depIDs = append(depIDs, c.DeploymentID)
+	}
+	if boardInfo.body != nil || pinnedOffer != "" || prevOfferID != "" {
+		loadSessionDownDeployments(ctx, q, boardInfo, depIDs)
+	}
+	loadSessionBusyDeployments(ctx, q, boardInfo, depIDs, now)
+	boardView := buildSessionBoardView(boardInfo, lookup.RegionID, contract.Workload.RecipeID, prevOfferID, cands)
+
+	selectWith := func(strat router.Strategy, set []router.Candidate) (router.SelectResult, error) {
+		return s.router.Select(ctx, router.SelectInput{
+			Region:         lookup.RegionID,
+			RecipeID:       contract.Workload.RecipeID,
+			Model:          contract.Workload.Model,
+			Strategy:       strat,
+			ContractKind:   ctr.Kind,
+			PlanState:      planState,
+			DataClass:      "",
+			CtxIn:          contract.Workload.CtxIn,
+			UsagePriceRef:  contract.Pricing.Usage.PriceRef,
+			Now:            now,
+			WindowEnd:      expiresAt,
+			RegionLocation: regLoc,
+			SpreadKey:      lookup.ContractID,
+			Board:          boardView,
+			Candidates:     set,
+		})
+	}
+	mapSelectError := func(err error) error {
 		switch {
 		case errors.Is(err, router.ErrPlanNotServiceable):
-			// The locked-row check above is authoritative; this is the
-			// router's defensive mirror.
-			return SessionResult{}, ErrPlanNotServiceable
+			return ErrPlanNotServiceable
 		case errors.Is(err, router.ErrNoCapacity):
-			// Candidates existed before the transaction but none passed
-			// admission (or all node rows vanished): a HARD 409, never the
-			// 503 NO_CAPACITY of the empty pool.
-			return SessionResult{}, ErrCalendarNoCapacity
+			return ErrCalendarNoCapacity
 		default:
-			return SessionResult{}, err
+			return err
 		}
 	}
-	// The router selected by deployment id; recover the candidate's ref
-	// (all candidates share the contract's region — the lister invariant
-	// was enforced pre-transaction).
+	var selection router.SelectResult
+	selectionDone := false
+	if pinnedOffer != "" {
+		filtered := make([]router.Candidate, 0, len(cands))
+		for _, c := range cands {
+			if candidateOfferID(lookup.RegionID, contract.Workload.RecipeID, c) != pinnedOffer {
+				continue
+			}
+			if boardInfo.down[c.DeploymentID] {
+				continue
+			}
+			filtered = append(filtered, c)
+		}
+		pinnedUnavailable := len(filtered) == 0
+		if !pinnedUnavailable {
+			selection, err = selectWith(router.StrategyPinned, filtered)
+			if err != nil {
+				if errors.Is(err, router.ErrNoCapacity) {
+					pinnedUnavailable = true
+				} else {
+					return SessionResult{}, mapSelectError(err)
+				}
+			} else {
+				selectionDone = true
+			}
+		}
+		if pinnedUnavailable {
+			fallback := requestFallback
+			if pinnedSource == "saved" && savedPref != nil {
+				fallback = savedPref.Fallback
+			}
+			if fallback == "" {
+				fallback = preferenceFallbackStop
+			}
+			if fallback == preferenceFallbackStop {
+				if !aimed && (!hasProviderLabel(boardInfo, pinnedOffer) || !hasProviderLabel(boardInfo, prevOfferID)) {
+					hydrateSessionProviderLabels(ctx, q, boardInfo, lookup.RegionID, contract.Workload.RecipeID)
+				}
+				_ = tx.Rollback(ctx)
+				if !aimed {
+					toProvider := providerLabelForOffer(boardInfo, pinnedOffer)
+					var before *routelog.Preference
+					if savedPref != nil {
+						p := preferenceRow(*savedPref)
+						before = &p
+					}
+					spec := sessionTrailSpec{
+						kind: "switch_refused", code: "pinned_unavailable",
+						params:    map[string]string{"to": toProvider.Text},
+						fromOffer: prevOfferID, toOffer: pinnedOffer,
+						fromProvider: providerLabelForOffer(boardInfo, prevOfferID), toProvider: toProvider,
+						actorKind: "agent", actorID: in.AgentID, before: before, snapshotID: boardInfo.snapshotID,
+					}
+					if err := s.recordSessionRefusal(ctx, lookup.ContractID, lookup.WalletID, lookup.RegionID, in.AgentID, now, spec); err != nil {
+						return SessionResult{}, err
+					}
+				}
+				return SessionResult{}, ErrPinnedUnavailable
+			}
+			// next_best: continue as auto (fastest); the pinned choice did not
+			// decide the provider.
+			pinnedSource = ""
+		}
+	}
+	if !selectionDone {
+		strategy := router.StrategyCheapest
+		switch {
+		case useRequestStrategy:
+			strategy = requestedStrategy
+		case useRequestOffer:
+			strategy = router.StrategyFastest // requested offer fallback next_best
+		case savedPref != nil && savedPref.Mode == PreferenceModeAuto:
+			strategy = router.StrategyFastest
+		case savedPref != nil && savedPref.Mode == PreferenceModePinned:
+			strategy = router.StrategyFastest // saved pinned fallback next_best
+		}
+		selection, err = selectWith(strategy, cands)
+		if err != nil {
+			return SessionResult{}, mapSelectError(err)
+		}
+	}
+	// Recover the selected deployment and its provider offer. All candidates
+	// share the contract region (the lister invariant was enforced
+	// pre-transaction).
 	var deployment PoolDeploymentRef
 	for i := range deployments {
 		if deployments[i].ID == selection.DeploymentID {
@@ -543,9 +761,60 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 			break
 		}
 	}
+	if deployment.ID == "" {
+		return SessionResult{}, fmt.Errorf("tokenflow: selected deployment missing from candidate list")
+	}
+	selectedCandidate, foundCandidate := router.Candidate{}, false
+	for i := range cands {
+		if cands[i].DeploymentID == selection.DeploymentID {
+			selectedCandidate, foundCandidate = cands[i], true
+			break
+		}
+	}
+	if !foundCandidate {
+		return SessionResult{}, fmt.Errorf("tokenflow: selected candidate missing from locked rows")
+	}
+	selectedOfferID := candidateOfferID(lookup.RegionID, contract.Workload.RecipeID, selectedCandidate)
+	selectedProvider := RouteProviderView{Text: selection.ProviderName, Untrusted: selection.ProviderUntrusted}
+	if selectedProvider.Text == "" {
+		selectedProvider = providerLabelForOffer(boardInfo, selectedOfferID)
+	}
 	nodeURL, err := endpointkeys.EndpointURL(deployment.ID, deployment.RegionID, s.endpointDomain)
 	if err != nil {
 		return SessionResult{}, fmt.Errorf("tokenflow: node url: %v", err)
+	}
+
+	// B5-12 route trail decision (provider_selected / provider_changed; no
+	// row when the provider is unchanged). The trail write is not a ranking
+	// input: a failure below fails the session transaction. Aimed B5-06
+	// probe sessions write no trail rows.
+	var trailSpec *sessionTrailSpec
+	if !aimed {
+		prevOfferAdmitted := false
+		if prevOfferID != "" {
+			offerByDep := make(map[string]string, len(cands))
+			for _, c := range cands {
+				offerByDep[c.DeploymentID] = candidateOfferID(lookup.RegionID, contract.Workload.RecipeID, c)
+			}
+			for _, dep := range selection.AdmittedDeploymentIDs {
+				if offerByDep[dep] == prevOfferID {
+					prevOfferAdmitted = true
+					break
+				}
+			}
+		}
+		if prevOfferID != "" && !hasProviderLabel(boardInfo, prevOfferID) {
+			hydrateSessionProviderLabels(ctx, q, boardInfo, lookup.RegionID, contract.Workload.RecipeID)
+		}
+		trailSpec = buildSessionTrailSpec(sessionTrailInput{
+			boardInfo: boardInfo, requestType: requestType, strategy: string(selection.Strategy),
+			previousOfferID: prevOfferID, previousDeployment: prevDeploymentID,
+			prevOfferAdmitted: prevOfferAdmitted,
+			selectedOfferID:   selectedOfferID, selectedProvider: selectedProvider,
+			requestedOffer: requestOfferID, pinnedSource: pinnedSource,
+			requestHasStrategy: requestHasStrategy, snapshotID: boardInfo.snapshotID,
+			agentID: in.AgentID,
+		})
 	}
 
 	// The routing snapshot (migration 0029): exact decimal strings and
@@ -560,6 +829,12 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	if err != nil {
 		return SessionResult{}, err
 	}
+	offerColumn := nullableText(selectedOfferID)
+	if aimed {
+		// B5-06: aimed probe sessions never count as the contract's previous
+		// provider; GetPreviousSessionOffer reads non-NULL offer_id rows only.
+		offerColumn = pgtype.Text{}
+	}
 	if err := q.InsertTokenSession(ctx, db.InsertTokenSessionParams{
 		ID:              sessionID,
 		ContractID:      lookup.ContractID,
@@ -573,6 +848,8 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		Strategy:        string(selection.Strategy),
 		ScoreComponents: scoreComponents,
 		Reasons:         reasons,
+		OfferID:         offerColumn,
+		BoardSnapshotID: nullableInt8(boardInfo.snapshotID),
 	}); err != nil {
 		return SessionResult{}, err
 	}
@@ -636,6 +913,14 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 	}); err != nil {
 		return SessionResult{}, err
 	}
+	var changeView *RouteChangeView
+	if trailSpec != nil {
+		trailSpec.sessionID = sessionID
+		changeView, err = writeSessionRoute(ctx, q, lookup.ContractID, lookup.WalletID, lookup.RegionID, in.AgentID, now, *trailSpec)
+		if err != nil {
+			return SessionResult{}, err
+		}
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return SessionResult{}, err
 	}
@@ -652,9 +937,13 @@ func (s *Service) CreateSession(ctx context.Context, in SessionInput) (SessionRe
 		CreatedAt:       now,
 		ExpiresAt:       expiresAt,
 		TTLSeconds:      int64(ttl / time.Second),
-		Strategy:        string(strategy),
+		Strategy:        string(selection.Strategy),
 		ScoreComponents: selection.ScoreComponents,
 		Reasons:         selection.Reasons,
+		OfferID:         selectedOfferID,
+		Provider:        selectedProvider,
+		BoardSnapshotID: boardInfo.snapshotID,
+		Change:          changeView,
 	}, nil
 }
 

@@ -167,6 +167,8 @@ func TestParseStrategy(t *testing.T) {
 		"cheapest":                   {raw: "cheapest", want: StrategyCheapest},
 		"best_value":                 {raw: "best_value", want: StrategyBestValue},
 		"strongest":                  {raw: "strongest", want: StrategyStrongest},
+		"fastest":                    {raw: "fastest", want: StrategyFastest},
+		"pinned is not accepted":     {raw: "pinned", wantErr: true},
 		"surrounding whitespace":     {raw: "  strongest  ", want: StrategyStrongest},
 		"unknown":                    {raw: "random", wantErr: true},
 	} {

@@ -235,43 +235,7 @@ func (s *apiServer) ListRouteChanges(w http.ResponseWriter, r *http.Request, id 
 	}
 	changes := make([]api.RouteChange, 0, len(res.Changes))
 	for _, c := range res.Changes {
-		item := api.RouteChange{
-			Id:   "rc_" + strconv.FormatInt(c.ID, 10),
-			At:   c.At,
-			Kind: c.Kind,
-			Actor: api.RouteActor{
-				Kind: api.RouteActorKind(c.Actor.Kind),
-			},
-			From:   routeOfferRefToAPI(c.From),
-			To:     routeOfferRefToAPI(c.To),
-			Before: routePreferenceToSnapshot(c.Before),
-			After:  routePreferenceToSnapshot(c.After),
-			Reason: api.RouteReason{
-				Code:      c.Reason.Code,
-				Text:      c.Reason.Text,
-				Params:    c.Reason.Params,
-				Untrusted: c.Reason.Untrusted,
-			},
-		}
-		if c.Actor.ID != "" {
-			actorID := c.Actor.ID
-			item.Actor.Id = &actorID
-		}
-		if item.Reason.Params == nil {
-			item.Reason.Params = map[string]string{}
-		}
-		if c.Note != "" {
-			item.Note = &api.Note{Untrusted: true, Text: c.Note}
-		}
-		if c.SessionID != "" {
-			sid := c.SessionID
-			item.SessionId = &sid
-		}
-		if c.SnapshotID > 0 {
-			snap := c.SnapshotID
-			item.BoardSnapshotId = &snap
-		}
-		changes = append(changes, item)
+		changes = append(changes, routeChangeToAPI(c))
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, api.RouteChangesResponse{
@@ -281,4 +245,45 @@ func (s *apiServer) ListRouteChanges(w http.ResponseWriter, r *http.Request, id 
 		NextBefore:  res.NextBefore,
 		HasMore:     res.HasMore,
 	})
+}
+
+// routeChangeToAPI maps one route_changes trail view to the API shape.
+func routeChangeToAPI(c tokenflow.RouteChangeView) api.RouteChange {
+	item := api.RouteChange{
+		Id:   "rc_" + strconv.FormatInt(c.ID, 10),
+		At:   c.At,
+		Kind: c.Kind,
+		Actor: api.RouteActor{
+			Kind: api.RouteActorKind(c.Actor.Kind),
+		},
+		From:   routeOfferRefToAPI(c.From),
+		To:     routeOfferRefToAPI(c.To),
+		Before: routePreferenceToSnapshot(c.Before),
+		After:  routePreferenceToSnapshot(c.After),
+		Reason: api.RouteReason{
+			Code:      c.Reason.Code,
+			Text:      c.Reason.Text,
+			Params:    c.Reason.Params,
+			Untrusted: c.Reason.Untrusted,
+		},
+	}
+	if c.Actor.ID != "" {
+		actorID := c.Actor.ID
+		item.Actor.Id = &actorID
+	}
+	if item.Reason.Params == nil {
+		item.Reason.Params = map[string]string{}
+	}
+	if c.Note != "" {
+		item.Note = &api.Note{Untrusted: true, Text: c.Note}
+	}
+	if c.SessionID != "" {
+		sid := c.SessionID
+		item.SessionId = &sid
+	}
+	if c.SnapshotID > 0 {
+		snap := c.SnapshotID
+		item.BoardSnapshotId = &snap
+	}
+	return item
 }

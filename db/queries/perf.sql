@@ -239,3 +239,22 @@ WHERE ps.region_id = sqlc.arg(region_id)
   AND ps.offer_id = sqlc.arg(offer_id)
 ORDER BY ps.round_at DESC, ps.id DESC
 LIMIT 1;
+
+-- name: ListDownDeploymentsForIDs :many
+-- B5-12 fastest/pinned "not down": current deployment_health rows that are
+-- down for the candidate deployment ids.
+SELECT deployment_id, changed_at
+FROM deployment_health
+WHERE deployment_id = ANY(sqlc.arg(deployment_ids)::text[])
+  AND up = false
+ORDER BY deployment_id;
+
+-- name: ListBusyDeploymentsForIDs :many
+-- B5-12 fastest "not busy": deployments that refused a real request as too
+-- busy (gateway_outcomes.too_busy_count) in the last 5 minutes.
+SELECT DISTINCT deployment_id
+FROM gateway_outcomes
+WHERE deployment_id = ANY(sqlc.arg(deployment_ids)::text[])
+  AND too_busy_count > 0
+  AND window_end >= sqlc.arg(since)::timestamptz
+ORDER BY deployment_id;

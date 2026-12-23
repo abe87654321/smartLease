@@ -632,9 +632,10 @@ func (q *Queries) InsertRoutePreference(ctx context.Context, arg InsertRoutePref
 const insertTokenSession = `-- name: InsertTokenSession :exec
 INSERT INTO token_sessions (
     id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at,
-    strategy, score_components, reasons
+    strategy, score_components, reasons, offer_id, board_snapshot_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+    $13, $14
 )
 `
 
@@ -651,6 +652,8 @@ type InsertTokenSessionParams struct {
 	Strategy        string
 	ScoreComponents []byte
 	Reasons         []byte
+	OfferID         pgtype.Text
+	BoardSnapshotID pgtype.Int8
 }
 
 // Session resolution (B1-07): the row stores the SHA-256 hash of the
@@ -674,6 +677,8 @@ func (q *Queries) InsertTokenSession(ctx context.Context, arg InsertTokenSession
 		arg.Strategy,
 		arg.ScoreComponents,
 		arg.Reasons,
+		arg.OfferID,
+		arg.BoardSnapshotID,
 	)
 	return err
 }

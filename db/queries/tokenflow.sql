@@ -89,9 +89,10 @@ WHERE contract_id = $1
 -- hard rule 6).
 INSERT INTO token_sessions (
     id, contract_id, pool_key_id, deployment_id, session_key_hash, last4, region_id, created_at, expires_at,
-    strategy, score_components, reasons
+    strategy, score_components, reasons, offer_id, board_snapshot_id
 ) VALUES (
-    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12
+    $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12,
+    sqlc.narg(offer_id), sqlc.narg(board_snapshot_id)
 );
 
 -- name: GetRoutePreference :one

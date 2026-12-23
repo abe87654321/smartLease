@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math/big"
 	"sort"
+	"strconv"
 
 	"github.com/shopspring/decimal"
 
@@ -97,8 +98,10 @@ func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate
 		return p
 	}
 
+	admittedIDs := make([]string, 0, len(admitted))
 	scored := make([]candidateScore, 0, len(admitted))
 	for i := range admitted {
+		admittedIDs = append(admittedIDs, admitted[i].DeploymentID)
 		c := &admitted[i]
 		sc := candidateScore{cand: *c, price: price, hasPrice: priceOK, spread: spreadHash(in.SpreadKey, c.DeploymentID)}
 		if b := freshBench(c.NodeClass); b != nil {
@@ -152,6 +155,10 @@ func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate
 			}
 			return scored[i].cand.DeploymentID < scored[j].cand.DeploymentID
 		})
+	case StrategyFastest, StrategyPinned:
+		sort.SliceStable(scored, func(i, j int) bool {
+			return lessFastest(&scored[i], &scored[j], in.Board)
+		})
 	default:
 		return SelectResult{}, fmt.Errorf("%w: unknown strategy %q", ErrInvalidInput, in.Strategy)
 	}
@@ -196,6 +203,13 @@ func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate
 			if len(terms) > 0 {
 				comp.Terms = terms
 			}
+		case StrategyFastest, StrategyPinned:
+			if in.Board != nil {
+				if tier, ok := in.Board.Tier[sc.cand.DeploymentID]; ok {
+					comp.Score = strconv.Itoa(tier)
+					comp.Terms = map[string]string{"tier": strconv.Itoa(tier)}
+				}
+			}
 		}
 		components = append(components, comp)
 	}
@@ -205,12 +219,60 @@ func (s *Service) rank(ctx context.Context, in SelectInput, admitted []Candidate
 	if reasons == nil {
 		reasons = []Reason{} // JSON invariant: the snapshot is "[]", never null
 	}
+	providerName := "Platform"
+	providerUntrusted := false
+	if winner.cand.OwnerID != "" {
+		providerName = "Unknown provider"
+		providerUntrusted = true
+		if winner.profile != nil && winner.profile.DisplayName != "" {
+			providerName = winner.profile.DisplayName
+		}
+	}
 	return SelectResult{
-		DeploymentID:    winner.cand.DeploymentID,
-		Strategy:        in.Strategy,
-		ScoreComponents: components,
-		Reasons:         reasons,
+		DeploymentID:          winner.cand.DeploymentID,
+		Strategy:              in.Strategy,
+		ScoreComponents:       components,
+		Reasons:               reasons,
+		ProviderName:          providerName,
+		ProviderUntrusted:     providerUntrusted,
+		AdmittedDeploymentIDs: admittedIDs,
 	}, nil
+}
+
+// lessFastest is the B5-12 billboard order: not down, ranked before
+// unranked, lower tier, Preferred first within tier 0, not busy, spread,
+// deployment id. With no snapshot the order is spread then deployment id.
+func lessFastest(a, b *candidateScore, board *BoardView) bool {
+	if board == nil {
+		if a.spread != b.spread {
+			return a.spread < b.spread
+		}
+		return a.cand.DeploymentID < b.cand.DeploymentID
+	}
+	aID, bID := a.cand.DeploymentID, b.cand.DeploymentID
+	if aDown, bDown := board.Down[aID], board.Down[bID]; aDown != bDown {
+		return !aDown
+	}
+	aTier, aRanked := board.Tier[aID]
+	bTier, bRanked := board.Tier[bID]
+	if aRanked != bRanked {
+		return aRanked
+	}
+	if aRanked && aTier != bTier {
+		return aTier < bTier
+	}
+	if aRanked && aTier == 0 {
+		if ap, bp := board.Preferred[aID], board.Preferred[bID]; ap != bp {
+			return ap
+		}
+	}
+	if aBusy, bBusy := board.Busy[aID], board.Busy[bID]; aBusy != bBusy {
+		return !aBusy
+	}
+	if a.spread != b.spread {
+		return a.spread < b.spread
+	}
+	return aID < bID
 }
 
 // lessCheapest: the lowest TOU-adjusted per-1k price wins. A candidate with
@@ -395,6 +457,10 @@ func selectionReasons(in SelectInput, w *candidateScore) []Reason {
 		out = append(out, Reason{Text: "no pricing data for the contract's pinned usage price"})
 	}
 	switch in.Strategy {
+	case StrategyFastest, StrategyPinned:
+		if in.Board == nil {
+			out = append(out, Reason{Text: "live ranking unavailable"})
+		}
 	case StrategyStrongest:
 		if !w.hasBench {
 			out = append(out, Reason{Text: "no fresh benchmark for the selected deployment; ranked by deployment id"})
