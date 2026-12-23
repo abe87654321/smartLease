@@ -53,7 +53,23 @@ var routeReasons = []reasonTemplate{
 	{"switch_refused", "pinned_unavailable", "No session was opened. {to} could not accept it, and the saved choice says to stop."},
 }
 
-var allReasons = append(append([]reasonTemplate{}, boardReasons...), routeReasons...)
+// OfferReasonKind is the kind used for the read-only per-row offer reasons
+// on the market board (B5-09). They are not written to board_changes.
+const OfferReasonKind = "offer"
+
+var offerReasons = []reasonTemplate{
+	{OfferReasonKind, "leads", "Finishes a typical {request_type} answer in {seconds} s, about {gap}% sooner than {next}. Based on {rounds} rounds."},
+	{OfferReasonKind, "tied", "Too close to call with {other}. The measured gap is {gap}%."},
+	{OfferReasonKind, "behind", "Takes {seconds} s for a typical {request_type} answer, about {gap}% longer than {leader}."},
+	{OfferReasonKind, "measuring", "Still measuring: {rounds} of {min_rounds} rounds."},
+	{OfferReasonKind, "failing_checks", "{failures} of {checks} checks failed. We require 99% success."},
+	{OfferReasonKind, "slower_than_usual", "Slower than usual since {since}."},
+	{OfferReasonKind, "down", "Down since {since}."},
+	{OfferReasonKind, "draining", "Not taking new sessions."},
+	{OfferReasonKind, "not_model_checked", "The model check has not run yet."},
+}
+
+var allReasons = append(append(append([]reasonTemplate{}, boardReasons...), routeReasons...), offerReasons...)
 
 var reasonPlaceholder = regexp.MustCompile(`\{([a-z0-9_]+)\}`)
 

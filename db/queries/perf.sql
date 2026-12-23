@@ -153,3 +153,89 @@ ON CONFLICT (deployment_id) DO UPDATE SET
   hits = EXCLUDED.hits,
   changed_at = EXCLUDED.changed_at,
   checked_at = EXCLUDED.checked_at;
+
+-- name: ListLatestBoardSnapshotsForModel :many
+-- B5-09 read API: the newest snapshot per recipe (variant) for one model +
+-- region + request type. An empty recipe_id returns every variant.
+SELECT DISTINCT ON (recipe_id)
+       id, region_id, recipe_id, model, request_type, computed_at, window_start,
+       settings_version, seed, leader_offer_id, body
+FROM board_snapshots
+WHERE region_id = sqlc.arg(region_id)
+  AND model = sqlc.arg(model)
+  AND request_type = sqlc.arg(request_type)
+  AND (sqlc.arg(recipe_id)::text = '' OR recipe_id = sqlc.arg(recipe_id)::text)
+ORDER BY recipe_id, id DESC;
+
+-- name: ListPerfSamplesForOfferEvidence :many
+-- B5-09 evidence read: checks for one offer inside the board window, oldest
+-- first with an id cursor. Deployment/node ids stay internal for label
+-- mapping; probe identity is deliberately not selected.
+SELECT id, round_at, started_at, deployment_id, outcome, first_token_ms, total_ms
+FROM perf_samples
+WHERE offer_id = sqlc.arg(offer_id)
+  AND region_id = sqlc.arg(region_id)
+  AND recipe_id = sqlc.arg(recipe_id)
+  AND request_type = sqlc.arg(request_type)
+  AND round_at >= sqlc.arg(since)::timestamptz
+  AND round_at <= sqlc.arg(until)::timestamptz
+  AND id > sqlc.arg(after_id)
+ORDER BY id ASC
+LIMIT sqlc.arg(fetch_limit);
+
+-- name: ListWalletMarketContracts :many
+-- B5-09 caller context: the wallet's signed token contracts for one model,
+-- with the saved pinned choice and the latest session offer (if any). Used
+-- only to decide the per-caller current/recommendation/switch fields.
+SELECT ct.id,
+       COALESCE(ct.body->'workload'->>'recipe_id', '')::text AS recipe_id,
+       COALESCE(rp.offer_id, '')::text AS preference_offer_id,
+       rp.updated_at AS preference_updated_at,
+       COALESCE(ts.offer_id, '')::text AS session_offer_id,
+       ts.created_at AS session_offer_at
+FROM contracts ct
+LEFT JOIN route_preferences rp ON rp.contract_id = ct.id
+LEFT JOIN LATERAL (
+  SELECT offer_id, created_at
+  FROM token_sessions
+  WHERE contract_id = ct.id AND offer_id IS NOT NULL
+  ORDER BY created_at DESC, id DESC
+  LIMIT 1
+) ts ON true
+WHERE ct.wallet_id = sqlc.arg(wallet_id)
+  AND ct.region_id = sqlc.arg(region_id)
+  AND ct.kind IN ('flow','plan')
+  AND ct.lessee_sig IS NOT NULL
+  AND ct.lessor_sig IS NOT NULL
+  AND ct.ledger_seq IS NOT NULL
+  AND ct.body->'workload'->>'model' = sqlc.arg(model)::text
+ORDER BY ct.id;
+
+-- name: ListOfferProvidersForModel :many
+-- B5-09 provider names for every offer of a model in a region (including
+-- offers with no active deployment so an old trail row keeps its name).
+SELECT DISTINCT pd.recipe_id,
+       COALESCE(n.owner_id, '')::text AS owner_id,
+       COALESCE(lp.display_name, '')::text AS display_name
+FROM pool_deployments pd
+JOIN nodes n ON n.id = pd.node_id
+LEFT JOIN lessor_profiles lp ON lp.user_id = n.owner_id
+WHERE pd.region_id = sqlc.arg(region_id)
+  AND pd.model = sqlc.arg(model)
+ORDER BY pd.recipe_id, COALESCE(n.owner_id, '');
+
+-- name: GetOfferMetaFromSamples :one
+-- B5-09 evidence fallback: resolve an offer from its stored probe rows when
+-- no active deployment currently represents it. Region-scoped: another
+-- region's offer id matches nothing.
+SELECT ps.recipe_id, ps.model,
+       COALESCE(n.owner_id, '')::text AS owner_id,
+       COALESCE(lp.display_name, '')::text AS display_name
+FROM perf_samples ps
+JOIN pool_deployments pd ON pd.id = ps.deployment_id
+JOIN nodes n ON n.id = pd.node_id
+LEFT JOIN lessor_profiles lp ON lp.user_id = n.owner_id
+WHERE ps.region_id = sqlc.arg(region_id)
+  AND ps.offer_id = sqlc.arg(offer_id)
+ORDER BY ps.round_at DESC, ps.id DESC
+LIMIT 1;

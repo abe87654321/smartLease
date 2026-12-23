@@ -34,6 +34,7 @@ import (
 	"github.com/ql/compute-lease/internal/idempotency"
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/lessor"
+	"github.com/ql/compute-lease/internal/market"
 	"github.com/ql/compute-lease/internal/marketdata"
 	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/payments"
@@ -126,6 +127,9 @@ type Config struct {
 	// routeChoice is the B5-11 contract route-choice / trail service
 	// (satisfied by *tokenflow.Service; wired in NewHandler).
 	routeChoice routeChoiceService
+	// market is the B5-09 provider performance billboard read service
+	// (satisfied by *market.Service; wired in NewHandler).
+	market marketService
 
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
@@ -181,6 +185,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 	if err != nil {
 		return nil, fmt.Errorf("catalog seed: %w", err)
 	}
+	marketSvc, err := market.NewService(market.NewPostgresStore(pool), catalog, norm.Now)
+	if err != nil {
+		return nil, fmt.Errorf("market: %w", err)
+	}
+	norm.market = marketSvc
 	leaseSvc, err := lease.NewService(pool, catalog, signer, lease.Config{
 		AppBaseURL:   norm.AppBaseURL,
 		Now:          norm.Now,
@@ -466,6 +475,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		leases:            leaseSvc,
 		tokenflow:         cfg.tokenService,
 		routeChoice:       cfg.routeChoice,
+		market:            cfg.market,
 		nodes:             cfg.nodeRegistry,
 		endpoints:         cfg.endpointService,
 		poolkeys:          cfg.poolKeyService,
@@ -517,6 +527,7 @@ type apiServer struct {
 	leases            leaseService
 	tokenflow         tokenflowService
 	routeChoice       routeChoiceService
+	market            marketService
 	nodes             freeCountProvider
 	endpoints         endpointService
 	poolkeys          poolKeyService

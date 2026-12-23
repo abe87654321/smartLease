@@ -64,6 +64,35 @@ func TestRenderReasonRouteCodesGolden(t *testing.T) {
 	}
 }
 
+func TestRenderReasonOfferCodesGolden(t *testing.T) {
+	cases := []struct {
+		code   string
+		params map[string]string
+		want   string
+	}{
+		{"leads", map[string]string{"request_type": "chat", "seconds": "7.9", "gap": "5", "next": "Lessor C", "rounds": "288"},
+			"Finishes a typical chat answer in 7.9 s, about 5% sooner than Lessor C. Based on 288 rounds."},
+		{"tied", map[string]string{"other": "Lessor C", "gap": "2"}, "Too close to call with Lessor C. The measured gap is 2%."},
+		{"behind", map[string]string{"request_type": "chat", "seconds": "9.2", "gap": "16.5", "leader": "Lessor B"},
+			"Takes 9.2 s for a typical chat answer, about 16.5% longer than Lessor B."},
+		{"measuring", map[string]string{"rounds": "10", "min_rounds": "72"}, "Still measuring: 10 of 72 rounds."},
+		{"failing_checks", map[string]string{"failures": "7", "checks": "288"}, "7 of 288 checks failed. We require 99% success."},
+		{"slower_than_usual", map[string]string{"since": "06:04 UTC"}, "Slower than usual since 06:04 UTC."},
+		{"down", map[string]string{"since": "06:04 UTC"}, "Down since 06:04 UTC."},
+		{"draining", map[string]string{}, "Not taking new sessions."},
+		{"not_model_checked", map[string]string{}, "The model check has not run yet."},
+	}
+	for _, tc := range cases {
+		got, err := RenderReason(OfferReasonKind, tc.code, tc.params)
+		if err != nil || got != tc.want {
+			t.Errorf("%s/%s = %q, %v; want %q", OfferReasonKind, tc.code, got, err, tc.want)
+		}
+	}
+	if _, err := RenderReason(OfferReasonKind, "tied", map[string]string{"other": "A"}); err == nil {
+		t.Fatal("missing offer reason parameter accepted")
+	}
+}
+
 func TestRenderReasonStrict(t *testing.T) {
 	if _, err := RenderReason("leader_changed", "bogus", map[string]string{"to": "A"}); err == nil {
 		t.Fatal("unknown code accepted")

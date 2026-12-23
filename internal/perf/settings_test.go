@@ -17,6 +17,15 @@ func TestDefaultSettings(t *testing.T) {
 	}
 }
 
+func TestDefaultSettingsView(t *testing.T) {
+	v := DefaultSettings.View()
+	if v.Version != "2026-12-1" || v.MinGapPct != "5" || v.MinRounds != 72 ||
+		v.MaxFailureRatePct != "1" || v.LeaderHoldMinutes != 15 ||
+		v.SlowCaseMarginPct != "10" || v.ModelCheckMaxAgeHours != 48 || v.RequireModelCheck {
+		t.Fatalf("DefaultSettings.View() = %+v", v)
+	}
+}
+
 func TestRequestTypes(t *testing.T) {
 	cases := map[string]RequestSpec{
 		"chat": {

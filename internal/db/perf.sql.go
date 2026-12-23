@@ -125,6 +125,47 @@ func (q *Queries) GetLatestBoardSnapshot(ctx context.Context, arg GetLatestBoard
 	return i, err
 }
 
+const getOfferMetaFromSamples = `-- name: GetOfferMetaFromSamples :one
+SELECT ps.recipe_id, ps.model,
+       COALESCE(n.owner_id, '')::text AS owner_id,
+       COALESCE(lp.display_name, '')::text AS display_name
+FROM perf_samples ps
+JOIN pool_deployments pd ON pd.id = ps.deployment_id
+JOIN nodes n ON n.id = pd.node_id
+LEFT JOIN lessor_profiles lp ON lp.user_id = n.owner_id
+WHERE ps.region_id = $1
+  AND ps.offer_id = $2
+ORDER BY ps.round_at DESC, ps.id DESC
+LIMIT 1
+`
+
+type GetOfferMetaFromSamplesParams struct {
+	RegionID string
+	OfferID  string
+}
+
+type GetOfferMetaFromSamplesRow struct {
+	RecipeID    string
+	Model       string
+	OwnerID     string
+	DisplayName string
+}
+
+// B5-09 evidence fallback: resolve an offer from its stored probe rows when
+// no active deployment currently represents it. Region-scoped: another
+// region's offer id matches nothing.
+func (q *Queries) GetOfferMetaFromSamples(ctx context.Context, arg GetOfferMetaFromSamplesParams) (GetOfferMetaFromSamplesRow, error) {
+	row := q.db.QueryRow(ctx, getOfferMetaFromSamples, arg.RegionID, arg.OfferID)
+	var i GetOfferMetaFromSamplesRow
+	err := row.Scan(
+		&i.RecipeID,
+		&i.Model,
+		&i.OwnerID,
+		&i.DisplayName,
+	)
+	return i, err
+}
+
 const insertBoardSnapshot = `-- name: InsertBoardSnapshot :one
 INSERT INTO board_snapshots (
   region_id, recipe_id, model, request_type, computed_at, window_start,
@@ -337,6 +378,64 @@ func (q *Queries) ListDeploymentsForPerfHealth(ctx context.Context) ([]ListDeplo
 	return items, nil
 }
 
+const listLatestBoardSnapshotsForModel = `-- name: ListLatestBoardSnapshotsForModel :many
+SELECT DISTINCT ON (recipe_id)
+       id, region_id, recipe_id, model, request_type, computed_at, window_start,
+       settings_version, seed, leader_offer_id, body
+FROM board_snapshots
+WHERE region_id = $1
+  AND model = $2
+  AND request_type = $3
+  AND ($4::text = '' OR recipe_id = $4::text)
+ORDER BY recipe_id, id DESC
+`
+
+type ListLatestBoardSnapshotsForModelParams struct {
+	RegionID    string
+	Model       string
+	RequestType string
+	RecipeID    string
+}
+
+// B5-09 read API: the newest snapshot per recipe (variant) for one model +
+// region + request type. An empty recipe_id returns every variant.
+func (q *Queries) ListLatestBoardSnapshotsForModel(ctx context.Context, arg ListLatestBoardSnapshotsForModelParams) ([]BoardSnapshot, error) {
+	rows, err := q.db.Query(ctx, listLatestBoardSnapshotsForModel,
+		arg.RegionID,
+		arg.Model,
+		arg.RequestType,
+		arg.RecipeID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []BoardSnapshot{}
+	for rows.Next() {
+		var i BoardSnapshot
+		if err := rows.Scan(
+			&i.ID,
+			&i.RegionID,
+			&i.RecipeID,
+			&i.Model,
+			&i.RequestType,
+			&i.ComputedAt,
+			&i.WindowStart,
+			&i.SettingsVersion,
+			&i.Seed,
+			&i.LeaderOfferID,
+			&i.Body,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listOfferDeployments = `-- name: ListOfferDeployments :many
 SELECT pd.id AS deployment_id, pd.node_id, pd.node_class, pd.region_id, pd.recipe_id, pd.model,
        n.owner_id, lp.display_name,
@@ -394,6 +493,51 @@ func (q *Queries) ListOfferDeployments(ctx context.Context, now pgtype.Timestamp
 			&i.HealthChangedAt,
 			&i.HealthCheckedAt,
 		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listOfferProvidersForModel = `-- name: ListOfferProvidersForModel :many
+SELECT DISTINCT pd.recipe_id,
+       COALESCE(n.owner_id, '')::text AS owner_id,
+       COALESCE(lp.display_name, '')::text AS display_name
+FROM pool_deployments pd
+JOIN nodes n ON n.id = pd.node_id
+LEFT JOIN lessor_profiles lp ON lp.user_id = n.owner_id
+WHERE pd.region_id = $1
+  AND pd.model = $2
+ORDER BY pd.recipe_id, COALESCE(n.owner_id, '')
+`
+
+type ListOfferProvidersForModelParams struct {
+	RegionID string
+	Model    string
+}
+
+type ListOfferProvidersForModelRow struct {
+	RecipeID    string
+	OwnerID     string
+	DisplayName string
+}
+
+// B5-09 provider names for every offer of a model in a region (including
+// offers with no active deployment so an old trail row keeps its name).
+func (q *Queries) ListOfferProvidersForModel(ctx context.Context, arg ListOfferProvidersForModelParams) ([]ListOfferProvidersForModelRow, error) {
+	rows, err := q.db.Query(ctx, listOfferProvidersForModel, arg.RegionID, arg.Model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListOfferProvidersForModelRow{}
+	for rows.Next() {
+		var i ListOfferProvidersForModelRow
+		if err := rows.Scan(&i.RecipeID, &i.OwnerID, &i.DisplayName); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -498,6 +642,152 @@ func (q *Queries) ListPerfSamplesForBoard(ctx context.Context, arg ListPerfSampl
 			&i.OutputChars,
 			&i.HttpStatus,
 			&i.Prober,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listPerfSamplesForOfferEvidence = `-- name: ListPerfSamplesForOfferEvidence :many
+SELECT id, round_at, started_at, deployment_id, outcome, first_token_ms, total_ms
+FROM perf_samples
+WHERE offer_id = $1
+  AND region_id = $2
+  AND recipe_id = $3
+  AND request_type = $4
+  AND round_at >= $5::timestamptz
+  AND round_at <= $6::timestamptz
+  AND id > $7
+ORDER BY id ASC
+LIMIT $8
+`
+
+type ListPerfSamplesForOfferEvidenceParams struct {
+	OfferID     string
+	RegionID    string
+	RecipeID    string
+	RequestType string
+	Since       pgtype.Timestamptz
+	Until       pgtype.Timestamptz
+	AfterID     int64
+	FetchLimit  int32
+}
+
+type ListPerfSamplesForOfferEvidenceRow struct {
+	ID           int64
+	RoundAt      pgtype.Timestamptz
+	StartedAt    pgtype.Timestamptz
+	DeploymentID string
+	Outcome      string
+	FirstTokenMs pgtype.Int4
+	TotalMs      pgtype.Int4
+}
+
+// B5-09 evidence read: checks for one offer inside the board window, oldest
+// first with an id cursor. Deployment/node ids stay internal for label
+// mapping; probe identity is deliberately not selected.
+func (q *Queries) ListPerfSamplesForOfferEvidence(ctx context.Context, arg ListPerfSamplesForOfferEvidenceParams) ([]ListPerfSamplesForOfferEvidenceRow, error) {
+	rows, err := q.db.Query(ctx, listPerfSamplesForOfferEvidence,
+		arg.OfferID,
+		arg.RegionID,
+		arg.RecipeID,
+		arg.RequestType,
+		arg.Since,
+		arg.Until,
+		arg.AfterID,
+		arg.FetchLimit,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListPerfSamplesForOfferEvidenceRow{}
+	for rows.Next() {
+		var i ListPerfSamplesForOfferEvidenceRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RoundAt,
+			&i.StartedAt,
+			&i.DeploymentID,
+			&i.Outcome,
+			&i.FirstTokenMs,
+			&i.TotalMs,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listWalletMarketContracts = `-- name: ListWalletMarketContracts :many
+SELECT ct.id,
+       COALESCE(ct.body->'workload'->>'recipe_id', '')::text AS recipe_id,
+       COALESCE(rp.offer_id, '')::text AS preference_offer_id,
+       rp.updated_at AS preference_updated_at,
+       COALESCE(ts.offer_id, '')::text AS session_offer_id,
+       ts.created_at AS session_offer_at
+FROM contracts ct
+LEFT JOIN route_preferences rp ON rp.contract_id = ct.id
+LEFT JOIN LATERAL (
+  SELECT offer_id, created_at
+  FROM token_sessions
+  WHERE contract_id = ct.id AND offer_id IS NOT NULL
+  ORDER BY created_at DESC, id DESC
+  LIMIT 1
+) ts ON true
+WHERE ct.wallet_id = $1
+  AND ct.region_id = $2
+  AND ct.kind IN ('flow','plan')
+  AND ct.lessee_sig IS NOT NULL
+  AND ct.lessor_sig IS NOT NULL
+  AND ct.ledger_seq IS NOT NULL
+  AND ct.body->'workload'->>'model' = $3::text
+ORDER BY ct.id
+`
+
+type ListWalletMarketContractsParams struct {
+	WalletID string
+	RegionID string
+	Model    string
+}
+
+type ListWalletMarketContractsRow struct {
+	ID                  string
+	RecipeID            string
+	PreferenceOfferID   string
+	PreferenceUpdatedAt pgtype.Timestamptz
+	SessionOfferID      string
+	SessionOfferAt      pgtype.Timestamptz
+}
+
+// B5-09 caller context: the wallet's signed token contracts for one model,
+// with the saved pinned choice and the latest session offer (if any). Used
+// only to decide the per-caller current/recommendation/switch fields.
+func (q *Queries) ListWalletMarketContracts(ctx context.Context, arg ListWalletMarketContractsParams) ([]ListWalletMarketContractsRow, error) {
+	rows, err := q.db.Query(ctx, listWalletMarketContracts, arg.WalletID, arg.RegionID, arg.Model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListWalletMarketContractsRow{}
+	for rows.Next() {
+		var i ListWalletMarketContractsRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.RecipeID,
+			&i.PreferenceOfferID,
+			&i.PreferenceUpdatedAt,
+			&i.SessionOfferID,
+			&i.SessionOfferAt,
 		); err != nil {
 			return nil, err
 		}

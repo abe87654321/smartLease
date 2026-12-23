@@ -23,6 +23,8 @@ tags:
     description: Human approval confirmations and human_token redemption
   - name: catalog
     description: Public model, machine, recipe, benchmark, market-data and token-market catalog reads
+  - name: market
+    description: Provider performance billboard reads (board, graph, evidence, changes)
   - name: benchmarks
     description: User-run benchmark submissions (C-6, validated and recorded immutable)
   - name: quote
@@ -2823,6 +2825,230 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/market/models/{model}/board:
+    get:
+      tags: [market]
+      operationId: getMarketBoard
+      summary: Read the provider performance board for one model
+      description: |
+        Returns one board per variant (recipe) of the model in the calling
+        wallet's region, with rows ranked for the selected sort. Each row
+        carries the provider label (lessor names always untrusted), counts,
+        exact-decimal price and server-rendered reasons. `recommended` and
+        `current` are computed from the caller's own contracts only; a stale
+        snapshot (older than 10 minutes) carries no recommendation. With no
+        probe data the rows are returned in the `measuring` state. Unknown
+        models return 404.
+      parameters:
+        - name: model
+          in: path
+          required: true
+          description: Model identifier, e.g. DeepSeek-V4.1-Flash
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+        - name: request_type
+          in: query
+          required: false
+          description: Standard probe request type.
+          schema:
+            type: string
+            enum: [chat, coding, long_doc]
+            default: chat
+        - name: sort
+          in: query
+          required: false
+          description: Ranking column used for row order, rank and tie flags.
+          schema:
+            type: string
+            enum: [answer_time, first_word, writing_speed, slow_case, price]
+            default: answer_time
+        - name: recipe_id
+          in: query
+          required: false
+          description: Restrict the response to one variant (recipe).
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        '200':
+          description: Boards for the model's variants
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketBoardResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/market/models/{model}/graph:
+    get:
+      tags: [market]
+      operationId: getMarketGraph
+      summary: Read the model → variant → offer graph
+      description: |
+        Returns the model's variants and active offers in the calling wallet's
+        region with node counts and API-relative links to the board and
+        evidence reads. Deployment ids, node ids, owner ids and addresses are
+        never returned. Unknown models return 404.
+      parameters:
+        - name: model
+          in: path
+          required: true
+          description: Model identifier, e.g. DeepSeek-V4.1-Flash
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+      responses:
+        '200':
+          description: Model graph
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketGraphResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/market/offers/{offer_id}/evidence:
+    get:
+      tags: [market]
+      operationId: getMarketOfferEvidence
+      summary: Read the evidence behind one board row
+      description: |
+        Returns the offer's server-fixed request/metric/outcome definitions,
+        the ranking settings and the sanitized probe checks behind its row
+        (time, node label `node N`, outcome and milliseconds). Deployment ids,
+        node ids and prober identities are never returned. Offer ids outside
+        the calling wallet's region and unknown offers return 404.
+      parameters:
+        - name: offer_id
+          in: path
+          required: true
+          description: Billboard offer identifier (of_...)
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 64
+        - name: request_type
+          in: query
+          required: false
+          description: Standard probe request type.
+          schema:
+            type: string
+            enum: [chat, coding, long_doc]
+            default: chat
+        - name: after
+          in: query
+          required: false
+          description: Last seen check id cursor; returns checks with id greater than after.
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          description: Page size (default 50, max 100).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        '200':
+          description: Evidence behind the row
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketEvidenceResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
+  /v1/market/models/{model}/changes:
+    get:
+      tags: [market]
+      operationId: getMarketModelChanges
+      summary: Read the board change trail for one model (newest first)
+      description: |
+        Returns append-only board_changes rows for the model in the calling
+        wallet's region, newest first, with reason code, server-built reason
+        text, params and untrusted marking when the text names a lessor.
+        Unknown models return 404.
+      parameters:
+        - name: model
+          in: path
+          required: true
+          description: Model identifier, e.g. DeepSeek-V4.1-Flash
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+        - name: request_type
+          in: query
+          required: false
+          description: Standard probe request type.
+          schema:
+            type: string
+            enum: [chat, coding, long_doc]
+            default: chat
+        - name: before
+          in: query
+          required: false
+          description: Return rows with id strictly less than this cursor (0 = newest).
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+            default: 0
+        - name: limit
+          in: query
+          required: false
+          description: Page size (default 50, max 100).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+      responses:
+        '200':
+          description: Board change trail page
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MarketChangesResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
         '429':
           $ref: '#/components/responses/TooManyRequests'
         '500':
@@ -5994,6 +6220,461 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/RouteChange'
+        next_before:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Cursor to pass as before on the next page (0 when no more).
+        has_more:
+          type: boolean
+    MarketRequestType:
+      type: string
+      enum: [chat, coding, long_doc]
+    MarketSort:
+      type: string
+      enum: [answer_time, first_word, writing_speed, slow_case, price]
+    MarketSwitch:
+      type: object
+      additionalProperties: false
+      required: [same_contract]
+      properties:
+        same_contract:
+          type: boolean
+          description: True when the caller owns a signed contract for this row's variant.
+    MarketReason:
+      type: object
+      additionalProperties: false
+      required: [code, text, untrusted]
+      properties:
+        code:
+          type: string
+          enum: [leads, tied, behind, measuring, failing_checks, slower_than_usual, down, draining, not_model_checked]
+        text:
+          type: string
+        untrusted:
+          type: boolean
+    MarketBoardRow:
+      type: object
+      additionalProperties: false
+      required: [offer_id, provider, platform, node_class, node_count, nodes_up, rank, tied, recommended, current, state, status, status_since, typical_ms, slow_case_ms, first_word_ms, writing_speed_tok_s, success_pct, checks, failures, rounds, price, switch, reasons, last_check_at]
+      properties:
+        offer_id:
+          type: string
+        provider:
+          $ref: '#/components/schemas/Note'
+        platform:
+          type: boolean
+        node_class:
+          type: string
+        node_count:
+          type: integer
+          minimum: 0
+        nodes_up:
+          type: integer
+          minimum: 0
+        rank:
+          oneOf:
+            - type: integer
+              minimum: 1
+            - type: 'null'
+          description: Rank for the selected sort; null when the offer is not ranked.
+        tied:
+          type: boolean
+        recommended:
+          type: boolean
+        current:
+          type: boolean
+        state:
+          type: string
+          enum: [ranked, measuring, failing_checks, model_check_failed, unavailable]
+        status:
+          type: string
+          enum: [up, down, slow, draining]
+        status_since:
+          type: string
+          format: date-time
+        typical_ms:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - type: 'null'
+        slow_case_ms:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - type: 'null'
+        first_word_ms:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - type: 'null'
+        writing_speed_tok_s:
+          type: string
+        success_pct:
+          type: string
+        checks:
+          type: integer
+          minimum: 0
+        failures:
+          type: integer
+          minimum: 0
+        rounds:
+          type: integer
+          minimum: 0
+        price:
+          $ref: '#/components/schemas/Money'
+        switch:
+          $ref: '#/components/schemas/MarketSwitch'
+        reasons:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketReason'
+        last_check_at:
+          type: string
+          format: date-time
+    MarketBoardVariant:
+      type: object
+      additionalProperties: false
+      required: [recipe_id, quant, computed_at, stale, snapshot_id, settings_version, rows]
+      properties:
+        recipe_id:
+          type: string
+        quant:
+          type: string
+        computed_at:
+          oneOf:
+            - type: string
+              format: date-time
+            - type: 'null'
+        stale:
+          type: boolean
+        snapshot_id:
+          type: integer
+          format: int64
+          minimum: 0
+        settings_version:
+          type: string
+        rows:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketBoardRow'
+    MarketBoardResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, model, region, request_type, sort, variants]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        model:
+          type: string
+        region:
+          type: string
+        request_type:
+          $ref: '#/components/schemas/MarketRequestType'
+        sort:
+          $ref: '#/components/schemas/MarketSort'
+        variants:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketBoardVariant'
+    MarketVariantLinks:
+      type: object
+      additionalProperties: false
+      required: [board, changes]
+      properties:
+        board:
+          type: string
+        changes:
+          type: string
+    MarketOfferLinks:
+      type: object
+      additionalProperties: false
+      required: [board, evidence]
+      properties:
+        board:
+          type: string
+        evidence:
+          type: string
+    MarketGraphOffer:
+      type: object
+      additionalProperties: false
+      required: [offer_id, provider, platform, node_class, node_count, nodes_up, links]
+      properties:
+        offer_id:
+          type: string
+        provider:
+          $ref: '#/components/schemas/Note'
+        platform:
+          type: boolean
+        node_class:
+          type: string
+        node_count:
+          type: integer
+          minimum: 0
+        nodes_up:
+          type: integer
+          minimum: 0
+        links:
+          $ref: '#/components/schemas/MarketOfferLinks'
+    MarketGraphVariant:
+      type: object
+      additionalProperties: false
+      required: [recipe_id, quant, offers, links]
+      properties:
+        recipe_id:
+          type: string
+        quant:
+          type: string
+        offers:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketGraphOffer'
+        links:
+          $ref: '#/components/schemas/MarketVariantLinks'
+    MarketGraphResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, model, region, variants]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        model:
+          type: string
+        region:
+          type: string
+        variants:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketGraphVariant'
+    MarketSettings:
+      type: object
+      additionalProperties: false
+      required: [version, min_gap_pct, min_rounds, max_failure_rate_pct, leader_hold_minutes, slow_case_margin_pct, model_check_max_age_hours, require_model_check]
+      properties:
+        version:
+          type: string
+        min_gap_pct:
+          type: string
+        min_rounds:
+          type: integer
+          minimum: 0
+        max_failure_rate_pct:
+          type: string
+        leader_hold_minutes:
+          type: integer
+          minimum: 0
+        slow_case_margin_pct:
+          type: string
+        model_check_max_age_hours:
+          type: integer
+          minimum: 0
+        require_model_check:
+          type: boolean
+    MarketOutcomeDefinition:
+      type: object
+      additionalProperties: false
+      required: [code, counted, failure, description]
+      properties:
+        code:
+          type: string
+        counted:
+          type: boolean
+        failure:
+          type: boolean
+        description:
+          type: string
+    MarketEvidenceDefinitions:
+      type: object
+      additionalProperties: false
+      required: [request_type, tokens_in, tokens_out, interval_seconds, window_seconds, rounds, timeout_seconds, metrics, outcomes]
+      properties:
+        request_type:
+          type: string
+        tokens_in:
+          type: integer
+          minimum: 0
+        tokens_out:
+          type: integer
+          minimum: 0
+        interval_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        window_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        rounds:
+          type: integer
+          minimum: 0
+        timeout_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+        metrics:
+          type: object
+          additionalProperties:
+            type: string
+        outcomes:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketOutcomeDefinition'
+    MarketEvidenceCheck:
+      type: object
+      additionalProperties: false
+      required: [time, node, outcome, first_token_ms, total_ms]
+      properties:
+        time:
+          type: string
+          format: date-time
+        node:
+          type: string
+          description: Anonymous node label within this offer (node 1, node 2, ...).
+        outcome:
+          type: string
+        first_token_ms:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - type: 'null'
+        total_ms:
+          oneOf:
+            - type: integer
+              format: int64
+              minimum: 0
+            - type: 'null'
+    MarketEvidenceResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, offer_id, model, region, recipe_id, request_type, provider, platform, node_class, node_count, nodes_up, row, definitions, settings, computed_at, snapshot_id, stale, checks, next_after, has_more]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        offer_id:
+          type: string
+        model:
+          type: string
+        region:
+          type: string
+        recipe_id:
+          type: string
+        request_type:
+          $ref: '#/components/schemas/MarketRequestType'
+        provider:
+          $ref: '#/components/schemas/Note'
+        platform:
+          type: boolean
+        node_class:
+          type: string
+        node_count:
+          type: integer
+          minimum: 0
+        nodes_up:
+          type: integer
+          minimum: 0
+        row:
+          oneOf:
+            - $ref: '#/components/schemas/MarketBoardRow'
+            - type: 'null'
+        definitions:
+          $ref: '#/components/schemas/MarketEvidenceDefinitions'
+        settings:
+          $ref: '#/components/schemas/MarketSettings'
+        computed_at:
+          oneOf:
+            - type: string
+              format: date-time
+            - type: 'null'
+        snapshot_id:
+          type: integer
+          format: int64
+          minimum: 0
+        stale:
+          type: boolean
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketEvidenceCheck'
+        next_after:
+          type: integer
+          format: int64
+          minimum: 0
+        has_more:
+          type: boolean
+    MarketChangeReason:
+      type: object
+      additionalProperties: false
+      required: [code, text, params, untrusted]
+      properties:
+        code:
+          type: string
+        text:
+          type: string
+        params:
+          type: object
+          additionalProperties:
+            type: string
+        untrusted:
+          type: boolean
+    MarketBoardChange:
+      type: object
+      additionalProperties: false
+      required: [id, at, recipe_id, kind, offer_id, from_value, to_value, reason, snapshot_before, snapshot_after]
+      properties:
+        id:
+          type: string
+          description: Board change identifier (bc_<id>).
+        at:
+          type: string
+          format: date-time
+        recipe_id:
+          type: string
+        kind:
+          type: string
+          enum: [leader_changed, rank_changed, status_changed, offer_added, offer_removed, offer_gated, offer_ungated, settings_changed]
+        offer_id:
+          oneOf:
+            - type: string
+            - type: 'null'
+        from_value:
+          oneOf:
+            - type: string
+            - type: 'null'
+        to_value:
+          oneOf:
+            - type: string
+            - type: 'null'
+        reason:
+          $ref: '#/components/schemas/MarketChangeReason'
+        snapshot_before:
+          oneOf:
+            - type: integer
+              format: int64
+            - type: 'null'
+        snapshot_after:
+          type: integer
+          format: int64
+    MarketChangesResponse:
+      type: object
+      additionalProperties: false
+      required: [spec_version, model, region, request_type, changes, next_before, has_more]
+      properties:
+        spec_version:
+          $ref: '#/components/schemas/SpecVersion'
+        model:
+          type: string
+        region:
+          type: string
+        request_type:
+          $ref: '#/components/schemas/MarketRequestType'
+        changes:
+          type: array
+          items:
+            $ref: '#/components/schemas/MarketBoardChange'
         next_before:
           type: integer
           format: int64

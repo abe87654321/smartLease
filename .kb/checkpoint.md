@@ -55,3 +55,5 @@
 - 共享远端 Postgres 15 跑完整 `TestInt_Migrations0001UpDown` 仍在 0018 `DROP ROLE lease_app` 受集群其他库依赖影响；CI fresh Postgres 16 已完整通过。
 - 192.168.3.109 上 butler 凭据绑在 browser-demo agent（钱包 `w_demo_bd725c48`）——被结算观察的是旧 agent 的 `w_manual_bd725c47`，两者别混。
 - 旧 `token-contract/1.0` 已故意不兼容（owner scheme C 决定）；如 109 开发库里有 1.0 token contract 数据，需清理或重建。
+
+- **B5-09 done (this commit)**: market read API (Board/Graph/Evidence/Changes) in internal/market + cmd/api/market.go + additive OpenAPI; security-reviewer PASS WITH FINDINGS (1 MEDIUM fixed: CI-gated TestInt_MarketReadQueriesRegionScoped PASS on fresh remote PG15; 2 LOW fixed; 1 cosmetic LOW ruled); local gofmt/vet/staticcheck/unit/security/compile/redocly lint green. Next build task: B5-10 live stream.
