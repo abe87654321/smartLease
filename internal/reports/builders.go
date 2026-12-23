@@ -1831,6 +1831,10 @@ func BuildSLA(meta buildMeta, d reportData, _ *pricing.Catalog) (Report, error) 
 const (
 	maxActiveKeysPerLease       = 2
 	maxKeyCreationsPerReportWin = 3
+	// minProbeDivergenceSamples is how many platform AND client samples a
+	// lease needs in the window before a >1 percentage-point uptime divergence
+	// is reported as persistent (one or two client probes are not a pattern).
+	minProbeDivergenceSamples = 3
 )
 
 // BuildAnomalies builds the anomalies report: duplicate charges, failed
@@ -1950,6 +1954,44 @@ func BuildAnomalies(meta buildMeta, d reportData, _ *pricing.Catalog) (Report, e
 			}
 		}
 		items = append(items, item)
+	}
+
+	// Persistent client/platform SLA probe divergence: both sides have at
+	// least minProbeDivergenceSamples samples and their uptimes differ by more
+	// than 1 percentage point (same boundary as the SLA effective-uptime rule —
+	// more favourable to the user applies, but the divergence is surfaced as an
+	// anomaly for disputes). Deterministic by lease id.
+	for _, e := range computeSLAEntries(meta, d) {
+		if e.platform.samples < minProbeDivergenceSamples || e.client.samples < minProbeDivergenceSamples {
+			continue
+		}
+		ps, cs := e.platform.samples, e.client.samples
+		cross := decimal.NewFromInt(e.platform.up).Mul(decimal.NewFromInt(cs)).
+			Sub(decimal.NewFromInt(e.client.up).Mul(decimal.NewFromInt(ps))).Abs()
+		threshold := decimal.NewFromInt(ps).Mul(decimal.NewFromInt(cs)).Div(decimal.NewFromInt(100))
+		if !cross.GreaterThan(threshold) {
+			continue
+		}
+		id := e.lease.ID
+		idx := len(items)
+		base := fmt.Sprintf("items/%d/", idx)
+		pRef := metricLeaseRef("sla.platform", id, w.From, w.To)
+		cRef := metricLeaseRef("sla.client", id, w.From, w.To)
+		dRef := metricLeaseRef("sla.probe_divergence", id, w.From, w.To)
+		diffPP := cross.Mul(decimal.NewFromInt(100)).DivRound(decimal.NewFromInt(ps).Mul(decimal.NewFromInt(cs)), 4).StringFixed(4)
+		items = append(items, map[string]any{
+			"type":             "probe_divergence",
+			"severity":         "warning",
+			"lease_id":         id,
+			"model":            lmap[id].Model,
+			"reason":           "platform_client_uptime_disagreement",
+			"platform_uptime":  f.str(base+"platform_uptime", e.platformUptime, pRef),
+			"client_uptime":    f.str(base+"client_uptime", e.clientUptime, cRef),
+			"platform_samples": f.num(base+"platform_samples", e.platform.samples, pRef),
+			"client_samples":   f.num(base+"client_samples", e.client.samples, cRef),
+			"difference_pp":    f.str(base+"difference_pp", diffPP, dRef),
+			"source_ref":       dRef,
+		})
 	}
 
 	// Unusual key usage: many active keys or a creation burst per lease.

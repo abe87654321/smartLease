@@ -324,6 +324,72 @@ func TestBuildersFiguresAndSourceRefs(t *testing.T) {
 	}
 }
 
+func TestAnomaliesProbeDivergencePersistentOnly(t *testing.T) {
+	meta := fixtureMeta(t)
+	d := reportData{
+		leases: []leaseInfo{{ID: "ls_div", State: "active", Model: "DeepSeek-V4.1-Flash", SLAStatus: "ok"}},
+		slaSamples: []slaSampleRow{
+			// platform 4/4 = 1.0
+			{LeaseID: "ls_div", Source: "platform", Up: true},
+			{LeaseID: "ls_div", Source: "platform", Up: true},
+			{LeaseID: "ls_div", Source: "platform", Up: true},
+			{LeaseID: "ls_div", Source: "platform", Up: true},
+			// client 2/4 = 0.5 (50pp divergence, persistent: 4 >= 3 samples)
+			{LeaseID: "ls_div", Source: "client", Up: true},
+			{LeaseID: "ls_div", Source: "client", Up: true},
+			{LeaseID: "ls_div", Source: "client", Up: false},
+			{LeaseID: "ls_div", Source: "client", Up: false},
+			// one client sample below the persistent sample floor: not reported
+			{LeaseID: "ls_sparse", Source: "platform", Up: true},
+			{LeaseID: "ls_sparse", Source: "platform", Up: true},
+			{LeaseID: "ls_sparse", Source: "platform", Up: true},
+			{LeaseID: "ls_sparse", Source: "platform", Up: true},
+			{LeaseID: "ls_sparse", Source: "client", Up: false},
+			{LeaseID: "ls_sparse", Source: "client", Up: true},
+			// both sides agree: no divergence item
+			{LeaseID: "ls_agree", Source: "platform", Up: true},
+			{LeaseID: "ls_agree", Source: "platform", Up: true},
+			{LeaseID: "ls_agree", Source: "platform", Up: true},
+			{LeaseID: "ls_agree", Source: "client", Up: true},
+			{LeaseID: "ls_agree", Source: "client", Up: true},
+			{LeaseID: "ls_agree", Source: "client", Up: true},
+		},
+	}
+	report, err := BuildAnomalies(meta, d, nil)
+	if err != nil {
+		t.Fatalf("BuildAnomalies: %v", err)
+	}
+	items := findSlice(t, report.Data, "items")
+	var divs []map[string]any
+	for _, it := range items {
+		m := it.(map[string]any)
+		if m["type"] == "probe_divergence" {
+			divs = append(divs, m)
+		}
+	}
+	if len(divs) != 1 {
+		t.Fatalf("probe_divergence items = %d (%v), want 1 (only persistent ls_div)", len(divs), items)
+	}
+	item := divs[0]
+	if item["lease_id"] != "ls_div" || item["model"] != "DeepSeek-V4.1-Flash" ||
+		item["platform_uptime"] != "1.0000" || item["client_uptime"] != "0.5000" ||
+		item["platform_samples"] != int64(4) || item["client_samples"] != int64(4) ||
+		item["difference_pp"] != "50.0000" || item["source_ref"] == "" {
+		t.Fatalf("probe_divergence item = %v", item)
+	}
+	for path, v := range map[string]any{
+		"items/0/platform_uptime":  item["platform_uptime"],
+		"items/0/client_uptime":    item["client_uptime"],
+		"items/0/platform_samples": item["platform_samples"],
+		"items/0/client_samples":   item["client_samples"],
+		"items/0/difference_pp":    item["difference_pp"],
+	} {
+		if report.SourceRefs[path] == "" && v != nil {
+			t.Errorf("figure %s missing source_ref", path)
+		}
+	}
+}
+
 func TestMarkdownSnapshots(t *testing.T) {
 	reports := buildAllFixtures(t)
 	for _, typ := range []Type{TypeSummary, TypeUsage, TypeCost, TypePerformance, TypeSLA, TypeAnomalies} {
