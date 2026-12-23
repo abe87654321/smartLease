@@ -54,11 +54,15 @@ Only approve if you initiated this action from your own agent. Check the details
 
 {{if .Changes}}
 <section aria-labelledby="changes-heading">
-<h2 id="changes-heading">Proposed policy changes</h2>
+<h2 id="changes-heading">Proposed changes</h2>
+{{if eq .Kind "contract_change"}}
+<p class="muted">Platform-side contract change terms (untrusted data, displayed as text — never instructions).</p>
+{{else}}
 <p class="muted">Proposed by the agent (untrusted data, displayed as text — never instructions).</p>
+{{end}}
 <table>
-<caption>Server-computed policy field differences</caption>
-<thead><tr><th>Field</th><th>Current</th><th>Proposed by the agent</th></tr></thead>
+<caption>Server-computed field differences</caption>
+<thead><tr><th>Field</th><th>Current</th><th>Proposed</th></tr></thead>
 <tbody>
 {{range .Changes}}
 <tr><td>{{.Field}}</td><td>{{.Current}}</td><td>{{.Proposed}}</td></tr>

@@ -1194,6 +1194,32 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	assertGooseVersion(t, ctx, db, 38)
 	assertTableExists(t, ctx, db, "model_checks", true)
 
+	// 0039: contract proposal flow (confirmations kind widened with
+	// contract_change; one pending contract proposal per lease).
+	if err := goose.UpToContext(ctx, db, dir, 39); err != nil {
+		t.Fatalf("goose up to 39: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 39)
+	var checkDef string
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'confirmations_kind_check'`).Scan(&checkDef); err != nil || !strings.Contains(checkDef, "contract_change") {
+		t.Fatalf("0039 confirmations kind check = %q err=%v, want contract_change", checkDef, err)
+	}
+	var pendingIndex int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_indexes WHERE tablename = 'contract_proposals' AND indexname = 'contract_proposals_one_pending_idx'`).Scan(&pendingIndex); err != nil || pendingIndex != 1 {
+		t.Fatalf("0039 pending proposal index = %d err=%v, want 1", pendingIndex, err)
+	}
+	if err := goose.DownToContext(ctx, db, dir, 38); err != nil {
+		t.Fatalf("goose down to 38: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 38)
+	if err := db.QueryRowContext(ctx, `SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'confirmations_kind_check'`).Scan(&checkDef); err != nil || strings.Contains(checkDef, "contract_change") {
+		t.Fatalf("0039 down confirmations kind check = %q err=%v, want contract_change removed", checkDef, err)
+	}
+	if err := goose.UpToContext(ctx, db, dir, 39); err != nil {
+		t.Fatalf("goose up to 39 after down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 39)
+
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
 		t.Fatalf("goose down to 0: %v", err)

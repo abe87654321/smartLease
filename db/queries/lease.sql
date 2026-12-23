@@ -285,3 +285,24 @@ SELECT EXISTS (
     SELECT 1 FROM contract_proposals
     WHERE lease_id = $1 AND status = 'pending'
 );
+
+-- name: InsertContractChangeConfirmation :exec
+INSERT INTO confirmations (
+    id, agent_id, kind, subject, subject_hash, status, deadline, created_at
+) VALUES (
+    $1, $2, 'contract_change', sqlc.arg(subject)::text::jsonb, $3, 'pending', $4, $5
+);
+
+-- name: InsertContractProposal :exec
+INSERT INTO contract_proposals (id, lease_id, body, status, deadline, created_at)
+VALUES ($1, $2, sqlc.arg(body)::text::jsonb, 'pending', $3, $4);
+
+-- name: MarkContractProposalApproved :execrows
+UPDATE contract_proposals
+SET status = 'approved'
+WHERE id = $1 AND status = 'pending';
+
+-- name: MarkContractProposalExpired :execrows
+UPDATE contract_proposals
+SET status = 'expired'
+WHERE id = $1 AND status = 'pending';

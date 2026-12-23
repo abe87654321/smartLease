@@ -501,6 +501,59 @@ func (q *Queries) InsertContract(ctx context.Context, arg InsertContractParams) 
 	return err
 }
 
+const insertContractChangeConfirmation = `-- name: InsertContractChangeConfirmation :exec
+INSERT INTO confirmations (
+    id, agent_id, kind, subject, subject_hash, status, deadline, created_at
+) VALUES (
+    $1, $2, 'contract_change', $6::text::jsonb, $3, 'pending', $4, $5
+)
+`
+
+type InsertContractChangeConfirmationParams struct {
+	ID          string
+	AgentID     string
+	SubjectHash []byte
+	Deadline    pgtype.Timestamptz
+	CreatedAt   pgtype.Timestamptz
+	Subject     string
+}
+
+func (q *Queries) InsertContractChangeConfirmation(ctx context.Context, arg InsertContractChangeConfirmationParams) error {
+	_, err := q.db.Exec(ctx, insertContractChangeConfirmation,
+		arg.ID,
+		arg.AgentID,
+		arg.SubjectHash,
+		arg.Deadline,
+		arg.CreatedAt,
+		arg.Subject,
+	)
+	return err
+}
+
+const insertContractProposal = `-- name: InsertContractProposal :exec
+INSERT INTO contract_proposals (id, lease_id, body, status, deadline, created_at)
+VALUES ($1, $2, $5::text::jsonb, 'pending', $3, $4)
+`
+
+type InsertContractProposalParams struct {
+	ID        string
+	LeaseID   string
+	Deadline  pgtype.Timestamptz
+	CreatedAt pgtype.Timestamptz
+	Body      string
+}
+
+func (q *Queries) InsertContractProposal(ctx context.Context, arg InsertContractProposalParams) error {
+	_, err := q.db.Exec(ctx, insertContractProposal,
+		arg.ID,
+		arg.LeaseID,
+		arg.Deadline,
+		arg.CreatedAt,
+		arg.Body,
+	)
+	return err
+}
+
 const insertLease = `-- name: InsertLease :exec
 INSERT INTO leases (
     id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
@@ -1132,6 +1185,34 @@ func (q *Queries) ListSuspendedLeasesForRelease(ctx context.Context, now pgtype.
 		return nil, err
 	}
 	return items, nil
+}
+
+const markContractProposalApproved = `-- name: MarkContractProposalApproved :execrows
+UPDATE contract_proposals
+SET status = 'approved'
+WHERE id = $1 AND status = 'pending'
+`
+
+func (q *Queries) MarkContractProposalApproved(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, markContractProposalApproved, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const markContractProposalExpired = `-- name: MarkContractProposalExpired :execrows
+UPDATE contract_proposals
+SET status = 'expired'
+WHERE id = $1 AND status = 'pending'
+`
+
+func (q *Queries) MarkContractProposalExpired(ctx context.Context, id string) (int64, error) {
+	result, err := q.db.Exec(ctx, markContractProposalExpired, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const markLeaseSigned = `-- name: MarkLeaseSigned :execrows

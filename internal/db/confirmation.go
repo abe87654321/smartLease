@@ -96,6 +96,18 @@ func (s *Store) ApproveConfirmation(ctx context.Context, params approval.Approve
 	if rows != 1 {
 		return approval.Confirmation{}, approval.ErrConfirmationNotPending
 	}
+	// A contract_change confirmation is the approval gate for its linked
+	// contract proposal (same id): human approval marks the proposal approved
+	// in the same transaction so renewal condition 5 unblocks only on approval.
+	if conf.Kind == "contract_change" {
+		rows, err := q.MarkContractProposalApproved(ctx, conf.ID)
+		if err != nil {
+			return approval.Confirmation{}, err
+		}
+		if rows != 1 {
+			return approval.Confirmation{}, approval.ErrConfirmationMismatch
+		}
+	}
 	if err := q.InsertHumanToken(ctx, InsertHumanTokenParams{
 		TokenHash:      params.TokenHash,
 		ConfirmationID: conf.ID,
@@ -202,6 +214,15 @@ func (s *Store) expireOneConfirmation(ctx context.Context, row ListDueConfirmati
 			return ExpiredConfirmation{}, false, nil
 		}
 		return ExpiredConfirmation{}, false, err
+	}
+	if updated.Kind == "contract_change" {
+		rows, err := q.MarkContractProposalExpired(ctx, updated.ID)
+		if err != nil {
+			return ExpiredConfirmation{}, false, err
+		}
+		if rows != 1 {
+			return ExpiredConfirmation{}, false, fmt.Errorf("contract proposal %s missing for expired confirmation", updated.ID)
+		}
 	}
 	agent, err := q.GetAgentPolicyContext(ctx, updated.AgentID)
 	if err != nil {
