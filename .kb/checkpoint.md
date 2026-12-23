@@ -65,3 +65,6 @@
 
 
 - **B5-13 done (this commit)**: CLI and MCP for market board/evidence/changes and token route show/use/best/history (`internal/butler/market.go` + app/token wiring, `internal/mcp/tools.go` 5 new tools: market.board, market.changes, route.get, route.history read-only; route.set write-only no lock fields; documentation/integration README updated to 25 tools). Local gates: gofmt/vet/staticcheck/unit/security/compile green; no OpenAPI/migration changes. Next build task: B5-14 web page (billboard, switch, history) per docs/PERFORMANCE-BILLBOARD-BUILD.md.
+
+
+- **Pushed (2026-12-23)**: via local browser proxy `127.0.0.1:1099` (`HTTP_PROXY`/`HTTPS_PROXY=http://127.0.0.1:1099`), `git push origin main` succeeded and `git ls-remote origin refs/heads/main` = `8f94684353858cc910d01029de1247a4c9a665f3`; remote main includes B5-08 `5bb62d5`, B5-09 `f335edd`, B5-10 `17c07fa`, B5-12 `783d682`, B5-13 `8f94684`. Next build task: B5-14 web page (billboard, switch, history) per `docs/PERFORMANCE-BILLBOARD-BUILD.md`; B5-15 step 6 still needs owner approval.
