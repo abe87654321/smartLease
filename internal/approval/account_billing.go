@@ -42,6 +42,7 @@ type accountBillingView struct {
 	Lines            []billingLineView
 	Entries          []billingEntryView
 	HasEntries       bool
+	Statements       []string
 }
 
 type billingDayView struct {
@@ -201,6 +202,9 @@ func (h *Handler) handleAccountBilling(w http.ResponseWriter, r *http.Request) {
 	pageEntries := filtered[start:end]
 	view.Entries = buildBillingEntryViews(billing, pageEntries)
 	view.HasEntries = len(filtered) > 0
+	if months, merr := h.account.AccountStatementMonths(r.Context(), s.UserID, walletID); merr == nil {
+		view.Statements = months
+	}
 	if page > 1 {
 		view.PrevURL = billingPageURL(view, page-1)
 	}

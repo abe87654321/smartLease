@@ -63,12 +63,20 @@ type AccountBilling struct {
 	OpenedAt       time.Time
 }
 
+// AccountStatement is the statement view for one full local month.
+type AccountStatement struct {
+	AccountBilling
+	Number string
+}
+
 // AccountData is the account console backend boundary. Every method takes the
 // authenticated session user id first; reads/writes must be scoped to that
 // user (hard rule 10). The interface grows as later console tasks land.
 type AccountData interface {
 	AccountWallets(ctx context.Context, userID string) ([]AccountWallet, error)
 	AccountBilling(ctx context.Context, userID, walletID, month string) (AccountBilling, error)
+	AccountStatement(ctx context.Context, userID, walletID, month string) (AccountStatement, error)
+	AccountStatementMonths(ctx context.Context, userID, walletID string) ([]string, error)
 }
 
 // SetAccountData wires the account console backend. Nil leaves the /account

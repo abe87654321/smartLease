@@ -93,6 +93,13 @@
     return navigator.credentials.get({ publicKey: pk });
   }
 
+  var printBtn = document.getElementById("print-btn");
+  if (printBtn) {
+    printBtn.addEventListener("click", function () {
+      window.print();
+    });
+  }
+
   var signInBtn = document.getElementById("sign-in-btn");
   if (signInBtn) {
     signInBtn.addEventListener("click", function () {

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Statement — smartLease</title>
+<link rel="stylesheet" href="/account/static/account.css">
+<script src="/account/static/account.js" defer></script>
+</head>
+<body>
+{{template "account_header" .}}
+<main class="account-main">
+<h1>Statement</h1>
+{{if not .HasWallets}}
+{{template "account_no_wallet" .}}
+{{else}}
+<p class="muted">Wallet <code>{{.SelectedWalletID}}</code>{{if .SelectedMonth}} · {{.SelectedMonth}}{{end}}</p>
+{{if .Months}}
+<nav class="account-wallets" aria-label="Statement months">
+{{range .Months}}<a href="/account/statement?wallet={{$.SelectedWalletID}}&amp;month={{.}}"{{if eq . $.SelectedMonth}} aria-current="page"{{end}}>{{.}}</a>{{end}}
+</nav>
+{{end}}
+{{if .NotReady}}
+<section class="account-empty"><p>Statements are not ready yet.</p></section>
+{{else if .Checking}}
+<section class="account-empty" role="status"><p>This statement is being checked.</p></section>
+{{else if .NoStatements}}
+<p>No statements are ready yet.</p>
+{{else if .Statement.Number}}
+<section class="statement-doc">
+<dl>
+<dt>Statement number</dt><dd><code>{{.Statement.Number}}</code></dd>
+<dt>Issuer</dt><dd>{{.CompanyLegalName}}<br>{{.CompanyAddress}}<br>Registration {{.CompanyRegNo}}</dd>
+<dt>Wallet</dt><dd><code>{{.Statement.Wallet.ID}}</code> · {{.Statement.Month}} · {{.Statement.Currency}}</dd>
+</dl>
+<div class="table-wrap">
+<table>
+<caption>Statement totals ({{.Statement.Currency}})</caption>
+<thead><tr><th>Item</th><th class="num">Amount</th></tr></thead>
+<tbody>
+<tr><td>Opening balance</td><td class="num">{{.Statement.OpeningBalance}}</td></tr>
+<tr><td>Top-ups</td><td class="num">+ {{.Statement.Topups}}</td></tr>
+<tr><td>Charges</td><td class="num">- {{.Statement.Charges}}</td></tr>
+<tr><td>Credits and refunds</td><td class="num">+ {{.Statement.Credits}}</td></tr>
+<tr><td><strong>Closing balance</strong></td><td class="num"><strong>{{.Statement.ClosingBalance}}</strong></td></tr>
+</tbody>
+</table>
+</div>
+<p class="muted">Closing balance includes money on hold ({{.Statement.Wallet.Held}} {{.Statement.Currency}}).</p>
+<button type="button" id="print-btn" class="no-print">Print or save as PDF</button>
+<p class="statement-tax">This statement is not a tax invoice.</p>
+</section>
+{{end}}
+{{end}}
+</main>
+</body>
+</html>

@@ -146,6 +146,78 @@ type Statement struct {
 	Number string
 }
 
+// StatementMonths returns the full local months for which a statement is
+// available (newest first), per the build rule: every full month after the
+// wallet's opening row appears at 01:00 local time on the first day of the
+// following month.
+func (s *Service) StatementMonths(ctx context.Context, userID, walletID string) ([]string, error) {
+	userID = strings.TrimSpace(userID)
+	walletID = strings.TrimSpace(walletID)
+	if userID == "" || walletID == "" {
+		return nil, ErrWalletNotFound
+	}
+	tx, err := s.db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
+	if err != nil {
+		return nil, fmt.Errorf("account: begin read tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := db.New(tx)
+	walletRow, err := q.GetWalletForUser(ctx, db.GetWalletForUserParams{ID: walletID, UserID: userID})
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrWalletNotFound
+		}
+		return nil, fmt.Errorf("account: load wallet: %w", err)
+	}
+	tz, err := q.GetRegionTimezone(ctx, walletRow.RegionID)
+	if err != nil {
+		return nil, fmt.Errorf("account: load region timezone: %w", err)
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return nil, fmt.Errorf("account: load timezone %q: %w", tz, err)
+	}
+	opening, err := q.GetAccountOpeningRow(ctx, db.GetAccountOpeningRowParams{
+		WalletID: walletRow.ID, RegionID: walletRow.RegionID,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("account: load opening row: %w", err)
+	}
+	var openedAt time.Time
+	if opening.CreatedAt.Valid {
+		openedAt = opening.CreatedAt.Time.UTC()
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, fmt.Errorf("account: commit read tx: %w", err)
+	}
+	return statementMonthsFor(openedAt, s.now(), loc), nil
+}
+
+// statementMonthsFor computes the available full statement months for one
+// wallet; the opening month itself is never a full month. A month becomes
+// available at 01:00 local time on the first day of the following month.
+func statementMonthsFor(openedAt, now time.Time, loc *time.Location) []string {
+	if loc == nil {
+		loc = time.UTC
+	}
+	openedLocal := openedAt.In(loc)
+	first := time.Date(openedLocal.Year(), openedLocal.Month(), 1, 0, 0, 0, 0, loc).AddDate(0, 1, 0)
+	nowLocal := now.In(loc)
+	var months []string
+	for cur := first; ; cur = cur.AddDate(0, 1, 0) {
+		next := cur.AddDate(0, 1, 0)
+		availableAt := time.Date(next.Year(), next.Month(), 1, 1, 0, 0, 0, loc)
+		if nowLocal.Before(availableAt) {
+			break
+		}
+		months = append(months, cur.Format("2006-01"))
+	}
+	for i, j := 0, len(months)-1; i < j; i, j = i+1, j-1 {
+		months[i], months[j] = months[j], months[i]
+	}
+	return months
+}
+
 // Month builds the month view for one wallet. month is YYYY-MM in the
 // wallet's region timezone; empty means the current local month.
 func (s *Service) Month(ctx context.Context, userID, walletID, month string) (Month, error) {

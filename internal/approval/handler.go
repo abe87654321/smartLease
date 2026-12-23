@@ -30,6 +30,13 @@ type HandlerConfig struct {
 	SecureCookies bool
 	CodeLimiter   *ratelimit.Limiter
 	Logger        *slog.Logger
+	// CompanyLegalName/CompanyAddress/CompanyRegNo are the server-side
+	// statement issuer details (COMPANY_LEGAL_NAME/COMPANY_ADDRESS/
+	// COMPANY_REG_NO). If any is empty the statement page shows
+	// "Statements are not ready yet." and never invents a value.
+	CompanyLegalName string
+	CompanyAddress   string
+	CompanyRegNo     string
 }
 
 // Handler serves the server-rendered /link approval pages and WebAuthn
@@ -37,14 +44,17 @@ type HandlerConfig struct {
 // B3-09 lessor owner console (/owner…) and the audited admin console
 // (/admin…).
 type Handler struct {
-	svc         *Service
-	codec       *SessionCodec
-	secure      bool
-	codeLimiter *ratelimit.Limiter
-	logger      *slog.Logger
-	console     ConsoleData
-	market      MarketData
-	account     AccountData
+	svc              *Service
+	codec            *SessionCodec
+	secure           bool
+	codeLimiter      *ratelimit.Limiter
+	logger           *slog.Logger
+	console          ConsoleData
+	market           MarketData
+	account          AccountData
+	companyLegalName string
+	companyAddress   string
+	companyRegNo     string
 }
 
 // NewHandler validates config and builds the handler.
@@ -64,7 +74,10 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Handler{svc: cfg.Service, codec: cfg.Codec, secure: cfg.SecureCookies, codeLimiter: limiter, logger: logger}, nil
+	return &Handler{
+		svc: cfg.Service, codec: cfg.Codec, secure: cfg.SecureCookies, codeLimiter: limiter, logger: logger,
+		companyLegalName: cfg.CompanyLegalName, companyAddress: cfg.CompanyAddress, companyRegNo: cfg.CompanyRegNo,
+	}, nil
 }
 
 // logRecoveryRejected writes one ops log line for a failed recovery attempt
@@ -136,6 +149,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		mux.HandleFunc("GET /account/models", h.wrap(h.handleAccountModels))
 		mux.HandleFunc("GET /account/billing", h.wrap(h.handleAccountBilling))
 		mux.HandleFunc("GET /account/billing.csv", h.wrap(h.handleAccountBillingCSV))
+		mux.HandleFunc("GET /account/statement", h.wrap(h.handleAccountStatement))
 		mux.HandleFunc("GET /account/settings", h.wrap(h.handleAccountSettings))
 		mux.HandleFunc("GET /account/static/account.css", h.wrap(h.handleStatic("static/account.css", "text/css; charset=utf-8")))
 		mux.HandleFunc("GET /account/static/account.js", h.wrap(h.handleStatic("static/account.js", "application/javascript; charset=utf-8")))

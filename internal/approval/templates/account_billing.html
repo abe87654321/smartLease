@@ -114,6 +114,16 @@
   </p>
   {{else}}<p class="muted">No entries for this filter.</p>{{end}}
 </section>
+
+{{if .Statements}}
+<section aria-labelledby="statements-heading">
+  <h2 id="statements-heading">Monthly statements</h2>
+  <p class="muted">Full months are available from 01:00 local time on the first day of the next month.</p>
+  <nav class="account-wallets" aria-label="Monthly statements">
+  {{range .Statements}}<a href="/account/statement?wallet={{$.SelectedWalletID}}&amp;month={{.}}">{{.}}</a>{{end}}
+  </nav>
+</section>
+{{end}}
 {{end}}
 </main>
 </body>

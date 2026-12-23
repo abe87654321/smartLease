@@ -50,14 +50,7 @@ func mapAccountError(err error) error {
 	}
 }
 
-func (a accountData) AccountBilling(ctx context.Context, userID, walletID, month string) (approval.AccountBilling, error) {
-	if a.svc == nil {
-		return approval.AccountBilling{}, approval.ErrConsoleNotFound
-	}
-	m, err := a.svc.Month(ctx, userID, walletID, month)
-	if err != nil {
-		return approval.AccountBilling{}, mapAccountError(err)
-	}
+func toApprovalBilling(m account.Month) approval.AccountBilling {
 	out := approval.AccountBilling{
 		Month: m.Month, Timezone: m.Timezone, Currency: m.Currency,
 		Wallet: approval.AccountWallet{
@@ -78,5 +71,38 @@ func (a accountData) AccountBilling(ctx context.Context, userID, walletID, month
 			TokensIn: e.TokensIn, TokensOut: e.TokensOut, TokensCache: e.TokensCache,
 		})
 	}
-	return out, nil
+	return out
+}
+
+func (a accountData) AccountBilling(ctx context.Context, userID, walletID, month string) (approval.AccountBilling, error) {
+	if a.svc == nil {
+		return approval.AccountBilling{}, approval.ErrConsoleNotFound
+	}
+	m, err := a.svc.Month(ctx, userID, walletID, month)
+	if err != nil {
+		return approval.AccountBilling{}, mapAccountError(err)
+	}
+	return toApprovalBilling(m), nil
+}
+
+func (a accountData) AccountStatement(ctx context.Context, userID, walletID, month string) (approval.AccountStatement, error) {
+	if a.svc == nil {
+		return approval.AccountStatement{}, approval.ErrConsoleNotFound
+	}
+	stmt, err := a.svc.Statement(ctx, userID, walletID, month)
+	if err != nil {
+		return approval.AccountStatement{}, mapAccountError(err)
+	}
+	return approval.AccountStatement{AccountBilling: toApprovalBilling(stmt.Month), Number: stmt.Number}, nil
+}
+
+func (a accountData) AccountStatementMonths(ctx context.Context, userID, walletID string) ([]string, error) {
+	if a.svc == nil {
+		return nil, approval.ErrConsoleNotFound
+	}
+	months, err := a.svc.StatementMonths(ctx, userID, walletID)
+	if err != nil {
+		return nil, mapAccountError(err)
+	}
+	return months, nil
 }

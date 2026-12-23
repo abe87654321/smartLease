@@ -820,6 +820,8 @@ export DATABASE_OWNER_URL='postgres://lease_owner:<owner-url-encoded-password>@1
 
 The newest migration in the current source is `0045_wallet_statement.sql`; `status` should show every file as applied. Later migrations are applied with the same `up` command.
 
+> **Customer statement issuer settings (C2-04):** set `COMPANY_LEGAL_NAME`, `COMPANY_ADDRESS` and `COMPANY_REG_NO` in the API environment to enable monthly statements. If any is empty, the statement page shows "Statements are not ready yet." and no statement is rendered.
+>
 > **Before migration `0045_wallet_statement.sql` (`wallet_topups`/opening rows): stop `api` and `worker` first.** The migration locks `wallets` and `ledger_entries` and snapshots every wallet balance into an opening row. From then on nobody may change `wallets.balance` by hand: every balance movement must go through the application so it has a matching ledger entry / `wallet_topups` row (statements refuse to render when the balance does not add up).
 
 ### 3.3 Create the runtime login role and grants

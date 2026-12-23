@@ -6,6 +6,33 @@ import (
 	"time"
 )
 
+func TestStatementMonthsForAvailabilityCutoffAndOpeningMonth(t *testing.T) {
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	opened := time.Date(2026, 9, 15, 4, 0, 0, 0, time.UTC) // Sep 15 12:00 local
+	// Dec 1 00:59 local: November is not yet available (appears at 01:00).
+	before := time.Date(2026, 12, 1, 0, 59, 0, 0, loc)
+	if got := statementMonthsFor(opened, before, loc); len(got) != 1 || got[0] != "2026-10" {
+		t.Fatalf("00:59 local months = %v, want [2026-10]", got)
+	}
+	// Dec 1 01:00 local: November appears; newest first.
+	at := time.Date(2026, 12, 1, 1, 0, 0, 0, loc)
+	if got := statementMonthsFor(opened, at, loc); len(got) != 2 || got[0] != "2026-11" || got[1] != "2026-10" {
+		t.Fatalf("01:00 local months = %v, want [2026-11 2026-10]", got)
+	}
+	// The opening month itself is never a full statement month.
+	if got := statementMonthsFor(opened, time.Date(2026, 10, 1, 2, 0, 0, 0, loc), loc); len(got) != 0 {
+		t.Fatalf("before first full month = %v, want none", got)
+	}
+	// A month before the opening row is never listed.
+	if got := statementMonthsFor(opened, time.Date(2027, 2, 2, 0, 0, 0, 0, loc), loc); len(got) != 4 ||
+		got[0] != "2027-01" || got[len(got)-1] != "2026-10" {
+		t.Fatalf("later months = %v, want 2027-01..2026-10", got)
+	}
+}
+
 func TestResolveMonthLocalBoundariesAndDST(t *testing.T) {
 	ny, err := time.LoadLocation("America/New_York")
 	if err != nil {

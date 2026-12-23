@@ -177,6 +177,11 @@ func configFromEnv() (Config, error) {
 		APIHost:       publicHost,
 		SessionSecret: secret,
 		SecureCookies: strings.ToLower(strings.TrimSpace(os.Getenv("SECURE_COOKIES"))) != "false",
+		// Statement issuer details (C2-04). Empty values are allowed and
+		// keep the statement page at "Statements are not ready yet.".
+		CompanyLegalName: strings.TrimSpace(os.Getenv("COMPANY_LEGAL_NAME")),
+		CompanyAddress:   strings.TrimSpace(os.Getenv("COMPANY_ADDRESS")),
+		CompanyRegNo:     strings.TrimSpace(os.Getenv("COMPANY_REG_NO")),
 	}
 	if rpid := strings.TrimSpace(os.Getenv("WEBAUTHN_RPID")); rpid != "" {
 		cfg.RPID = rpid

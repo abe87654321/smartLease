@@ -161,6 +161,12 @@ type Config struct {
 	// accountService is the customer account console read model wired by
 	// NewHandler (nil in handler unit tests that don't exercise /account).
 	accountService *account.Service
+	// CompanyLegalName/CompanyAddress/CompanyRegNo are statement issuer
+	// details (env COMPANY_LEGAL_NAME/COMPANY_ADDRESS/COMPANY_REG_NO);
+	// empty values leave the statement page at "Statements are not ready yet.".
+	CompanyLegalName string
+	CompanyAddress   string
+	CompanyRegNo     string
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -434,11 +440,14 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 		return nil, err
 	}
 	linkHandler, err := approval.NewHandler(approval.HandlerConfig{
-		Service:       approvalSvc,
-		Codec:         codec,
-		SecureCookies: cfg.SecureCookies,
-		CodeLimiter:   codeLimiter,
-		Logger:        cfg.Logger,
+		Service:          approvalSvc,
+		Codec:            codec,
+		SecureCookies:    cfg.SecureCookies,
+		CodeLimiter:      codeLimiter,
+		Logger:           cfg.Logger,
+		CompanyLegalName: cfg.CompanyLegalName,
+		CompanyAddress:   cfg.CompanyAddress,
+		CompanyRegNo:     cfg.CompanyRegNo,
 	})
 	if err != nil {
 		return nil, err

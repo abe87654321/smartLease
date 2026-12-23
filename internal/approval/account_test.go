@@ -22,11 +22,15 @@ import (
 )
 
 type fakeAccountData struct {
-	wallets map[string][]AccountWallet
-	err     error
-	calls   []string
-	billing map[string]AccountBilling
-	billErr func(walletID, month string) error
+	wallets         map[string][]AccountWallet
+	err             error
+	calls           []string
+	billing         map[string]AccountBilling
+	billErr         func(walletID, month string) error
+	statements      map[string]AccountStatement
+	statementMonths map[string][]string
+	statementErr    func(walletID, month string) error
+	monthsErr       error
 }
 
 func (f *fakeAccountData) AccountWallets(_ context.Context, userID string) ([]AccountWallet, error) {
@@ -53,6 +57,25 @@ func (f *fakeAccountData) AccountBilling(_ context.Context, _ string, walletID, 
 		Month: "2026-12", Timezone: "Asia/Shanghai", Currency: "CNY",
 		Wallet: AccountWallet{ID: walletID, Region: "cn-gd", Currency: "CNY", Available: "100.00", Held: "0.00"},
 	}, nil
+}
+
+func (f *fakeAccountData) AccountStatement(_ context.Context, _ string, walletID, month string) (AccountStatement, error) {
+	if f.statementErr != nil {
+		if err := f.statementErr(walletID, month); err != nil {
+			return AccountStatement{}, err
+		}
+	}
+	if s, ok := f.statements[walletID+"|"+month]; ok {
+		return s, nil
+	}
+	return AccountStatement{}, ErrConsoleNotFound
+}
+
+func (f *fakeAccountData) AccountStatementMonths(_ context.Context, _ string, walletID string) ([]string, error) {
+	if f.monthsErr != nil {
+		return nil, f.monthsErr
+	}
+	return append([]string(nil), f.statementMonths[walletID]...), nil
 }
 
 func newAccountTestHandler(t *testing.T, now *time.Time, ad AccountData) (*Handler, *Service, *fakeApprovalStore, *testBrowser) {
