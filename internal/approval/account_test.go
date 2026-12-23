@@ -25,6 +25,8 @@ type fakeAccountData struct {
 	wallets map[string][]AccountWallet
 	err     error
 	calls   []string
+	billing map[string]AccountBilling
+	billErr func(walletID, month string) error
 }
 
 func (f *fakeAccountData) AccountWallets(_ context.Context, userID string) ([]AccountWallet, error) {
@@ -33,6 +35,24 @@ func (f *fakeAccountData) AccountWallets(_ context.Context, userID string) ([]Ac
 		return nil, f.err
 	}
 	return append([]AccountWallet(nil), f.wallets[userID]...), nil
+}
+
+func (f *fakeAccountData) AccountBilling(_ context.Context, _ string, walletID, month string) (AccountBilling, error) {
+	if f.billErr != nil {
+		if err := f.billErr(walletID, month); err != nil {
+			return AccountBilling{}, err
+		}
+	}
+	if b, ok := f.billing[walletID]; ok {
+		if month != "" {
+			b.Month = month
+		}
+		return b, nil
+	}
+	return AccountBilling{
+		Month: "2026-12", Timezone: "Asia/Shanghai", Currency: "CNY",
+		Wallet: AccountWallet{ID: walletID, Region: "cn-gd", Currency: "CNY", Available: "100.00", Held: "0.00"},
+	}, nil
 }
 
 func newAccountTestHandler(t *testing.T, now *time.Time, ad AccountData) (*Handler, *Service, *fakeApprovalStore, *testBrowser) {

@@ -10,7 +10,111 @@
 {{template "account_header" .}}
 <main class="account-main">
 <h1>Billing</h1>
+{{if not .HasWallets}}
 {{template "account_no_wallet" .}}
+{{else}}
+<p class="muted">Wallet <code>{{.SelectedWalletID}}</code>{{if .Billing.Month}} · {{.Billing.Month}}{{end}}</p>
+{{if gt (len .Wallets) 1}}
+<nav class="account-wallets" aria-label="Wallets">
+{{range .Wallets}}<a href="/account/billing?wallet={{.ID}}"{{if eq .ID $.SelectedWalletID}} aria-current="page"{{end}}>{{.ID}} ({{.Region}} {{.Currency}})</a>{{end}}
+</nav>
+{{end}}
+
+<section class="boxes" aria-label="Wallet summary">
+  <div class="box"><h2>Available</h2><p class="num">{{.Billing.Wallet.Available}} {{.Currency}}</p></div>
+  <div class="box"><h2>On hold</h2><p class="num">{{.Billing.Wallet.Held}} {{.Currency}}</p></div>
+  <div class="box"><h2>Spent this month</h2><p class="num">{{.Billing.Spent}} {{.Currency}}</p></div>
+</section>
+
+<section aria-labelledby="daily-heading">
+  <h2 id="daily-heading">Charges by day</h2>
+  <p class="view-tabs"><a href="{{.ChartURL}}"{{if ne .View "table"}} aria-current="page"{{end}}>Chart</a> <a href="{{.TableURL}}"{{if eq .View "table"}} aria-current="page"{{end}}>Table</a></p>
+  <p class="muted">Machine rental, token usage and prepaid plans. Credits and refunds are not in this chart.</p>
+  {{if .Days}}
+    {{if eq .View "table"}}
+    <div class="table-wrap">
+    <table>
+      <caption>Charges by day ({{.Currency}})</caption>
+      <thead><tr><th>Date</th><th class="num">Machine rental</th><th class="num">Token usage</th><th class="num">Prepaid plans</th><th class="num">Total</th></tr></thead>
+      <tbody>
+      {{range .Days}}<tr><td>{{.Day}}</td><td class="num">{{.Rental}}</td><td class="num">{{.Usage}}</td><td class="num">{{.Plans}}</td><td class="num">{{.Total}}</td></tr>{{end}}
+      </tbody>
+    </table>
+    </div>
+    {{else}}
+    <div class="table-wrap">
+    <svg class="billing-chart" viewBox="0 0 640 220" role="img" aria-label="Charges by day chart">
+      <line x1="10" y1="180" x2="630" y2="180" class="chart-axis"></line>
+      {{range .Days}}<g>
+        <title>{{.Day}}: {{.Total}} {{$.Currency}}</title>
+        <rect class="bar-rental" x="{{.BarX}}" y="{{.RentalY}}" width="28" height="{{.RentalH}}"></rect>
+        <rect class="bar-tokens" x="{{.BarX}}" y="{{.UsageY}}" width="28" height="{{.UsageH}}"></rect>
+        <rect class="bar-plans" x="{{.BarX}}" y="{{.PlansY}}" width="28" height="{{.PlansH}}"></rect>
+        <text class="chart-label" x="{{.BarX}}" y="200">{{.Day}}</text>
+      </g>{{end}}
+    </svg>
+    </div>
+    {{end}}
+  {{else}}
+  <p>No charges this month.</p>
+  {{end}}
+</section>
+
+<section aria-labelledby="paid-heading">
+  <h2 id="paid-heading">What you paid for</h2>
+  {{if .Lines}}
+  <div class="table-wrap">
+  <table>
+    <caption>Amounts in {{.Currency}}</caption>
+    <thead><tr><th>Item</th><th>Quantity</th><th>How it adds up</th><th>Detail</th><th class="num">Amount</th></tr></thead>
+    <tbody>
+    {{range .Lines}}<tr>
+      <td>{{.Label}}{{if .Model}} — {{.Model}}{{end}}</td>
+      <td>{{.Quantity}}</td>
+      <td>{{if .Rate}}{{.Rate}}{{else}}—{{end}}</td>
+      <td>{{if .Detail}}{{.Detail}}{{end}}</td>
+      <td class="num">{{.Amount}} {{$.Currency}}</td>
+    </tr>{{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}<p class="muted">No paid items this month.</p>{{end}}
+</section>
+
+<section aria-labelledby="entries-heading">
+  <h2 id="entries-heading">Entries</h2>
+  <p class="muted">Newest first, 50 per page. <a href="{{.CSVURL}}">Download CSV</a></p>
+  <p class="filters" aria-label="Entry filter">
+    <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=everything"{{if eq .Filter "everything"}} aria-current="page"{{end}}>everything</a>
+    <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=charges"{{if eq .Filter "charges"}} aria-current="page"{{end}}>charges</a>
+    <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=topups"{{if eq .Filter "topups"}} aria-current="page"{{end}}>top-ups</a>
+    <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=credits"{{if eq .Filter "credits"}} aria-current="page"{{end}}>credits</a>
+  </p>
+  {{if .HasEntries}}
+  <div class="table-wrap">
+  <table>
+    <caption>Money movements ({{.Currency}})</caption>
+    <thead><tr><th>Ledger</th><th>Date</th><th>Kind</th><th>Item</th><th>Detail</th><th class="num">Amount</th></tr></thead>
+    <tbody>
+    {{range .Entries}}<tr>
+      <td><code>{{.Ledger}}</code></td>
+      <td>{{.Date}}</td>
+      <td>{{.Kind}}</td>
+      <td>{{.Item}}</td>
+      <td>{{.Detail}}</td>
+      <td class="num">{{.Amount}} {{.Currency}}</td>
+    </tr>{{end}}
+    </tbody>
+  </table>
+  </div>
+  <p class="pager">
+    {{if .PrevURL}}<a href="{{.PrevURL}}">Previous</a>{{end}}
+    <span>Page {{.Page}} of {{.TotalPages}}</span>
+    {{if .NextURL}}<a href="{{.NextURL}}">Next</a>{{end}}
+  </p>
+  {{else}}<p class="muted">No entries for this filter.</p>{{end}}
+</section>
+{{end}}
 </main>
 </body>
 </html>

@@ -22,6 +22,7 @@ import (
 	"github.com/shopspring/decimal"
 
 	"github.com/ql/compute-lease/api"
+	"github.com/ql/compute-lease/internal/account"
 	"github.com/ql/compute-lease/internal/apierr"
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/audit"
@@ -157,6 +158,9 @@ type Config struct {
 	// wires *marketdata.Service; the import runs only from the worker
 	// tick, never from the API).
 	marketdataFeed marketDataService
+	// accountService is the customer account console read model wired by
+	// NewHandler (nil in handler unit tests that don't exercise /account).
+	accountService *account.Service
 }
 
 // freeCountProvider supplies per-region/node-class free node counts for the
@@ -308,6 +312,11 @@ func NewHandler(pool *pgxpool.Pool, cfg Config) (http.Handler, error) {
 		return nil, fmt.Errorf("marketdata: %w", err)
 	}
 	norm.marketdataFeed = mdSvc
+	accountSvc, err := account.NewService(pool, account.Config{Now: norm.Now})
+	if err != nil {
+		return nil, fmt.Errorf("account: %w", err)
+	}
+	norm.accountService = accountSvc
 	return newHandler(store, store, store, store, db.NewIdempotencyStore(store), norm, leaseSvc)
 }
 
@@ -451,7 +460,7 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	// Customer account console (C1-01): keep /account routes unregistered in
 	// handler tests that pass a nil approval store; production wires the store.
 	if approvalStore != nil {
-		linkHandler.SetAccountData(accountData{store: approvalStore})
+		linkHandler.SetAccountData(accountData{store: approvalStore, svc: cfg.accountService})
 	}
 	limiter, err := ratelimit.New(cfg.RateLimitPerMinute, time.Minute)
 	if err != nil {

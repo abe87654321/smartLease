@@ -27,11 +27,48 @@ type AccountWallet struct {
 	Held      string
 }
 
+// AccountEntry is one ledger-dated money movement in the account console.
+type AccountEntry struct {
+	ID           string
+	Kind         string
+	Amount       string
+	Currency     string
+	LeaseID      string
+	ContractID   string
+	Model        string
+	LedgerSeq    int64
+	LedgerRegion string
+	BookedAt     time.Time
+	TokensIn     int64
+	TokensOut    int64
+	TokensCache  int64
+}
+
+// AccountBilling is the full-month Billing read model for one wallet.
+type AccountBilling struct {
+	Month          string
+	Timezone       string
+	Currency       string
+	Wallet         AccountWallet
+	Entries        []AccountEntry
+	Topups         string
+	Charges        string
+	Credits        string
+	Spent          string
+	OpeningBalance string
+	ClosingBalance string
+	TokensIn       int64
+	TokensOut      int64
+	TokensCache    int64
+	OpenedAt       time.Time
+}
+
 // AccountData is the account console backend boundary. Every method takes the
 // authenticated session user id first; reads/writes must be scoped to that
 // user (hard rule 10). The interface grows as later console tasks land.
 type AccountData interface {
 	AccountWallets(ctx context.Context, userID string) ([]AccountWallet, error)
+	AccountBilling(ctx context.Context, userID, walletID, month string) (AccountBilling, error)
 }
 
 // SetAccountData wires the account console backend. Nil leaves the /account
@@ -198,10 +235,6 @@ func (h *Handler) renderAccountPage(w http.ResponseWriter, r *http.Request, acti
 
 func (h *Handler) handleAccountModels(w http.ResponseWriter, r *http.Request) {
 	h.renderAccountPage(w, r, "models", "account_models.html")
-}
-
-func (h *Handler) handleAccountBilling(w http.ResponseWriter, r *http.Request) {
-	h.renderAccountPage(w, r, "billing", "account_billing.html")
 }
 
 func (h *Handler) handleAccountSettings(w http.ResponseWriter, r *http.Request) {
