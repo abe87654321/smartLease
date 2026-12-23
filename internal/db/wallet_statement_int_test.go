@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -263,6 +264,70 @@ func TestInt_WalletTopupTenParallelDistinctAddUp(t *testing.T) {
 	}
 	assertCount(t, ctx, pool, `SELECT count(*) FROM wallet_topups WHERE wallet_id = $1 AND kind = 'topup'`, workers, walletID)
 	assertCount(t, ctx, pool, `SELECT count(*) FROM ledger_entries WHERE region_id = $1 AND kind = 'wallet.topup'`, workers, region)
+	verifyLedgerChain(t, ctx, pool, region)
+}
+
+func TestInt_WalletTopupDifferentWalletsSamePaymentRace(t *testing.T) {
+	ctx := context.Background()
+	pool := openWalletTxTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 23, 13, 0, 0, 0, time.UTC)
+	region := "cn-wsr" + suffix
+	userA, walletA := "u_wsra_"+suffix, "w_wsra_"+suffix
+	userB, walletB := "u_wsrb_"+suffix, "w_wsrb_"+suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ($1, 'CNY', 'Asia/Shanghai', 'CN', true)`, region); err != nil {
+		t.Fatal(err)
+	}
+	for _, u := range []string{userA, userB} {
+		if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, u, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, w := range [][2]string{{walletA, userA}, {walletB, userB}} {
+		if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+			VALUES ($1, $2, $3, 'CNY', 0, 0)`, w[0], w[1], region); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store := NewStore(pool)
+	payRef := "pay_race_" + suffix
+	start := make(chan struct{})
+	errs := make([]error, 2)
+	var wg sync.WaitGroup
+	for i, walletID := range []string{walletA, walletB} {
+		wg.Add(1)
+		go func(i int, walletID string) {
+			defer wg.Done()
+			<-start
+			_, errs[i] = store.TopupWallet(ctx, wallet.TopupParams{
+				WalletID: walletID, AgentID: "ag_race", Amount: money.MustParse("25.00", "CNY"),
+				Rail: "fake", PaymentRef: payRef, At: now,
+			})
+		}(i, walletID)
+	}
+	close(start)
+	wg.Wait()
+	var okCount, conflictCount int
+	for _, err := range errs {
+		switch {
+		case err == nil:
+			okCount++
+		case errors.Is(err, wallet.ErrPaymentConflict):
+			conflictCount++
+		default:
+			t.Errorf("unexpected race error: %v", err)
+		}
+	}
+	if okCount != 1 || conflictCount != 1 {
+		t.Fatalf("race outcomes ok=%d conflict=%d (errs=%v), want one winner and one ErrPaymentConflict", okCount, conflictCount, errs)
+	}
+	assertCount(t, ctx, pool, `SELECT count(*) FROM wallet_topups WHERE region_id = $1 AND kind = 'topup'`, 1, region)
+	assertCount(t, ctx, pool, `SELECT count(*) FROM ledger_entries WHERE region_id = $1 AND kind = 'wallet.topup'`, 1, region)
+	var total string
+	if err := pool.QueryRow(ctx, `SELECT (COALESCE(sum(balance),0) + COALESCE(sum(held),0))::text FROM wallets WHERE region_id = $1`, region).Scan(&total); err != nil || !decimalEqual(t, total, "25") {
+		t.Fatalf("total balance across both wallets = %q err=%v, want 25 (credited once)", total, err)
+	}
 	verifyLedgerChain(t, ctx, pool, region)
 }
 

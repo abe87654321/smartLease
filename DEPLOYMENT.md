@@ -822,6 +822,8 @@ The newest migration in the current source is `0045_wallet_statement.sql`; `stat
 
 > **Customer statement issuer settings (C2-04):** set `COMPANY_LEGAL_NAME`, `COMPANY_ADDRESS` and `COMPANY_REG_NO` in the API environment to enable monthly statements. If any is empty, the statement page shows "Statements are not ready yet." and no statement is rendered.
 >
+> **Wallet deletion after `0045_wallet_statement.sql`:** every wallet has an append-only `wallet_topups` opening row (FK to `wallets`), and `audit_log.wallet_id` also references wallets; deleting a wallet requires handling/pruning those rows first, not a plain `DELETE FROM wallets`.
+>
 > **Before migration `0045_wallet_statement.sql` (`wallet_topups`/opening rows): stop `api` and `worker` first.** The migration locks `wallets` and `ledger_entries` and snapshots every wallet balance into an opening row. From then on nobody may change `wallets.balance` by hand: every balance movement must go through the application so it has a matching ledger entry / `wallet_topups` row (statements refuse to render when the balance does not add up).
 
 ### 3.3 Create the runtime login role and grants
