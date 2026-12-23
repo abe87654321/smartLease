@@ -2892,6 +2892,69 @@ paths:
           $ref: '#/components/responses/TooManyRequests'
         '500':
           $ref: '#/components/responses/InternalError'
+  /v1/market/models/{model}/stream:
+    get:
+      tags: [market]
+      operationId: streamMarketBoard
+      summary: Stream the provider performance board over Server-Sent Events
+      description: |
+        Opens a text/event-stream response carrying `event: board` frames.
+        The first frame is the present board (same shape as
+        GET /v1/market/models/{model}/board); the server then polls the newest
+        board snapshot id every 5 s and sends a new `board` frame when it
+        changes. Idle streams receive a keepalive comment every 15 s. Limits
+        are 3 concurrent streams per agent and 100 per process (429 with
+        Retry-After above). The access token is re-checked every 30 s and the
+        stream ends when the token expires or is revoked.
+      parameters:
+        - name: model
+          in: path
+          required: true
+          description: Model identifier, e.g. DeepSeek-V4.1-Flash
+          schema:
+            type: string
+            minLength: 1
+            maxLength: 200
+        - name: request_type
+          in: query
+          required: false
+          description: Standard probe request type.
+          schema:
+            type: string
+            enum: [chat, coding, long_doc]
+            default: chat
+        - name: sort
+          in: query
+          required: false
+          description: Ranking column used for row order, rank and tie flags.
+          schema:
+            type: string
+            enum: [answer_time, first_word, writing_speed, slow_case, price]
+            default: answer_time
+        - name: recipe_id
+          in: query
+          required: false
+          description: Restrict the stream to one variant (recipe).
+          schema:
+            type: string
+            maxLength: 64
+      responses:
+        '200':
+          description: Server-Sent Events stream of board snapshots
+          content:
+            text/event-stream:
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalError'
   /v1/market/models/{model}/graph:
     get:
       tags: [market]

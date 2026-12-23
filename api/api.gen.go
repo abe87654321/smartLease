@@ -1452,6 +1452,54 @@ func (e GetMarketModelChangesParamsRequestType) Valid() bool {
 	}
 }
 
+// Defines values for StreamMarketBoardParamsRequestType.
+const (
+	StreamMarketBoardParamsRequestTypeChat    StreamMarketBoardParamsRequestType = "chat"
+	StreamMarketBoardParamsRequestTypeCoding  StreamMarketBoardParamsRequestType = "coding"
+	StreamMarketBoardParamsRequestTypeLongDoc StreamMarketBoardParamsRequestType = "long_doc"
+)
+
+// Valid indicates whether the value is a known member of the StreamMarketBoardParamsRequestType enum.
+func (e StreamMarketBoardParamsRequestType) Valid() bool {
+	switch e {
+	case StreamMarketBoardParamsRequestTypeChat:
+		return true
+	case StreamMarketBoardParamsRequestTypeCoding:
+		return true
+	case StreamMarketBoardParamsRequestTypeLongDoc:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for StreamMarketBoardParamsSort.
+const (
+	StreamMarketBoardParamsSortAnswerTime   StreamMarketBoardParamsSort = "answer_time"
+	StreamMarketBoardParamsSortFirstWord    StreamMarketBoardParamsSort = "first_word"
+	StreamMarketBoardParamsSortPrice        StreamMarketBoardParamsSort = "price"
+	StreamMarketBoardParamsSortSlowCase     StreamMarketBoardParamsSort = "slow_case"
+	StreamMarketBoardParamsSortWritingSpeed StreamMarketBoardParamsSort = "writing_speed"
+)
+
+// Valid indicates whether the value is a known member of the StreamMarketBoardParamsSort enum.
+func (e StreamMarketBoardParamsSort) Valid() bool {
+	switch e {
+	case StreamMarketBoardParamsSortAnswerTime:
+		return true
+	case StreamMarketBoardParamsSortFirstWord:
+		return true
+	case StreamMarketBoardParamsSortPrice:
+		return true
+	case StreamMarketBoardParamsSortSlowCase:
+		return true
+	case StreamMarketBoardParamsSortWritingSpeed:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GetMarketOfferEvidenceParamsRequestType.
 const (
 	GetMarketOfferEvidenceParamsRequestTypeChat    GetMarketOfferEvidenceParamsRequestType = "chat"
@@ -4084,6 +4132,24 @@ type GetMarketModelChangesParams struct {
 // GetMarketModelChangesParamsRequestType defines parameters for GetMarketModelChanges.
 type GetMarketModelChangesParamsRequestType string
 
+// StreamMarketBoardParams defines parameters for StreamMarketBoard.
+type StreamMarketBoardParams struct {
+	// RequestType Standard probe request type.
+	RequestType *StreamMarketBoardParamsRequestType `form:"request_type,omitempty" json:"request_type,omitempty"`
+
+	// Sort Ranking column used for row order, rank and tie flags.
+	Sort *StreamMarketBoardParamsSort `form:"sort,omitempty" json:"sort,omitempty"`
+
+	// RecipeId Restrict the stream to one variant (recipe).
+	RecipeId *string `form:"recipe_id,omitempty" json:"recipe_id,omitempty"`
+}
+
+// StreamMarketBoardParamsRequestType defines parameters for StreamMarketBoard.
+type StreamMarketBoardParamsRequestType string
+
+// StreamMarketBoardParamsSort defines parameters for StreamMarketBoard.
+type StreamMarketBoardParamsSort string
+
 // GetMarketOfferEvidenceParams defines parameters for GetMarketOfferEvidence.
 type GetMarketOfferEvidenceParams struct {
 	// RequestType Standard probe request type.
@@ -5175,6 +5241,20 @@ type ClientInterface interface {
 	//
 	// Corresponds with GET /v1/market/models/{model}/graph (the `GetMarketGraph` operationId).
 	GetMarketGraph(ctx context.Context, model string, reqEditors ...RequestEditorFn) (*http.Response, error)
+
+	// StreamMarketBoard Stream the provider performance board over Server-Sent Events
+	//
+	// Opens a text/event-stream response carrying `event: board` frames.
+	// The first frame is the present board (same shape as
+	// GET /v1/market/models/{model}/board); the server then polls the newest
+	// board snapshot id every 5 s and sends a new `board` frame when it
+	// changes. Idle streams receive a keepalive comment every 15 s. Limits
+	// are 3 concurrent streams per agent and 100 per process (429 with
+	// Retry-After above). The access token is re-checked every 30 s and the
+	// stream ends when the token expires or is revoked.
+	//
+	// Corresponds with GET /v1/market/models/{model}/stream (the `StreamMarketBoard` operationId).
+	StreamMarketBoard(ctx context.Context, model string, params *StreamMarketBoardParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
 	// GetMarketOfferEvidence Read the evidence behind one board row
 	//
@@ -7039,6 +7119,30 @@ func (c *Client) GetMarketModelChanges(ctx context.Context, model string, params
 // Corresponds with GET /v1/market/models/{model}/graph (the `GetMarketGraph` operationId).
 func (c *Client) GetMarketGraph(ctx context.Context, model string, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewGetMarketGraphRequest(c.Server, model)
+	if err != nil {
+		return nil, err
+	}
+	req = req.WithContext(ctx)
+	if err := c.applyEditors(ctx, req, reqEditors); err != nil {
+		return nil, err
+	}
+	return c.Client.Do(req)
+}
+
+// StreamMarketBoard Stream the provider performance board over Server-Sent Events
+//
+// Opens a text/event-stream response carrying `event: board` frames.
+// The first frame is the present board (same shape as
+// GET /v1/market/models/{model}/board); the server then polls the newest
+// board snapshot id every 5 s and sends a new `board` frame when it
+// changes. Idle streams receive a keepalive comment every 15 s. Limits
+// are 3 concurrent streams per agent and 100 per process (429 with
+// Retry-After above). The access token is re-checked every 30 s and the
+// stream ends when the token expires or is revoked.
+//
+// Corresponds with GET /v1/market/models/{model}/stream (the `StreamMarketBoard` operationId).
+func (c *Client) StreamMarketBoard(ctx context.Context, model string, params *StreamMarketBoardParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
+	req, err := NewStreamMarketBoardRequest(c.Server, model, params)
 	if err != nil {
 		return nil, err
 	}
@@ -10278,6 +10382,91 @@ func NewGetMarketGraphRequest(server string, model string) (*http.Request, error
 	return req, nil
 }
 
+// NewStreamMarketBoardRequest constructs an http.Request for the StreamMarketBoard method
+func NewStreamMarketBoardRequest(server string, model string, params *StreamMarketBoardParams) (*http.Request, error) {
+	var err error
+
+	var pathParam0 string
+
+	pathParam0, err = runtime.StyleParamWithOptions("simple", false, "model", model, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationPath, Type: "string", Format: ""})
+	if err != nil {
+		return nil, err
+	}
+
+	serverURL, err := url.Parse(server)
+	if err != nil {
+		return nil, err
+	}
+
+	operationPath := "/v1/market/models/" + pathParam0 + "/stream"
+	if operationPath[0] == '/' {
+		operationPath = "." + operationPath
+	}
+
+	queryURL, err := serverURL.Parse(operationPath)
+	if err != nil {
+		return nil, err
+	}
+
+	if params != nil {
+		// queryValues collects non-styled parameters (passthrough, JSON)
+		// that are safe to round-trip through url.Values.Encode().
+		queryValues := queryURL.Query()
+		// rawQueryFragments collects pre-encoded query fragments from
+		// styled parameters, preserving literal commas as delimiters
+		// per the OpenAPI spec (e.g. "color=blue,black,brown").
+		var rawQueryFragments []string
+
+		if params.RequestType != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "request_type", *params.RequestType, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.Sort != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "sort", *params.Sort, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.RecipeId != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "recipe_id", *params.RecipeId, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if encoded := queryValues.Encode(); encoded != "" {
+			rawQueryFragments = append(rawQueryFragments, encoded)
+		}
+		queryURL.RawQuery = strings.Join(rawQueryFragments, "&")
+	}
+
+	req, err := http.NewRequest(http.MethodGet, queryURL.String(), nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return req, nil
+}
+
 // NewGetMarketOfferEvidenceRequest constructs an http.Request for the GetMarketOfferEvidence method
 func NewGetMarketOfferEvidenceRequest(server string, offerId string, params *GetMarketOfferEvidenceParams) (*http.Request, error) {
 	var err error
@@ -12900,6 +13089,22 @@ type ClientWithResponsesInterface interface {
 	//
 	// Corresponds with GET /v1/market/models/{model}/graph (the `GetMarketGraph` operationId).
 	GetMarketGraphWithResponse(ctx context.Context, model string, reqEditors ...RequestEditorFn) (*GetMarketGraphResponse, error)
+
+	// StreamMarketBoardWithResponse Stream the provider performance board over Server-Sent Events
+	//
+	// Opens a text/event-stream response carrying `event: board` frames.
+	// The first frame is the present board (same shape as
+	// GET /v1/market/models/{model}/board); the server then polls the newest
+	// board snapshot id every 5 s and sends a new `board` frame when it
+	// changes. Idle streams receive a keepalive comment every 15 s. Limits
+	// are 3 concurrent streams per agent and 100 per process (429 with
+	// Retry-After above). The access token is re-checked every 30 s and the
+	// stream ends when the token expires or is revoked.
+	//
+	// Returns a wrapper object for the known response body format(s).
+	//
+	// Corresponds with GET /v1/market/models/{model}/stream (the `StreamMarketBoard` operationId).
+	StreamMarketBoardWithResponse(ctx context.Context, model string, params *StreamMarketBoardParams, reqEditors ...RequestEditorFn) (*StreamMarketBoardResponse, error)
 
 	// GetMarketOfferEvidenceWithResponse Read the evidence behind one board row
 	//
@@ -17612,6 +17817,84 @@ func (r GetMarketGraphResponse) ContentType() string {
 	return ""
 }
 
+// StreamMarketBoardResponse429Headers the declared response headers of an HTTP 429 response for StreamMarketBoard
+type StreamMarketBoardResponse429Headers struct {
+	RetryAfter          *int
+	XRateLimitLimit     *int
+	XRateLimitRemaining *int
+}
+
+type StreamMarketBoardResponse struct {
+	Body         []byte
+	HTTPResponse *http.Response
+	// JSON400 the response for an HTTP 400 `application/json` response
+	JSON400 *BadRequest
+	// JSON401 the response for an HTTP 401 `application/json` response
+	JSON401 *Unauthorized
+	// JSON404 the response for an HTTP 404 `application/json` response
+	JSON404 *NotFound
+	// JSON429 the response for an HTTP 429 `application/json` response
+	JSON429 *TooManyRequests
+	// JSON500 the response for an HTTP 500 `application/json` response
+	JSON500 *InternalError
+	// Headers429 the parsed response headers for an HTTP 429 response
+	Headers429 *StreamMarketBoardResponse429Headers
+}
+
+// GetJSON400 returns the response for an HTTP 400 `application/json` response
+func (r StreamMarketBoardResponse) GetJSON400() *BadRequest {
+	return r.JSON400
+}
+
+// GetJSON401 returns the response for an HTTP 401 `application/json` response
+func (r StreamMarketBoardResponse) GetJSON401() *Unauthorized {
+	return r.JSON401
+}
+
+// GetJSON404 returns the response for an HTTP 404 `application/json` response
+func (r StreamMarketBoardResponse) GetJSON404() *NotFound {
+	return r.JSON404
+}
+
+// GetJSON429 returns the response for an HTTP 429 `application/json` response
+func (r StreamMarketBoardResponse) GetJSON429() *TooManyRequests {
+	return r.JSON429
+}
+
+// GetJSON500 returns the response for an HTTP 500 `application/json` response
+func (r StreamMarketBoardResponse) GetJSON500() *InternalError {
+	return r.JSON500
+}
+
+// GetBody returns the raw response body bytes
+func (r StreamMarketBoardResponse) GetBody() []byte {
+	return r.Body
+}
+
+// Status returns HTTPResponse.Status
+func (r StreamMarketBoardResponse) Status() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Status
+	}
+	return http.StatusText(0)
+}
+
+// StatusCode returns HTTPResponse.StatusCode
+func (r StreamMarketBoardResponse) StatusCode() int {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.StatusCode
+	}
+	return 0
+}
+
+// ContentType is a convenience method to retrieve the Content-Type value from the HTTP response headers
+func (r StreamMarketBoardResponse) ContentType() string {
+	if r.HTTPResponse != nil {
+		return r.HTTPResponse.Header.Get("Content-Type")
+	}
+	return ""
+}
+
 // GetMarketOfferEvidenceResponse429Headers the declared response headers of an HTTP 429 response for GetMarketOfferEvidence
 type GetMarketOfferEvidenceResponse429Headers struct {
 	RetryAfter          *int
@@ -21750,6 +22033,28 @@ func (c *ClientWithResponses) GetMarketGraphWithResponse(ctx context.Context, mo
 		return nil, err
 	}
 	return ParseGetMarketGraphResponse(rsp)
+}
+
+// StreamMarketBoardWithResponse Stream the provider performance board over Server-Sent Events
+//
+// Opens a text/event-stream response carrying `event: board` frames.
+// The first frame is the present board (same shape as
+// GET /v1/market/models/{model}/board); the server then polls the newest
+// board snapshot id every 5 s and sends a new `board` frame when it
+// changes. Idle streams receive a keepalive comment every 15 s. Limits
+// are 3 concurrent streams per agent and 100 per process (429 with
+// Retry-After above). The access token is re-checked every 30 s and the
+// stream ends when the token expires or is revoked.
+//
+// Returns a wrapper object for the known response body format(s).
+//
+// Corresponds with GET /v1/market/models/{model}/stream (the `StreamMarketBoard` operationId).
+func (c *ClientWithResponses) StreamMarketBoardWithResponse(ctx context.Context, model string, params *StreamMarketBoardParams, reqEditors ...RequestEditorFn) (*StreamMarketBoardResponse, error) {
+	rsp, err := c.StreamMarketBoard(ctx, model, params, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return ParseStreamMarketBoardResponse(rsp)
 }
 
 // GetMarketOfferEvidenceWithResponse Read the evidence behind one board row
@@ -26798,6 +27103,87 @@ func ParseGetMarketGraphResponse(rsp *http.Response) (*GetMarketGraphResponse, e
 	return response, nil
 }
 
+// ParseStreamMarketBoardResponse parses an HTTP response from a StreamMarketBoardWithResponse call
+func ParseStreamMarketBoardResponse(rsp *http.Response) (*StreamMarketBoardResponse, error) {
+	bodyBytes, err := io.ReadAll(rsp.Body)
+	defer func() { _ = rsp.Body.Close() }()
+	if err != nil {
+		return nil, err
+	}
+
+	response := &StreamMarketBoardResponse{
+		Body:         bodyBytes,
+		HTTPResponse: rsp,
+	}
+
+	switch {
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 400:
+		var dest BadRequest
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON400 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 401:
+		var dest Unauthorized
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON401 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 404:
+		var dest NotFound
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON404 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
+		var dest TooManyRequests
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON429 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 500:
+		var dest InternalError
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.JSON500 = &dest
+
+	}
+
+	switch {
+	case rsp.StatusCode == 429:
+		var headers StreamMarketBoardResponse429Headers
+		if values := rsp.Header.Values("Retry-After"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "Retry-After", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.RetryAfter = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Limit"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Limit", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitLimit = &value
+		}
+		if values := rsp.Header.Values("X-RateLimit-Remaining"); len(values) > 0 {
+			var value int
+			if err := runtime.BindStyledParameterWithOptions("simple", "X-RateLimit-Remaining", values[0], &value, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationHeader, Explode: false, Required: false, Type: "integer", Format: ""}); err != nil {
+				return nil, err
+			}
+			headers.XRateLimitRemaining = &value
+		}
+		response.Headers429 = &headers
+	}
+
+	return response, nil
+}
+
 // ParseGetMarketOfferEvidenceResponse parses an HTTP response from a GetMarketOfferEvidenceWithResponse call
 func ParseGetMarketOfferEvidenceResponse(rsp *http.Response) (*GetMarketOfferEvidenceResponse, error) {
 	bodyBytes, err := io.ReadAll(rsp.Body)
@@ -30101,6 +30487,9 @@ type ServerInterface interface {
 	// GetMarketGraph Read the model → variant → offer graph
 	// (GET /v1/market/models/{model}/graph)
 	GetMarketGraph(w http.ResponseWriter, r *http.Request, model string)
+	// StreamMarketBoard Stream the provider performance board over Server-Sent Events
+	// (GET /v1/market/models/{model}/stream)
+	StreamMarketBoard(w http.ResponseWriter, r *http.Request, model string, params StreamMarketBoardParams)
 	// GetMarketOfferEvidence Read the evidence behind one board row
 	// (GET /v1/market/offers/{offer_id}/evidence)
 	GetMarketOfferEvidence(w http.ResponseWriter, r *http.Request, offerId string, params GetMarketOfferEvidenceParams)
@@ -32066,6 +32455,74 @@ func (siw *ServerInterfaceWrapper) GetMarketGraph(w http.ResponseWriter, r *http
 	handler.ServeHTTP(w, r)
 }
 
+// StreamMarketBoard operation middleware
+func (siw *ServerInterfaceWrapper) StreamMarketBoard(w http.ResponseWriter, r *http.Request) {
+
+	var err error
+	_ = err
+
+	// ------------- Path parameter "model" -------------
+	var model string
+
+	err = runtime.BindStyledParameterWithOptions("simple", "model", r.PathValue("model"), &model, runtime.BindStyledParameterOptions{ParamLocation: runtime.ParamLocationPath, Explode: false, Required: true, Type: "string", Format: "", ValueIsUnescaped: true})
+	if err != nil {
+		siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "model", Err: err})
+		return
+	}
+
+	// Parameter object where we will unmarshal all parameters from the context
+	var params StreamMarketBoardParams
+
+	// ------------- Optional query parameter "request_type" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "request_type", r.URL.Query(), &params.RequestType, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "request_type"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "request_type", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "sort" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "sort", r.URL.Query(), &params.Sort, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "sort"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "sort", Err: err})
+		}
+		return
+	}
+
+	// ------------- Optional query parameter "recipe_id" -------------
+
+	err = runtime.BindQueryParameterWithOptions("form", true, false, "recipe_id", r.URL.Query(), &params.RecipeId, runtime.BindQueryParameterOptions{Type: "string", Format: ""})
+	if err != nil {
+		var requiredError *runtime.RequiredParameterError
+		if errors.As(err, &requiredError) {
+			siw.ErrorHandlerFunc(w, r, &RequiredParamError{ParamName: "recipe_id"})
+		} else {
+			siw.ErrorHandlerFunc(w, r, &InvalidParamFormatError{ParamName: "recipe_id", Err: err})
+		}
+		return
+	}
+
+	handler := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		siw.Handler.StreamMarketBoard(w, r, model, params)
+	}))
+
+	for _, middleware := range siw.HandlerMiddlewares {
+		handler = middleware(handler)
+	}
+
+	handler.ServeHTTP(w, r)
+}
+
 // GetMarketOfferEvidence operation middleware
 func (siw *ServerInterfaceWrapper) GetMarketOfferEvidence(w http.ResponseWriter, r *http.Request) {
 
@@ -33583,6 +34040,7 @@ func HandlerWithOptions(si ServerInterface, options StdHTTPServerOptions) http.H
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/lessors/calendar", wrapper.DeclareLessorCalendarWindow)
 	m.HandleFunc(http.MethodPost+" "+options.BaseURL+"/v1/lessors/calendar/{window_id}/cancel", wrapper.CancelLessorCalendarWindow)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/market/models/{model}/board", wrapper.GetMarketBoard)
+	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/market/models/{model}/stream", wrapper.StreamMarketBoard)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/market/models/{model}/graph", wrapper.GetMarketGraph)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/market/offers/{offer_id}/evidence", wrapper.GetMarketOfferEvidence)
 	m.HandleFunc(http.MethodGet+" "+options.BaseURL+"/v1/market/models/{model}/changes", wrapper.GetMarketModelChanges)
@@ -33999,155 +34457,160 @@ var swaggerSpec = []string{
 	"RNowQBS6k+qGqULTCGsPEF96YGZ5PzdEiibG8hpnqVL8n2A1X7aNxa/VbeCz2ln8Wpa3Ha1Q9YLmfzWn",
 	"fCZu7BAH4poXuS6B9hmO8Nl7tYFk/PRX/MZokxJ3ljA7T2BV3q2LA6RbZc5DEXLn3oCcoYWkJCB+SzM6",
 	"J9dBKTQ03qLl+m5qCa3MjeaW5CNZ47N81gc2BWYVquakT7iAV+xCi19N1YVoOQhLMGeap2D3mVIxYY7b",
-	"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",
-	"//8=",
+	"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",
+	"f/3/AAAA//8=",
 }
 
 // decodeSpec returns the embedded OpenAPI spec as raw JSON bytes,

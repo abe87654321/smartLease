@@ -130,6 +130,11 @@ type Config struct {
 	// market is the B5-09 provider performance billboard read service
 	// (satisfied by *market.Service; wired in NewHandler).
 	market marketService
+	// B5-10 market board SSE stream intervals. Zero values use the
+	// production defaults (5 s poll, 15 s heartbeat, 30 s token re-check).
+	MarketStreamPollInterval      time.Duration
+	MarketStreamHeartbeatInterval time.Duration
+	MarketStreamReauthInterval    time.Duration
 
 	nodeRegistry    freeCountProvider
 	endpointService endpointService
@@ -357,6 +362,15 @@ func normalizeConfig(cfg Config) (Config, error) {
 	if cfg.CodeAttemptsPerMin <= 0 {
 		cfg.CodeAttemptsPerMin = 10
 	}
+	if cfg.MarketStreamPollInterval <= 0 {
+		cfg.MarketStreamPollInterval = 5 * time.Second
+	}
+	if cfg.MarketStreamHeartbeatInterval <= 0 {
+		cfg.MarketStreamHeartbeatInterval = 15 * time.Second
+	}
+	if cfg.MarketStreamReauthInterval <= 0 {
+		cfg.MarketStreamReauthInterval = 30 * time.Second
+	}
 	return cfg, nil
 }
 
@@ -467,33 +481,38 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 
 	mux := http.NewServeMux()
 	apiSrv := &apiServer{
-		auth:              authSvc,
-		approvals:         approvalSvc,
-		catalog:           catalog,
-		wallets:           walletSvc,
-		policies:          policySvc,
-		leases:            leaseSvc,
-		tokenflow:         cfg.tokenService,
-		routeChoice:       cfg.routeChoice,
-		market:            cfg.market,
-		nodes:             cfg.nodeRegistry,
-		endpoints:         cfg.endpointService,
-		poolkeys:          cfg.poolKeyService,
-		events:            cfg.events,
-		webhooks:          cfg.webhooks,
-		reports:           cfg.reports,
-		ask:               cfg.ask,
-		sla:               cfg.sla,
-		audit:             cfg.audit,
-		lessors:           cfg.lessor,
-		benchmarks:        cfg.benchmark,
-		marketdata:        cfg.marketdataFeed,
-		authMW:            authMW,
-		appBaseURL:        cfg.AppBaseURL,
-		devFakePayments:   cfg.DevFakePayments,
-		now:               cfg.Now,
-		minSlotHours:      cfg.MinSlotHours,
-		perfProbeAgentIDs: cfg.PerfProbeAgentIDs,
+		auth:                  authSvc,
+		approvals:             approvalSvc,
+		catalog:               catalog,
+		wallets:               walletSvc,
+		policies:              policySvc,
+		leases:                leaseSvc,
+		tokenflow:             cfg.tokenService,
+		routeChoice:           cfg.routeChoice,
+		market:                cfg.market,
+		marketStreams:         newMarketStreamLimiter(marketStreamMaxTotal, marketStreamMaxPerAgent),
+		marketStreamPoll:      cfg.MarketStreamPollInterval,
+		marketStreamHeartbeat: cfg.MarketStreamHeartbeatInterval,
+		marketStreamReauth:    cfg.MarketStreamReauthInterval,
+		nodes:                 cfg.nodeRegistry,
+		endpoints:             cfg.endpointService,
+		poolkeys:              cfg.poolKeyService,
+		events:                cfg.events,
+		webhooks:              cfg.webhooks,
+		reports:               cfg.reports,
+		ask:                   cfg.ask,
+		sla:                   cfg.sla,
+		audit:                 cfg.audit,
+		lessors:               cfg.lessor,
+		benchmarks:            cfg.benchmark,
+		marketdata:            cfg.marketdataFeed,
+		authMW:                authMW,
+		logger:                cfg.Logger,
+		appBaseURL:            cfg.AppBaseURL,
+		devFakePayments:       cfg.DevFakePayments,
+		now:                   cfg.Now,
+		minSlotHours:          cfg.MinSlotHours,
+		perfProbeAgentIDs:     cfg.PerfProbeAgentIDs,
 	}
 	api.HandlerWithOptions(apiSrv, api.StdHTTPServerOptions{
 		BaseRouter:       mux,
@@ -519,33 +538,38 @@ func badRequest(detail string) apierr.Error {
 }
 
 type apiServer struct {
-	auth              *auth.Service
-	approvals         *approval.Service
-	catalog           *pricing.Catalog
-	wallets           *wallet.Service
-	policies          *policy.Service
-	leases            leaseService
-	tokenflow         tokenflowService
-	routeChoice       routeChoiceService
-	market            marketService
-	nodes             freeCountProvider
-	endpoints         endpointService
-	poolkeys          poolKeyService
-	events            eventService
-	webhooks          webhookService
-	reports           reportService
-	ask               reportAskService
-	sla               slaService
-	audit             auditService
-	lessors           lessorService
-	benchmarks        benchmarkService
-	marketdata        marketDataService
-	authMW            *auth.Middleware
-	appBaseURL        string
-	devFakePayments   bool
-	now               func() time.Time
-	minSlotHours      int
-	perfProbeAgentIDs map[string]struct{}
+	auth                  *auth.Service
+	approvals             *approval.Service
+	catalog               *pricing.Catalog
+	wallets               *wallet.Service
+	policies              *policy.Service
+	leases                leaseService
+	tokenflow             tokenflowService
+	routeChoice           routeChoiceService
+	market                marketService
+	marketStreams         *marketStreamLimiter
+	marketStreamPoll      time.Duration
+	marketStreamHeartbeat time.Duration
+	marketStreamReauth    time.Duration
+	nodes                 freeCountProvider
+	endpoints             endpointService
+	poolkeys              poolKeyService
+	events                eventService
+	webhooks              webhookService
+	reports               reportService
+	ask                   reportAskService
+	sla                   slaService
+	audit                 auditService
+	lessors               lessorService
+	benchmarks            benchmarkService
+	marketdata            marketDataService
+	authMW                *auth.Middleware
+	logger                *slog.Logger
+	appBaseURL            string
+	devFakePayments       bool
+	now                   func() time.Time
+	minSlotHours          int
+	perfProbeAgentIDs     map[string]struct{}
 }
 
 func (s *apiServer) clock() time.Time {

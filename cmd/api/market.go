@@ -6,9 +6,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
+	"sync"
+	"time"
 
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
@@ -311,6 +317,251 @@ func (s *apiServer) GetMarketOfferEvidence(w http.ResponseWriter, r *http.Reques
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, marketEvidenceToAPI(res))
+}
+
+const (
+	// B5-10 live board stream limits (docs/PERFORMANCE-BILLBOARD-BUILD.md):
+	// 3 concurrent streams per agent and 100 per process.
+	marketStreamMaxPerAgent = 3
+	marketStreamMaxTotal    = 100
+)
+
+// marketStreamLimiter bounds concurrent market board SSE streams per agent
+// and per process (one limiter per apiServer).
+type marketStreamLimiter struct {
+	total       chan struct{}
+	maxPerAgent int
+	mu          sync.Mutex
+	agentCounts map[string]int
+}
+
+func newMarketStreamLimiter(maxTotal, maxPerAgent int) *marketStreamLimiter {
+	if maxTotal <= 0 {
+		maxTotal = marketStreamMaxTotal
+	}
+	if maxPerAgent <= 0 {
+		maxPerAgent = marketStreamMaxPerAgent
+	}
+	return &marketStreamLimiter{
+		total: make(chan struct{}, maxTotal), maxPerAgent: maxPerAgent,
+		agentCounts: make(map[string]int),
+	}
+}
+
+func (l *marketStreamLimiter) acquire(agentID string) bool {
+	if l == nil {
+		return false
+	}
+	select {
+	case l.total <- struct{}{}:
+	default:
+		return false
+	}
+	l.mu.Lock()
+	if l.agentCounts[agentID] >= l.maxPerAgent {
+		l.mu.Unlock()
+		<-l.total
+		return false
+	}
+	l.agentCounts[agentID]++
+	l.mu.Unlock()
+	return true
+}
+
+func (l *marketStreamLimiter) release(agentID string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	if n := l.agentCounts[agentID]; n <= 1 {
+		delete(l.agentCounts, agentID)
+	} else {
+		l.agentCounts[agentID] = n - 1
+	}
+	l.mu.Unlock()
+	<-l.total
+}
+
+func newestMarketSnapshotID(res market.BoardResult) int64 {
+	var newest int64
+	for _, v := range res.Variants {
+		if v.SnapshotID > newest {
+			newest = v.SnapshotID
+		}
+	}
+	return newest
+}
+
+func writeMarketBoardSSEEvent(w io.Writer, res market.BoardResult) error {
+	data, err := json.Marshal(marketBoardToAPI(res))
+	if err != nil {
+		return err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "id: %d\nevent: board\n", newestMarketSnapshotID(res))
+	normalized := strings.NewReplacer("\r\n", "\n", "\r", "\n").Replace(string(data))
+	for _, line := range strings.Split(normalized, "\n") {
+		b.WriteString("data: ")
+		b.WriteString(line)
+		b.WriteByte('\n')
+	}
+	b.WriteByte('\n')
+	_, err = io.WriteString(w, b.String())
+	return err
+}
+
+// StreamMarketBoard implements GET /v1/market/models/{model}/stream as a
+// Server-Sent Events stream following StreamEvents: the present board is
+// sent as event `board`, the newest snapshot id is polled every 5 s and a new
+// board event is sent only when it changes, keepalive comments go out every
+// 15 s, the access token is re-checked every 30 s and the stream ends when
+// the token expires, is revoked, or the client disconnects. Stream counts are
+// capped at 3 per agent and 100 per process (429 with Retry-After).
+func (s *apiServer) StreamMarketBoard(w http.ResponseWriter, r *http.Request, model string, params api.StreamMarketBoardParams) {
+	p, ok := auth.PrincipalFromContext(r.Context())
+	if !ok {
+		apierr.WriteError(w, apierr.New(apierr.CodeUnauthenticated, "authentication required"))
+		return
+	}
+	if s.market == nil || s.marketStreams == nil {
+		apierr.WriteError(w, apierr.New(apierr.CodeInternal, apierr.InternalDetail))
+		return
+	}
+	var streamCtx context.Context
+	var cancel context.CancelFunc
+	if !p.ExpiresAt.IsZero() {
+		remaining := p.ExpiresAt.Sub(s.clock())
+		if remaining <= 0 {
+			apierr.WriteError(w, apierr.New(apierr.CodeTokenExpired, "access token expired"))
+			return
+		}
+		streamCtx, cancel = context.WithTimeout(r.Context(), remaining)
+	} else {
+		streamCtx, cancel = context.WithCancel(r.Context())
+	}
+	defer cancel()
+
+	if !s.marketStreams.acquire(p.AgentID) {
+		// Advisory minimum backoff: the limiter cannot know when an existing
+		// stream closes, so clients should wait after this hint.
+		w.Header().Set("Retry-After", "5")
+		apierr.WriteError(w, apierr.New(apierr.CodeRateLimited, "too many concurrent market streams", "retry after 5 s"))
+		return
+	}
+	defer s.marketStreams.release(p.AgentID)
+
+	q := market.BoardQuery{WalletID: p.WalletID, Model: model}
+	if params.RequestType != nil {
+		q.RequestType = string(*params.RequestType)
+	}
+	if params.Sort != nil {
+		q.Sort = string(*params.Sort)
+	}
+	if params.RecipeId != nil {
+		q.RecipeID = *params.RecipeId
+	}
+	res, err := s.market.Board(streamCtx, q)
+	if err != nil {
+		writeMarketError(w, err)
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	if err := rc.SetWriteDeadline(time.Time{}); err != nil && s.logger != nil {
+		// The server has a 30 s WriteTimeout; failing to clear it would cut
+		// long-lived streams. Surface the diagnostic without failing clients
+		// whose ResponseWriter does not support deadlines (e.g. test fakes).
+		s.logger.Warn("market stream: could not clear write deadline", "error", err)
+	}
+	h := w.Header()
+	h.Set("Content-Type", "text/event-stream; charset=utf-8")
+	h.Set("Cache-Control", "no-cache, no-store")
+	h.Set("Connection", "keep-alive")
+	h.Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+	flush := func() error {
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+			return nil
+		}
+		return rc.Flush()
+	}
+	if err := writeSSEComment(w, "connected"); err != nil {
+		return
+	}
+	if err := flush(); err != nil {
+		return
+	}
+	lastSnapshotID := newestMarketSnapshotID(res)
+	if err := writeMarketBoardSSEEvent(w, res); err != nil {
+		return
+	}
+	if err := flush(); err != nil {
+		return
+	}
+
+	poll := s.marketStreamPoll
+	if poll <= 0 {
+		poll = 5 * time.Second
+	}
+	heartbeat := s.marketStreamHeartbeat
+	if heartbeat <= 0 {
+		heartbeat = 15 * time.Second
+	}
+	reauth := s.marketStreamReauth
+	if reauth <= 0 {
+		reauth = 30 * time.Second
+	}
+	pollTicker := time.NewTicker(poll)
+	defer pollTicker.Stop()
+	heartbeatTicker := time.NewTicker(heartbeat)
+	defer heartbeatTicker.Stop()
+	reauthTicker := time.NewTicker(reauth)
+	defer reauthTicker.Stop()
+	authorized := func() bool {
+		if s.authMW == nil {
+			return true
+		}
+		_, err := s.authMW.CheckToken(streamCtx, r)
+		return err == nil
+	}
+
+	for {
+		select {
+		case <-streamCtx.Done():
+			return
+		case <-pollTicker.C:
+			if !authorized() {
+				return
+			}
+			next, err := s.market.Board(streamCtx, q)
+			if err != nil {
+				return
+			}
+			newest := newestMarketSnapshotID(next)
+			if newest == lastSnapshotID {
+				continue
+			}
+			lastSnapshotID = newest
+			if err := writeMarketBoardSSEEvent(w, next); err != nil {
+				return
+			}
+			if err := flush(); err != nil {
+				return
+			}
+		case <-reauthTicker.C:
+			if !authorized() {
+				return
+			}
+		case <-heartbeatTicker.C:
+			if err := writeSSEComment(w, "keepalive"); err != nil {
+				return
+			}
+			if err := flush(); err != nil {
+				return
+			}
+		}
+	}
 }
 
 // GetMarketModelChanges implements GET /v1/market/models/{model}/changes.

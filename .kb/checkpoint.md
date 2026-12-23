@@ -57,3 +57,5 @@
 - 旧 `token-contract/1.0` 已故意不兼容（owner scheme C 决定）；如 109 开发库里有 1.0 token contract 数据，需清理或重建。
 
 - **B5-09 done (this commit)**: market read API (Board/Graph/Evidence/Changes) in internal/market + cmd/api/market.go + additive OpenAPI; security-reviewer PASS WITH FINDINGS (1 MEDIUM fixed: CI-gated TestInt_MarketReadQueriesRegionScoped PASS on fresh remote PG15; 2 LOW fixed; 1 cosmetic LOW ruled); local gofmt/vet/staticcheck/unit/security/compile/redocly lint green. Next build task: B5-10 live stream.
+
+- **B5-10 done (this commit)**: GET /v1/market/models/{model}/stream SSE live board stream (initial board event, 5s snapshot-id poll, 15s heartbeat, 30s token re-check, 3/agent + 100/process limiter with 429 Retry-After, write-deadline clear, expiry/revoked/frozen/disconnect end + slot release) in cmd/api/market.go + OpenAPI; security-reviewer PASS WITH FINDINGS (2 LOW fixed, 4 test gaps closed); local gofmt/vet/staticcheck/unit/security/compile/redocly green. Next build task: B5-12 sessions follow choice (B5-11 already done).
