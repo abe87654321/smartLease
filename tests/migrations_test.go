@@ -1359,8 +1359,9 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 		t.Fatalf("0045 lease_app wallet_topups insert=%v update=%v delete=%v, want insert true, update/delete false", wtInsert, wtUpdate, wtDelete)
 	}
 	// A wallet inserted after the migration gets its opening row via trigger.
+	mustExec(t, ctx, db, `INSERT INTO users (id, created_at) VALUES ('u_45_open', '2026-01-01T00:00:00Z')`)
 	mustExec(t, ctx, db, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
-		VALUES ('w_45_open', 'u_1', 'cn-gd', 'CNY', 12.5, 2.5)`)
+		VALUES ('w_45_open', 'u_45_open', 'cn-gd', 'CNY', 12.5, 2.5)`)
 	var openAmount string
 	if err := db.QueryRowContext(ctx, `SELECT amount::text FROM wallet_topups WHERE wallet_id = 'w_45_open' AND kind = 'opening'`).Scan(&openAmount); err != nil || openAmount != "15.000000" {
 		t.Fatalf("0045 trigger opening amount = %q err=%v, want 15.000000", openAmount, err)
