@@ -36,14 +36,22 @@ func TestLogNotifierAndServiceRouting(t *testing.T) {
 		t.Fatalf("Notify log: %v", err)
 	}
 	out := buf.String()
-	for _, want := range []string{"notify: message", "w_1", "homebot:feishu-xxx", "reports.nightly", "Daily summary", "# Summary"} {
+	for _, want := range []string{"notify: message", "w_1", "homebot:[redacted]", "reports.nightly", "Daily summary", "# Summary"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("log output missing %q: %s", want, out)
 		}
 	}
-	// webhook: channel without a configured webhook notifier fails closed.
-	if err := svc.Notify(context.Background(), Message{ChannelRef: "webhook:https://hooks.example.test/x"}); err == nil {
+	if strings.Contains(out, "feishu-xxx") {
+		t.Fatalf("log output leaked the raw channel_ref: %s", out)
+	}
+	// webhook: channel without a configured webhook notifier fails closed
+	// without echoing the secret-bearing URL in the error.
+	err = svc.Notify(context.Background(), Message{ChannelRef: "webhook:https://hooks.example.test/services/T1/B2/secret-path"})
+	if err == nil {
 		t.Fatal("webhook channel succeeded without webhook notifier")
+	}
+	if strings.Contains(err.Error(), "secret-path") {
+		t.Fatalf("error leaked the webhook URL path: %v", err)
 	}
 }
 
@@ -104,6 +112,26 @@ func TestWebhookNotifierValidatesPostsAndRejectsSSRF(t *testing.T) {
 	// Non-webhook channel is refused by the webhook notifier itself.
 	if err := n.Notify(context.Background(), Message{ChannelRef: "homebot:x"}); err == nil {
 		t.Fatal("non-webhook channel accepted by WebhookNotifier")
+	}
+}
+
+func TestMaskChannelRefHidesSecrets(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", ""},
+		{"homebot:feishu-xxx", "homebot:[redacted]"},
+		{"webhook:https://hooks.example.test/services/T1/B2/secret?token=abc", "webhook:https://hooks.example.test/[redacted]"},
+		{"webhook:http://127.0.0.1/x", "webhook:http://127.0.0.1/[redacted]"},
+		{"webhook:not-a-url", "webhook:[redacted]"},
+		{"raw-token-without-scheme", "[redacted]"},
+	}
+	for _, tc := range cases {
+		if got := MaskChannelRef(tc.in); got != tc.want {
+			t.Errorf("MaskChannelRef(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if strings.Contains(MaskChannelRef(tc.in), "secret") || strings.Contains(MaskChannelRef(tc.in), "feishu-xxx") ||
+			strings.Contains(MaskChannelRef(tc.in), "raw-token") {
+			t.Errorf("MaskChannelRef(%q) leaked secret content: %q", tc.in, MaskChannelRef(tc.in))
+		}
 	}
 }
 

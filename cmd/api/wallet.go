@@ -115,6 +115,12 @@ func (s *apiServer) TopupWallet(w http.ResponseWriter, r *http.Request, params a
 	// its current policy has topup.enabled and the amount is <= max_topup in
 	// the policy/wallet currency. Missing/disabled/over-limit policy fails
 	// closed to human approval before any payment rail or wallet write.
+	//
+	// Check-then-rail window (accepted, DECISIONS item-2 security review): a
+	// concurrent owner-approved policy change that disables top-up between
+	// this read and Topup can let one in-flight request through, bounded by
+	// the prior policy's max_topup; the dev-only Fake rail remains gated by
+	// DEV_FAKE_PAYMENTS and production rails require a human-approved task.
 	if !s.topupAllowedByPolicy(r.Context(), p.AgentID, amount) {
 		apierr.WriteError(w, apierr.New(apierr.CodeHumanApprovalRequired,
 			"top-up requires human approval under the current policy",

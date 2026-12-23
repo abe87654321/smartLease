@@ -128,6 +128,119 @@ func TestInt_MigrationOfferPlacementTargetNode(t *testing.T) {
 	}
 }
 
+// TestInt_MigrationPlacementLocksNodesBeforeLease pins the node -> lease lock
+// order of the offer-acceptance path. While an outage-style holder holds the
+// source node row (the first node in sorted id order), RequestMigration must
+// block on that node BEFORE taking the lease row; a concurrent FOR UPDATE
+// NOWAIT on the lease therefore succeeds. If RequestMigration took the lease
+// lock first (the pre-fix lease -> node order), the NOWAIT would fail and a
+// concurrent outage-offer sweep could deadlock it.
+func TestInt_MigrationPlacementLocksNodesBeforeLease(t *testing.T) {
+	ctx := context.Background()
+	pool := openLeaseTestPool(t)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	t0 := time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC)
+	outageExec(t, ctx, pool, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT DO NOTHING`)
+	userID, walletID, agentID := "u_migc_"+suffix, "w_migc_"+suffix, "ag_migc_"+suffix
+	outageExec(t, ctx, pool, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, userID, t0)
+	outageExec(t, ctx, pool, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held) VALUES ($1, $2, 'cn-gd', 'CNY', 0, 0)`, walletID, userID)
+	outageExec(t, ctx, pool, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'mig lock test', '\x03', $3, 'active', $4)`, agentID, walletID, "ed25519:migc"+suffix, t0)
+	sourceID, targetID := "nd_migc_src_"+suffix, "nd_migc_tgt_"+suffix
+	fp := migrationCertFP
+	outageExec(t, ctx, pool, `INSERT INTO nodes (id, region_id, node_class, location_class, trust, cert_fp, status, last_heartbeat)
+		VALUES ($1, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $2, 'offline', $5),
+		       ($3, 'cn-gd', 'dgx-spark-128g', 'same_city', 'platform', $4, 'available', $6)`,
+		sourceID, fp("csrc"+suffix), targetID, fp("ctgt"+suffix), t0, t0.Add(59*time.Minute))
+	lt, ct := "ls_migc"+suffix, "ct_migc"+suffix
+	body, hash := outageContract(t, walletID, agentID, ct, "dgx-spark-128g", t0, 0)
+	outageExec(t, ctx, pool, `INSERT INTO leases
+		(id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status, period_start, period_end, version, created_at)
+		VALUES ($1, $2, $3, 'cn-gd', $4, $5, 'active', 'ok', $6, $7, 0, $6)`,
+		lt, walletID, agentID, sourceID, ct, t0, t0.Add(24*time.Hour))
+	outageExec(t, ctx, pool, `INSERT INTO contracts (id, lease_id, kind, wallet_id, agent_id, region_id, body, body_hash)
+		VALUES ($1, $2, 'lease', $3, $4, 'cn-gd', $5::jsonb, $6)`,
+		ct, lt, walletID, agentID, string(body), hash)
+	clock := t0.Add(60 * time.Minute)
+	svc, err := lease.NewRenewalService(pool, pricing.DefaultCatalog(), lease.Config{
+		AppBaseURL: "https://app.ql.example", Now: func() time.Time { return clock },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RunOutageMigrationOffers(ctx); err != nil {
+		t.Fatalf("RunOutageMigrationOffers: %v", err)
+	}
+
+	// Simulate the outage-offer worker holding the source node row FOR UPDATE.
+	blocker, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = blocker.Rollback(ctx) }()
+	var lockedID string
+	if err := blocker.QueryRow(ctx, `SELECT id FROM nodes WHERE id = $1 FOR UPDATE`, sourceID).Scan(&lockedID); err != nil || lockedID != sourceID {
+		t.Fatalf("block source node: id=%q err=%v", lockedID, err)
+	}
+
+	type migResult struct {
+		res lease.TransitionResult
+		err error
+	}
+	done := make(chan migResult, 1)
+	runCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	go func() {
+		res, err := svc.RequestMigration(runCtx, lt, agentID)
+		done <- migResult{res: res, err: err}
+	}()
+
+	// Wait until RequestMigration is actually blocked on a lock.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var waiting int
+		if err := pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock' AND pid <> pg_backend_pid()`).Scan(&waiting); err != nil {
+			t.Fatalf("poll pg_stat_activity: %v", err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("RequestMigration did not block on the held source node row")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	// The lease row must still be unlocked: RequestMigration took the node
+	// lock attempt first (node -> lease), not the lease lock first.
+	probe, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probeID string
+	if err := probe.QueryRow(ctx, `SELECT id FROM leases WHERE id = $1 FOR UPDATE NOWAIT`, lt).Scan(&probeID); err != nil {
+		t.Fatalf("lease row was already locked while RequestMigration waits on the node: %v", err)
+	}
+	_ = probe.Rollback(ctx)
+
+	// Releasing the node lets the node-first placement proceed to completion.
+	if err := blocker.Rollback(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("RequestMigration after release: %v", got.err)
+		}
+		if got.res.EventType != "lease.migrated" || got.res.Version != 2 {
+			t.Fatalf("RequestMigration result = %+v, want lease.migrated version 2", got.res)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("RequestMigration did not complete after the node lock was released")
+	}
+}
+
 func TestInt_MigrationOfferPlacementBlockedWhenTargetUnavailable(t *testing.T) {
 	ctx := context.Background()
 	pool := openLeaseTestPool(t)

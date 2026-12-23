@@ -95,7 +95,7 @@ func runNotifyNightlyTick(
 			}
 			if err := notifier.Notify(ctx, msg); err != nil {
 				logger.Error("notify.nightly delivery failed",
-					"wallet_id", ch.WalletID, "channel_ref", ch.ChannelRef, "local_date", localDate, "error", err)
+					"wallet_id", ch.WalletID, "channel_ref", notify.MaskChannelRef(ch.ChannelRef), "local_date", localDate, "error", err)
 				failures = append(failures, fmt.Errorf("wallet %s: notify: %w", ch.WalletID, err))
 				continue
 			}
@@ -105,7 +105,7 @@ func runNotifyNightlyTick(
 			}
 			logger.Info("notify.nightly delivered",
 				"wallet_id", ch.WalletID,
-				"channel_ref", ch.ChannelRef,
+				"channel_ref", notify.MaskChannelRef(ch.ChannelRef),
 				"local_date", localDate,
 				"event", "reports.nightly",
 				"bytes", len(md))

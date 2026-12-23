@@ -422,8 +422,17 @@ func (s *Service) RequestRenewal(ctx context.Context, leaseID, agentID string) (
 	return res, nil
 }
 
-// RequestMigration records a lessee-requested migration offer for an active
-// lease. Re-placement itself remains the platform migration flow (A2-05).
+// RequestMigration accepts a pending same-region migration offer when one
+// exists (placing the lease on the offered target node) or records a
+// lessee-requested migration offer for an active lease as before.
+//
+// Lock order: when a pending offer exists the node rows are locked (sorted id
+// order) BEFORE the lease row — the same node -> lease order used by the
+// outage-offer worker and the other node control paths — so a concurrent
+// offer sweep and placement request cannot deadlock. The initial lease and
+// offer reads are lock-free; if an offer appears between the read and the
+// lease lock, the transaction rolls back and retries through the node-first
+// path.
 func (s *Service) RequestMigration(ctx context.Context, leaseID, agentID string) (TransitionResult, error) {
 	leaseID = strings.TrimSpace(leaseID)
 	agentID = strings.TrimSpace(agentID)
@@ -431,48 +440,76 @@ func (s *Service) RequestMigration(ctx context.Context, leaseID, agentID string)
 		return TransitionResult{}, fmt.Errorf("%w: lease_id and agent_id are required", ErrInvalidInput)
 	}
 	now := s.now().UTC()
-	tx, err := s.db.Begin(ctx)
-	if err != nil {
-		return TransitionResult{}, err
-	}
-	defer func() { _ = tx.Rollback(ctx) }()
-	q := db.New(tx)
-	pre, err := q.GetLeaseByID(ctx, leaseID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
+	const maxAttempts = 3
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		tx, err := s.db.Begin(ctx)
+		if err != nil {
+			return TransitionResult{}, err
+		}
+		q := db.New(tx)
+		pre, err := q.GetLeaseByID(ctx, leaseID)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return TransitionResult{}, ErrLeaseNotFound
+			}
+			return TransitionResult{}, err
+		}
+		if pre.AgentID != agentID {
+			_ = tx.Rollback(ctx)
 			return TransitionResult{}, ErrLeaseNotFound
 		}
-		return TransitionResult{}, err
-	}
-	if pre.AgentID != agentID {
-		return TransitionResult{}, ErrLeaseNotFound
-	}
-	row, err := q.GetLeaseByIDForUpdate(ctx, leaseID)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return TransitionResult{}, ErrLeaseNotFound
+		offer, err := q.FindPendingMigrationOfferForLease(ctx, pre.ID)
+		if err == nil {
+			tr, err := s.acceptPendingMigrationOffer(ctx, tx, q, pre, offer, now)
+			if err != nil {
+				_ = tx.Rollback(ctx)
+				return TransitionResult{}, err
+			}
+			if err := tx.Commit(ctx); err != nil {
+				return TransitionResult{}, err
+			}
+			return tr, nil
 		}
-		return TransitionResult{}, err
-	}
-	if tr, handled, err := s.acceptPendingMigrationOffer(ctx, tx, q, pre, now); err != nil {
-		return TransitionResult{}, err
-	} else if handled {
+		if !errors.Is(err, pgx.ErrNoRows) {
+			_ = tx.Rollback(ctx)
+			return TransitionResult{}, err
+		}
+		// No pending offer: lock the lease only and record the lessee
+		// migration offer.
+		row, err := q.GetLeaseByIDForUpdate(ctx, leaseID)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return TransitionResult{}, ErrLeaseNotFound
+			}
+			return TransitionResult{}, err
+		}
+		// An offer may have been committed between the lock-free read and the
+		// lease lock. Do not lock nodes while holding the lease: roll back and
+		// retry via the node-first offer path.
+		if _, err := q.FindPendingMigrationOfferForLease(ctx, leaseID); err == nil {
+			_ = tx.Rollback(ctx)
+			continue
+		} else if !errors.Is(err, pgx.ErrNoRows) {
+			_ = tx.Rollback(ctx)
+			return TransitionResult{}, err
+		}
+		if row.State != StateActive {
+			_ = tx.Rollback(ctx)
+			return TransitionResult{}, ErrInvalidStateTransition
+		}
+		tr, err := transitionLocked(ctx, tx, row, TriggerMigrationOffered, "", nil, now)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			return TransitionResult{}, err
+		}
 		if err := tx.Commit(ctx); err != nil {
 			return TransitionResult{}, err
 		}
 		return tr, nil
 	}
-	if row.State != StateActive {
-		return TransitionResult{}, ErrInvalidStateTransition
-	}
-	tr, err := transitionLocked(ctx, tx, row, TriggerMigrationOffered, "", nil, now)
-	if err != nil {
-		return TransitionResult{}, err
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return TransitionResult{}, err
-	}
-	return tr, nil
+	return TransitionResult{}, ErrVersionConflict
 }
 
 // Cancel settles the open hold with the cancel minimum-billable rule and
