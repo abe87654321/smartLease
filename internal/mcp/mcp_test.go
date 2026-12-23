@@ -161,6 +161,7 @@ func TestMCPListsDESIGN102ToolsAndResources(t *testing.T) {
 		"endpoint.get", "endpoint.key_create", "endpoint.key_revoke",
 		"wallet.get", "wallet.topup_quote", "policy.get", "policy.propose",
 		"reports.summary", "reports.query", "events.poll", "audit.export",
+		"market.board", "market.changes", "route.get", "route.history", "route.set",
 	}
 	if strings.Join(namesSorted(got), ",") != strings.Join(namesSorted(want), ",") {
 		t.Fatalf("tools = %v\nwant    %v", namesSorted(got), namesSorted(want))
@@ -526,6 +527,167 @@ func TestMCPToolsFlowAllDESIGN102Tools(t *testing.T) {
 		!strings.Contains(auditReqs[0].RawQuery, "agent=ag_mcp") ||
 		!strings.Contains(auditReqs[0].RawQuery, "limit=10") {
 		t.Errorf("audit request = %+v", auditReqs)
+	}
+}
+
+func TestMCPMarketAndRouteTools(t *testing.T) {
+	fake := newFakeMCPAPI(t, testNow)
+	srv := newTestServer(t, fake, true)
+	cs := connectInMemory(t, srv)
+
+	// market.board
+	_, board := callToolOK(t, cs, "market.board", map[string]any{
+		"model": "DeepSeek-V4.1-Flash", "request_type": "coding", "sort": "slow_case",
+	})
+	if board["model"] != "DeepSeek-V4.1-Flash" {
+		t.Fatalf("market.board = %v", board)
+	}
+	reqs := fake.take()
+	if len(reqs) != 1 || reqs[0].Path != "/v1/market/models/DeepSeek-V4.1-Flash/board" ||
+		reqs[0].RawQuery != "request_type=coding&sort=slow_case" {
+		t.Fatalf("market.board requests = %+v", reqs)
+	}
+
+	// market.changes
+	_, changes := callToolOK(t, cs, "market.changes", map[string]any{
+		"model": "DeepSeek-V4.1-Flash", "request_type": "chat", "limit": 2,
+	})
+	if changes["model"] != "DeepSeek-V4.1-Flash" {
+		t.Fatalf("market.changes = %v", changes)
+	}
+	if got := len(changes["changes"].([]any)); got != 1 {
+		t.Fatalf("market.changes rows = %d, want 1", got)
+	}
+	reqs = fake.take()
+	if len(reqs) != 1 || reqs[0].Path != "/v1/market/models/DeepSeek-V4.1-Flash/changes" ||
+		reqs[0].RawQuery != "request_type=chat&limit=2" {
+		t.Fatalf("market.changes requests = %+v", reqs)
+	}
+
+	// route.get default choice.
+	_, pref := callToolOK(t, cs, "route.get", map[string]any{"contract_id": "ct_mcp"})
+	if pref["contract_id"] != "ct_mcp" || pref["mode"] != "default" || pref["version"] != float64(0) {
+		t.Fatalf("route.get default = %v", pref)
+	}
+	fake.take()
+
+	// route.set pinned fetches the current version, then PUTs with a fresh
+	// idempotency key and no lock field.
+	_, pinned := callToolOK(t, cs, "route.set", map[string]any{
+		"contract_id": "ct_mcp", "mode": "pinned", "offer_id": "of_a",
+		"fallback": "stop", "note": "prefer A",
+	})
+	if pinned["mode"] != "pinned" || pinned["offer_id"] != "of_a" ||
+		pinned["fallback"] != "stop" || pinned["owner_locked"] != false || pinned["version"] != float64(1) {
+		t.Fatalf("route.set pinned = %v", pinned)
+	}
+	reqs = fake.take()
+	if len(reqs) != 2 || reqs[0].Method != http.MethodGet ||
+		reqs[0].Path != "/v1/token-contracts/ct_mcp/route-preference" ||
+		reqs[1].Method != http.MethodPut ||
+		reqs[1].Path != "/v1/token-contracts/ct_mcp/route-preference" {
+		t.Fatalf("route.set pinned requests = %+v", reqs)
+	}
+	if reqs[1].IdempotencyKey == "" {
+		t.Fatal("route.set PUT missing Idempotency-Key")
+	}
+	var putBody map[string]any
+	if err := json.Unmarshal(reqs[1].Body, &putBody); err != nil {
+		t.Fatalf("decode route.set body: %v", err)
+	}
+	if putBody["mode"] != "pinned" || putBody["offer_id"] != "of_a" ||
+		putBody["fallback"] != "stop" || putBody["note"] != "prefer A" ||
+		putBody["expected_version"] != float64(0) {
+		t.Fatalf("route.set pinned body = %v", putBody)
+	}
+	for _, forbidden := range []string{"owner_locked", "locked", "lock"} {
+		if _, ok := putBody[forbidden]; ok {
+			t.Fatalf("route.set body carries lock field %q: %v", forbidden, putBody)
+		}
+	}
+
+	// route.get returns the saved choice.
+	_, saved := callToolOK(t, cs, "route.get", map[string]any{"contract_id": "ct_mcp"})
+	if saved["mode"] != "pinned" || saved["offer_id"] != "of_a" || saved["version"] != float64(1) {
+		t.Fatalf("route.get saved = %v", saved)
+	}
+	fake.take()
+
+	// route.set auto with an explicit expected_version skips the GET.
+	_, auto := callToolOK(t, cs, "route.set", map[string]any{
+		"contract_id": "ct_mcp", "mode": "auto", "expected_version": 1,
+	})
+	if auto["mode"] != "auto" || auto["version"] != float64(2) || auto["offer_id"] != nil {
+		t.Fatalf("route.set auto = %v", auto)
+	}
+	reqs = fake.take()
+	if len(reqs) != 1 || reqs[0].Method != http.MethodPut {
+		t.Fatalf("route.set auto requests = %+v, want PUT only", reqs)
+	}
+	var autoBody map[string]any
+	if err := json.Unmarshal(reqs[0].Body, &autoBody); err != nil {
+		t.Fatalf("decode auto body: %v", err)
+	}
+	if autoBody["mode"] != "auto" || autoBody["expected_version"] != float64(1) {
+		t.Fatalf("route.set auto body = %v", autoBody)
+	}
+	if _, ok := autoBody["offer_id"]; ok {
+		t.Fatalf("route.set auto body must omit offer_id: %v", autoBody)
+	}
+
+	// route.history single page and --all (all=true pages to completion).
+	_, page := callToolOK(t, cs, "route.history", map[string]any{"contract_id": "ct_mcp"})
+	if page["contract_id"] != "ct_mcp" || page["has_more"] != true || len(page["changes"].([]any)) != 1 {
+		t.Fatalf("route.history page = %v", page)
+	}
+	fake.take()
+	_, all := callToolOK(t, cs, "route.history", map[string]any{"contract_id": "ct_mcp", "all": true})
+	if all["has_more"] != false || len(all["changes"].([]any)) != 2 {
+		t.Fatalf("route.history all = %v", all)
+	}
+	reqs = fake.take()
+	if len(reqs) != 2 || reqs[0].RawQuery != "" || reqs[1].RawQuery != "before=10" {
+		t.Fatalf("route.history all requests = %+v", reqs)
+	}
+
+	// Validation and API errors are machine-readable tool errors.
+	status, env := callToolError(t, cs, "route.get", map[string]any{"contract_id": " "})
+	if status != http.StatusBadRequest || env.Error.Code == "" {
+		t.Fatalf("route.get blank contract error = %d %+v", status, env)
+	}
+	status, env = callToolError(t, cs, "route.set", map[string]any{"contract_id": "ct_locked", "mode": "auto"})
+	if status != http.StatusForbidden || env.Error.Code != apierr.CodeHumanApprovalRequired {
+		t.Fatalf("route.set locked error = %d %+v", status, env)
+	}
+	status, env = callToolError(t, cs, "route.set", map[string]any{"contract_id": "ct_mcp", "mode": "pinned"})
+	if status != http.StatusBadRequest || env.Error.Code == "" {
+		t.Fatalf("route.set pinned without offer error = %d %+v", status, env)
+	}
+	status, env = callToolError(t, cs, "market.board", map[string]any{"model": ""})
+	if status != http.StatusBadRequest || env.Error.Code == "" {
+		t.Fatalf("market.board missing model error = %d %+v", status, env)
+	}
+	status, env = callToolError(t, cs, "market.changes", map[string]any{"model": "M", "limit": 101})
+	if status != http.StatusBadRequest || env.Error.Code == "" {
+		t.Fatalf("market.changes bad limit error = %d %+v", status, env)
+	}
+
+	// No route tool schema exposes lock fields.
+	tools, err := cs.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListTools: %v", err)
+	}
+	for _, tool := range tools.Tools {
+		if tool.Name != "route.set" {
+			continue
+		}
+		raw, _ := json.Marshal(tool.InputSchema)
+		lower := strings.ToLower(string(raw))
+		for _, forbidden := range []string{"owner_locked", `"locked"`, `"lock"`} {
+			if strings.Contains(lower, forbidden) {
+				t.Fatalf("route.set schema exposes lock field %q: %s", forbidden, raw)
+			}
+		}
 	}
 }
 

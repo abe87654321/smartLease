@@ -4,12 +4,14 @@ import (
 	"context"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	openapi_types "github.com/oapi-codegen/runtime/types"
 
 	"github.com/ql/compute-lease/api"
 	"github.com/ql/compute-lease/internal/apierr"
+	"github.com/ql/compute-lease/internal/butler"
 	"github.com/ql/compute-lease/internal/money"
 	"github.com/ql/compute-lease/internal/reports"
 )
@@ -190,6 +192,47 @@ type RevokeEndpointKeyResponse struct {
 	KeyID       string `json:"key_id"`
 }
 
+// MarketBoardInput selects one model's provider billboard.
+type MarketBoardInput struct {
+	Model       string `json:"model" jsonschema:"model identifier, e.g. DeepSeek-V4.1-Flash"`
+	RequestType string `json:"request_type,omitempty" jsonschema:"standard probe request type: chat, coding or long_doc (default chat)"`
+	Sort        string `json:"sort,omitempty" jsonschema:"ranking column: answer_time, first_word, writing_speed, slow_case or price"`
+	RecipeID    string `json:"recipe_id,omitempty" jsonschema:"optional variant (recipe id) filter"`
+}
+
+// MarketChangesInput selects the board change trail for one model.
+type MarketChangesInput struct {
+	Model       string `json:"model" jsonschema:"model identifier, e.g. DeepSeek-V4.1-Flash"`
+	RequestType string `json:"request_type,omitempty" jsonschema:"standard probe request type: chat, coding or long_doc (default chat)"`
+	Before      *int64 `json:"before,omitempty" jsonschema:"return rows with id strictly less than this cursor"`
+	Limit       *int   `json:"limit,omitempty" jsonschema:"page size (1-100)"`
+}
+
+// RouteContractInput targets one token contract's route choice or trail.
+type RouteContractInput struct {
+	ContractID string `json:"contract_id" jsonschema:"token contract id (ct_...)"`
+}
+
+// RouteHistoryInput selects one page (or every page) of a contract's trail.
+type RouteHistoryInput struct {
+	ContractID string `json:"contract_id" jsonschema:"token contract id (ct_...)"`
+	Before     *int64 `json:"before,omitempty" jsonschema:"return rows with id strictly less than this cursor"`
+	Limit      *int   `json:"limit,omitempty" jsonschema:"page size (1-100)"`
+	All        bool   `json:"all,omitempty" jsonschema:"read every page and return one combined trail"`
+}
+
+// RouteSetInput saves a token contract's route choice. There are no lock
+// fields: only the owner web page can lock or unlock a choice.
+type RouteSetInput struct {
+	ContractID      string `json:"contract_id" jsonschema:"token contract id (ct_...)"`
+	Mode            string `json:"mode" jsonschema:"auto = always use the best provider; pinned = always use offer_id"`
+	OfferID         string `json:"offer_id,omitempty" jsonschema:"provider offer id (of_...); required when mode is pinned and forbidden when mode is auto"`
+	Fallback        string `json:"fallback,omitempty" jsonschema:"fallback when the pinned offer cannot accept a session: next_best (default) or stop"`
+	RequestType     string `json:"request_type,omitempty" jsonschema:"board request type for auto mode: chat (default), coding or long_doc"`
+	Note            string `json:"note,omitempty" jsonschema:"optional caller note stored on the route trail (max 300 characters)"`
+	ExpectedVersion *int   `json:"expected_version,omitempty" jsonschema:"optimistic version; omitted = read the current choice version first"`
+}
+
 func readOnlyTool(name, title, description string) *sdk.Tool {
 	return &sdk.Tool{
 		Name: name, Title: title, Description: description,
@@ -260,6 +303,21 @@ func (s *Server) registerTools(srv *sdk.Server) {
 	sdk.AddTool(srv, readOnlyTool("audit.export", "Export audit log",
 		"Return a page of wallet-scoped audit entries as JSON with agent, action, params digest, result, ledger_seq and cursor."),
 		s.handleAuditExport)
+	sdk.AddTool(srv, readOnlyTool("market.board", "Read the provider performance board",
+		"Return the ranked provider board for one model in the calling wallet's region, with ranks, provider labels, prices, states and server-built reasons. Read-only."),
+		s.handleMarketBoard)
+	sdk.AddTool(srv, readOnlyTool("market.changes", "Read the board change trail",
+		"Return the newest-first board change trail for one model with reason text, params, untrusted marking and snapshot ids. Read-only."),
+		s.handleMarketChanges)
+	sdk.AddTool(srv, readOnlyTool("route.get", "Get a contract's saved route choice",
+		"Return a token contract's saved route preference (auto or pinned, offer, fallback, request type, owner_locked, version). Read-only."),
+		s.handleRouteGet)
+	sdk.AddTool(srv, readOnlyTool("route.history", "Read a contract's route trail",
+		"Return a token contract's append-only provider/choice trail newest first (full rows); set all=true to read every page. Read-only."),
+		s.handleRouteHistory)
+	sdk.AddTool(srv, writeTool("route.set", "Save a contract's route choice",
+		"Save a token contract's route choice: pinned offer_id or automatic best (mode auto). Never locks or unlocks the choice; only the owner web page can lock it. Uses a fresh per-agent Idempotency-Key."),
+		s.handleRouteSet)
 }
 
 func (s *Server) handleLeaseSearch(ctx context.Context, _ *sdk.CallToolRequest, in LeaseSearchInput) (*sdk.CallToolResult, any, error) {
@@ -808,4 +866,155 @@ func (s *Server) handleAuditExport(ctx context.Context, _ *sdk.CallToolRequest, 
 		return s.fail(err)
 	}
 	return s.okJSON(page)
+}
+
+func (s *Server) handleMarketBoard(ctx context.Context, _ *sdk.CallToolRequest, in MarketBoardInput) (*sdk.CallToolResult, any, error) {
+	model := strings.TrimSpace(in.Model)
+	if model == "" {
+		return validationError("model is required")
+	}
+	requestType := strings.TrimSpace(in.RequestType)
+	if !butler.ValidMarketRequestType(requestType) {
+		return validationError("request_type must be chat, coding or long_doc")
+	}
+	sortBy := strings.TrimSpace(in.Sort)
+	if !butler.ValidMarketSort(sortBy) {
+		return validationError("sort must be answer_time, first_word, writing_speed, slow_case or price")
+	}
+	board, err := s.client.GetMarketBoard(ctx, model, requestType, sortBy, strings.TrimSpace(in.RecipeID))
+	if err != nil {
+		return s.fail(err)
+	}
+	return s.okJSON(board)
+}
+
+func (s *Server) handleMarketChanges(ctx context.Context, _ *sdk.CallToolRequest, in MarketChangesInput) (*sdk.CallToolResult, any, error) {
+	model := strings.TrimSpace(in.Model)
+	if model == "" {
+		return validationError("model is required")
+	}
+	requestType := strings.TrimSpace(in.RequestType)
+	if !butler.ValidMarketRequestType(requestType) {
+		return validationError("request_type must be chat, coding or long_doc")
+	}
+	if in.Before != nil && *in.Before < 0 {
+		return validationError("before must be non-negative")
+	}
+	if in.Limit != nil && (*in.Limit < 1 || *in.Limit > 100) {
+		return validationError("limit must be between 1 and 100")
+	}
+	page, err := s.client.GetMarketChanges(ctx, model, requestType, in.Before, in.Limit)
+	if err != nil {
+		return s.fail(err)
+	}
+	return s.okJSON(page)
+}
+
+func (s *Server) handleRouteGet(ctx context.Context, _ *sdk.CallToolRequest, in RouteContractInput) (*sdk.CallToolResult, any, error) {
+	contractID := strings.TrimSpace(in.ContractID)
+	if contractID == "" {
+		return validationError("contract_id is required")
+	}
+	res, err := s.client.GetRoutePreference(ctx, contractID)
+	if err != nil {
+		return s.fail(err)
+	}
+	return s.okJSON(res)
+}
+
+func (s *Server) handleRouteHistory(ctx context.Context, _ *sdk.CallToolRequest, in RouteHistoryInput) (*sdk.CallToolResult, any, error) {
+	contractID := strings.TrimSpace(in.ContractID)
+	if contractID == "" {
+		return validationError("contract_id is required")
+	}
+	if in.Before != nil && *in.Before < 0 {
+		return validationError("before must be non-negative")
+	}
+	if in.Limit != nil && (*in.Limit < 1 || *in.Limit > 100) {
+		return validationError("limit must be between 1 and 100")
+	}
+	var (
+		res *api.RouteChangesResponse
+		err error
+	)
+	if in.All {
+		res, err = s.client.ListAllRouteChanges(ctx, contractID)
+	} else {
+		res, err = s.client.ListRouteChanges(ctx, contractID, in.Before, in.Limit)
+	}
+	if err != nil {
+		return s.fail(err)
+	}
+	return s.okJSON(res)
+}
+
+func (s *Server) handleRouteSet(ctx context.Context, _ *sdk.CallToolRequest, in RouteSetInput) (*sdk.CallToolResult, any, error) {
+	contractID := strings.TrimSpace(in.ContractID)
+	if contractID == "" {
+		return validationError("contract_id is required")
+	}
+	mode := strings.TrimSpace(in.Mode)
+	if mode != "auto" && mode != "pinned" {
+		return validationError("mode must be auto or pinned")
+	}
+	offerID := strings.TrimSpace(in.OfferID)
+	if offerID != "" && !strings.HasPrefix(offerID, "of_") {
+		return validationError("offer_id must be a provider offer id (of_...)")
+	}
+	if mode == "pinned" && offerID == "" {
+		return validationError("offer_id is required when mode is pinned")
+	}
+	if mode == "auto" && offerID != "" {
+		return validationError("offer_id is not allowed when mode is auto")
+	}
+	fallback := strings.TrimSpace(in.Fallback)
+	if fallback != "" && fallback != "next_best" && fallback != "stop" {
+		return validationError("fallback must be next_best or stop")
+	}
+	requestType := strings.TrimSpace(in.RequestType)
+	if requestType != "" && requestType != "chat" && requestType != "coding" && requestType != "long_doc" {
+		return validationError("request_type must be chat, coding or long_doc")
+	}
+	note := strings.TrimSpace(in.Note)
+	if utf8.RuneCountInString(note) > 300 {
+		return validationError("note must be at most 300 characters")
+	}
+	expected := 0
+	if in.ExpectedVersion != nil {
+		if *in.ExpectedVersion < 0 {
+			return validationError("expected_version must be non-negative")
+		}
+		expected = *in.ExpectedVersion
+	} else {
+		cur, err := s.client.GetRoutePreference(ctx, contractID)
+		if err != nil {
+			return s.fail(err)
+		}
+		expected = cur.Version
+	}
+	req := api.RoutePreferenceUpdateRequest{
+		Mode:            api.RoutePreferenceUpdateRequestMode(mode),
+		ExpectedVersion: expected,
+	}
+	if offerID != "" {
+		o := offerID
+		req.OfferId = &o
+	}
+	if fallback != "" {
+		f := api.RoutePreferenceUpdateRequestFallback(fallback)
+		req.Fallback = &f
+	}
+	if requestType != "" {
+		rt := api.RoutePreferenceUpdateRequestRequestType(requestType)
+		req.RequestType = &rt
+	}
+	if note != "" {
+		n := note
+		req.Note = &n
+	}
+	res, err := s.client.PutRoutePreference(ctx, contractID, req)
+	if err != nil {
+		return s.fail(err)
+	}
+	return s.okJSON(res)
 }

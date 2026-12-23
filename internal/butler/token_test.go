@@ -1326,7 +1326,7 @@ func TestCLITokenSession(t *testing.T) {
 	if len(drained) != 2 {
 		t.Fatalf("drain requests = %d, want 2", len(drained))
 	}
-	for _, want := range []string{"cheapest", "best_value", "strongest"} {
+	for _, want := range []string{"cheapest", "best_value", "strongest", "fastest"} {
 		out.Reset()
 		errOut.Reset()
 		code = app.Run(ctx, []string{"--api", fake.URL(), "token", "session", "--pool-key", poolKey, "--strategy", want})
@@ -1361,11 +1361,11 @@ func TestCLITokenSession(t *testing.T) {
 	// Invalid strategy: local error, exit 2, nothing signed or sent.
 	out.Reset()
 	errOut.Reset()
-	code = app.Run(ctx, []string{"--api", fake.URL(), "token", "session", "--pool-key", poolKey, "--strategy", "fastest"})
+	code = app.Run(ctx, []string{"--api", fake.URL(), "token", "session", "--pool-key", poolKey, "--strategy", "pinned"})
 	if code != ExitUsage {
 		t.Fatalf("invalid strategy exit=%d, want %d; stderr=%s stdout=%s", code, ExitUsage, errOut.String(), out.String())
 	}
-	if !strings.Contains(errOut.String(), `--strategy must be "cheapest", "best_value" or "strongest"`) {
+	if !strings.Contains(errOut.String(), `--strategy must be "cheapest", "best_value", "strongest" or "fastest"`) {
 		t.Fatalf("invalid strategy stderr = %q", errOut.String())
 	}
 	if reqs := fake.take(); len(reqs) != 0 {
@@ -1431,7 +1431,7 @@ func TestCLITokenLocalValidationExitCodes(t *testing.T) {
 		{"session empty pool key", []string{"token", "session", "--pool-key", "  "}, "--pool-key is required"},
 		{"session not a pool key", []string{"token", "session", "--pool-key", "qla_notapoolkey_1234567890"}, "qlk_"},
 		{"session not logged in", []string{"token", "session", "--pool-key", "qlk_cn-gd_VALIDLOOKING_0123456789"}, "not logged in"},
-		{"session bad strategy", []string{"token", "session", "--pool-key", "qlk_cn-gd_VALIDLOOKING_0123456789", "--strategy", "fastest"}, `--strategy must be "cheapest", "best_value" or "strongest"`},
+		{"session bad strategy", []string{"token", "session", "--pool-key", "qlk_cn-gd_VALIDLOOKING_0123456789", "--strategy", "pinned"}, `--strategy must be "cheapest", "best_value", "strongest" or "fastest"`},
 		// B2-09: plan kind + plan flag validation (all exit 2, no request sent).
 		{"bad kind", []string{"token", "contract", "create", "--region", "cn-gd", "--recipe", "rc-1", "--kind", "rental"}, `--kind must be "flow" or "plan"`},
 		{"plan missing quota-in", dropFlag("--quota-in"), "--quota-in is required with --kind plan"},

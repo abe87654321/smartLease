@@ -54,6 +54,8 @@ func TestSec_MCPNoApprovalToolAndLoopbackOnly(t *testing.T) {
 		"endpoint.key_revoke": true, "wallet.get": true, "wallet.topup_quote": true,
 		"policy.get": true, "policy.propose": true, "reports.summary": true, "reports.query": true,
 		"events.poll": true, "audit.export": true,
+		"market.board": true, "market.changes": true, "route.get": true,
+		"route.history": true, "route.set": true,
 	}
 	if len(tools.Tools) != len(want) {
 		t.Fatalf("MCP tools = %d, want %d", len(tools.Tools), len(want))

@@ -88,8 +88,8 @@ func TestMCPHTTPStreamableTransportAndLocalhostProtection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("HTTP ListTools: %v", err)
 	}
-	if len(tools.Tools) != 20 {
-		t.Fatalf("HTTP tools = %d, want 20", len(tools.Tools))
+	if len(tools.Tools) != 25 {
+		t.Fatalf("HTTP tools = %d, want 25", len(tools.Tools))
 	}
 	_, wallet := callToolOK(t, cs, "wallet.get", nil)
 	if wallet["id"] != "w_mcp" {

@@ -44,6 +44,7 @@ type fakeMCPAPI struct {
 	pendingCreate    bool
 	pendingRenew     bool
 	deniedLeaseGetID string
+	routePrefs       map[string]api.RoutePreferenceResponse
 }
 
 func newFakeMCPAPI(t *testing.T, now time.Time) *fakeMCPAPI {
@@ -52,7 +53,7 @@ func newFakeMCPAPI(t *testing.T, now time.Time) *fakeMCPAPI {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &fakeMCPAPI{t: t, now: now, pub: pub, priv: priv}
+	f := &fakeMCPAPI{t: t, now: now, pub: pub, priv: priv, routePrefs: map[string]api.RoutePreferenceResponse{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/wallet", f.handleWallet)
 	mux.HandleFunc("GET /v1/policy", f.handleGetPolicy)
@@ -77,6 +78,11 @@ func newFakeMCPAPI(t *testing.T, now time.Time) *fakeMCPAPI {
 	mux.HandleFunc("GET /v1/reports/{kind}", f.handleReport)
 	mux.HandleFunc("GET /v1/events", f.handleEvents)
 	mux.HandleFunc("GET /v1/audit", f.handleAudit)
+	mux.HandleFunc("GET /v1/market/models/{model}/board", f.handleMarketBoard)
+	mux.HandleFunc("GET /v1/market/models/{model}/changes", f.handleMarketChanges)
+	mux.HandleFunc("GET /v1/token-contracts/{id}/route-preference", f.handleGetRoutePreference)
+	mux.HandleFunc("PUT /v1/token-contracts/{id}/route-preference", f.handlePutRoutePreference)
+	mux.HandleFunc("GET /v1/token-contracts/{id}/route-changes", f.handleRouteChanges)
 	f.server = httptest.NewServer(mux)
 	t.Cleanup(f.server.Close)
 	return f
@@ -572,6 +578,155 @@ func (f *fakeMCPAPI) handleAudit(w http.ResponseWriter, r *http.Request) {
 		}},
 		NextCursor: 11, HasMore: false,
 	})
+}
+
+func (f *fakeMCPAPI) marketBoard() api.MarketBoardResponse {
+	now := f.now
+	computed := now.Add(-time.Minute)
+	rank := 1
+	typical, slow := int64(7900), int64(9000)
+	return api.MarketBoardResponse{
+		SpecVersion: api.N11, Model: "DeepSeek-V4.1-Flash", Region: "cn-gd",
+		RequestType: "chat", Sort: "answer_time",
+		Variants: []api.MarketBoardVariant{{
+			RecipeId: "rc-12", Quant: "fp8", ComputedAt: &computed,
+			SnapshotId: 7, SettingsVersion: "2026-12-1",
+			Rows: []api.MarketBoardRow{{
+				OfferId: "of_a", Provider: api.Note{Text: "Lessor B", Untrusted: true},
+				NodeClass: "dgx-spark-128g", NodeCount: 2, NodesUp: 2,
+				Rank: &rank, Recommended: true, State: api.MarketBoardRowStateRanked,
+				Status: api.MarketBoardRowStatusUp, TypicalMs: &typical, SlowCaseMs: &slow,
+				SuccessPct: "100.0", Checks: 288, Rounds: 288,
+				Price:       api.Money{Amount: "0.0044", Currency: "CNY"},
+				Switch:      api.MarketSwitch{SameContract: true},
+				Reasons:     []api.MarketReason{{Code: api.MarketReasonCodeLeads, Text: "leads by 10%", Untrusted: true}},
+				StatusSince: now.Add(-time.Hour), LastCheckAt: computed,
+			}},
+		}},
+	}
+}
+
+func (f *fakeMCPAPI) handleMarketBoard(w http.ResponseWriter, r *http.Request) {
+	if !f.verify(w, r, nil) {
+		return
+	}
+	writeFakeJSON(w, http.StatusOK, f.marketBoard())
+}
+
+func (f *fakeMCPAPI) handleMarketChanges(w http.ResponseWriter, r *http.Request) {
+	if !f.verify(w, r, nil) {
+		return
+	}
+	now := f.now
+	writeFakeJSON(w, http.StatusOK, api.MarketChangesResponse{
+		SpecVersion: api.N11, Model: r.PathValue("model"), Region: "cn-gd",
+		RequestType: "chat",
+		Changes: []api.MarketBoardChange{{
+			Id: "bc_1", At: now, RecipeId: "rc-12", Kind: api.LeaderChanged, OfferId: ptr("of_a"),
+			Reason:        api.MarketChangeReason{Code: "first_leader", Text: "Lessor B is the first recommended provider on this board.", Params: map[string]string{"to": "Lessor B"}, Untrusted: true},
+			SnapshotAfter: 7,
+		}},
+		NextBefore: 0, HasMore: false,
+	})
+}
+
+func (f *fakeMCPAPI) handleGetRoutePreference(w http.ResponseWriter, r *http.Request) {
+	if !f.verify(w, r, nil) {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "ct_locked" {
+		apierr.WriteError(w, apierr.New(apierr.CodeHumanApprovalRequired, "route choice is locked by the owner; only the owner web page can change it"))
+		return
+	}
+	f.mu.Lock()
+	pref, ok := f.routePrefs[id]
+	f.mu.Unlock()
+	if !ok {
+		pref = api.RoutePreferenceResponse{
+			SpecVersion: api.N11, ContractId: id, Mode: "default",
+			Fallback: "next_best", RequestType: "chat", Version: 0,
+		}
+	}
+	writeFakeJSON(w, http.StatusOK, pref)
+}
+
+func (f *fakeMCPAPI) handlePutRoutePreference(w http.ResponseWriter, r *http.Request) {
+	body, _ := readBody(r)
+	if !f.verify(w, r, body) {
+		return
+	}
+	id := r.PathValue("id")
+	if id == "ct_locked" {
+		apierr.WriteError(w, apierr.New(apierr.CodeHumanApprovalRequired, "route choice is locked by the owner; only the owner web page can change it"))
+		return
+	}
+	var req api.RoutePreferenceUpdateRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		apierr.WriteError(w, apierr.New(apierr.CodeInternal, "bad body"))
+		return
+	}
+	fallback := "next_best"
+	if req.Fallback != nil {
+		fallback = string(*req.Fallback)
+	}
+	requestType := "chat"
+	if req.RequestType != nil {
+		requestType = string(*req.RequestType)
+	}
+	now := f.now
+	resp := api.RoutePreferenceResponse{
+		SpecVersion: api.N11, ContractId: id,
+		Mode:        api.RoutePreferenceResponseMode(req.Mode),
+		Fallback:    api.RoutePreferenceResponseFallback(fallback),
+		RequestType: api.RoutePreferenceResponseRequestType(requestType),
+		OwnerLocked: false,
+		Version:     req.ExpectedVersion + 1,
+		UpdatedAt:   &now,
+		SetByKind:   ptr(api.RoutePreferenceResponseSetByKindAgent),
+		SetById:     ptr("ag_mcp"),
+	}
+	if req.OfferId != nil {
+		offer := *req.OfferId
+		resp.OfferId = &offer
+	}
+	f.mu.Lock()
+	f.routePrefs[id] = resp
+	f.mu.Unlock()
+	writeFakeJSON(w, http.StatusOK, resp)
+}
+
+func (f *fakeMCPAPI) handleRouteChanges(w http.ResponseWriter, r *http.Request) {
+	if !f.verify(w, r, nil) {
+		return
+	}
+	id := r.PathValue("id")
+	now := f.now
+	resp := api.RouteChangesResponse{SpecVersion: api.N11, ContractId: id}
+	if r.URL.Query().Get("before") == "10" {
+		resp.Changes = []api.RouteChange{{
+			Id: "rc_5", At: now.Add(-time.Hour), Kind: "provider_selected",
+			Actor:  api.RouteActor{Kind: api.RouteActorKindSystem},
+			To:     &api.RouteOfferRef{OfferId: "of_a", Provider: &api.Note{Text: "Lessor B", Untrusted: true}},
+			Reason: api.RouteReason{Code: "first_session", Text: "First session for this contract. Lessor B was selected by the rule \"cheapest\".", Params: map[string]string{"to": "Lessor B", "strategy": "cheapest"}, Untrusted: true},
+		}}
+		writeFakeJSON(w, http.StatusOK, resp)
+		return
+	}
+	resp.Changes = []api.RouteChange{{
+		Id: "rc_12", At: now, Kind: "provider_changed",
+		Actor: api.RouteActor{Kind: api.RouteActorKindAgent, Id: ptr("ag_mcp")},
+		From:  &api.RouteOfferRef{OfferId: "of_b", Provider: &api.Note{Text: "Lessor A", Untrusted: true}},
+		To:    &api.RouteOfferRef{OfferId: "of_a", Provider: &api.Note{Text: "Lessor B", Untrusted: true}},
+		Reason: api.RouteReason{
+			Code: "requested", Text: "Changed from Lessor A to Lessor B because this session asked for Lessor B.",
+			Params: map[string]string{"from": "Lessor A", "to": "Lessor B"}, Untrusted: true,
+		},
+		Note: &api.Note{Untrusted: true, Text: "note"}, SessionId: ptr("ts_1"), BoardSnapshotId: ptr(int64(7)),
+	}}
+	resp.NextBefore = 10
+	resp.HasMore = true
+	writeFakeJSON(w, http.StatusOK, resp)
 }
 
 func encodeSeed(seed []byte) string {

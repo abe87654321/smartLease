@@ -1,7 +1,7 @@
 # Agent client integrations — opencode & Claude Code
 
 smartLease exposes one MCP server, `compute-lease` (DESIGN §10.2), with
-20 tools and 5 resources. opencode and Claude Code both connect to the same
+25 tools and 5 resources. opencode and Claude Code both connect to the same
 `bin/mcp` binary (stdio or streamable HTTP), which wraps the shared signed
 client and credential store used by `butler`. There is no separate OAuth
 flow for the control-plane API, and **MCP never exposes an approval tool**:
@@ -131,12 +131,13 @@ or `/mcp` inside Claude Code.
 
 ## What the agent gets
 
-- **Tools (20):** `lease.search`, `lease.quote`, `lease.create`, `lease.get`,
+- **Tools (25):** `lease.search`, `lease.quote`, `lease.create`, `lease.get`,
   `lease.list`, `lease.renew`, `lease.cancel`, `deploy.trigger`,
   `deploy.status`, `endpoint.get`, `endpoint.key_create`,
   `endpoint.key_revoke`, `wallet.get`, `wallet.topup_quote`, `policy.get`,
   `policy.propose`, `reports.summary`, `reports.query`, `events.poll`,
-  `audit.export`.
+  `audit.export`, `market.board`, `market.changes`, `route.get`,
+  `route.history`, `route.set`.
 - **Resources (5):** `catalog://models`, `catalog://machines`,
   `policy://current`, `report://summary`, and template
   `contract://{lease_id}`.
@@ -156,7 +157,7 @@ or `/mcp` inside Claude Code.
 Run this checklist for each client (stdio and HTTP):
 
 1. `./bin/butler whoami` succeeds and shows the bound agent.
-2. The client lists `compute-lease` as connected and exposes the 20 tools and
+2. The client lists `compute-lease` as connected and exposes the 25 tools and
    5 resources above; no `approve`/`approval` tool is present.
 3. Read calls work: `catalog://models` or `lease.search` / `lease.quote`, and
    `wallet.get` / `report://summary` return wallet-scoped data.

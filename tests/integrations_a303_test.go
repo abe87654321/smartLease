@@ -151,7 +151,7 @@ func TestA303ClientConfigExamples(t *testing.T) {
 		"opencode", "Claude Code", "stdio", "streamable HTTP", "127.0.0.1:8765",
 		"mcp-http-token", "MCP_API_KEY", "butler auth login", "no approval tool",
 		"opencode.json", "opencode.http.json", "claude-code.mcp.json",
-		"claude-code.http.mcp.json", "20 tools", "5 resources",
+		"claude-code.http.mcp.json", "25 tools", "5 resources",
 	} {
 		if !strings.Contains(readme, want) {
 			t.Errorf("docs/integrations/README.md missing %q", want)

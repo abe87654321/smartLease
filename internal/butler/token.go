@@ -667,9 +667,9 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 			// sent (the server answers the same 400 INVALID_INPUT).
 			strategy := strings.TrimSpace(sessionStrategy)
 			switch strategy {
-			case "", "cheapest", "best_value", "strongest":
+			case "", "cheapest", "best_value", "strongest", "fastest":
 			default:
-				return fmt.Errorf(`--strategy must be "cheapest", "best_value" or "strongest" (default cheapest)`)
+				return fmt.Errorf(`--strategy must be "cheapest", "best_value", "strongest" or "fastest" (default cheapest)`)
 			}
 			client, err := a.newClient(*opts)
 			if err != nil {
@@ -683,9 +683,9 @@ func (a *App) newTokenCommand(opts *globalOptions) *cobra.Command {
 		},
 	}
 	sessionCmd.Flags().StringVar(&sessionPoolKey, "pool-key", "", "pool key (qlk_...) to resolve")
-	sessionCmd.Flags().StringVar(&sessionStrategy, "strategy", "", "routing strategy: cheapest (default) | best_value | strongest — session-sticky (DESIGN §8.8, decision D2)")
+	sessionCmd.Flags().StringVar(&sessionStrategy, "strategy", "", "routing strategy: cheapest (default) | best_value | strongest | fastest — session-sticky (DESIGN §8.8, decision D2)")
 
-	tokenCmd.AddCommand(contractCmd, keyCmd, sessionCmd)
+	tokenCmd.AddCommand(contractCmd, keyCmd, sessionCmd, a.newTokenRouteCommand(opts))
 	return tokenCmd
 }
 
