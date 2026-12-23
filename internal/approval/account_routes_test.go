@@ -6,6 +6,7 @@ package approval
 
 import (
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -173,6 +174,34 @@ func TestAccountRouteChoiceAndLockRequireSessionAndCSRF(t *testing.T) {
 	sess, err := b.codec.Decode(b.cookie)
 	if err != nil || sess.UserID != "u_1" || sess.Ceremony != nil {
 		t.Fatalf("session after provider choice = %+v err=%v, want signed-in without ceremony", sess, err)
+	}
+}
+
+func TestAccountRoutePostsRejectAgentBearer(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	ad := &fakeAccountData{
+		wallets: map[string][]AccountWallet{"u_1": {{ID: "w_1", Region: "cn-gd", Currency: "CNY"}}},
+		routes:  routesFake(),
+	}
+	_, _, _, b := newAccountTestHandler(t, &now, ad)
+	for _, tc := range []struct {
+		path string
+		form url.Values
+	}{
+		{"/account/routes/choice", url.Values{"contract_id": {"ct_1"}, "mode": {"auto"}, "expected_version": {"2"}}},
+		{"/account/routes/lock", url.Values{"contract_id": {"ct_1"}, "locked": {"1"}, "expected_version": {"2"}}},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.form.Encode()))
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Authorization", "Bearer qla_agent_token")
+		rec := httptest.NewRecorder()
+		b.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("agent bearer POST %s = %d, want 401", tc.path, rec.Code)
+		}
+	}
+	if len(ad.routeChoiceCalls) != 0 || len(ad.routeLockCalls) != 0 {
+		t.Fatalf("agent bearer reached backend: choice=%d lock=%d", len(ad.routeChoiceCalls), len(ad.routeLockCalls))
 	}
 }
 

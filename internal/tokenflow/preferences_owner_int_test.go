@@ -262,8 +262,8 @@ func TestInt_OwnerRouteChoiceScopingOffersAndStaleVersion(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListOwnerRouteOffers: %v", err)
 	}
-	if len(offers) < 2 || offers[0].OfferID != offerPlatform || offers[0].Name != "Platform" || offers[0].Untrusted {
-		t.Fatalf("offers = %+v, want platform first", offers)
+	if len(offers) < 2 || offers[0].OfferID != offerPlatform || offers[0].Name != "Harbor Compute" || offers[0].Untrusted {
+		t.Fatalf("offers = %+v, want platform first as Harbor Compute", offers)
 	}
 	foundLessor := false
 	for _, o := range offers {
@@ -315,6 +315,110 @@ func TestInt_OwnerRouteChoiceScopingOffersAndStaleVersion(t *testing.T) {
 		Mode: "auto", ExpectedVersion: 2,
 	}); !errors.Is(err, tokenflow.ErrPreferenceLocked) {
 		t.Fatalf("agent locked change err = %v, want ErrPreferenceLocked", err)
+	}
+}
+
+func TestInt_OwnerRouteChoiceAuditFailureRollsBack(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("owneraudit_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	svc, _ := newFlowService(t, pool, func() time.Time { return now })
+	contractID := seedSignedOwnerFlowContract(t, ctx, svc, f, now)
+	_, offerPlatform := seedOfferDeployment(t, ctx, pool, suffix+"_plat", "", "", now)
+
+	if _, err := pool.Exec(ctx, `CREATE OR REPLACE FUNCTION test_fail_owner_route_audit() RETURNS trigger AS $$
+		BEGIN
+			IF NEW.action = 'route.preference_changed' THEN
+				RAISE EXCEPTION 'injected audit failure';
+			END IF;
+			RETURN NEW;
+		END; $$ LANGUAGE plpgsql`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, `CREATE TRIGGER test_fail_owner_route_audit BEFORE INSERT ON audit_log
+		FOR EACH ROW EXECUTE FUNCTION test_fail_owner_route_audit()`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pool.Exec(context.Background(), `DROP TRIGGER IF EXISTS test_fail_owner_route_audit ON audit_log`)
+		_, _ = pool.Exec(context.Background(), `DROP FUNCTION IF EXISTS test_fail_owner_route_audit()`)
+	})
+	if _, err := svc.SetRoutePreferenceAsOwner(ctx, tokenflow.OwnerPreferenceInput{
+		UserID: f.userID, ContractID: contractID, Mode: "pinned",
+		OfferID: offerPlatform, Fallback: "next_best", RequestType: "chat", ExpectedVersion: 0,
+	}); err == nil {
+		t.Fatal("owner choice succeeded despite injected audit failure")
+	}
+	var prefRows, trailRows int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM route_preferences WHERE contract_id = $1`, contractID).Scan(&prefRows); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM route_changes WHERE contract_id = $1`, contractID).Scan(&trailRows); err != nil {
+		t.Fatal(err)
+	}
+	if prefRows != 0 || trailRows != 0 {
+		t.Fatalf("failed owner choice left preference=%d trail=%d, want 0/0 (atomic rollback)", prefRows, trailRows)
+	}
+}
+
+func TestInt_OwnerAndAgentConcurrentWriteOneWinner(t *testing.T) {
+	ctx := context.Background()
+	pool := openFlowTestPool(t)
+	suffix := fmt.Sprintf("ownerrace_%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	f := seedFlowFixture(t, ctx, pool, suffix, "cn-gd", "CNY", "1000.00", now)
+	svc, _ := newFlowService(t, pool, func() time.Time { return now })
+	contractID := seedSignedOwnerFlowContract(t, ctx, svc, f, now)
+	_, offerPlatform := seedOfferDeployment(t, ctx, pool, suffix+"_plat", "", "", now)
+	_, offerLessor := seedOfferDeployment(t, ctx, pool, suffix+"_lessor", "u_lessor_"+suffix, "Lessor B", now)
+
+	start := make(chan struct{})
+	agentCh := make(chan error, 1)
+	ownerCh := make(chan error, 1)
+	go func() {
+		<-start
+		_, err := svc.SetRoutePreference(ctx, tokenflow.SetPreferenceInput{
+			ContractID: contractID, AgentID: f.agentID, WalletID: f.walletID,
+			Mode: "pinned", OfferID: offerPlatform, Fallback: "next_best",
+			RequestType: "chat", ExpectedVersion: 0,
+		})
+		agentCh <- err
+	}()
+	go func() {
+		<-start
+		_, err := svc.SetRoutePreferenceAsOwner(ctx, tokenflow.OwnerPreferenceInput{
+			UserID: f.userID, ContractID: contractID, Mode: "pinned",
+			OfferID: offerLessor, Fallback: "next_best", RequestType: "chat", ExpectedVersion: 0,
+		})
+		ownerCh <- err
+	}()
+	close(start)
+	agentErr, ownerErr := <-agentCh, <-ownerCh
+	okCount, conflictCount := 0, 0
+	for _, err := range []error{agentErr, ownerErr} {
+		switch {
+		case err == nil:
+			okCount++
+		case errors.Is(err, tokenflow.ErrPreferenceVersionConflict):
+			conflictCount++
+		default:
+			t.Errorf("concurrent write unexpected error: %v", err)
+		}
+	}
+	if okCount != 1 || conflictCount != 1 {
+		t.Fatalf("cross-actor race ok=%d conflict=%d (agent=%v owner=%v), want 1/1", okCount, conflictCount, agentErr, ownerErr)
+	}
+	var version, trailRows int
+	if err := pool.QueryRow(ctx, `SELECT version FROM route_preferences WHERE contract_id = $1`, contractID).Scan(&version); err != nil {
+		t.Fatalf("preference version: %v", err)
+	}
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM route_changes WHERE contract_id = $1`, contractID).Scan(&trailRows); err != nil {
+		t.Fatalf("trail count: %v", err)
+	}
+	if version != 1 || trailRows != 1 {
+		t.Fatalf("after race version=%d trail=%d, want 1/1", version, trailRows)
 	}
 }
 

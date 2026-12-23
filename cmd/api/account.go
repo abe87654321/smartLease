@@ -351,16 +351,25 @@ func (a accountData) AccountRoutes(ctx context.Context, userID string) (approval
 	for _, c := range contracts {
 		pref, err := a.tokens.GetRoutePreferenceAsOwner(ctx, userID, c.ID)
 		if err != nil {
+			if errors.Is(err, tokenflow.ErrContractNotFound) {
+				continue
+			}
 			return approval.AccountRoutesData{}, mapAccountRouteError(err)
 		}
 		offers, err := a.tokens.ListOwnerRouteOffers(ctx, userID, c.ID)
 		if err != nil {
+			if errors.Is(err, tokenflow.ErrContractNotFound) {
+				continue
+			}
 			return approval.AccountRoutesData{}, mapAccountRouteError(err)
 		}
 		hist, err := a.tokens.GetOwnerRouteChanges(ctx, tokenflow.OwnerRouteChangesInput{
 			UserID: userID, ContractID: c.ID, Limit: 5,
 		})
 		if err != nil {
+			if errors.Is(err, tokenflow.ErrContractNotFound) {
+				continue
+			}
 			return approval.AccountRoutesData{}, mapAccountRouteError(err)
 		}
 		item := approval.AccountRouteContract{

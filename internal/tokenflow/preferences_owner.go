@@ -300,6 +300,12 @@ func (s *Service) ListOwnerRouteOffers(ctx context.Context, userID, contractID s
 		if name == "" {
 			continue
 		}
+		// The customer console uses one platform brand name everywhere (the
+		// Models page shows Harbor Compute); keep lessor display names as
+		// untrusted provider text.
+		if !p.Untrusted && name == "Platform" {
+			name = "Harbor Compute"
+		}
 		out = append(out, OwnerRouteOffer{OfferID: id, Name: name, Untrusted: p.Untrusted})
 	}
 	sort.Slice(out, func(i, j int) bool {
@@ -338,6 +344,9 @@ func (s *Service) SetRouteLock(ctx context.Context, in OwnerLockInput) (Preferen
 	row, c, _, err := loadOwnerTokenContract(ctx, q, in.ContractID, in.UserID, true)
 	if err != nil {
 		return PreferenceView{}, err
+	}
+	if c.Region != row.RegionID || c.Workload.RecipeID == "" || c.Workload.Model == "" {
+		return PreferenceView{}, fmt.Errorf("%w: contract workload/region mismatch", ErrContractInvalid)
 	}
 	cur, err := q.GetRoutePreference(ctx, row.ID)
 	if err != nil {

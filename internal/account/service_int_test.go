@@ -376,4 +376,21 @@ func TestInt_AccountStatementRefusesWhenWalletBalanceChanged(t *testing.T) {
 	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-11"); !errors.Is(err, account.ErrBalanceMismatch) {
 		t.Fatalf("Completed-month Statement after manual balance change = %v, want ErrBalanceMismatch", err)
 	}
+	// Restore balance, then tamper only wallets.held: balance + held no longer
+	// equals balance_now, so both current and completed statements refuse.
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET balance = balance - 1 WHERE id = $1`, f.wallet); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-12"); err != nil {
+		t.Fatalf("Statement after restoring balance: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `UPDATE wallets SET held = held + 1 WHERE id = $1`, f.wallet); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-12"); !errors.Is(err, account.ErrBalanceMismatch) {
+		t.Fatalf("Statement after held-only change = %v, want ErrBalanceMismatch", err)
+	}
+	if _, err := svc.Statement(ctx, f.user, f.wallet, "2026-11"); !errors.Is(err, account.ErrBalanceMismatch) {
+		t.Fatalf("Completed-month Statement after held-only change = %v, want ErrBalanceMismatch", err)
+	}
 }
