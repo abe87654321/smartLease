@@ -1794,6 +1794,10 @@ func (s *Service) failProvisioningTimeout(ctx context.Context, leaseID string, n
 		// Release the node only when it is still assigned to this provisioning
 		// lease. If it is offline (heartbeat lost), leave the status for the
 		// heartbeat recovery path; if it already moved on, do not clobber it.
+		// This deliberate asymmetry with ReportHealthcheck (which rolls back on
+		// rows != 1) is recorded in DECISIONS PROV-TIMEOUT(3): an offline node
+		// must not keep the lease provisioning / freeze the hold forever. The
+		// node row is locked above, so this cannot race a heartbeat/status set.
 		if _, err := q.SetNodeStatus(ctx, db.SetNodeStatusParams{
 			ID: nodeID, Status: nodes.NodeStatusAssigned, Status_2: nodes.NodeStatusAvailable,
 		}); err != nil {
