@@ -27,10 +27,12 @@ import (
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/marketdata"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/notify"
 	"github.com/ql/compute-lease/internal/perfstore"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/redact"
 	"github.com/ql/compute-lease/internal/region"
+	"github.com/ql/compute-lease/internal/reports"
 	"github.com/ql/compute-lease/internal/secretenc"
 	"github.com/ql/compute-lease/internal/sla"
 )
@@ -147,7 +149,13 @@ type Config struct {
 	AuditRetentionDays int
 	// AuditPruneInterval is the audit.prune job cadence (env
 	// AUDIT_PRUNE_INTERVAL, default 24h).
-	AuditPruneInterval      time.Duration
+	AuditPruneInterval time.Duration
+	// NotifyNightlyInterval is the notify.nightly job cadence (env
+	// NOTIFY_NIGHTLY_INTERVAL, default 1h).
+	NotifyNightlyInterval time.Duration
+	// NotifyNightlyHour is the wallet-local hour (0..23) at/after which the
+	// nightly summary is delivered (env NOTIFY_NIGHTLY_HOUR, default 23).
+	NotifyNightlyHour       int
 	EventsRetentionInterval time.Duration
 	WebhookInterval         time.Duration
 	SLAProbeInterval        time.Duration
@@ -321,6 +329,18 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	notifyNightlyInterval, err := parsePositiveDuration("NOTIFY_NIGHTLY_INTERVAL", os.Getenv("NOTIFY_NIGHTLY_INTERVAL"), defaultNotifyNightlyInterval)
+	if err != nil {
+		return Config{}, err
+	}
+	notifyNightlyHour := notify.DefaultNightlyHour
+	if raw := strings.TrimSpace(os.Getenv("NOTIFY_NIGHTLY_HOUR")); raw != "" {
+		hour, err := strconv.Atoi(raw)
+		if err != nil || hour < 0 || hour > 23 {
+			return Config{}, errors.New("NOTIFY_NIGHTLY_HOUR must be an integer in 0..23")
+		}
+		notifyNightlyHour = hour
+	}
 	eventsRetentionInterval, err := parsePositiveDuration("EVENTS_RETENTION_INTERVAL", os.Getenv("EVENTS_RETENTION_INTERVAL"), defaultEventsRetentionInterval)
 	if err != nil {
 		return Config{}, err
@@ -453,6 +473,8 @@ func configFromEnv() (Config, error) {
 		UsageDeadLetterMaxAttempts: usageDeadLetterMaxAttempts,
 		AuditRetentionDays:         auditRetentionDays,
 		AuditPruneInterval:         auditPruneInterval,
+		NotifyNightlyInterval:      notifyNightlyInterval,
+		NotifyNightlyHour:          notifyNightlyHour,
 		EventsRetentionInterval:    eventsRetentionInterval,
 		WebhookInterval:            webhookInterval,
 		SLAProbeInterval:           slaProbeInterval,
@@ -515,6 +537,12 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.AuditPruneInterval <= 0 {
 		cfg.AuditPruneInterval = defaultAuditPruneInterval
+	}
+	if cfg.NotifyNightlyInterval <= 0 {
+		cfg.NotifyNightlyInterval = defaultNotifyNightlyInterval
+	}
+	if cfg.NotifyNightlyHour < 0 || cfg.NotifyNightlyHour > 23 {
+		cfg.NotifyNightlyHour = notify.DefaultNightlyHour
 	}
 	if cfg.EventsRetentionInterval <= 0 {
 		cfg.EventsRetentionInterval = defaultEventsRetentionInterval
@@ -610,6 +638,17 @@ func runLoop(ctx context.Context, cfg Config) error {
 		return err
 	}
 	store := db.NewStore(pool)
+	reportSvc, err := reports.NewService(pool, catalog, reports.Config{
+		Now:                  cfg.Now,
+		MarketDataMaxAgeDays: defaultMarketDataMaxAgeDaysReport,
+	})
+	if err != nil {
+		return err
+	}
+	notifySvc, err := notify.NewService(cfg.Logger, &notify.WebhookNotifier{Timeout: 10 * time.Second})
+	if err != nil {
+		return err
+	}
 	lessorSvc, err := lessor.NewService(store, lessor.Config{
 		AppBaseURL:       cfg.AppBaseURL,
 		Catalog:          workerLessorCatalog{cat: catalog},
@@ -654,6 +693,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"events_retention_interval", cfg.EventsRetentionInterval.String(),
 		"audit_retention_days", cfg.AuditRetentionDays,
 		"audit_prune_interval", cfg.AuditPruneInterval.String(),
+		"notify_nightly_interval", cfg.NotifyNightlyInterval.String(),
+		"notify_nightly_hour", cfg.NotifyNightlyHour,
 		"webhook_interval", cfg.WebhookInterval.String(),
 		"sla_probe_interval", cfg.SLAProbeInterval.String(),
 		"sla_settle_interval", cfg.SLASettleInterval.String(),
@@ -691,6 +732,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 		}
 		if err := runAuditPruneTick(ctx, pool, store, cfg.AuditRetentionDays, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("audit.prune failed", "error", err)
+		}
+		if err := runNotifyNightlyTick(ctx, pool, store, reportSvc, notifySvc, cfg.NotifyNightlyHour, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+			cfg.Logger.Error("notify.nightly failed", "error", err)
 		}
 		if err := runWebhookTick(ctx, pool, webhookSvc, cfg.Logger); err != nil && ctx.Err() == nil {
 			cfg.Logger.Error("events.webhooks failed", "error", err)
@@ -757,6 +801,8 @@ func runLoop(ctx context.Context, cfg Config) error {
 	defer eventsRetentionTicker.Stop()
 	auditPruneTicker := time.NewTicker(cfg.AuditPruneInterval)
 	defer auditPruneTicker.Stop()
+	notifyNightlyTicker := time.NewTicker(cfg.NotifyNightlyInterval)
+	defer notifyNightlyTicker.Stop()
 	webhookTicker := time.NewTicker(cfg.WebhookInterval)
 	defer webhookTicker.Stop()
 	slaProbeTicker := time.NewTicker(cfg.SLAProbeInterval)
@@ -838,6 +884,10 @@ func runLoop(ctx context.Context, cfg Config) error {
 		case <-auditPruneTicker.C:
 			if err := runAuditPruneTick(ctx, pool, store, cfg.AuditRetentionDays, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
 				cfg.Logger.Error("audit.prune failed", "error", err)
+			}
+		case <-notifyNightlyTicker.C:
+			if err := runNotifyNightlyTick(ctx, pool, store, reportSvc, notifySvc, cfg.NotifyNightlyHour, cfg.Now().UTC(), cfg.Logger); err != nil && ctx.Err() == nil {
+				cfg.Logger.Error("notify.nightly failed", "error", err)
 			}
 		case <-webhookTicker.C:
 			if err := runWebhookTick(ctx, pool, webhookSvc, cfg.Logger); err != nil && ctx.Err() == nil {

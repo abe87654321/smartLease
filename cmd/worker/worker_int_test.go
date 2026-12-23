@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -22,9 +23,130 @@ import (
 	"github.com/ql/compute-lease/internal/events"
 	"github.com/ql/compute-lease/internal/lease"
 	"github.com/ql/compute-lease/internal/ledger"
+	"github.com/ql/compute-lease/internal/notify"
 	"github.com/ql/compute-lease/internal/pricing"
+	"github.com/ql/compute-lease/internal/reports"
 	"github.com/ql/compute-lease/internal/sla"
 )
+
+type captureNotifier struct {
+	messages []notify.Message
+}
+
+func (c *captureNotifier) Notify(_ context.Context, msg notify.Message) error {
+	c.messages = append(c.messages, msg)
+	return nil
+}
+
+func TestInt_RunNotifyNightlyTickSchedulesOncePerLocalDate(t *testing.T) {
+	ctx := context.Background()
+	pool := openWorkerTestPool(t)
+	store := db.NewStore(pool)
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	now := time.Date(2026, 12, 23, 15, 30, 0, 0, time.UTC) // 23:30 Asia/Shanghai
+	if _, err := pool.Exec(ctx, `INSERT INTO regions (id, currency, timezone, jurisdiction, enabled)
+		VALUES ('cn-gd', 'CNY', 'Asia/Shanghai', 'CN', true) ON CONFLICT (id) DO NOTHING`); err != nil {
+		t.Fatalf("seed region: %v", err)
+	}
+	userID, walletID, agentID, policyID := "u_night_"+suffix, "w_night_"+suffix, "ag_night_"+suffix, "pol_night_"+suffix
+	if _, err := pool.Exec(ctx, `INSERT INTO users (id, created_at) VALUES ($1, $2)`, userID, now); err != nil {
+		t.Fatalf("seed user: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO wallets (id, user_id, region_id, currency, balance, held)
+		VALUES ($1, $2, 'cn-gd', 'CNY', 100, 0)`, walletID, userID); err != nil {
+		t.Fatalf("seed wallet: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO agents (id, wallet_id, display_name, pubkey, key_fp, status, created_at)
+		VALUES ($1, $2, 'nightly', '\x01', $3, 'active', $4)`, agentID, walletID, "fp_night_"+suffix, now); err != nil {
+		t.Fatalf("seed agent: %v", err)
+	}
+	if _, err := pool.Exec(ctx, `INSERT INTO policies (id, version, agent_id, body, body_hash, approved_at)
+		VALUES ($1, 1, $2, $3::jsonb, '\x01', $4)`,
+		policyID, agentID, `{"notify":{"channel_ref":"homebot:nightly-test","events":["lease.*"]}}`, now); err != nil {
+		t.Fatalf("seed policy: %v", err)
+	}
+	reportSvc, err := reports.NewService(pool, pricing.DefaultCatalog(), reports.Config{
+		Now: func() time.Time { return now }, MarketDataMaxAgeDays: 90,
+	})
+	if err != nil {
+		t.Fatalf("reports.NewService: %v", err)
+	}
+	notifier := &captureNotifier{}
+	var buf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	forWallet := func() []notify.Message {
+		var out []notify.Message
+		for _, m := range notifier.messages {
+			if m.WalletID == walletID {
+				out = append(out, m)
+			}
+		}
+		return out
+	}
+
+	// 22:00 local: before the nightly hour, nothing is sent.
+	if err := runNotifyNightlyTick(ctx, pool, store, reportSvc, notifier, 23, now.Add(-90*time.Minute), logger); err != nil {
+		t.Fatalf("notify tick before due: %v", err)
+	}
+	if got := forWallet(); len(got) != 0 {
+		t.Fatalf("messages before 23:00 local = %d, want 0", len(got))
+	}
+
+	// 23:30 local: one summary marked delivered; reruns are idempotent.
+	if err := runNotifyNightlyTick(ctx, pool, store, reportSvc, notifier, 23, now, logger); err != nil {
+		t.Fatalf("notify tick due: %v", err)
+	}
+	msgs := forWallet()
+	if len(msgs) != 1 {
+		t.Fatalf("messages at due tick = %d, want 1", len(msgs))
+	}
+	msg := msgs[0]
+	if msg.Event != "reports.nightly" || msg.ChannelRef != "homebot:nightly-test" ||
+		!strings.Contains(msg.Subject, "2026-12-23") || !strings.Contains(msg.Text, "# Report: summary") {
+		t.Fatalf("nightly message = %+v", msg)
+	}
+	if err := runNotifyNightlyTick(ctx, pool, store, reportSvc, notifier, 23, now, logger); err != nil {
+		t.Fatalf("notify tick rerun: %v", err)
+	}
+	if got := forWallet(); len(got) != 1 {
+		t.Fatalf("messages after same-day rerun = %d, want 1", len(got))
+	}
+
+	// Next local day: delivered again, keyed by the new local date.
+	if err := runNotifyNightlyTick(ctx, pool, store, reportSvc, notifier, 23, now.Add(24*time.Hour), logger); err != nil {
+		t.Fatalf("notify tick next day: %v", err)
+	}
+	if got := forWallet(); len(got) != 2 {
+		t.Fatalf("messages after next day = %d, want 2", len(got))
+	}
+	var delivered int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM notify_nightly_deliveries WHERE wallet_id = $1`, walletID).Scan(&delivered); err != nil || delivered != 2 {
+		t.Fatalf("notify_nightly_deliveries rows = %d err=%v, want 2", delivered, err)
+	}
+
+	// Advisory lock skip: another worker holds the lock, no send/log only.
+	lockConn, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire lock conn: %v", err)
+	}
+	defer lockConn.Release()
+	var locked bool
+	if err := lockConn.QueryRow(ctx,
+		`SELECT pg_try_advisory_lock(hashtextextended($1, 0))`, notifyNightlyJobLockKey).Scan(&locked); err != nil || !locked {
+		t.Fatalf("acquire notify lock: %v locked=%v", err, locked)
+	}
+	buf.Reset()
+	thirdDay := now.Add(48 * time.Hour)
+	if err := runNotifyNightlyTick(ctx, pool, store, reportSvc, notifier, 23, thirdDay, logger); err != nil {
+		t.Fatalf("notify tick while locked: %v", err)
+	}
+	if !strings.Contains(buf.String(), "notify.nightly skipped") {
+		t.Fatalf("locked tick did not log skip: %s", buf.String())
+	}
+	if got := forWallet(); len(got) != 2 {
+		t.Fatalf("messages while locked = %d, want 2", len(got))
+	}
+}
 
 func TestInt_RunBillingTickSkipsWhenAdvisoryLockHeld(t *testing.T) {
 	ctx := context.Background()

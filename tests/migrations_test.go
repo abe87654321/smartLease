@@ -1289,6 +1289,22 @@ func TestInt_Migrations0001UpDown(t *testing.T) {
 	}
 	assertGooseVersion(t, ctx, db, 42)
 
+	// 0043: notify_nightly_deliveries table.
+	if err := goose.UpToContext(ctx, db, dir, 43); err != nil {
+		t.Fatalf("goose up to 43: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 43)
+	assertTableExists(t, ctx, db, "notify_nightly_deliveries", true)
+	if err := goose.DownToContext(ctx, db, dir, 42); err != nil {
+		t.Fatalf("goose down to 42: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 42)
+	assertTableExists(t, ctx, db, "notify_nightly_deliveries", false)
+	if err := goose.UpToContext(ctx, db, dir, 43); err != nil {
+		t.Fatalf("goose up to 43 after down: %v", err)
+	}
+	assertGooseVersion(t, ctx, db, 43)
+
 	// Full rollback: every migration down to version 0.
 	if err := goose.DownToContext(ctx, db, dir, 0); err != nil {
 		t.Fatalf("goose down to 0: %v", err)

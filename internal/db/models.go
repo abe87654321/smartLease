@@ -38,6 +38,7 @@ type AuditLog struct {
 	Result       pgtype.Text
 	LedgerSeq    pgtype.Int8
 	CreatedAt    pgtype.Timestamptz
+	WalletID     pgtype.Text
 }
 
 type Benchmark struct {
@@ -340,6 +341,8 @@ type MigrationOffer struct {
 	TargetNodeID    pgtype.Text
 	Reason          string
 	OfferedAt       pgtype.Timestamptz
+	AcceptedAt      pgtype.Timestamptz
+	PlacedAt        pgtype.Timestamptz
 }
 
 type ModelCheck struct {
@@ -412,6 +415,13 @@ type NodeTunnelCredential struct {
 	CredentialVersion int32
 	IssuedAt          pgtype.Timestamptz
 	RevokedAt         pgtype.Timestamptz
+}
+
+type NotifyNightlyDelivery struct {
+	WalletID    string
+	LocalDate   pgtype.Date
+	ChannelRef  string
+	DeliveredAt pgtype.Timestamptz
 }
 
 type Passkey struct {
@@ -652,22 +662,25 @@ type TokenSession struct {
 }
 
 type UsageBatch struct {
-	NodeID         string
-	BatchID        string
-	LeaseID        pgtype.Text
-	TokensIn       pgtype.Int8
-	TokensOut      pgtype.Int8
-	TokensCache    pgtype.Int8
-	WindowStart    pgtype.Timestamptz
-	WindowEnd      pgtype.Timestamptz
-	IngestedAt     pgtype.Timestamptz
-	ChargeID       pgtype.Text
-	AbsorbedAmount pgtype.Numeric
-	ContractID     pgtype.Text
-	SessionID      pgtype.Text
-	DurationMs     pgtype.Int8
-	TtftMs         pgtype.Numeric
-	Streaming      pgtype.Bool
+	NodeID           string
+	BatchID          string
+	LeaseID          pgtype.Text
+	TokensIn         pgtype.Int8
+	TokensOut        pgtype.Int8
+	TokensCache      pgtype.Int8
+	WindowStart      pgtype.Timestamptz
+	WindowEnd        pgtype.Timestamptz
+	IngestedAt       pgtype.Timestamptz
+	ChargeID         pgtype.Text
+	AbsorbedAmount   pgtype.Numeric
+	ContractID       pgtype.Text
+	SessionID        pgtype.Text
+	DurationMs       pgtype.Int8
+	TtftMs           pgtype.Numeric
+	Streaming        pgtype.Bool
+	IngestAttempts   int32
+	DeadLetteredAt   pgtype.Timestamptz
+	DeadLetterReason pgtype.Text
 }
 
 type User struct {

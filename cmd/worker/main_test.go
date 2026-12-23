@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ql/compute-lease/internal/billing"
+	"github.com/ql/compute-lease/internal/notify"
 	"github.com/ql/compute-lease/internal/secretenc"
 )
 
@@ -55,6 +56,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS", "")
 	t.Setenv("AUDIT_RETENTION_DAYS", "")
 	t.Setenv("AUDIT_PRUNE_INTERVAL", "")
+	t.Setenv("NOTIFY_NIGHTLY_INTERVAL", "")
+	t.Setenv("NOTIFY_NIGHTLY_HOUR", "")
 	t.Setenv("EVENTS_RETENTION_INTERVAL", "")
 	t.Setenv("WEBHOOK_INTERVAL", "")
 	t.Setenv("SLA_PROBE_INTERVAL", "")
@@ -91,6 +94,8 @@ func TestConfigFromEnv(t *testing.T) {
 		cfg.UsageDeadLetterMaxAttempts != billing.DefaultUsageDeadLetterMaxAttempts ||
 		cfg.AuditRetentionDays != defaultAuditRetentionDays ||
 		cfg.AuditPruneInterval != defaultAuditPruneInterval ||
+		cfg.NotifyNightlyInterval != defaultNotifyNightlyInterval ||
+		cfg.NotifyNightlyHour != notify.DefaultNightlyHour ||
 		cfg.EventsRetentionInterval != defaultEventsRetentionInterval ||
 		cfg.WebhookInterval != defaultWebhookInterval ||
 		cfg.SLAProbeInterval != defaultSLAProbeInterval ||
@@ -127,6 +132,8 @@ func TestConfigFromEnv(t *testing.T) {
 	t.Setenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS", "7")
 	t.Setenv("AUDIT_RETENTION_DAYS", "30")
 	t.Setenv("AUDIT_PRUNE_INTERVAL", "12h")
+	t.Setenv("NOTIFY_NIGHTLY_INTERVAL", "30m")
+	t.Setenv("NOTIFY_NIGHTLY_HOUR", "22")
 	t.Setenv("EVENTS_RETENTION_INTERVAL", "10m")
 	t.Setenv("WEBHOOK_INTERVAL", "2s")
 	t.Setenv("SLA_PROBE_INTERVAL", "45s")
@@ -155,7 +162,7 @@ func TestConfigFromEnv(t *testing.T) {
 		t.Fatalf("configFromEnv custom: %v", err)
 	}
 	if cfg.Interval != 30*time.Second || cfg.UsageInterval != 45*time.Second || cfg.RenewalInterval != 2*time.Minute ||
-		cfg.LeaseTimerInterval != 15*time.Second || cfg.ConfirmExpireInterval != 25*time.Second || cfg.NodeOfflineTimeout != 3*time.Minute || cfg.ProvisioningTimeout != 45*time.Minute || cfg.UsageDeadLetterMaxAttempts != 7 || cfg.AuditRetentionDays != 30 || cfg.AuditPruneInterval != 12*time.Hour || cfg.EventsRetentionInterval != 10*time.Minute ||
+		cfg.LeaseTimerInterval != 15*time.Second || cfg.ConfirmExpireInterval != 25*time.Second || cfg.NodeOfflineTimeout != 3*time.Minute || cfg.ProvisioningTimeout != 45*time.Minute || cfg.UsageDeadLetterMaxAttempts != 7 || cfg.AuditRetentionDays != 30 || cfg.AuditPruneInterval != 12*time.Hour || cfg.NotifyNightlyInterval != 30*time.Minute || cfg.NotifyNightlyHour != 22 || cfg.EventsRetentionInterval != 10*time.Minute ||
 		cfg.WebhookInterval != 2*time.Second ||
 		cfg.SLAProbeInterval != 45*time.Second || cfg.SLASettleInterval != 90*time.Second ||
 		cfg.MigrationOfferInterval != 2*time.Minute ||
@@ -235,7 +242,7 @@ func TestConfigFromEnv(t *testing.T) {
 	}
 	t.Setenv("PERF_ENABLED", "")
 
-	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "CONFIRMATIONS_EXPIRE_INTERVAL", "NODE_OFFLINE_TIMEOUT", "LEASE_PROVISIONING_TIMEOUT", "AUDIT_RETENTION_DAYS", "AUDIT_PRUNE_INTERVAL", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL", "MARKETDATA_IMPORT_INTERVAL", "PERF_HEALTH_INTERVAL", "PERF_SCORE_INTERVAL", "PERF_RETENTION_INTERVAL"} {
+	for _, env := range []string{"BILLING_INTERVAL", "USAGE_INTERVAL", "RENEWAL_INTERVAL", "LEASE_TIMER_INTERVAL", "CONFIRMATIONS_EXPIRE_INTERVAL", "NODE_OFFLINE_TIMEOUT", "LEASE_PROVISIONING_TIMEOUT", "AUDIT_RETENTION_DAYS", "AUDIT_PRUNE_INTERVAL", "NOTIFY_NIGHTLY_INTERVAL", "NOTIFY_NIGHTLY_HOUR", "EVENTS_RETENTION_INTERVAL", "WEBHOOK_INTERVAL", "SLA_PROBE_INTERVAL", "SLA_SETTLE_INTERVAL", "MIGRATION_OFFER_INTERVAL", "GC_INTERVAL", "LEDGER_VERIFY_INTERVAL", "PLAN_EXPIRE_INTERVAL", "PLAN_GUARANTEE_INTERVAL", "CALENDAR_DRAIN_INTERVAL", "CALENDAR_DRAIN_LEAD", "LESSOR_REPUTATION_INTERVAL", "NODE_RETIRE_INTERVAL", "MARKETDATA_IMPORT_INTERVAL", "PERF_HEALTH_INTERVAL", "PERF_SCORE_INTERVAL", "PERF_RETENTION_INTERVAL"} {
 		for _, bad := range []string{"garbage", "0s", "-5s"} {
 			t.Setenv("BILLING_INTERVAL", "")
 			t.Setenv("USAGE_INTERVAL", "")
@@ -246,6 +253,8 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("LEASE_PROVISIONING_TIMEOUT", "")
 			t.Setenv("AUDIT_RETENTION_DAYS", "")
 			t.Setenv("AUDIT_PRUNE_INTERVAL", "")
+			t.Setenv("NOTIFY_NIGHTLY_INTERVAL", "")
+			t.Setenv("NOTIFY_NIGHTLY_HOUR", "")
 			t.Setenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS", "")
 			t.Setenv("EVENTS_RETENTION_INTERVAL", "")
 			t.Setenv("WEBHOOK_INTERVAL", "")
@@ -284,6 +293,7 @@ func TestConfigFromEnv(t *testing.T) {
 		"OWNER_REVENUE_SHARE_BPS":        {"-1", "10001", "garbage"},
 		"USAGE_DEAD_LETTER_MAX_ATTEMPTS": {"0", "-3", "garbage", "2.5"},
 		"AUDIT_RETENTION_DAYS":           {"0", "-3", "garbage", "2.5"},
+		"NOTIFY_NIGHTLY_HOUR":            {"-1", "24", "garbage", "2.5"},
 	} {
 		for _, bad := range bads {
 			t.Setenv("NODE_RETIRE_INTERVAL", "")
@@ -291,6 +301,7 @@ func TestConfigFromEnv(t *testing.T) {
 			t.Setenv("OWNER_REVENUE_SHARE_BPS", "")
 			t.Setenv("USAGE_DEAD_LETTER_MAX_ATTEMPTS", "")
 			t.Setenv("AUDIT_RETENTION_DAYS", "")
+			t.Setenv("NOTIFY_NIGHTLY_HOUR", "")
 			t.Setenv("MARKETDATA_IMPORT", "")
 			t.Setenv(env, bad)
 			if _, err := configFromEnv(); err == nil {

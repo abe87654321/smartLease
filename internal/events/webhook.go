@@ -231,6 +231,15 @@ func NewWebhookService(store WebhookStore, cfg WebhookConfig) (*WebhookService, 
 	}, nil
 }
 
+// NewPinnedWebhookHTTPClient returns the SSRF-safe HTTP client used for
+// outbound webhook-style deliveries (hard rule 12): redirects are disabled
+// and every connection is dialed only to public IPs resolved through
+// resolver at dial time (no DNS-rebinding window). A nil resolver uses the
+// system resolver.
+func NewPinnedWebhookHTTPClient(resolver IPResolver, timeout time.Duration) *http.Client {
+	return newSafeWebhookHTTPClient(resolver, timeout)
+}
+
 func noWebhookRedirect(*http.Request, []*http.Request) error {
 	return http.ErrUseLastResponse
 }
