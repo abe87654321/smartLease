@@ -9,15 +9,24 @@ package main
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/sla"
 )
+
+// maintenanceScheduler is the SLA service seam for scheduling region
+// maintenance windows from the audited admin console.
+type maintenanceScheduler interface {
+	ScheduleMaintenance(ctx context.Context, in sla.MaintenanceInput) (sla.MaintenanceWindowResult, error)
+}
 
 // consoleData implements approval.ConsoleData over the lessor service.
 type consoleData struct {
 	svc lessorService
+	sla maintenanceScheduler
 }
 
 // --- Owner console --------------------------------------------------------
@@ -257,6 +266,37 @@ func (c consoleData) AdminRecordDispute(ctx context.Context, adminID string, in 
 		Note:    in.Note,
 	})
 	return mapConsoleError(err)
+}
+
+// AdminScheduleMaintenance schedules a region maintenance window through the
+// SLA service after re-checking the acting admin role (defense in depth; the
+// handler already gates the admin console). The SLA service records AdminID
+// as the audit principal. Domain constraint/input refusals map to
+// ErrConsoleInvalid (400) so the admin sees why the window was refused.
+func (c consoleData) AdminScheduleMaintenance(ctx context.Context, adminID, regionID string, startsAt, endsAt time.Time) error {
+	if c.sla == nil {
+		return errors.New("console: maintenance scheduler is not configured")
+	}
+	isAdmin, err := c.svc.AdminHasRole(ctx, adminID)
+	if err != nil {
+		return mapConsoleError(err)
+	}
+	if !isAdmin {
+		return approval.ErrConsoleNotAdmin
+	}
+	_, err = c.sla.ScheduleMaintenance(ctx, sla.MaintenanceInput{
+		RegionID: regionID, StartsAt: startsAt, EndsAt: endsAt, AdminID: adminID,
+	})
+	if err != nil {
+		switch {
+		case errors.Is(err, sla.ErrInvalidInput),
+			errors.Is(err, sla.ErrMaintenanceConstraint),
+			errors.Is(err, sla.ErrMaintenanceNoticeTooShort):
+			return approval.ErrConsoleInvalid
+		}
+		return err
+	}
+	return nil
 }
 
 // --- Mappers --------------------------------------------------------------

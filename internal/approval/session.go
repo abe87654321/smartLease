@@ -88,6 +88,10 @@ type PendingConsoleAction struct {
 	DisputeOwnerID string `json:"o,omitempty"`
 	DisputeNodeID  string `json:"m,omitempty"`
 	DisputeNote    string `json:"note,omitempty"`
+	// Maintenance (Action=maintenance): region + announced window bounds.
+	MaintenanceRegion string    `json:"rg,omitempty"`
+	MaintenanceStart  time.Time `json:"ms,omitempty"`
+	MaintenanceEnd    time.Time `json:"me,omitempty"`
 }
 
 // PendingApproval is the server-validated approval form bound to the approval

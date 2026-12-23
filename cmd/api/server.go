@@ -450,7 +450,11 @@ func newHandler(authStore auth.Store, approvalStore approval.Store, policyStore 
 	// service — handler tests that don't wire one serve no /owner//admin
 	// routes).
 	if cfg.lessor != nil {
-		linkHandler.SetConsoleData(consoleData{svc: cfg.lessor})
+		data := consoleData{svc: cfg.lessor}
+		if sched, ok := cfg.sla.(maintenanceScheduler); ok {
+			data.sla = sched
+		}
+		linkHandler.SetConsoleData(data)
 	}
 	if cfg.marketConsole != nil {
 		linkHandler.SetMarketData(cfg.marketConsole)

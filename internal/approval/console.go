@@ -37,10 +37,11 @@ import (
 // Console action names (the admin step-up target; each maps to a distinct
 // audit action in the domain layer).
 const (
-	ConsoleActionDeny    = "deny"
-	ConsoleActionSuspend = "suspend"
-	ConsoleActionDispute = "dispute"
-	ConsoleActionShorten = "shorten"
+	ConsoleActionDeny        = "deny"
+	ConsoleActionSuspend     = "suspend"
+	ConsoleActionDispute     = "dispute"
+	ConsoleActionShorten     = "shorten"
+	ConsoleActionMaintenance = "maintenance"
 )
 
 // Console errors. The cmd/api adapter maps the domain (lessor) sentinels onto
@@ -245,6 +246,7 @@ type ConsoleData interface {
 	AdminSuspendLessor(ctx context.Context, adminID, lessorUserID string) error
 	AdminShortenRetirement(ctx context.Context, adminID, nodeID string, days int) (ConsoleRetirement, error)
 	AdminRecordDispute(ctx context.Context, adminID string, in ConsoleDisputeInput) error
+	AdminScheduleMaintenance(ctx context.Context, adminID, regionID string, startsAt, endsAt time.Time) error
 }
 
 // ConsoleDisputeInput is one admin dispute (B3-06) from the admin form. The
@@ -685,6 +687,29 @@ func adminActionTarget(action string, r *http.Request) (*PendingConsoleAction, e
 			DisputeRefID:   ref,
 			DisputeNote:    strings.TrimSpace(r.PostFormValue("note")),
 		}, nil
+	case ConsoleActionMaintenance:
+		regionID := strings.TrimSpace(r.PostFormValue("region_id"))
+		if regionID == "" {
+			return nil, errors.New("region id required")
+		}
+		startsAt, err := time.Parse(time.RFC3339, strings.TrimSpace(r.PostFormValue("starts_at")))
+		if err != nil {
+			return nil, errors.New("starts_at must be RFC3339 UTC")
+		}
+		endsAt, err := time.Parse(time.RFC3339, strings.TrimSpace(r.PostFormValue("ends_at")))
+		if err != nil {
+			return nil, errors.New("ends_at must be RFC3339 UTC")
+		}
+		startsAt, endsAt = startsAt.UTC(), endsAt.UTC()
+		if !endsAt.After(startsAt) {
+			return nil, errors.New("ends_at must be after starts_at")
+		}
+		return &PendingConsoleAction{
+			Action:            action,
+			MaintenanceRegion: regionID,
+			MaintenanceStart:  startsAt,
+			MaintenanceEnd:    endsAt,
+		}, nil
 	default:
 		return nil, fmt.Errorf("unknown console action %q", action)
 	}
@@ -782,6 +807,8 @@ func (h *Handler) runConsoleAction(r *http.Request, adminID string, ta *PendingC
 			OwnerID: ta.DisputeOwnerID, NodeID: ta.DisputeNodeID,
 			RefID: ta.DisputeRefID, Note: ta.DisputeNote,
 		})
+	case ConsoleActionMaintenance:
+		return h.console.AdminScheduleMaintenance(ctx, adminID, ta.MaintenanceRegion, ta.MaintenanceStart, ta.MaintenanceEnd)
 	default:
 		return fmt.Errorf("unknown console action %q", ta.Action)
 	}

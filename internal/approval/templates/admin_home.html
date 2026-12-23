@@ -105,6 +105,17 @@ Agent credentials can never perform these actions.
 </table>
 </section>
 
+<section aria-labelledby="maintenance-heading">
+<h2 id="maintenance-heading">Schedule region maintenance</h2>
+<p class="label">Announces a window at least 72 h ahead inside local valley hours (02:00-05:00, at most 4 h/month), emitting maintenance.scheduled to the region's wallets. Recorded with you as the acting admin.</p>
+<form id="maintenance-form" method="post" action="/admin/maintenance/begin">
+<label>Region id <input type="text" name="region_id" placeholder="cn-gd" required></label>
+<label>Starts at (RFC3339 UTC) <input type="text" name="starts_at" placeholder="2026-12-27T18:00:00Z" required></label>
+<label>Ends at (RFC3339 UTC) <input type="text" name="ends_at" placeholder="2026-12-27T20:00:00Z" required></label>
+</form>
+<button type="button" data-console-action="maintenance" data-form="maintenance-form">Schedule maintenance (passkey)</button>
+</section>
+
 <section aria-labelledby="dispute-heading">
 <h2 id="dispute-heading">Record a dispute</h2>
 <form id="dispute-form" data-dispute method="post" action="/admin/dispute/begin">

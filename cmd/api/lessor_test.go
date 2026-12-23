@@ -102,6 +102,8 @@ type fakeLessorService struct {
 	retireResult lessor.Retirement
 	retireErr    error
 	retireCalls  []string
+
+	adminRole bool
 }
 
 func (f *fakeLessorService) Apply(_ context.Context, agentID, displayName, hardwareSummary string) (lessor.ApplicationResult, error) {
@@ -257,7 +259,7 @@ func (f *fakeLessorService) RegionCurrency(context.Context, string) (string, err
 	return "", lessor.ErrPayoutRegionMismatch
 }
 func (f *fakeLessorService) AdminHasRole(context.Context, string) (bool, error) {
-	return false, nil
+	return f.adminRole, nil
 }
 func (f *fakeLessorService) AdminDenyOnboarding(context.Context, string, string) error {
 	return lessor.ErrNotAdmin

@@ -14,12 +14,83 @@ import (
 	"github.com/ql/compute-lease/internal/approval"
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/sla"
 )
 
 // TestMapConsoleError pins the full sentinel-to-console-error matrix (the web
 // layer never names a domain sentinel) and that unknown errors pass through
 // untouched (a 500 at the handler — never swallowed into a client-facing
 // console error).
+type fakeMaintenanceScheduler struct {
+	calls []sla.MaintenanceInput
+	err   error
+}
+
+func (f *fakeMaintenanceScheduler) ScheduleMaintenance(_ context.Context, in sla.MaintenanceInput) (sla.MaintenanceWindowResult, error) {
+	f.calls = append(f.calls, in)
+	if f.err != nil {
+		return sla.MaintenanceWindowResult{}, f.err
+	}
+	return sla.MaintenanceWindowResult{ID: "mw_1", RegionID: in.RegionID, StartsAt: in.StartsAt, EndsAt: in.EndsAt}, nil
+}
+
+// TestConsoleAdminScheduleMaintenance pins the admin maintenance route adapter:
+// role re-check, admin principal forwarded for audit, SLA validation errors
+// mapped to ErrConsoleInvalid, and unknown errors passed through untouched.
+func TestConsoleAdminScheduleMaintenance(t *testing.T) {
+	ctx := context.Background()
+	starts := time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)
+	ends := starts.Add(2 * time.Hour)
+
+	t.Run("non-admin refused before scheduling", func(t *testing.T) {
+		sched := &fakeMaintenanceScheduler{}
+		ad := consoleData{svc: &fakeLessorService{}, sla: sched}
+		if err := ad.AdminScheduleMaintenance(ctx, "u_admin", "cn-gd", starts, ends); !errors.Is(err, approval.ErrConsoleNotAdmin) {
+			t.Fatalf("err = %v, want ErrConsoleNotAdmin", err)
+		}
+		if len(sched.calls) != 0 {
+			t.Fatalf("scheduler called for non-admin: %+v", sched.calls)
+		}
+	})
+
+	t.Run("admin schedules with admin principal", func(t *testing.T) {
+		sched := &fakeMaintenanceScheduler{}
+		ad := consoleData{svc: &fakeLessorService{adminRole: true}, sla: sched}
+		if err := ad.AdminScheduleMaintenance(ctx, "u_admin", "cn-gd", starts, ends); err != nil {
+			t.Fatalf("AdminScheduleMaintenance: %v", err)
+		}
+		if len(sched.calls) != 1 {
+			t.Fatalf("scheduler calls = %d, want 1", len(sched.calls))
+		}
+		got := sched.calls[0]
+		if got.AdminID != "u_admin" || got.RegionID != "cn-gd" || !got.StartsAt.Equal(starts) || !got.EndsAt.Equal(ends) {
+			t.Fatalf("scheduler input = %+v", got)
+		}
+	})
+
+	for _, sentinel := range []error{sla.ErrInvalidInput, sla.ErrMaintenanceConstraint, sla.ErrMaintenanceNoticeTooShort} {
+		t.Run("constraint_"+sentinel.Error(), func(t *testing.T) {
+			ad := consoleData{svc: &fakeLessorService{adminRole: true}, sla: &fakeMaintenanceScheduler{err: sentinel}}
+			if err := ad.AdminScheduleMaintenance(ctx, "u_admin", "cn-gd", starts, ends); !errors.Is(err, approval.ErrConsoleInvalid) {
+				t.Fatalf("%v mapped to %v, want ErrConsoleInvalid", sentinel, err)
+			}
+		})
+	}
+	t.Run("unknown error passes through", func(t *testing.T) {
+		boom := errors.New("boom")
+		ad := consoleData{svc: &fakeLessorService{adminRole: true}, sla: &fakeMaintenanceScheduler{err: boom}}
+		if err := ad.AdminScheduleMaintenance(ctx, "u_admin", "cn-gd", starts, ends); !errors.Is(err, boom) {
+			t.Fatalf("err = %v, want boom", err)
+		}
+	})
+	t.Run("nil scheduler fails closed", func(t *testing.T) {
+		ad := consoleData{svc: &fakeLessorService{adminRole: true}}
+		if err := ad.AdminScheduleMaintenance(ctx, "u_admin", "cn-gd", starts, ends); err == nil {
+			t.Fatal("AdminScheduleMaintenance with nil scheduler succeeded")
+		}
+	})
+}
+
 func TestMapConsoleError(t *testing.T) {
 	tests := []struct {
 		name string

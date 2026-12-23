@@ -114,6 +114,10 @@ type MaintenanceInput struct {
 	RegionID string
 	StartsAt time.Time
 	EndsAt   time.Time
+	// AdminID is the acting admin when the window is scheduled through the
+	// audited admin console (B3-09). It is recorded as the audit principal
+	// (audit_log.user_id); empty for direct/service scheduling.
+	AdminID string
 }
 
 // MaintenanceWindowResult is an announced maintenance window.
@@ -709,6 +713,7 @@ func (s *Service) ScheduleMaintenance(ctx context.Context, in MaintenanceInput) 
 		}
 	}
 	if err := q.InsertAuditLog(ctx, db.InsertAuditLogParams{
+		UserID: nullableText(strings.TrimSpace(in.AdminID)),
 		Action: "maintenance.scheduled", Result: nullableText(id), CreatedAt: ts(now),
 	}); err != nil {
 		return MaintenanceWindowResult{}, err

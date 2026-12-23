@@ -43,6 +43,9 @@ type fakeConsoleData struct {
 	adminShortenCall [3]any
 	adminDisputeErr  error
 	adminDisputeIn   ConsoleDisputeInput
+
+	adminMaintenanceErr  error
+	adminMaintenanceCall [5]any // adminID, regionID, startsAt, endsAt
 }
 
 func newFakeConsoleData() *fakeConsoleData {
@@ -112,6 +115,13 @@ func (f *fakeConsoleData) AdminShortenRetirement(_ context.Context, adminID, nod
 func (f *fakeConsoleData) AdminRecordDispute(_ context.Context, _ string, in ConsoleDisputeInput) error {
 	f.adminDisputeIn = in
 	return f.adminDisputeErr
+}
+func (f *fakeConsoleData) AdminScheduleMaintenance(_ context.Context, adminID, regionID string, startsAt, endsAt time.Time) error {
+	f.adminMaintenanceCall[0] = adminID
+	f.adminMaintenanceCall[1] = regionID
+	f.adminMaintenanceCall[2] = startsAt
+	f.adminMaintenanceCall[3] = endsAt
+	return f.adminMaintenanceErr
 }
 
 // newConsoleTestHandler builds a handler with the console wired (or not)
@@ -433,6 +443,48 @@ func TestAdminConsoleGatesPinsFailClosedRoleAndNoOracles(t *testing.T) {
 // validates and binds the target to the ceremony, finish re-verifies the
 // ceremony (kind/user/action) and runs EXACTLY the bound action with the
 // acting admin as the principal; a swapped action on finish is refused.
+func TestAdminConsoleMaintenanceActionValidateAndDispatch(t *testing.T) {
+	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
+	cd := newFakeConsoleData()
+	// Non-admin begin is refused before any data read/assertion (fail closed).
+	_, _, nonAdmin := newConsoleTestHandler(t, &now, "u_noadmin", cd)
+	rec := nonAdmin.request(http.MethodPost, "/admin/maintenance/begin",
+		strings.NewReader(url.Values{
+			"region_id": {"cn-gd"}, "starts_at": {"2026-12-27T18:00:00Z"}, "ends_at": {"2026-12-27T20:00:00Z"},
+		}.Encode()), "application/x-www-form-urlencoded", true)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("non-admin maintenance/begin status=%d body=%s, want 403", rec.Code, rec.Body.String())
+	}
+	if cd.adminMaintenanceCall[0] != nil {
+		t.Fatal("maintenance ran for a non-admin")
+	}
+
+	form := url.Values{
+		"region_id": {"cn-gd"}, "starts_at": {"2026-12-27T18:00:00Z"}, "ends_at": {"2026-12-27T20:00:00Z"},
+	}
+	req := httptest.NewRequest(http.MethodPost, "/admin/maintenance/begin", strings.NewReader(form.Encode()))
+	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	if err := req.ParseForm(); err != nil {
+		t.Fatal(err)
+	}
+	target, err := adminActionTarget(ConsoleActionMaintenance, req)
+	if err != nil {
+		t.Fatalf("adminActionTarget: %v", err)
+	}
+	h := &Handler{console: cd}
+	if err := h.runConsoleAction(httptest.NewRequest(http.MethodPost, "/", nil), "u_admin", target); err != nil {
+		t.Fatalf("runConsoleAction: %v", err)
+	}
+	if cd.adminMaintenanceCall[0] != "u_admin" || cd.adminMaintenanceCall[1] != "cn-gd" {
+		t.Fatalf("maintenance call = %#v", cd.adminMaintenanceCall)
+	}
+	starts, ok1 := cd.adminMaintenanceCall[2].(time.Time)
+	ends, ok2 := cd.adminMaintenanceCall[3].(time.Time)
+	if !ok1 || !ok2 || !starts.Equal(time.Date(2026, 12, 27, 18, 0, 0, 0, time.UTC)) || !ends.Equal(time.Date(2026, 12, 27, 20, 0, 0, 0, time.UTC)) {
+		t.Fatalf("maintenance window = %#v", cd.adminMaintenanceCall)
+	}
+}
+
 func TestAdminConsoleStepUpRunsBoundAction(t *testing.T) {
 	now := time.Date(2026, 12, 20, 9, 0, 0, 0, time.UTC)
 	store := newFakeApprovalStore()
@@ -522,6 +574,25 @@ func TestAdminConsoleStepUpRunsBoundAction(t *testing.T) {
 	}
 	if cd.adminDenyCalls[0] != "" || cd.adminSuspendCall[0] != "" {
 		t.Fatal("an action ran on a swapped finish")
+	}
+
+	// Maintenance begin validates the form before burning an assertion:
+	// malformed target -> 400; valid target -> assertion options.
+	rec = b.request(http.MethodPost, "/admin/maintenance/begin",
+		strings.NewReader(url.Values{"region_id": {"cn-gd"}, "starts_at": {"bad"}, "ends_at": {"2026-12-27T20:00:00Z"}}.Encode()),
+		"application/x-www-form-urlencoded", true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("malformed maintenance/begin status=%d body=%s, want 400", rec.Code, rec.Body.String())
+	}
+	rec = b.request(http.MethodPost, "/admin/maintenance/begin",
+		strings.NewReader(url.Values{
+			"region_id": {"cn-gd"},
+			"starts_at": {"2026-12-27T20:00:00Z"},
+			"ends_at":   {"2026-12-27T18:00:00Z"},
+		}.Encode()),
+		"application/x-www-form-urlencoded", true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("reversed maintenance/begin status=%d body=%s, want 400", rec.Code, rec.Body.String())
 	}
 
 	// Re-begin the deny (the failed finish consumed the assertion) and

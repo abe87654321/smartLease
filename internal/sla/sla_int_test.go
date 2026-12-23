@@ -751,7 +751,7 @@ func TestInt_SLAMaintenanceNotices(t *testing.T) {
 	// Valid window: 2026-12-22 02:00-04:00 local (>=72h ahead), inside valley.
 	start1 := time.Date(2026, 12, 22, 2, 0, 0, 0, local)
 	end1 := start1.Add(2 * time.Hour)
-	mw, err := svc.ScheduleMaintenance(ctx, MaintenanceInput{RegionID: "cn-gd", StartsAt: start1, EndsAt: end1})
+	mw, err := svc.ScheduleMaintenance(ctx, MaintenanceInput{RegionID: "cn-gd", StartsAt: start1, EndsAt: end1, AdminID: "u_admin_maintenance"})
 	if err != nil {
 		t.Fatalf("ScheduleMaintenance: %v", err)
 	}
@@ -766,8 +766,8 @@ func TestInt_SLAMaintenanceNotices(t *testing.T) {
 		seed.walletID, mw.ID).Scan(&evRows); err != nil || evRows != 1 {
 		t.Fatalf("maintenance events = %d err=%v", evRows, err)
 	}
-	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'maintenance.scheduled' AND result = $1`, mw.ID).Scan(&auditRows); err != nil || auditRows != 1 {
-		t.Fatalf("maintenance audit = %d err=%v", auditRows, err)
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM audit_log WHERE action = 'maintenance.scheduled' AND result = $1 AND user_id = 'u_admin_maintenance'`, mw.ID).Scan(&auditRows); err != nil || auditRows != 1 {
+		t.Fatalf("maintenance admin audit = %d err=%v, want 1 with the acting admin principal", auditRows, err)
 	}
 
 	// Too short notice.
