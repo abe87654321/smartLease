@@ -26,6 +26,7 @@ import (
 	"github.com/ql/compute-lease/internal/ledger"
 	"github.com/ql/compute-lease/internal/lessor"
 	"github.com/ql/compute-lease/internal/money"
+	"github.com/ql/compute-lease/internal/nodes"
 	"github.com/ql/compute-lease/internal/policy"
 	"github.com/ql/compute-lease/internal/pricing"
 	"github.com/ql/compute-lease/internal/region"
@@ -1617,11 +1618,12 @@ func signedLeaseExpiredForTimers(periodHours int32, periodStart, periodEnd, now 
 
 // RunLeaseTimers terminates expiring leases whose grace period after
 // period_end has elapsed (DESIGN.md §4.2), releases suspended leases whose
-// suspend_release_at has been reached (v1.2 C-1, DESIGN.md §4.3), and
-// resolves signed leases that never started before pickup — short slots
-// whose window started (B3-05 fix round 1) and day-based leases whose
-// period ended (B5-LEASE-EXPIRE) — signed -> failed with the prepay hold
-// released in full (no charge: the lease never activated).
+// suspend_release_at has been reached (v1.2 C-1, DESIGN.md §4.3), resolves
+// signed leases that never started before pickup — short slots whose window
+// started (B3-05 fix round 1) and day-based leases whose period ended
+// (B5-LEASE-EXPIRE) — and fails leases stuck in provisioning past the
+// configured provisioning timeout; every failed-before-active lease has its
+// prepay hold released in full (no charge: the lease never activated).
 func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error) {
 	now := s.now().UTC()
 	tx, err := s.db.Begin(ctx)
@@ -1645,9 +1647,14 @@ func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error
 		return nil, fmt.Errorf("lease: list signed expired slots for timers: %w", err)
 	}
 	expiredDays, err := q.ListSignedDayLeasesForTimers(ctx, ts(now))
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		return nil, fmt.Errorf("lease: list signed expired day leases for timers: %w", err)
+	}
+	provisioning, err := q.ListProvisioningLeasesForTimers(ctx, ts(now.Add(-s.provisioningTmo)))
 	_ = tx.Rollback(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("lease: list signed expired day leases for timers: %w", err)
+		return nil, fmt.Errorf("lease: list provisioning leases for timers: %w", err)
 	}
 	results := make([]TransitionResult, 0)
 	var skipped []error
@@ -1707,7 +1714,96 @@ func (s *Service) RunLeaseTimers(ctx context.Context) ([]TransitionResult, error
 		}
 		results = append(results, tr)
 	}
+	for _, lease := range provisioning {
+		tr, err := s.failProvisioningTimeout(ctx, lease.ID, now)
+		if err != nil {
+			if isSkippableLeaseJobError(err) {
+				skipped = append(skipped, fmt.Errorf("lease %s: %w", lease.ID, err))
+				continue
+			}
+			return results, err
+		}
+		results = append(results, tr)
+	}
 	return results, errors.Join(skipped...)
+}
+
+// failProvisioningTimeout resolves a lease stuck in provisioning past the
+// configured LEASE_PROVISIONING_TIMEOUT: it releases the full prepay hold with
+// NO charge (the lease never became active, so no time is billable),
+// transitions provisioning -> failed (weights_pull_fail, reason
+// PROVISIONING_TIMEOUT) and releases the assigned node back to available — all
+// in one transaction. Lock order: node (if assigned) -> wallet -> lease ->
+// contract -> holds (matching heartbeat/healthcheck node->lease and billing
+// wallet->lease). Idempotent by the state guard: a rerun finds the lease failed.
+func (s *Service) failProvisioningTimeout(ctx context.Context, leaseID string, now time.Time) (TransitionResult, error) {
+	tx, err := s.db.Begin(ctx)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	q := db.New(tx)
+
+	pre, err := q.GetLeaseByID(ctx, leaseID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TransitionResult{}, ErrLeaseNotFound
+		}
+		return TransitionResult{}, err
+	}
+	if pre.State != StateProvisioning {
+		return TransitionResult{}, ErrInvalidStateTransition
+	}
+	nodeID := ""
+	if pre.NodeID.Valid && strings.TrimSpace(pre.NodeID.String) != "" {
+		nodeID = pre.NodeID.String
+		// Lock the node first (same lock order as heartbeat/healthcheck) before
+		// the wallet->lease settlement locks so failure release cannot deadlock
+		// with a concurrent healthcheck report or heartbeat pickup.
+		if _, err := q.GetNodeByIDForUpdate(ctx, nodeID); err != nil {
+			if errors.Is(err, pgx.ErrNoRows) {
+				nodeID = ""
+			} else {
+				return TransitionResult{}, err
+			}
+		}
+	}
+	if _, err := billing.SettleProvisioningFailInTx(ctx, tx, s.catalog, leaseID, now, s.ownerShareBPS); err != nil &&
+		!errors.Is(err, billing.ErrNoOpenHold) {
+		return TransitionResult{}, err
+	}
+	leaseRow, err := q.GetLeaseByIDForUpdate(ctx, leaseID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return TransitionResult{}, ErrLeaseNotFound
+		}
+		return TransitionResult{}, err
+	}
+	if leaseRow.State != StateProvisioning {
+		return TransitionResult{}, ErrInvalidStateTransition
+	}
+	if nodeID != "" && (!leaseRow.NodeID.Valid || leaseRow.NodeID.String != nodeID) {
+		return TransitionResult{}, ErrInvalidStateTransition
+	}
+	tr, err := transitionLocked(ctx, tx, leaseRow, TriggerWeightsPullFail, "PROVISIONING_TIMEOUT",
+		[]string{"create a new lease", "try another node class"}, now)
+	if err != nil {
+		return TransitionResult{}, err
+	}
+	if nodeID != "" {
+		// Release the node only when it is still assigned to this provisioning
+		// lease. If it is offline (heartbeat lost), leave the status for the
+		// heartbeat recovery path; if it already moved on, do not clobber it.
+		if _, err := q.SetNodeStatus(ctx, db.SetNodeStatusParams{
+			ID: nodeID, Status: nodes.NodeStatusAssigned, Status_2: nodes.NodeStatusAvailable,
+		}); err != nil {
+			return TransitionResult{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return TransitionResult{}, err
+	}
+	return tr, nil
 }
 
 // failSignedExpiredSlot resolves a signed lease that was never picked up

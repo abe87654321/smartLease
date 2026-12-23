@@ -159,11 +159,12 @@ const maxRemediationOptions = 8
 // allowedFailureReasons is the server-owned allow-list for failed transition
 // reasons. Free-form or third-party text must never enter the ledger/events.
 var allowedFailureReasons = map[string]struct{}{
-	"DRAFT_EXPIRED":       {},
-	"SCHEDULING_FAILED":   {},
-	"WEIGHTS_PULL_FAILED": {},
-	"HEALTHCHECK_FAILED":  {},
-	"NODE_UNAVAILABLE":    {},
+	"DRAFT_EXPIRED":        {},
+	"SCHEDULING_FAILED":    {},
+	"WEIGHTS_PULL_FAILED":  {},
+	"HEALTHCHECK_FAILED":   {},
+	"NODE_UNAVAILABLE":     {},
+	"PROVISIONING_TIMEOUT": {},
 }
 
 // allowedRemediations is the server-owned allow-list for failed transition

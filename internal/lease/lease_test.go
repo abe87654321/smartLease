@@ -307,6 +307,12 @@ func TestNewServiceNodeOfflineTimeout(t *testing.T) {
 	if got := mk(Config{NodeOfflineTimeout: 5 * time.Minute}).nodeOfflineTmo; got != 5*time.Minute {
 		t.Fatalf("configured nodeOfflineTmo = %v, want 5m", got)
 	}
+	if got := mk(Config{}).provisioningTmo; got != DefaultProvisioningTimeout {
+		t.Fatalf("default provisioningTmo = %v, want %v", got, DefaultProvisioningTimeout)
+	}
+	if got := mk(Config{ProvisioningTimeout: 45 * time.Minute}).provisioningTmo; got != 45*time.Minute {
+		t.Fatalf("configured provisioningTmo = %v, want 45m", got)
+	}
 }
 
 func TestNewServiceValidation(t *testing.T) {

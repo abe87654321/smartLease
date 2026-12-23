@@ -210,6 +210,24 @@ WHERE state = 'signed'
   AND period_end <= sqlc.arg(now)::timestamptz
 ORDER BY id;
 
+-- name: ListProvisioningLeasesForTimers :many
+-- Provisioning timeout sweep (IMPLEMENTATION §4.2 lease.timers): leases stuck
+-- in provisioning past the configured timeout, measured from the
+-- lease.provisioning ledger transition timestamp. The lease timer fails them
+-- (provisioning -> failed) and releases the prepay hold in full.
+SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
+       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.period_hours
+FROM leases l
+WHERE l.state = 'provisioning'
+  AND EXISTS (
+    SELECT 1 FROM ledger_entries le
+    WHERE le.region_id = l.region_id
+      AND le.kind = 'lease.provisioning'
+      AND le.ref_id = l.id
+      AND le.created_at <= sqlc.arg(cutoff)::timestamptz
+  )
+ORDER BY l.id;
+
 -- name: UpdateLeaseRenewed :execrows
 UPDATE leases
 SET state = 'active',

@@ -44,6 +44,11 @@ const (
 	DraftTTL = 15 * time.Minute
 	// DefaultConfirmationTTL is the lifetime of a create_lease confirmation.
 	DefaultConfirmationTTL = 15 * time.Minute
+	// DefaultProvisioningTimeout is how long a lease may stay in provisioning
+	// before the lease timer fails it (provisioning -> failed) and releases
+	// the prepay hold in full. Overridable via Config.ProvisioningTimeout /
+	// worker env LEASE_PROVISIONING_TIMEOUT.
+	DefaultProvisioningTimeout = 30 * time.Minute
 
 	ReasonOverPerLeaseCap = "OVER_PER_LEASE_CAP"
 	ReasonOverMonthlyCap  = "OVER_MONTHLY_CAP"
@@ -118,6 +123,11 @@ type Config struct {
 	// the outage sweeper marks it offline (default NodeOfflineTimeout, env
 	// NODE_OFFLINE_TIMEOUT). <= 0 uses the default.
 	NodeOfflineTimeout time.Duration
+	// ProvisioningTimeout is how long a lease may remain in provisioning
+	// before the lease timer fails it and releases the hold in full (default
+	// DefaultProvisioningTimeout, env LEASE_PROVISIONING_TIMEOUT). <= 0 uses
+	// the default.
+	ProvisioningTimeout time.Duration
 }
 
 // RenewalOverride optionally overrides the policy renewal snapshot for a lease.
@@ -192,6 +202,7 @@ type Service struct {
 	minSlotHours    int
 	ownerShareBPS   int
 	nodeOfflineTmo  time.Duration
+	provisioningTmo time.Duration
 }
 
 // NewService validates dependencies and builds the lease service.
@@ -234,6 +245,9 @@ func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 	if cfg.NodeOfflineTimeout <= 0 {
 		cfg.NodeOfflineTimeout = NodeOfflineTimeout
 	}
+	if cfg.ProvisioningTimeout <= 0 {
+		cfg.ProvisioningTimeout = DefaultProvisioningTimeout
+	}
 	return &Service{
 		db:              beginner,
 		catalog:         catalog,
@@ -244,6 +258,7 @@ func newService(beginner TxBeginner, catalog *pricing.Catalog, signer contract.S
 		minSlotHours:    cfg.MinSlotHours,
 		ownerShareBPS:   cfg.OwnerRevenueShareBPS,
 		nodeOfflineTmo:  cfg.NodeOfflineTimeout,
+		provisioningTmo: cfg.ProvisioningTimeout,
 	}, nil
 }
 

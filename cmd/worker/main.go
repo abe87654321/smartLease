@@ -40,6 +40,7 @@ const (
 	defaultUsageInterval           = time.Minute
 	defaultConfirmExpireInterval   = time.Minute
 	defaultNodeOfflineTimeout      = 2 * time.Minute
+	defaultProvisioningTimeout     = 30 * time.Minute
 	defaultRenewalInterval         = 5 * time.Minute
 	defaultLeaseTimerInterval      = time.Minute
 	defaultEventsRetentionInterval = time.Hour
@@ -128,7 +129,11 @@ type Config struct {
 	// NodeOfflineTimeout is how long a node may go without a heartbeat before
 	// the outage sweeper marks it offline (env NODE_OFFLINE_TIMEOUT, default
 	// 2 minutes).
-	NodeOfflineTimeout      time.Duration
+	NodeOfflineTimeout time.Duration
+	// ProvisioningTimeout is how long a lease may stay in provisioning before
+	// the lease timer fails it and releases the hold in full (env
+	// LEASE_PROVISIONING_TIMEOUT, default 30 minutes).
+	ProvisioningTimeout     time.Duration
 	EventsRetentionInterval time.Duration
 	WebhookInterval         time.Duration
 	SLAProbeInterval        time.Duration
@@ -278,6 +283,10 @@ func configFromEnv() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	provisioningTimeout, err := parsePositiveDuration("LEASE_PROVISIONING_TIMEOUT", os.Getenv("LEASE_PROVISIONING_TIMEOUT"), defaultProvisioningTimeout)
+	if err != nil {
+		return Config{}, err
+	}
 	eventsRetentionInterval, err := parsePositiveDuration("EVENTS_RETENTION_INTERVAL", os.Getenv("EVENTS_RETENTION_INTERVAL"), defaultEventsRetentionInterval)
 	if err != nil {
 		return Config{}, err
@@ -406,6 +415,7 @@ func configFromEnv() (Config, error) {
 		LeaseTimerInterval:       leaseTimerInterval,
 		ConfirmExpireInterval:    confirmationsExpireInterval,
 		NodeOfflineTimeout:       nodeOfflineTimeout,
+		ProvisioningTimeout:      provisioningTimeout,
 		EventsRetentionInterval:  eventsRetentionInterval,
 		WebhookInterval:          webhookInterval,
 		SLAProbeInterval:         slaProbeInterval,
@@ -459,6 +469,9 @@ func runLoop(ctx context.Context, cfg Config) error {
 	}
 	if cfg.NodeOfflineTimeout <= 0 {
 		cfg.NodeOfflineTimeout = defaultNodeOfflineTimeout
+	}
+	if cfg.ProvisioningTimeout <= 0 {
+		cfg.ProvisioningTimeout = defaultProvisioningTimeout
 	}
 	if cfg.EventsRetentionInterval <= 0 {
 		cfg.EventsRetentionInterval = defaultEventsRetentionInterval
@@ -547,6 +560,7 @@ func runLoop(ctx context.Context, cfg Config) error {
 		// settlements attribute owner revenue in the same transaction.
 		OwnerRevenueShareBPS: cfg.OwnerRevenueShareBPS,
 		NodeOfflineTimeout:   cfg.NodeOfflineTimeout,
+		ProvisioningTimeout:  cfg.ProvisioningTimeout,
 	})
 	if err != nil {
 		return err
@@ -592,6 +606,7 @@ func runLoop(ctx context.Context, cfg Config) error {
 		"lease_timer_interval", cfg.LeaseTimerInterval.String(),
 		"confirmations_expire_interval", cfg.ConfirmExpireInterval.String(),
 		"node_offline_timeout", cfg.NodeOfflineTimeout.String(),
+		"lease_provisioning_timeout", cfg.ProvisioningTimeout.String(),
 		"events_retention_interval", cfg.EventsRetentionInterval.String(),
 		"webhook_interval", cfg.WebhookInterval.String(),
 		"sla_probe_interval", cfg.SLAProbeInterval.String(),

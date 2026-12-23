@@ -250,7 +250,20 @@ const (
 	// scheduled — the lease never activated, so no time is billable — and
 	// the lease timer fails it instead of leaving the hold open forever).
 	settleSchedulingFail
+	// settleProvisioningFail closes every open hold of a PROVISIONING lease
+	// with NO charge, releasing the full hold to the wallet balance: a lease
+	// that never became active has no billable time, so a provisioning timeout
+	// or healthcheck failure releases the prepay hold instead of leaving it
+	// open forever.
+	settleProvisioningFail
 )
+
+// isFailReleaseMode reports whether mode closes holds with zero capture and
+// releases the full hold (scheduling/provisioning failures: the lease never
+// activated, so no time is billable).
+func isFailReleaseMode(mode settleMode) bool {
+	return mode == settleSchedulingFail || mode == settleProvisioningFail
+}
 
 func (s *Service) settleLease(ctx context.Context, leaseID string, now time.Time, cancel bool) (Settlement, error) {
 	mode := settleNormal
@@ -370,6 +383,30 @@ func SettleSchedulingFailInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.C
 	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, ownerShareBPS, settleSchedulingFail)
 }
 
+// SettleProvisioningFailInTx settles open holds for leaseID inside the
+// caller's transaction and closes them, releasing the FULL hold back to the
+// wallet balance — with NO charge: a lease that never left provisioning has
+// no billable time (provisioning timeout / healthcheck failure). Only a
+// PROVISIONING lease may use it. A second call finds no open hold and returns
+// ErrNoOpenHold without moving money again. ownerShareBPS keeps the four
+// Settle*InTx signatures uniform; this mode never charges, so no owner
+// accrual is possible here.
+func SettleProvisioningFailInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, ownerShareBPS int) (Settlement, error) {
+	if tx == nil {
+		return Settlement{}, fmt.Errorf("%w: transaction is required", ErrInvalidInput)
+	}
+	if catalog == nil {
+		return Settlement{}, fmt.Errorf("%w: pricing catalog is required", ErrInvalidInput)
+	}
+	if strings.TrimSpace(leaseID) == "" || now.IsZero() {
+		return Settlement{}, fmt.Errorf("%w: lease_id and now are required", ErrInvalidInput)
+	}
+	if err := ValidateOwnerRevenueShareBPS(ownerShareBPS); err != nil {
+		return Settlement{}, err
+	}
+	return settleLeaseInTx(ctx, tx, catalog, leaseID, now, ownerShareBPS, settleProvisioningFail)
+}
+
 func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, leaseID string, now time.Time, shareBPS int, mode settleMode) (Settlement, error) {
 	q := db.New(tx)
 
@@ -421,6 +458,13 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		// transaction as the signed->failed transition, so no other state
 		// may reach this path.
 		if leaseRow.State != "signed" {
+			return Settlement{}, ErrLeaseNotActive
+		}
+	case settleProvisioningFail:
+		// A provisioning failure/timeout release runs only on a lease that is
+		// still provisioning (the transition to failed happens in the same
+		// transaction).
+		if leaseRow.State != "provisioning" {
 			return Settlement{}, ErrLeaseNotActive
 		}
 	default: // settleNormal
@@ -576,7 +620,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 	// both modes.
 	downtimeNotBilled := c.Pricing.Billing.Downtime == contract.DowntimeNotBilled
 	var downAt []time.Time
-	if downtimeNotBilled && mode != settleSchedulingFail {
+	if downtimeNotBilled && !isFailReleaseMode(mode) {
 		downRows, err := q.ListPlatformDownSlaWindowsForLease(ctx, db.ListPlatformDownSlaWindowsForLeaseParams{
 			LeaseID:     leaseRow.ID,
 			WindowStart: ts(billingTimeFrom(holdRows[0].PeriodStart)),
@@ -827,6 +871,11 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			// full hold goes back to the wallet balance.
 			kind = "billing.released"
 			reason = "scheduling_failed"
+		case settleProvisioningFail:
+			// A provisioning failure/timeout never activated the lease --
+			// nothing was billed and the full hold goes back to the wallet.
+			kind = "billing.released"
+			reason = "provisioning_failed"
 		}
 		payload, err := json.Marshal(struct {
 			LeaseID     string       `json:"lease_id"`
@@ -920,7 +969,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 		// B3-05 fix round 1: a signed lease never activated, so no hourly
 		// charge is computed for it — the hold is closed with zero capture
 		// and the full amount released below.
-		if mode != settleSchedulingFail {
+		if !isFailReleaseMode(mode) {
 			lines, err := ComputeHourlyCharges(ComputeInput{
 				PeriodStart:      holdStart,
 				PeriodEnd:        holdEnd,
@@ -940,7 +989,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			}
 		}
 		state := openHoldState{row: holdRow, amount: holdAmount, captured: holdCaptured, start: holdStart, end: holdEnd, periodDay: int(holdRow.PeriodDays)}
-		if mode == settleCancel || mode == settleRelease || mode == settleSchedulingFail {
+		if mode == settleCancel || mode == settleRelease || isFailReleaseMode(mode) {
 			states = append(states, state)
 			continue
 		}
@@ -978,7 +1027,7 @@ func settleLeaseInTx(ctx context.Context, tx pgx.Tx, catalog *pricing.Catalog, l
 			}
 		}
 	}
-	if mode == settleCancel || mode == settleRelease || mode == settleSchedulingFail {
+	if mode == settleCancel || mode == settleRelease || isFailReleaseMode(mode) {
 		for _, state := range states {
 			if err := closeHold(state.row, state.amount, state.captured, state.start, state.end); err != nil {
 				return Settlement{}, err

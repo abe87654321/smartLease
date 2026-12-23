@@ -848,6 +848,79 @@ func (q *Queries) ListLeasesByAgent(ctx context.Context, arg ListLeasesByAgentPa
 	return items, nil
 }
 
+const listProvisioningLeasesForTimers = `-- name: ListProvisioningLeasesForTimers :many
+SELECT l.id, l.wallet_id, l.agent_id, l.region_id, l.node_id, l.contract_id, l.state, l.sla_status,
+       l.period_start, l.period_end, l.version, l.confirmation_id, l.created_at, l.period_days, l.period_hours
+FROM leases l
+WHERE l.state = 'provisioning'
+  AND EXISTS (
+    SELECT 1 FROM ledger_entries le
+    WHERE le.region_id = l.region_id
+      AND le.kind = 'lease.provisioning'
+      AND le.ref_id = l.id
+      AND le.created_at <= $1::timestamptz
+  )
+ORDER BY l.id
+`
+
+type ListProvisioningLeasesForTimersRow struct {
+	ID             string
+	WalletID       string
+	AgentID        string
+	RegionID       string
+	NodeID         pgtype.Text
+	ContractID     pgtype.Text
+	State          string
+	SlaStatus      string
+	PeriodStart    pgtype.Timestamptz
+	PeriodEnd      pgtype.Timestamptz
+	Version        int32
+	ConfirmationID pgtype.Text
+	CreatedAt      pgtype.Timestamptz
+	PeriodDays     int32
+	PeriodHours    pgtype.Int4
+}
+
+// Provisioning timeout sweep (IMPLEMENTATION §4.2 lease.timers): leases stuck
+// in provisioning past the configured timeout, measured from the
+// lease.provisioning ledger transition timestamp. The lease timer fails them
+// (provisioning -> failed) and releases the prepay hold in full.
+func (q *Queries) ListProvisioningLeasesForTimers(ctx context.Context, cutoff pgtype.Timestamptz) ([]ListProvisioningLeasesForTimersRow, error) {
+	rows, err := q.db.Query(ctx, listProvisioningLeasesForTimers, cutoff)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListProvisioningLeasesForTimersRow{}
+	for rows.Next() {
+		var i ListProvisioningLeasesForTimersRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.WalletID,
+			&i.AgentID,
+			&i.RegionID,
+			&i.NodeID,
+			&i.ContractID,
+			&i.State,
+			&i.SlaStatus,
+			&i.PeriodStart,
+			&i.PeriodEnd,
+			&i.Version,
+			&i.ConfirmationID,
+			&i.CreatedAt,
+			&i.PeriodDays,
+			&i.PeriodHours,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listSignedDayLeasesForTimers = `-- name: ListSignedDayLeasesForTimers :many
 SELECT id, wallet_id, agent_id, region_id, node_id, contract_id, state, sla_status,
        period_start, period_end, version, confirmation_id, created_at, period_days, period_hours

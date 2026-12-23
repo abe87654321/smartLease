@@ -990,6 +990,91 @@ func TestInt_SettleReleaseStateGuards(t *testing.T) {
 	})
 }
 
+// TestInt_SettleProvisioningFailStateGuards pins the SettleProvisioningFailInTx
+// state guard and release semantics: only a PROVISIONING lease may use it;
+// every other state is rejected with ErrLeaseNotActive before any charge, hold,
+// ledger or wallet write; a provisioning lease releases the full hold with NO
+// charge (billing.released reason provisioning_failed + invoice.issued event).
+func TestInt_SettleProvisioningFailStateGuards(t *testing.T) {
+	ctx := context.Background()
+	pool := openBillingTestPool(t)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 12, 18, 0, 0, 0, 0, loc)
+	clockNow := start.Add(30 * time.Minute)
+	cat := pricing.DefaultCatalog()
+
+	for _, st := range []string{"draft", "signed", "active", "expiring", "suspended", "terminating", "terminated", "failed"} {
+		t.Run("state_"+st, func(t *testing.T) {
+			suffix := fmt.Sprintf("provg_%d", time.Now().UnixNano())
+			f := seedSettleFixture(t, ctx, pool, suffix, start)
+			if _, err := pool.Exec(ctx, `UPDATE leases SET state = $1 WHERE id = $2`, st, f.leaseID); err != nil {
+				t.Fatal(err)
+			}
+			tx, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = billing.SettleProvisioningFailInTx(ctx, tx, cat, f.leaseID, clockNow, 0)
+			_ = tx.Rollback(ctx)
+			if !errors.Is(err, billing.ErrLeaseNotActive) {
+				t.Fatalf("SettleProvisioningFailInTx %s lease err = %v, want ErrLeaseNotActive", st, err)
+			}
+			var n int
+			if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM charges WHERE lease_id = $1`, f.leaseID).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("charges after rejected provisioning-fail = %d err=%v, want 0", n, err)
+			}
+			assertSettleHold(t, ctx, pool, f.holdID, "open", "0.000000")
+			assertSettleWallet(t, ctx, pool, f.walletID, "931.000000", "69.000000")
+			if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM ledger_entries WHERE ref_id = $1`, f.leaseID).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("ledger entries after rejected provisioning-fail = %d err=%v, want 0", n, err)
+			}
+		})
+	}
+
+	t.Run("provisioning_releases_full_hold_no_charge", func(t *testing.T) {
+		suffix := fmt.Sprintf("provrel_%d", time.Now().UnixNano())
+		f := seedSettleFixture(t, ctx, pool, suffix, start)
+		if _, err := pool.Exec(ctx, `UPDATE leases SET state = 'provisioning' WHERE id = $1`, f.leaseID); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := pool.Begin(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := billing.SettleProvisioningFailInTx(ctx, tx, cat, f.leaseID, clockNow, 0)
+		if err != nil {
+			_ = tx.Rollback(ctx)
+			t.Fatalf("SettleProvisioningFailInTx provisioning: %v", err)
+		}
+		if err := tx.Commit(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if !res.Charged.IsZero() || !res.Captured.IsZero() || res.Released.ValueString() != "69.00" {
+			t.Fatalf("settlement = %+v, want zero charged/captured and 69 released", res)
+		}
+		assertSettleHold(t, ctx, pool, f.holdID, "released", "0.000000")
+		assertSettleWallet(t, ctx, pool, f.walletID, "1000.000000", "0.000000")
+		var n int
+		if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM charges WHERE lease_id = $1`, f.leaseID).Scan(&n); err != nil || n != 0 {
+			t.Fatalf("charges after provisioning-fail release = %d err=%v, want 0", n, err)
+		}
+		var ledgerKind, body string
+		if err := pool.QueryRow(ctx, `SELECT kind, body::text FROM ledger_entries WHERE ref_id = $1`, f.leaseID).Scan(&ledgerKind, &body); err != nil {
+			t.Fatalf("billing.released ledger: %v", err)
+		}
+		if ledgerKind != "billing.released" || !strings.Contains(body, "provisioning_failed") {
+			t.Fatalf("ledger = %s %s, want billing.released + provisioning_failed", ledgerKind, body)
+		}
+		var events int
+		if err := pool.QueryRow(ctx, `SELECT count(*)::int FROM events WHERE wallet_id = $1 AND type = 'invoice.issued'`, f.walletID).Scan(&events); err != nil || events != 1 {
+			t.Fatalf("invoice.issued events = %d err=%v, want 1", events, err)
+		}
+	})
+}
+
 func TestInt_OneOpenHoldPerLeaseConstraint(t *testing.T) {
 	ctx := context.Background()
 	pool := openBillingTestPool(t)
