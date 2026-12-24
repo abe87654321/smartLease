@@ -5,35 +5,70 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Billing — smartLease</title>
 <link rel="stylesheet" href="/account/static/account.css">
+<script src="/account/static/account.js" defer></script>
 </head>
-<body>
+<body class="account-body">
 {{template "account_header" .}}
-<main class="account-main">
-<h1>Billing</h1>
+<main class="account-main" id="main">
+<header class="page-head">
+  <div class="page-head-copy">
+    <p class="eyebrow">Wallet · Transactions</p>
+    <h1>Billing</h1>
+    <p class="lede">Every charge and top-up, explained — grouped by day and by what it was for.</p>
+  </div>
+</header>
 {{if not .HasWallets}}
 {{template "account_no_wallet" .}}
 {{else}}
-<p class="muted">Wallet <code>{{.SelectedWalletID}}</code>{{if .Billing.Month}} · {{.Billing.Month}}{{end}}</p>
+<div class="context-bar">
+  <div class="context-copy">
+    <span class="context-label">Wallet</span>
+    <code>{{.SelectedWalletID}}</code>{{if .Billing.Month}}<span class="dot">·</span><span>{{.Billing.Month}}</span>{{end}}
+    <span class="chip">{{.Currency}}</span>
+  </div>
+  <a class="btn btn-secondary btn-sm" href="{{.CSVURL}}">Download CSV</a>
+</div>
 {{if gt (len .Wallets) 1}}
-<nav class="account-wallets" aria-label="Wallets">
+<nav class="segmented" aria-label="Wallets">
 {{range .Wallets}}<a href="/account/billing?wallet={{.ID}}"{{if eq .ID $.SelectedWalletID}} aria-current="page"{{end}}>{{.ID}} ({{.Region}} {{.Currency}})</a>{{end}}
 </nav>
 {{end}}
 
-<section class="boxes" aria-label="Wallet summary">
-  <div class="box"><h2>Available</h2><p class="num">{{.Billing.Wallet.Available}} {{.Currency}}</p></div>
-  <div class="box"><h2>On hold</h2><p class="num">{{.Billing.Wallet.Held}} {{.Currency}}</p></div>
-  <div class="box"><h2>Spent this month</h2><p class="num">{{.Billing.Spent}} {{.Currency}}</p></div>
+<section class="stat-grid boxes" aria-label="Wallet summary">
+  <div class="stat-card box">
+    <span class="stat-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h13A2.5 2.5 0 0 1 21 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5v-9Z" stroke="currentColor" stroke-width="1.6"/><path d="M3 9h18M15.5 13h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
+    <h2 class="stat-label">Available</h2>
+    <p class="stat-value num">{{.Billing.Wallet.Available}} {{.Currency}}</p>
+    <p class="stat-sub">Ready to spend now</p>
+  </div>
+  <div class="stat-card box">
+    <span class="stat-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="5" y="10" width="14" height="10" rx="2.5" stroke="currentColor" stroke-width="1.6"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
+    <h2 class="stat-label">On hold</h2>
+    <p class="stat-value num">{{.Billing.Wallet.Held}} {{.Currency}}</p>
+    <p class="stat-sub">Reserved for active rentals</p>
+  </div>
+  <div class="stat-card stat-card-accent box">
+    <span class="stat-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M5 19V9m7 10V5m7 14v-7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
+    <h2 class="stat-label">Spent this month</h2>
+    <p class="stat-value num">{{.Billing.Spent}} {{.Currency}}</p>
+    <p class="stat-sub">Charges minus credits and refunds</p>
+  </div>
 </section>
 
-<section aria-labelledby="daily-heading">
-  <h2 id="daily-heading">Charges by day</h2>
-  <p class="view-tabs"><a href="{{.ChartURL}}"{{if ne .View "table"}} aria-current="page"{{end}}>Chart</a> <a href="{{.TableURL}}"{{if eq .View "table"}} aria-current="page"{{end}}>Table</a></p>
+<section class="panel" aria-labelledby="daily-heading">
+  <div class="panel-head">
+    <div>
+      <p class="eyebrow">Daily activity</p>
+      <h2 id="daily-heading">Charges by day</h2>
+    </div>
+    <p class="view-tabs"><a href="{{.ChartURL}}"{{if ne .View "table"}} aria-current="page"{{end}}>Chart</a> <a href="{{.TableURL}}"{{if eq .View "table"}} aria-current="page"{{end}}>Table</a></p>
+  </div>
   <p class="muted">Machine rental, token usage and prepaid plans. Credits and refunds are not in this chart.</p>
   {{if .Days}}
     {{if eq .View "table"}}
-    <div class="table-wrap">
-    <table>
+    <p class="scroll-hint" aria-hidden="true">Scroll sideways to see all columns.</p>
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Charges by day table">
+    <table class="billing-days">
       <caption>Charges by day ({{.Currency}})</caption>
       <thead><tr><th>Date</th><th class="num">Machine rental</th><th class="num">Token usage</th><th class="num">Prepaid plans</th><th class="num">Total</th></tr></thead>
       <tbody>
@@ -42,34 +77,48 @@
     </table>
     </div>
     {{else}}
-    <div class="table-wrap">
+    <ul class="chart-legend" aria-label="Chart legend">
+      <li><span class="legend-swatch swatch-rental"></span>Machine rental</li>
+      <li><span class="legend-swatch swatch-tokens"></span>Token usage</li>
+      {{if .HasPlans}}<li><span class="legend-swatch swatch-plans"></span>Prepaid plans</li>{{end}}
+    </ul>
+    <p class="scroll-hint" aria-hidden="true">Scroll sideways to see the whole month.</p>
+    <div class="table-wrap chart-wrap" tabindex="0" role="region" aria-label="Charges by day chart">
     <svg class="billing-chart" viewBox="0 0 640 220" role="img" aria-label="Charges by day chart">
+      <line x1="10" y1="60" x2="630" y2="60" class="chart-gridline"></line>
+      <line x1="10" y1="120" x2="630" y2="120" class="chart-gridline"></line>
       <line x1="10" y1="180" x2="630" y2="180" class="chart-axis"></line>
       {{range .Days}}<g>
         <title>{{.Day}}: {{.Total}} {{$.Currency}}</title>
-        <rect class="bar-rental" x="{{.BarX}}" y="{{.RentalY}}" width="28" height="{{.RentalH}}"></rect>
-        <rect class="bar-tokens" x="{{.BarX}}" y="{{.UsageY}}" width="28" height="{{.UsageH}}"></rect>
-        <rect class="bar-plans" x="{{.BarX}}" y="{{.PlansY}}" width="28" height="{{.PlansH}}"></rect>
-        <text class="chart-label" x="{{.BarX}}" y="200">{{.Day}}</text>
+        <rect class="bar-rental" x="{{.BarX}}" y="{{.RentalY}}" width="{{.BarW}}" height="{{.RentalH}}" rx="4"></rect>
+        <rect class="bar-tokens" x="{{.BarX}}" y="{{.UsageY}}" width="{{.BarW}}" height="{{.UsageH}}" rx="4"></rect>
+        {{if $.HasPlans}}<rect class="bar-plans" x="{{.BarX}}" y="{{.PlansY}}" width="{{.BarW}}" height="{{.PlansH}}" rx="4"></rect>{{end}}
+        <text class="chart-label" x="{{.LabelX}}" y="200">{{.DayLabel}}</text>
       </g>{{end}}
     </svg>
     </div>
     {{end}}
   {{else}}
-  <p>No charges this month.</p>
+  <p class="muted">No charges this month.</p>
   {{end}}
 </section>
 
-<section aria-labelledby="paid-heading">
-  <h2 id="paid-heading">What you paid for</h2>
+<section class="panel" aria-labelledby="paid-heading">
+  <div class="panel-head">
+    <div>
+      <p class="eyebrow">Breakdown</p>
+      <h2 id="paid-heading">What you paid for</h2>
+    </div>
+  </div>
   {{if .Lines}}
-  <div class="table-wrap">
-  <table>
+  <p class="scroll-hint" aria-hidden="true">Scroll sideways to see all columns.</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="What you paid for">
+  <table class="billing-breakdown">
     <caption>Amounts in {{.Currency}}</caption>
     <thead><tr><th>Item</th><th>Quantity</th><th>How it adds up</th><th>Detail</th><th class="num">Amount</th></tr></thead>
     <tbody>
     {{range .Lines}}<tr>
-      <td>{{.Label}}{{if .Model}} — {{.Model}}{{end}}</td>
+      <td>{{.Label}}{{if .Model}} · {{.Model}}{{end}}</td>
       <td>{{.Quantity}}</td>
       <td>{{if .Rate}}{{.Rate}}{{else}}—{{end}}</td>
       <td>{{if .Detail}}{{.Detail}}{{end}}</td>
@@ -81,25 +130,31 @@
   {{else}}<p class="muted">No paid items this month.</p>{{end}}
 </section>
 
-<section aria-labelledby="entries-heading">
-  <h2 id="entries-heading">Entries</h2>
-  <p class="muted">Newest first, 50 per page. <a href="{{.CSVURL}}">Download CSV</a></p>
-  <p class="filters" aria-label="Entry filter">
-    <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=everything"{{if eq .Filter "everything"}} aria-current="page"{{end}}>everything</a>
-    <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=charges"{{if eq .Filter "charges"}} aria-current="page"{{end}}>charges</a>
-    <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=topups"{{if eq .Filter "topups"}} aria-current="page"{{end}}>top-ups</a>
-    <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=credits"{{if eq .Filter "credits"}} aria-current="page"{{end}}>credits</a>
-  </p>
+<section class="panel" aria-labelledby="entries-heading">
+  <div class="panel-head">
+    <div>
+      <p class="eyebrow">Ledger</p>
+      <h2 id="entries-heading">Entries</h2>
+      <p class="muted">Newest first, 50 per page. <a class="text-link" href="{{.CSVURL}}">Download CSV</a></p>
+    </div>
+    <p class="filters" aria-label="Entry filter">
+      <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=everything"{{if eq .Filter "everything"}} aria-current="page"{{end}}>everything</a>
+      <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=charges"{{if eq .Filter "charges"}} aria-current="page"{{end}}>charges</a>
+      <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=topups"{{if eq .Filter "topups"}} aria-current="page"{{end}}>top-ups</a>
+      <a href="/account/billing?wallet={{.SelectedWalletID}}&amp;month={{.Billing.Month}}&amp;filter=credits"{{if eq .Filter "credits"}} aria-current="page"{{end}}>credits</a>
+    </p>
+  </div>
   {{if .HasEntries}}
-  <div class="table-wrap">
-  <table>
+  <p class="scroll-hint" aria-hidden="true">Scroll sideways to see all columns.</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Money movements">
+  <table class="entries-table">
     <caption>Money movements ({{.Currency}})</caption>
     <thead><tr><th>Ledger</th><th>Date</th><th>Kind</th><th>Item</th><th>Detail</th><th class="num">Amount</th></tr></thead>
     <tbody>
     {{range .Entries}}<tr>
       <td><code>{{.Ledger}}</code></td>
       <td>{{.Date}}</td>
-      <td>{{.Kind}}</td>
+      <td><span class="kind-pill">{{.Kind}}</span></td>
       <td>{{.Item}}</td>
       <td>{{.Detail}}</td>
       <td class="num">{{.Amount}} {{.Currency}}</td>
@@ -109,16 +164,21 @@
   </div>
   <p class="pager">
     {{if .PrevURL}}<a href="{{.PrevURL}}">Previous</a>{{end}}
-    <span>Page {{.Page}} of {{.TotalPages}}</span>
+    <span class="pager-status">Page {{.Page}} of {{.TotalPages}}</span>
     {{if .NextURL}}<a href="{{.NextURL}}">Next</a>{{end}}
   </p>
   {{else}}<p class="muted">No entries for this filter.</p>{{end}}
 </section>
 
 {{if .Statements}}
-<section aria-labelledby="statements-heading">
-  <h2 id="statements-heading">Monthly statements</h2>
-  <p class="muted">Full months are available from 01:00 local time on the first day of the next month.</p>
+<section class="panel" aria-labelledby="statements-heading">
+  <div class="panel-head">
+    <div>
+      <p class="eyebrow">Archive</p>
+      <h2 id="statements-heading">Monthly statements</h2>
+      <p class="muted">Full months are available from 01:00 local time on the first day of the next month.</p>
+    </div>
+  </div>
   <nav class="account-wallets" aria-label="Monthly statements">
   {{range .Statements}}<a href="/account/statement?wallet={{$.SelectedWalletID}}&amp;month={{.}}">{{.}}</a>{{end}}
   </nav>

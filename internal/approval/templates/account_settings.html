@@ -7,201 +7,262 @@
 <link rel="stylesheet" href="/account/static/account.css">
 <script src="/account/static/account.js" defer></script>
 </head>
-<body data-csrf="{{.CSRF}}">
+<body class="account-body" data-csrf="{{.CSRF}}">
 {{template "account_header" .}}
-<main class="account-main">
-<h1>Settings</h1>
-{{if .Error}}<p class="notice" role="alert">{{.Error}}</p>{{end}}
+<main class="account-main" id="main">
+<header class="page-head">
+  <div class="page-head-copy">
+    <p class="eyebrow">Account · Controls</p>
+    <h1>Settings</h1>
+    <p class="lede">Manage agents, spending limits, provider choices and the passkeys that protect this account.</p>
+  </div>
+</header>
+{{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
 {{if not .HasWallets}}{{template "account_no_wallet" .}}{{end}}
-<p id="status" role="status"></p>
+<p id="status" class="form-status" role="status" aria-live="polite"></p>
 <section id="account-action-preview" class="action-preview" aria-live="polite" hidden></section>
+<nav class="section-nav" aria-label="Settings sections">
+  <a href="#agents">Agents</a>
+  <a href="#passkeys">Passkeys</a>
+  <a href="#recovery-codes">Recovery codes</a>
+  <a href="#provider-choice">Provider choice</a>
+  <a href="#connect-agent-heading">Connect agent</a>
+</nav>
 
-<section id="agents" aria-labelledby="agents-heading">
-<h2 id="agents-heading">Agents</h2>
-<p class="muted">The bar “Spent this month” uses the cap rule that blocks a new rental (charges by billing window, without credits), so it can differ a little from Billing.</p>
-{{if .Agents}}
-{{range .Agents}}
-<section class="agent-card" id="agent-{{.ID}}" aria-labelledby="agent-heading-{{.ID}}">
-<h3 id="agent-heading-{{.ID}}"><span class="provider-name">{{.Name}}</span> <span class="label">Name chosen by the agent</span></h3>
-<p class="muted">Key fingerprint <code>{{.KeyFingerprint}}</code> · added {{.Created}} · {{.StatusText}}</p>
-{{if .HasPolicy}}
-<div class="monthly-bar">
-<svg class="limit-bar" width="180" height="10" role="img" aria-label="{{.BarAria}}">
-<rect class="limit-track" x="0" y="0" width="180" height="10" rx="3"></rect>
-<rect class="limit-fill" x="0" y="0" width="{{.BarWidth}}" height="10" rx="3"></rect>
-</svg>
-<p class="muted">Spent this month {{.MonthlySpent}} {{.Limits.Currency}} of {{.MonthlyLimitText}}</p>
+<section id="agents" class="panel settings-panel" aria-labelledby="agents-heading">
+<div class="panel-head">
+  <div>
+    <p class="eyebrow">Team</p>
+    <h2 id="agents-heading">Agents</h2>
+    <p class="muted">The bar “Spent this month” uses the cap rule that blocks a new rental (charges by billing window, without credits), so it can differ a little from Billing.</p>
+  </div>
 </div>
-<dl class="limits">
-<dt>Monthly limit</dt><dd>{{.Limits.SpendPerMonthMax}} {{.Limits.Currency}}</dd>
-<dt>One rental</dt><dd>{{.Limits.SpendPerLeaseMax}} {{.Limits.Currency}}</dd>
-<dt>Token usage per day</dt><dd>{{.Limits.UsagePerLeasePerDayMax}} {{.Limits.Currency}}</dd>
-<dt>Rentals at once</dt><dd>{{.Limits.MaxConcurrentLeases}}</dd>
-<dt>Renewal</dt><dd>{{.RenewalModeLabel}}{{if .MaxCostPerRenewal}} — up to {{.MaxCostPerRenewal}} per renewal{{end}}</dd>
-</dl>
-{{if .CanChange}}
-<form id="limits-{{.ID}}" class="limits-form">
-<input type="hidden" name="_csrf" value="{{$.CSRF}}">
-<input type="hidden" name="agent_id" value="{{.ID}}">
-<h4>Change limits</h4>
-<label>Monthly limit <span class="muted">({{.Limits.Currency}})</span>
-<input type="text" inputmode="decimal" name="spend_per_month_max" value="{{.Limits.SpendPerMonthMax}}" required>
-</label>
-<label>One rental <span class="muted">({{.Limits.Currency}})</span>
-<input type="text" inputmode="decimal" name="spend_per_lease_max" value="{{.Limits.SpendPerLeaseMax}}" required>
-</label>
-<label>Token usage per day <span class="muted">({{.Limits.Currency}})</span>
-<input type="text" inputmode="decimal" name="usage_per_lease_per_day_max" value="{{.Limits.UsagePerLeasePerDayMax}}" required>
-</label>
-<label>Rentals at once
-<input type="text" inputmode="numeric" name="max_concurrent_leases" value="{{.Limits.MaxConcurrentLeases}}" required>
-</label>
-<label>Renewal
-<select name="renewal_mode">
-<option value="off"{{if eq .Limits.RenewalMode "off"}} selected{{end}}>Off</option>
-<option value="ask"{{if eq .Limits.RenewalMode "ask"}} selected{{end}}>Ask me first</option>
-<option value="auto"{{if eq .Limits.RenewalMode "auto"}} selected{{end}}>Automatic within limits</option>
-</select>
-</label>
-{{if eq .Limits.RenewalMode "auto"}}<p class="muted">Automatic renewal is limited to {{.Limits.MaxCostPerRenewal}} {{.Limits.Currency}} per renewal; that amount and the other renewal details are copied without change.</p>{{end}}
-<p class="muted">New limits apply to new spending. Rentals that are already running continue to their end date.</p>
-<button type="button" data-account-action="limits" data-form="limits-{{.ID}}">Change limits</button>
-</form>
+{{if .Agents}}
+<div class="agent-grid">
+{{range .Agents}}
+<article class="agent-card" id="agent-{{.ID}}" aria-labelledby="agent-heading-{{.ID}}">
+  <div class="agent-head">
+    <span class="agent-avatar" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 20c0-3.3 2.7-6 6-6h4c3.3 0 6 2.7 6 6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="8" r="3.5" stroke="currentColor" stroke-width="1.7"/></svg></span>
+    <div>
+      <h3 id="agent-heading-{{.ID}}"><span class="provider-name">{{.Name}}</span> <span class="label">Name chosen by the agent</span></h3>
+      <p class="agent-meta">Key fingerprint <code>{{.KeyFingerprint}}</code><span class="dot">·</span>added {{.Created}}<span class="dot">·</span><span class="status-pill {{if eq .Status "active"}}status-good{{else if eq .Status "frozen"}}status-warn{{end}}">{{.StatusText}}</span></p>
+    </div>
+  </div>
+  {{if .HasPolicy}}
+  <div class="monthly-bar">
+    <div class="bar-head"><span class="price-label">Spent this month</span><span class="small muted">{{.MonthlySpent}} {{.Limits.Currency}} of {{.MonthlyLimitText}}</span></div>
+    <svg class="limit-bar" width="180" height="10" role="img" aria-label="{{.BarAria}}">
+      <rect class="limit-track" x="0" y="0" width="180" height="10" rx="5"></rect>
+      <rect class="limit-fill" x="0" y="0" width="{{.BarWidth}}" height="10" rx="5"></rect>
+    </svg>
+    <p class="muted small">Spent this month {{.MonthlySpent}} {{.Limits.Currency}} of {{.MonthlyLimitText}}</p>
+  </div>
+  <dl class="limits">
+    <div><dt>Monthly limit</dt><dd>{{.Limits.SpendPerMonthMax}} {{.Limits.Currency}}</dd></div>
+    <div><dt>One rental</dt><dd>{{.Limits.SpendPerLeaseMax}} {{.Limits.Currency}}</dd></div>
+    <div><dt>Token usage per day</dt><dd>{{.Limits.UsagePerLeasePerDayMax}} {{.Limits.Currency}}</dd></div>
+    <div><dt>Rentals at once</dt><dd>{{.Limits.MaxConcurrentLeases}}</dd></div>
+    <div class="limits-wide"><dt>Renewal</dt><dd>{{.RenewalModeLabel}}{{if .MaxCostPerRenewal}} — up to {{.MaxCostPerRenewal}} per renewal{{end}}</dd></div>
+  </dl>
+  {{if .CanChange}}
+  <form id="limits-{{.ID}}" class="limits-form">
+    <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="agent_id" value="{{.ID}}">
+    <div class="form-head"><h4>Change limits</h4><span class="label">Passkey required</span></div>
+    <div class="form-grid">
+      <label>Monthly limit <span class="muted">({{.Limits.Currency}})</span>
+        <input type="text" inputmode="decimal" name="spend_per_month_max" value="{{.Limits.SpendPerMonthMax}}" required>
+      </label>
+      <label>One rental <span class="muted">({{.Limits.Currency}})</span>
+        <input type="text" inputmode="decimal" name="spend_per_lease_max" value="{{.Limits.SpendPerLeaseMax}}" required>
+      </label>
+      <label>Token usage per day <span class="muted">({{.Limits.Currency}})</span>
+        <input type="text" inputmode="decimal" name="usage_per_lease_per_day_max" value="{{.Limits.UsagePerLeasePerDayMax}}" required>
+      </label>
+      <label>Rentals at once
+        <input type="text" inputmode="numeric" name="max_concurrent_leases" value="{{.Limits.MaxConcurrentLeases}}" required>
+      </label>
+      <label class="form-grid-wide">Renewal
+        <select name="renewal_mode">
+          <option value="off"{{if eq .Limits.RenewalMode "off"}} selected{{end}}>Off</option>
+          <option value="ask"{{if eq .Limits.RenewalMode "ask"}} selected{{end}}>Ask me first</option>
+          <option value="auto"{{if eq .Limits.RenewalMode "auto"}} selected{{end}}>Automatic within limits</option>
+        </select>
+      </label>
+    </div>
+    {{if eq .Limits.RenewalMode "auto"}}<p class="muted small">Automatic renewal is limited to {{.Limits.MaxCostPerRenewal}} {{.Limits.Currency}} per renewal; that amount and the other renewal details are copied without change.</p>{{end}}
+    <p class="form-hint">New limits apply to new spending. Rentals that are already running continue to their end date.</p>
+    <button type="button" class="btn btn-primary" data-account-action="limits" data-form="limits-{{.ID}}">Change limits</button>
+  </form>
+  {{else}}
+  <p class="muted">This agent is {{.StatusText}}. Limits can be changed when it is active.</p>
+  {{end}}
+  {{else}}
+  <p class="muted">No policy yet. Ask your agent to set limits.</p>
+  {{end}}
+  {{if .CanDisconnect}}
+  <form id="disconnect-{{.ID}}" class="disconnect-form">
+    <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="agent_id" value="{{.ID}}">
+    <div class="form-head"><h4>Disconnect</h4><span class="label">Passkey required</span></div>
+    {{if .RunningLeases}}<p class="small"><strong>Running rentals that continue:</strong></p>
+    <ul class="running-list">{{range .RunningLeases}}<li>{{.Summary}}</li>{{end}}</ul>{{end}}
+    <p class="muted small">Disconnecting stops the agent's sign-in and tokens. It does not end a rental and the charges of a running rental continue.</p>
+    <button type="button" class="btn btn-danger" data-account-action="disconnect" data-form="disconnect-{{.ID}}">Disconnect</button>
+  </form>
+  {{end}}
+</article>
+{{end}}
+</div>
 {{else}}
-<p class="muted">This agent is {{.StatusText}}. Limits can be changed when it is active.</p>
-{{end}}
-{{else}}
-<p class="muted">No policy yet. Ask your agent to set limits.</p>
-{{end}}
-{{if .CanDisconnect}}
-<form id="disconnect-{{.ID}}" class="disconnect-form">
-<input type="hidden" name="_csrf" value="{{$.CSRF}}">
-<input type="hidden" name="agent_id" value="{{.ID}}">
-<h4>Disconnect</h4>
-{{if .RunningLeases}}<p>Running rentals that continue:</p>
-<ul class="running-list">{{range .RunningLeases}}<li>{{.Summary}}</li>{{end}}</ul>{{end}}
-<p class="muted">Disconnecting stops the agent's sign-in and tokens. It does not end a rental and the charges of a running rental continue.</p>
-<button type="button" data-account-action="disconnect" data-form="disconnect-{{.ID}}">Disconnect</button>
-</form>
-{{end}}
-</section>
-{{end}}
-{{else}}
-<p class="muted">You have no active or frozen agents.</p>
+<div class="account-empty"><p class="muted">You have no active or frozen agents.</p></div>
 {{end}}
 {{if .RunningLeases}}
 <div class="running-rentals" id="running-rentals">
-<h3>Running rentals</h3>
-<p class="muted">Disconnecting an agent does not end these rentals; their charges continue.</p>
-<ul>
-{{range .RunningLeases}}<li><span class="provider-name">{{.AgentName}}</span> <span class="label">Name chosen by the agent</span> — {{.Summary}}</li>{{end}}
-</ul>
+  <h3>Running rentals</h3>
+  <p class="muted">Disconnecting an agent does not end these rentals; their charges continue.</p>
+  <ul class="running-list">
+  {{range .RunningLeases}}<li><span class="provider-name">{{.AgentName}}</span> <span class="label">Name chosen by the agent</span> — {{.Summary}}</li>{{end}}
+  </ul>
 </div>
 {{end}}
 {{if .RevokedAgents}}
 <details class="revoked-agents">
-<summary>Revoked agents ({{len .RevokedAgents}})</summary>
-<ul>
-{{range .RevokedAgents}}<li><span class="provider-name">{{.Name}}</span> <span class="label">Name chosen by the agent</span> — <code>{{.KeyFingerprint}}</code> · added {{.Created}} · Revoked</li>{{end}}
-</ul>
+  <summary>Revoked agents ({{len .RevokedAgents}})</summary>
+  <ul>
+  {{range .RevokedAgents}}<li><span class="provider-name">{{.Name}}</span> <span class="label">Name chosen by the agent</span> — <code>{{.KeyFingerprint}}</code> · added {{.Created}} · Revoked</li>{{end}}
+  </ul>
 </details>
 {{end}}
 </section>
 
-<section id="passkeys" aria-labelledby="passkeys-heading">
-<h2 id="passkeys-heading">Passkeys</h2>
+<section id="passkeys" class="panel settings-panel" aria-labelledby="passkeys-heading">
+<div class="panel-head">
+  <div>
+    <p class="eyebrow">Security</p>
+    <h2 id="passkeys-heading">Passkeys</h2>
+    <p class="muted">Devices that can sign you in. Keep at least one; you can add more at any time.</p>
+  </div>
+</div>
 {{if .Passkeys}}
 <ol class="passkeys">
 {{range .Passkeys}}<li>
-<span>Passkey {{.Index}} — added {{.Added}}</span>
-{{if .CanRemove}}
-<form id="passkey-remove-{{.Index}}" class="inline-form">
-<input type="hidden" name="_csrf" value="{{$.CSRF}}">
-<input type="hidden" name="passkey_id" value="{{.ID}}">
-<button type="button" data-account-action="passkey_remove" data-form="passkey-remove-{{.Index}}">Remove</button>
-</form>
-{{else}}
-<span class="muted">The last passkey cannot be removed.</span>
-{{end}}
+  <span class="passkey-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="4" y="10" width="16" height="11" rx="3" stroke="currentColor" stroke-width="1.7"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
+  <span class="passkey-copy"><span>Passkey {{.Index}} — added {{.Added}}</span>{{if not .CanRemove}}<span class="muted small">The last passkey cannot be removed.</span>{{end}}</span>
+  {{if .CanRemove}}
+  <form id="passkey-remove-{{.Index}}" class="inline-form">
+    <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="passkey_id" value="{{.ID}}">
+    <button type="button" class="btn btn-quiet btn-sm" data-account-action="passkey_remove" data-form="passkey-remove-{{.Index}}">Remove</button>
+  </form>
+  {{end}}
 </li>{{end}}
 </ol>
 {{else}}
 <p class="muted">No passkey is registered.</p>
 {{end}}
-<button type="button" data-account-action="passkey_add">Add a passkey</button>
+<button type="button" class="btn btn-secondary" data-account-action="passkey_add">Add a passkey</button>
 </section>
 
-<section id="recovery-codes" aria-labelledby="recovery-codes-heading">
-<h2 id="recovery-codes-heading">Recovery codes</h2>
-<p>Unused recovery codes: <strong>{{.UnusedRecoveryCodes}}</strong></p>
+<section id="recovery-codes" class="panel settings-panel" aria-labelledby="recovery-codes-heading">
+<div class="panel-head">
+  <div>
+    <p class="eyebrow">Backup access</p>
+    <h2 id="recovery-codes-heading">Recovery codes</h2>
+    <p class="muted">One-time codes for adding a new passkey if you lose your device.</p>
+  </div>
+</div>
+<p class="recovery-count">Unused recovery codes: <strong>{{.UnusedRecoveryCodes}}</strong></p>
 <p class="muted">New codes replace every unused old code. They are shown once after you confirm with your passkey and never appear on a later page.</p>
-<button type="button" data-account-action="recovery_codes">Create new codes</button>
+<button type="button" class="btn btn-secondary" data-account-action="recovery_codes">Create new codes</button>
 </section>
 
-<section id="provider-choice" aria-labelledby="provider-choice-heading">
-<h2 id="provider-choice-heading">Provider choice</h2>
-<p class="muted">Choose the best provider or one fixed provider for each signed contract. Changing a choice or locking it needs only this signed-in page.</p>
+<section id="provider-choice" class="panel settings-panel" aria-labelledby="provider-choice-heading">
+<div class="panel-head">
+  <div>
+    <p class="eyebrow">Routing</p>
+    <h2 id="provider-choice-heading">Provider choice</h2>
+    <p class="muted">Choose the best provider or one fixed provider for each signed contract. Changing a choice or locking it needs only this signed-in page.</p>
+  </div>
+</div>
 {{if .Routes}}
 {{range .Routes}}
 {{$c := .}}
-<section class="route-choice" id="contract-{{.ID}}" aria-labelledby="contract-heading-{{.ID}}">
-<h3 id="contract-heading-{{.ID}}">{{if .Model}}{{.Model}}{{else}}{{.RecipeID}}{{end}}{{if .Quant}} — {{.Quant}}{{end}} <span class="muted">{{.KindLabel}} — {{.Region}} {{.Currency}}</span></h3>
-{{if .HasChoice}}
-<p>Saved choice: {{if eq .Preference.Mode "pinned"}}one fixed provider — <span class="provider-name"{{if .Preference.OfferUntrusted}} title="Name chosen by the provider"{{end}}>{{.OfferName}}</span>{{if .Preference.OfferUntrusted}} <span class="label">name chosen by the provider</span>{{end}}{{else}}the best provider for {{.Preference.RequestType}}{{end}}.</p>
-<p>{{if .Locked}}Locked. Agents can no longer change this choice.{{else}}Not locked. Agents can change this choice.{{end}}</p>
-<form method="post" action="/account/routes/lock" class="inline-form">
-<input type="hidden" name="_csrf" value="{{$.CSRF}}">
-<input type="hidden" name="contract_id" value="{{.ID}}">
-<input type="hidden" name="locked" value="{{.LockValue}}">
-<input type="hidden" name="expected_version" value="{{.Preference.Version}}">
-<button type="submit">{{.LockAction}}</button>
-</form>
-{{else}}
-<p>No choice is saved yet. The best provider is used.</p>
-<p class="muted">Choose a provider first to lock the choice.</p>
-{{end}}
-<form method="post" action="/account/routes/choice" class="route-form">
-<input type="hidden" name="_csrf" value="{{$.CSRF}}">
-<input type="hidden" name="contract_id" value="{{.ID}}">
-<input type="hidden" name="expected_version" value="{{.Preference.Version}}">
-<input type="hidden" name="fallback" value="{{.Fallback}}">
-<input type="hidden" name="request_type" value="{{.RequestType}}">
-<fieldset>
-<legend>Save a provider choice</legend>
-<label class="choice"><input type="radio" name="mode" value="auto"{{if eq .Preference.Mode "auto"}} checked{{end}}> Best provider</label>
-<label class="choice"><input type="radio" name="mode" value="pinned"{{if eq .Preference.Mode "pinned"}} checked{{end}}> One fixed provider</label>
-<label>Fixed provider
-<select name="offer_id">
-<option value="">Choose a provider</option>
-{{range .Offers}}<option value="{{.OfferID}}"{{if eq .OfferID $c.Preference.OfferID}} selected{{end}}{{if .Untrusted}} title="Name chosen by the provider"{{end}}>{{.Name}}{{if .Untrusted}} — name chosen by the provider{{end}}</option>
-{{end}}
-</select>
-</label>
-<button type="submit">Save choice</button>
-</fieldset>
-</form>
-<h4>Last route changes</h4>
-{{if .HasChanges}}
-<div class="table-wrap">
-<table>
-<caption>Last five route changes written by the server</caption>
-<thead><tr><th>Time</th><th>Who</th><th>Reason</th></tr></thead>
-<tbody>
-{{range .Changes}}<tr><td>{{.Time}}</td><td>{{.Who}}{{if .WhoUntrusted}} <span class="label">Name chosen by the agent</span>{{end}}</td><td><span class="provider-name"{{if .ReasonUntrusted}} title="Name chosen by the provider"{{end}}>{{.Reason}}</span>{{if .ReasonUntrusted}} <span class="label">name chosen by the provider</span>{{end}}</td></tr>{{end}}
-</tbody>
-</table>
-</div>
-{{else}}<p class="muted">No route changes yet.</p>{{end}}
-</section>
+<article class="route-choice" id="contract-{{.ID}}" aria-labelledby="contract-heading-{{.ID}}">
+  <div class="route-head">
+    <div>
+      <h3 id="contract-heading-{{.ID}}">{{if .Model}}{{.Model}}{{else}}{{.RecipeID}}{{end}}{{if .Quant}} — {{.Quant}}{{end}}</h3>
+      <p class="muted small">{{.KindLabel}} — {{.Region}} {{.Currency}}</p>
+    </div>
+    <span class="status-pill {{if .Locked}}status-inuse{{else}}status-neutral{{end}}">{{if .Locked}}Locked{{else}}Open to agents{{end}}</span>
+  </div>
+  <div class="route-summary">
+  {{if .HasChoice}}
+    <p>Saved choice: {{if eq .Preference.Mode "pinned"}}one fixed provider — <span class="provider-name"{{if .Preference.OfferUntrusted}} title="Name chosen by the provider"{{end}}>{{.OfferName}}</span>{{if .Preference.OfferUntrusted}} <span class="label">name chosen by the provider</span>{{end}}{{else}}the best provider for {{.Preference.RequestType}}{{end}}.</p>
+    <p class="muted small">{{if .Locked}}Locked. Agents can no longer change this choice.{{else}}Not locked. Agents can change this choice.{{end}}</p>
+    <form method="post" action="/account/routes/lock" class="inline-form">
+      <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+      <input type="hidden" name="contract_id" value="{{.ID}}">
+      <input type="hidden" name="locked" value="{{.LockValue}}">
+      <input type="hidden" name="expected_version" value="{{.Preference.Version}}">
+      <button type="submit" class="btn btn-secondary btn-sm">{{.LockAction}}</button>
+    </form>
+  {{else}}
+    <p>No choice is saved yet. The best provider is used.</p>
+    <p class="muted">Choose a provider first to lock the choice.</p>
+  {{end}}
+  </div>
+  <form method="post" action="/account/routes/choice" class="route-form">
+    <input type="hidden" name="_csrf" value="{{$.CSRF}}">
+    <input type="hidden" name="contract_id" value="{{.ID}}">
+    <input type="hidden" name="expected_version" value="{{.Preference.Version}}">
+    <input type="hidden" name="fallback" value="{{.Fallback}}">
+    <input type="hidden" name="request_type" value="{{.RequestType}}">
+    <fieldset>
+      <legend>Save a provider choice</legend>
+      <div class="choice-row">
+        <label class="choice"><input type="radio" name="mode" value="auto"{{if eq .Preference.Mode "auto"}} checked{{end}}> Best provider</label>
+        <label class="choice"><input type="radio" name="mode" value="pinned"{{if eq .Preference.Mode "pinned"}} checked{{end}}> One fixed provider</label>
+      </div>
+      <label class="field-inline">Fixed provider
+        <select name="offer_id">
+          <option value="">Choose a provider</option>
+          {{range .Offers}}<option value="{{.OfferID}}"{{if eq .OfferID $c.Preference.OfferID}} selected{{end}}{{if .Untrusted}} title="Name chosen by the provider"{{end}}>{{.Name}}{{if .Untrusted}} — name chosen by the provider{{end}}</option>
+          {{end}}
+        </select>
+      </label>
+      <button type="submit" class="btn btn-primary btn-sm">Save choice</button>
+    </fieldset>
+  </form>
+  <h4>Last route changes</h4>
+  {{if .HasChanges}}
+  <p class="scroll-hint" aria-hidden="true">Scroll sideways to see all columns.</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Last route changes">
+  <table class="changes-table">
+    <caption>Last five route changes written by the server</caption>
+    <thead><tr><th>Time</th><th>Who</th><th>Reason</th></tr></thead>
+    <tbody>
+    {{range .Changes}}<tr><td class="nowrap">{{.Time}}</td><td>{{.Who}}{{if .WhoUntrusted}} <span class="label">Name chosen by the agent</span>{{end}}</td><td><span class="provider-name"{{if .ReasonUntrusted}} title="Name chosen by the provider"{{end}}>{{.Reason}}</span>{{if .ReasonUntrusted}} <span class="label">name chosen by the provider</span>{{end}}</td></tr>{{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}<p class="muted">No route changes yet.</p>{{end}}
+</article>
 {{end}}
 {{else}}
 <p class="muted">You have no signed contract yet. Ask your agent to create a flow or plan contract for a model.</p>
 {{end}}
 </section>
 
-<section aria-labelledby="connect-agent-heading">
-<h2 id="connect-agent-heading">Connect an agent</h2>
-<p><a href="/link">Connect an agent</a> with its code.</p>
+<section class="panel settings-panel connect-panel" aria-labelledby="connect-agent-heading">
+  <div class="connect-copy">
+    <span class="connect-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
+    <div>
+      <h2 id="connect-agent-heading">Connect an agent</h2>
+      <p class="muted">Have a new agent? Open the linking page and enter the code it gives you.</p>
+    </div>
+  </div>
+  <a class="btn btn-secondary" href="/link">Connect an agent</a>
 </section>
 </main>
 </body>

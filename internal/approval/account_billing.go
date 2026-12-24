@@ -39,6 +39,7 @@ type accountBillingView struct {
 	ChartURL         string
 	CSVURL           string
 	Days             []billingDayView
+	HasPlans         bool
 	Lines            []billingLineView
 	Entries          []billingEntryView
 	HasEntries       bool
@@ -47,11 +48,14 @@ type accountBillingView struct {
 
 type billingDayView struct {
 	Day       string
+	DayLabel  string
 	Rental    string
 	Usage     string
 	Plans     string
 	Total     string
 	BarX      int
+	BarW      int
+	LabelX    int
 	RentalY   int
 	RentalH   int
 	UsageY    int
@@ -165,6 +169,12 @@ func (h *Handler) handleAccountBilling(w http.ResponseWriter, r *http.Request) {
 		view.SelectedWalletID = billing.Wallet.ID
 	}
 	view.Days = buildBillingDays(billing)
+	for _, day := range view.Days {
+		if parseDecimalAmount(day.Plans).IsPositive() {
+			view.HasPlans = true
+			break
+		}
+	}
 	view.Lines = buildBillingLines(billing)
 	view.CSVURL = "/account/billing.csv?wallet=" + url.QueryEscape(view.SelectedWalletID) + "&month=" + url.QueryEscape(billing.Month)
 	view.TableURL = billingViewURL(view, "table")
@@ -459,6 +469,24 @@ func buildBillingDays(billing AccountBilling) []billingDayView {
 	}
 	const chartHeight = 160
 	const baseY = 180
+	const chartLeft = 24
+	const chartRight = 16
+	const chartWidth = 640
+	const maxBarW = 46
+	const minBarW = 6
+	n := len(days)
+	usable := chartWidth - chartLeft - chartRight
+	slot := usable
+	if n > 0 {
+		slot = usable / n
+	}
+	barW := slot * 3 / 5
+	if barW > maxBarW {
+		barW = maxBarW
+	}
+	if barW < minBarW {
+		barW = minBarW
+	}
 	out := make([]billingDayView, 0, len(days))
 	for i, day := range days {
 		s := byDay[day]
@@ -477,12 +505,22 @@ func buildBillingDays(billing AccountBilling) []billingDayView {
 			return int(h)
 		}
 		rh, uh, ph := height(s.rental), height(s.usage), height(s.plans)
+		label := day
+		if len(day) >= 10 {
+			label = day[5:]
+			if n > 12 {
+				label = day[8:10]
+			}
+		}
+		x := chartLeft + i*slot + (slot-barW)/2
 		view := billingDayView{
-			Day: day, Rental: formatCurrencyDecimal(s.rental, billing.Currency),
-			Usage: formatCurrencyDecimal(s.usage, billing.Currency),
-			Plans: formatCurrencyDecimal(s.plans, billing.Currency),
-			Total: formatCurrencyDecimal(total, billing.Currency),
-			BarX:  20 + i*56, RentalH: rh, UsageH: uh, PlansH: ph, ChartBase: baseY,
+			Day: day, DayLabel: label,
+			Rental: formatCurrencyDecimal(s.rental, billing.Currency),
+			Usage:  formatCurrencyDecimal(s.usage, billing.Currency),
+			Plans:  formatCurrencyDecimal(s.plans, billing.Currency),
+			Total:  formatCurrencyDecimal(total, billing.Currency),
+			BarX:   x, BarW: barW, LabelX: x + barW/2,
+			RentalH: rh, UsageH: uh, PlansH: ph, ChartBase: baseY,
 		}
 		view.RentalY = baseY - rh
 		view.UsageY = view.RentalY - uh

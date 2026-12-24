@@ -263,6 +263,36 @@
     });
   }
 
+  // Keyboard-scrollable wide tables/charts. The focusable wrapper is the
+  // event target; nested buttons and links keep their normal arrow behaviour.
+  var scrollRegions = document.querySelectorAll(".table-wrap[tabindex]");
+  for (var si = 0; si < scrollRegions.length; si++) {
+    (function (region) {
+      region.addEventListener("keydown", function (ev) {
+        if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey) {
+          return;
+        }
+        if (ev.target !== region) {
+          return;
+        }
+        var step = Math.max(80, Math.round(region.clientWidth * 0.7));
+        if (ev.key === "ArrowRight") {
+          region.scrollLeft += step;
+          ev.preventDefault();
+        } else if (ev.key === "ArrowLeft") {
+          region.scrollLeft -= step;
+          ev.preventDefault();
+        } else if (ev.key === "Home") {
+          region.scrollLeft = 0;
+          ev.preventDefault();
+        } else if (ev.key === "End") {
+          region.scrollLeft = region.scrollWidth;
+          ev.preventDefault();
+        }
+      });
+    })(scrollRegions[si]);
+  }
+
   var actionButtons = document.querySelectorAll("button[data-account-action]");
   for (var ai = 0; ai < actionButtons.length; ai++) {
     (function (btn) {

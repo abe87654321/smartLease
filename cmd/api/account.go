@@ -305,7 +305,7 @@ func (a accountData) fillAccountProviders(ctx context.Context, regionID, recipeI
 			}
 		}
 		block.Providers = append(block.Providers, approval.AccountProviderRow{
-			Name: name, Untrusted: untrusted,
+			Name: name, OfferID: offer.OfferID, Untrusted: untrusted,
 			Up:    offer.NodeCount > 0 && offer.NodesUp > 0,
 			Hours: hours, Checks: offer.Checks, Failures: offer.Failures,
 			Rounds: offer.Rounds, SuccessPct: offer.SuccessPct,

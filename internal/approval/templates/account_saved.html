@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Choice saved — smartLease</title>
+<link rel="stylesheet" href="/account/static/account.css">
+</head>
+<body class="account-body">
+{{template "account_header" .}}
+<main class="account-main" id="main">
+<header class="page-head">
+  <div class="page-head-copy">
+    <p class="eyebrow">Marketplace · Models</p>
+    <h1>Choice saved</h1>
+  </div>
+</header>
+<section class="account-empty" role="status">
+  <div class="empty-icon" aria-hidden="true">
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.6"/><path d="m8 12.2 2.6 2.6 5.4-5.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+  </div>
+  <h2>Your provider choice was saved</h2>
+  <p>The Models page could not refresh right now. Reload it to see the current choice and continue.</p>
+  <p><a class="btn btn-primary" href="{{.BackURL}}">Back to Models</a></p>
+</section>
+</main>
+</body>
+</html>

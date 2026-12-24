@@ -154,6 +154,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 		mux.HandleFunc("POST /account/sign-in/finish", h.wrap(h.handleAccountSignInFinish))
 		mux.HandleFunc("POST /account/sign-out", h.wrap(h.handleAccountSignOut))
 		mux.HandleFunc("GET /account/models", h.wrap(h.handleAccountModels))
+		mux.HandleFunc("POST /account/models/choice", h.wrap(h.handleAccountModelsChoice))
 		mux.HandleFunc("GET /account/billing", h.wrap(h.handleAccountBilling))
 		mux.HandleFunc("GET /account/billing.csv", h.wrap(h.handleAccountBillingCSV))
 		mux.HandleFunc("GET /account/statement", h.wrap(h.handleAccountStatement))

@@ -7,49 +7,75 @@
 <link rel="stylesheet" href="/account/static/account.css">
 <script src="/account/static/account.js" defer></script>
 </head>
-<body>
+<body class="account-body">
 {{template "account_header" .}}
-<main class="account-main">
-<h1>Statement</h1>
+<main class="account-main" id="main">
+<header class="page-head no-print">
+  <div class="page-head-copy">
+    <p class="eyebrow">Billing · Statement</p>
+    <h1>Statement</h1>
+    <p class="lede">A clean month-by-month record of money in, money out and the closing balance.</p>
+  </div>
+</header>
 {{if not .HasWallets}}
 {{template "account_no_wallet" .}}
 {{else}}
-<p class="muted">Wallet <code>{{.SelectedWalletID}}</code>{{if .SelectedMonth}} · {{.SelectedMonth}}{{end}}</p>
+<div class="context-bar no-print">
+  <div class="context-copy">
+    <span class="context-label">Wallet</span>
+    <code>{{.SelectedWalletID}}</code>{{if .SelectedMonth}}<span class="dot">·</span><span>{{.SelectedMonth}}</span>{{end}}
+  </div>
+</div>
 {{if .Months}}
-<nav class="account-wallets" aria-label="Statement months">
+<nav class="segmented no-print" aria-label="Statement months">
 {{range .Months}}<a href="/account/statement?wallet={{$.SelectedWalletID}}&amp;month={{.}}"{{if eq . $.SelectedMonth}} aria-current="page"{{end}}>{{.}}</a>{{end}}
 </nav>
 {{end}}
 {{if .NotReady}}
-<section class="account-empty"><p>Statements are not ready yet.</p></section>
+<section class="account-empty"><div class="empty-icon" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path d="M6 3h9l3 3v15H6V3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M9 11h6M9 15h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></div><p>Statements are not ready yet.</p></section>
 {{else if .Checking}}
-<section class="account-empty" role="status"><p>This statement is being checked.</p></section>
+<section class="account-empty" role="status"><div class="empty-icon" aria-hidden="true"><svg width="28" height="28" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.6"/><path d="M12 7v5l3 2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></div><p>This statement is being checked.</p></section>
 {{else if .NoStatements}}
-<p>No statements are ready yet.</p>
+<section class="account-empty"><p>No statements are ready yet.</p></section>
 {{else if .Statement.Number}}
-<section class="statement-doc">
-<dl>
-<dt>Statement number</dt><dd><code>{{.Statement.Number}}</code></dd>
-<dt>Issuer</dt><dd>{{.CompanyLegalName}}<br>{{.CompanyAddress}}<br>Registration {{.CompanyRegNo}}</dd>
-<dt>Wallet</dt><dd><code>{{.Statement.Wallet.ID}}</code> · {{.Statement.Month}} · {{.Statement.Currency}}</dd>
-</dl>
-<div class="table-wrap">
-<table>
-<caption>Statement totals ({{.Statement.Currency}})</caption>
-<thead><tr><th>Item</th><th class="num">Amount</th></tr></thead>
-<tbody>
-<tr><td>Opening balance</td><td class="num">{{.Statement.OpeningBalance}}</td></tr>
-<tr><td>Top-ups</td><td class="num">+ {{.Statement.Topups}}</td></tr>
-<tr><td>Charges</td><td class="num">- {{.Statement.Charges}}</td></tr>
-<tr><td>Credits and refunds</td><td class="num">+ {{.Statement.Credits}}</td></tr>
-<tr><td><strong>Closing balance</strong></td><td class="num"><strong>{{.Statement.ClosingBalance}}</strong></td></tr>
-</tbody>
-</table>
-</div>
-<p class="muted">Closing balance includes money on hold ({{.Statement.Wallet.Held}} {{.Statement.Currency}}).</p>
-<button type="button" id="print-btn" class="no-print">Print or save as PDF</button>
-<p class="statement-tax">This statement is not a tax invoice.</p>
-</section>
+<article class="statement-doc">
+  <header class="statement-head">
+    <div class="statement-issuer">
+      <span class="statement-logo" aria-hidden="true">S</span>
+      <div>
+        <strong>{{.CompanyLegalName}}</strong>
+        <span>{{.CompanyAddress}}</span>
+        <span>Registration {{.CompanyRegNo}}</span>
+      </div>
+    </div>
+    <div class="statement-title">
+      <p class="eyebrow">Monthly statement</p>
+      <h2>Statement</h2>
+      <p>{{.Statement.Month}} · {{.Statement.Currency}}</p>
+    </div>
+  </header>
+  <dl class="statement-meta">
+    <div><dt>Statement number</dt><dd><code>{{.Statement.Number}}</code></dd></div>
+    <div><dt>Issuer</dt><dd>{{.CompanyLegalName}}<br>{{.CompanyAddress}}<br>Registration {{.CompanyRegNo}}</dd></div>
+    <div><dt>Wallet</dt><dd><code>{{.Statement.Wallet.ID}}</code> · {{.Statement.Month}} · {{.Statement.Currency}}</dd></div>
+  </dl>
+  <div class="table-wrap">
+  <table class="statement-table">
+    <caption>Statement totals ({{.Statement.Currency}})</caption>
+    <thead><tr><th>Item</th><th class="num">Amount</th></tr></thead>
+    <tbody>
+    <tr><td>Opening balance</td><td class="num">{{.Statement.OpeningBalance}}</td></tr>
+    <tr><td>Top-ups</td><td class="num">+ {{.Statement.Topups}}</td></tr>
+    <tr><td>Charges</td><td class="num">- {{.Statement.Charges}}</td></tr>
+    <tr><td>Credits and refunds</td><td class="num">+ {{.Statement.Credits}}</td></tr>
+    <tr class="statement-total"><td><strong>Closing balance</strong></td><td class="num"><strong>{{.Statement.ClosingBalance}}</strong></td></tr>
+    </tbody>
+  </table>
+  </div>
+  <p class="muted">Closing balance includes money on hold ({{.Statement.Wallet.Held}} {{.Statement.Currency}}).</p>
+  <button type="button" id="print-btn" class="btn btn-secondary no-print">Print or save as PDF</button>
+  <p class="statement-tax">This statement is not a tax invoice.</p>
+</article>
 {{end}}
 {{end}}
 </main>

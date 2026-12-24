@@ -131,7 +131,7 @@ func (f *si46AccountData) AccountModels(_ context.Context, _ string) (approval.A
 			RecipeID: "rc-1", Model: "m1", DisplayName: "Model One", Quant: "fp8", CtxIn: 100, CtxOut: 10,
 			Price: approval.AccountZonePrice{Currency: "CNY", In: "1.00", Out: "2.00", Cache: "0.50", HasPrice: true},
 			Providers: []approval.AccountProviderRow{{
-				Name: "Lessor X", Untrusted: true, Up: true, Checks: 288, Failures: 1, Rounds: 288,
+				Name: "Lessor X", OfferID: "of_lessor", Untrusted: true, Up: true, Checks: 288, Failures: 1, Rounds: 288,
 				SuccessPct: "99.6",
 			}},
 		}}},
@@ -140,6 +140,7 @@ func (f *si46AccountData) AccountModels(_ context.Context, _ string) (approval.A
 func (f *si46AccountData) AccountRoutes(context.Context, string) (approval.AccountRoutesData, error) {
 	return approval.AccountRoutesData{Contracts: []approval.AccountRouteContract{{
 		ID: "ct_1", Kind: "flow", Model: "Model One", RecipeID: "rc-1", Quant: "fp8", Region: "cn-gd", Currency: "CNY",
+		Offers:     []approval.AccountRouteOffer{{OfferID: "of_lessor", Name: "Lessor X", Untrusted: true}},
 		Preference: approval.AccountRoutePreference{Mode: "auto", Fallback: "next_best", RequestType: "chat", Version: 1},
 	}}}, nil
 }
@@ -328,6 +329,7 @@ func TestSec_SI46_AccountAgentTokensGetNothingAndCsrfAndPasskeyGate(t *testing.T
 	}{
 		{"/account/sign-out", url.Values{}},
 		{"/account/routes/choice", url.Values{"contract_id": {"ct_1"}, "mode": {"auto"}, "expected_version": {"1"}}},
+		{"/account/models/choice", url.Values{"contract_id": {"ct_1"}, "mode": {"pinned"}, "offer_id": {"of_lessor"}, "expected_version": {"1"}}},
 		{"/account/routes/lock", url.Values{"contract_id": {"ct_1"}, "locked": {"1"}, "expected_version": {"1"}}},
 		{"/account/action/limits/begin", url.Values{"agent_id": {"ag_1"}}},
 		{"/account/action/limits/finish", url.Values{}},
@@ -355,6 +357,7 @@ func TestSec_SI46_AccountAgentTokensGetNothingAndCsrfAndPasskeyGate(t *testing.T
 		form url.Values
 	}{
 		{"/account/routes/choice", url.Values{"contract_id": {"ct_1"}, "mode": {"auto"}, "expected_version": {"1"}}},
+		{"/account/models/choice", url.Values{"contract_id": {"ct_1"}, "mode": {"pinned"}, "offer_id": {"of_lessor"}, "expected_version": {"1"}}},
 		{"/account/routes/lock", url.Values{"contract_id": {"ct_1"}, "locked": {"1"}, "expected_version": {"1"}}},
 		{"/account/action/limits/begin", url.Values{"agent_id": {"ag_1"}}},
 		{"/account/action/limits/finish", url.Values{}},
@@ -426,6 +429,14 @@ func TestSec_SI46_AccountAgentTokensGetNothingAndCsrfAndPasskeyGate(t *testing.T
 		"application/x-www-form-urlencoded", false)
 	if rec.Code != http.StatusSeeOther || ad.choiceCalls != 1 || ad.lastChoiceAs != "u_1" {
 		t.Fatalf("choice with form user_id = %d calls=%d as=%q, want 303/1/u_1", rec.Code, ad.choiceCalls, ad.lastChoiceAs)
+	}
+	// The Models-page provider switch uses the same owner boundary: another
+	// user's/unknown contract is a no-oracle 404 and never reaches the writer.
+	rec = b.do(http.MethodPost, "/account/models/choice", b.cookie, b.csrf,
+		[]byte("contract_id=ct_other&mode=auto&expected_version=1&user_id=u_2"),
+		"application/x-www-form-urlencoded", false)
+	if rec.Code != http.StatusNotFound || ad.choiceCalls != 1 {
+		t.Fatalf("other-user Models choice = %d calls=%d, want 404/1", rec.Code, ad.choiceCalls)
 	}
 	// Other user's/unknown wallet is 404 on Billing and Statement.
 	for _, path := range []string{"/account/billing?wallet=w_other", "/account/statement?wallet=w_other"} {

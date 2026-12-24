@@ -97,6 +97,7 @@ type AccountProviderHour struct {
 // AccountProviderRow is one provider in a model block's checks table.
 type AccountProviderRow struct {
 	Name        string
+	OfferID     string
 	Untrusted   bool
 	Up          bool
 	Hours       []AccountProviderHour

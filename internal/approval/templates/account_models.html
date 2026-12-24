@@ -5,66 +5,153 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Models — smartLease</title>
 <link rel="stylesheet" href="/account/static/account.css">
+<script src="/account/static/account.js" defer></script>
 </head>
-<body>
+<body class="account-body">
 {{template "account_header" .}}
-<main class="account-main">
-<h1>Models</h1>
+<main class="account-main" id="main">
+<header class="page-head">
+  <div class="page-head-copy">
+    <p class="eyebrow">Marketplace · Models</p>
+    <h1>Models</h1>
+    <p class="lede">Compare available models and providers in each zone by price, connection success and response speed.</p>
+  </div>
+  {{if .HasZones}}<div class="page-head-meta" aria-label="Current zone"><span class="meta-pill">{{.SelectedName}}</span>{{if not .WalletInZone}}<span class="meta-pill meta-pill-quiet">prices only</span>{{end}}</div>{{end}}
+</header>
+{{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
 {{if not .HasWallets}}
 <section class="account-empty" aria-label="No wallet">
+  <div class="empty-icon" aria-hidden="true">
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h13A2.5 2.5 0 0 1 21 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5v-9Z" stroke="currentColor" stroke-width="1.6"/><path d="M3 9h18M15.5 13h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+  </div>
+  <h2>No wallet yet</h2>
   <p>You have no wallet yet.</p>
-  <p><a href="/link">Connect an agent</a> to create your wallet and passkey.</p>
+  <p><a class="text-link" href="/link">Connect an agent</a> to create your wallet and passkey.</p>
 </section>
 {{end}}
 {{if .HasZones}}
-<nav class="account-wallets" aria-label="Zones">
-{{range .Zones}}<a href="/account/models?zone={{.ID}}"{{if eq .ID $.SelectedZone}} aria-current="page"{{end}}>{{.Name}}</a>{{end}}
-</nav>
-<p class="filters" aria-label="Sort models">
-  <a href="/account/models?zone={{.SelectedZone}}&amp;sort=success"{{if eq .Sort "success"}} aria-current="page"{{end}}>success</a>
-  <a href="/account/models?zone={{.SelectedZone}}&amp;sort=price"{{if eq .Sort "price"}} aria-current="page"{{end}}>price</a>
-  <a href="/account/models?zone={{.SelectedZone}}&amp;sort=time"{{if eq .Sort "time"}} aria-current="page"{{end}}>time</a>
-</p>
-<p class="muted">{{.SelectedName}}{{if not .WalletInZone}} · prices only (no wallet in this zone){{end}}</p>
+<div class="toolbar">
+  <nav class="segmented" aria-label="Zones">
+  {{range .Zones}}<a href="/account/models?zone={{.ID}}"{{if eq .ID $.SelectedZone}} aria-current="page"{{end}}>{{.Name}}</a>{{end}}
+  </nav>
+</div>
+<div class="filter-row">
+  <p class="filters" aria-label="Sort models">
+    <span class="filter-label">Sort</span>
+    <a href="/account/models?zone={{.SelectedZone}}&amp;sort=success"{{if eq .Sort "success"}} aria-current="page"{{end}}>success</a>
+    <a href="/account/models?zone={{.SelectedZone}}&amp;sort=price"{{if eq .Sort "price"}} aria-current="page"{{end}}>price</a>
+    <a href="/account/models?zone={{.SelectedZone}}&amp;sort=time"{{if eq .Sort "time"}} aria-current="page"{{end}}>time</a>
+  </p>
+  {{if .WalletInZone}}
+  <p class="filters" aria-label="Provider quality filter">
+    <span class="filter-label">Quality</span>
+    {{if eq .Good 1}}<a href="/account/models?zone={{.SelectedZone}}&amp;sort={{.Sort}}">All providers</a>{{else}}<a href="/account/models?zone={{.SelectedZone}}&amp;sort={{.Sort}}&amp;good=1">Only providers at 99% or better</a>{{end}}
+  </p>
+  {{end}}
+</div>
+{{if .SwitchResult}}
+<section class="switch-result" role="status" aria-live="polite">
+  <div class="switch-result-copy">
+    <p class="switch-message">{{.SwitchResult.Message}}</p>
+    {{if .SwitchResult.NamesUntrusted}}<p class="label">Provider names are the providers' own text.</p>{{end}}
+  </div>
+  {{if .SwitchResult.CanSwitchBack}}
+  <form method="post" action="/account/models/choice" class="inline-form">
+    <input type="hidden" name="_csrf" value="{{.SwitchResult.CSRF}}">
+    <input type="hidden" name="contract_id" value="{{.SwitchResult.ContractID}}">
+    <input type="hidden" name="mode" value="{{.SwitchResult.Mode}}">
+    <input type="hidden" name="offer_id" value="{{.SwitchResult.OfferID}}">
+    <input type="hidden" name="fallback" value="{{.SwitchResult.Fallback}}">
+    <input type="hidden" name="request_type" value="{{.SwitchResult.RequestType}}">
+    <input type="hidden" name="expected_version" value="{{.SwitchResult.ExpectedVersion}}">
+    <input type="hidden" name="zone" value="{{.SwitchResult.Zone}}">
+    <input type="hidden" name="sort" value="{{.SwitchResult.Sort}}">
+    <input type="hidden" name="good" value="{{if .SwitchResult.Good}}1{{end}}">
+    <button type="submit" class="btn btn-secondary btn-sm">Switch back</button>
+  </form>
+  {{end}}
+</section>
+{{end}}
 {{range .Blocks}}
-<section class="model-block" aria-labelledby="model-{{.RecipeID}}">
-  <h2 id="model-{{.RecipeID}}">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Model}}{{end}} · {{.Quant}}</h2>
-  {{if .Description}}<p>{{.Description}}</p>{{end}}
-  <p class="muted">Model {{.Model}} · context {{.CtxIn}} in / {{.CtxOut}} out</p>
+<section class="model-block card" aria-labelledby="model-{{.RecipeID}}">
+  <div class="model-head">
+    <div class="model-title">
+      <span class="model-monogram" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg></span>
+      <div>
+        <h2 id="model-{{.RecipeID}}">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Model}}{{end}} <span class="chip">{{.Quant}}</span></h2>
+        <p class="model-meta">Model {{.Model}} <span class="dot">·</span> context {{.CtxIn}} in / {{.CtxOut}} out</p>
+      </div>
+    </div>
+    {{if .Description}}<p class="model-desc">{{.Description}}</p>{{end}}
+  </div>
   {{if .Price.HasPrice}}
-  <dl class="prices">
-    <dt>Input per 1M</dt><dd>{{.Price.In}} {{.Price.Currency}}</dd>
-    <dt>Output per 1M</dt><dd>{{.Price.Out}} {{.Price.Currency}}</dd>
-    <dt>Cached input per 1M</dt><dd>{{.Price.Cache}} {{.Price.Currency}}</dd>
-  </dl>
+  <div class="price-grid" aria-label="Token prices per 1M tokens">
+    <div class="price-card"><span class="price-label">Input / 1M</span><strong class="num">{{.Price.In}} {{.Price.Currency}}</strong></div>
+    <div class="price-card price-card-accent"><span class="price-label">Output / 1M</span><strong class="num">{{.Price.Out}} {{.Price.Currency}}</strong></div>
+    <div class="price-card"><span class="price-label">Cached input / 1M</span><strong class="num">{{.Price.Cache}} {{.Price.Currency}}</strong></div>
+  </div>
   {{else}}
-  <p><strong>No price</strong></p>
+  <p class="no-price"><strong>No price</strong></p>
   {{end}}
   {{if .OtherZones}}
-  <p class="muted">Output price in other shown zones:</p>
-  <ul class="other-prices">
-  {{range .OtherZones}}<li>{{.ZoneName}}: {{if .HasPrice}}{{.Out}} {{.Currency}}{{else}}No price{{end}}</li>{{end}}
-  </ul>
+  <div class="other-zones">
+    <span class="price-label">Output price in other shown zones</span>
+    <ul class="other-prices">
+    {{range .OtherZones}}<li><span class="muted">{{.ZoneName}}</span> {{if .HasPrice}}<strong class="num">{{.Out}} {{.Currency}}</strong>{{else}}<span class="muted">No price</span>{{end}}</li>{{end}}
+    </ul>
+  </div>
   {{end}}
   {{if .ProviderRows}}
   {{if .StaleNotice}}<p class="notice">{{.StaleNotice}}</p>{{end}}
-  <div class="table-wrap">
+  <div class="providers-head">
+    <h3>Providers serving this model <span class="muted">({{$.SelectedName}})</span></h3>
+    <span class="muted small">Success and speed are measured from real connection checks.</span>
+  </div>
+  <p class="scroll-hint" aria-hidden="true">Scroll sideways to see all columns.</p>
+  <div class="table-wrap" tabindex="0" role="region" aria-label="Providers serving {{if .DisplayName}}{{.DisplayName}}{{else}}{{.Model}}{{end}} ({{$.SelectedName}})">
   <table class="providers">
-    <caption>Providers serving this model ({{$.SelectedName}})</caption>
-    <thead><tr><th>Provider</th><th>Status</th><th>Last 24 hours</th><th>Success</th><th>First word</th><th>Full answer</th><th></th></tr></thead>
+    <caption class="sr-only">Providers serving this model ({{$.SelectedName}})</caption>
+    <thead><tr><th>Provider</th><th>Status</th><th>Last 24 hours</th><th>Success</th><th>First word</th><th>Full answer</th><th><span class="sr-only">Action</span></th></tr></thead>
     <tbody>
     {{range $p := .ProviderRows}}<tr>
-      <td><span class="provider-name">{{$p.Name}}</span>{{if $p.Untrusted}} <span class="label">name chosen by the provider</span>{{end}}</td>
-      <td>{{$p.UpText}}</td>
+      <td class="provider-cell"><span class="provider-avatar" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M4 20c0-3.3 2.7-6 6-6h4c3.3 0 6 2.7 6 6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="8" r="3.5" stroke="currentColor" stroke-width="1.7"/></svg></span><span class="provider-id"><span class="provider-name">{{$p.Name}}</span>{{if $p.Untrusted}} <span class="label" title="Name chosen by the provider">name chosen by the provider</span>{{end}}</span></td>
+      <td><span class="status-pill {{if $p.Up}}status-good{{else}}status-bad{{end}}">{{$p.UpText}}</span></td>
       <td>
         <svg class="hours" width="170" height="24" role="img" aria-label="{{$p.AriaText}}">
-          {{range $p.Hours}}<rect class="{{.Class}}" x="{{.X}}" y="{{if eq .Class "hour-fail"}}8{{else if eq .Class "hour-ok"}}0{{else}}18{{end}}" width="5" height="{{.Height}}"></rect>{{end}}
+          {{range $p.Hours}}<rect class="{{.Class}}" x="{{.X}}" y="{{if eq .Class "hour-fail"}}8{{else if eq .Class "hour-ok"}}0{{else}}18{{end}}" width="5" height="{{.Height}}" rx="1"></rect>{{end}}
         </svg>
       </td>
-      <td>{{$p.SuccessText}}{{if ne $p.SuccessText "Not enough checks yet"}}<br><span class="muted">{{$p.SuccessCountText}}</span>{{end}}</td>
-      <td>{{$p.FirstWordText}}</td>
-      <td>{{$p.TypicalText}}</td>
-      <td>{{$p.ButtonLabel}}</td>
+      <td class="metric-cell"><strong class="num">{{$p.SuccessText}}</strong>{{if ne $p.SuccessText "Not enough checks yet"}}<br><span class="muted small">{{$p.SuccessCountText}}</span>{{end}}</td>
+      <td class="num">{{$p.FirstWordText}}</td>
+      <td class="num">{{$p.TypicalText}}</td>
+      <td class="action-cell">
+        {{if eq $p.Action.Kind "in_use"}}
+        <span class="status-pill status-inuse">In use</span>
+        {{else if eq $p.Action.Kind "use"}}
+        <form method="post" action="/account/models/choice" class="inline-form">
+          <input type="hidden" name="_csrf" value="{{$p.Action.CSRF}}">
+          <input type="hidden" name="contract_id" value="{{$p.Action.ContractID}}">
+          <input type="hidden" name="mode" value="pinned">
+          <input type="hidden" name="offer_id" value="{{$p.Action.OfferID}}">
+          <input type="hidden" name="fallback" value="{{$p.Action.Fallback}}">
+          <input type="hidden" name="request_type" value="{{$p.Action.RequestType}}">
+          <input type="hidden" name="expected_version" value="{{$p.Action.ExpectedVersion}}">
+          <input type="hidden" name="zone" value="{{$p.Action.Zone}}">
+          <input type="hidden" name="sort" value="{{$p.Action.Sort}}">
+          <input type="hidden" name="good" value="{{if $p.Action.Good}}1{{end}}">
+          <button type="submit" class="btn btn-primary btn-sm">Use this</button>
+        </form>
+        {{else if eq $p.Action.Kind "settings"}}
+        <a class="btn btn-secondary btn-sm" href="/account/settings#provider-choice">Use this</a>
+        {{else if eq $p.Action.Kind "label"}}
+        <span class="status-pill">{{$p.Action.Label}}</span>
+        {{else}}
+        <details class="how-to">
+          <summary class="btn btn-quiet btn-sm">How to use</summary>
+          <div class="how-to-body">Ask your agent for a contract for this model.</div>
+        </details>
+        {{end}}
+      </td>
     </tr>{{end}}
     </tbody>
   </table>

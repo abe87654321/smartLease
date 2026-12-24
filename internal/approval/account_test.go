@@ -129,22 +129,46 @@ func (f *fakeAccountData) AccountSetRouteChoice(_ context.Context, userID string
 		if p.Version != in.ExpectedVersion {
 			return AccountRoutePreference{}, ErrConsoleConflict
 		}
+		requestType := in.RequestType
+		if requestType == "" {
+			requestType = "chat"
+		}
+		fallback := in.Fallback
+		if fallback == "" {
+			fallback = "next_best"
+		}
+		offerID := in.OfferID
+		if in.Mode == "auto" {
+			offerID = ""
+		}
+		if in.Mode == "pinned" {
+			found := false
+			for _, o := range c.Offers {
+				if o.OfferID == offerID {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return AccountRoutePreference{}, ErrConsoleInvalid
+			}
+		}
+		// Mirror the real owner write: an identical choice is a no-op and does
+		// not bump the preference version.
+		if p.Mode == in.Mode && p.OfferID == offerID &&
+			p.Fallback == fallback && p.RequestType == requestType {
+			return *p, nil
+		}
 		p.Mode = in.Mode
-		p.OfferID = in.OfferID
-		p.RequestType = in.RequestType
-		if p.RequestType == "" {
-			p.RequestType = "chat"
-		}
-		p.Fallback = in.Fallback
-		if p.Fallback == "" {
-			p.Fallback = "next_best"
-		}
+		p.OfferID = offerID
+		p.RequestType = requestType
+		p.Fallback = fallback
 		p.Version++
 		if in.Mode == "pinned" {
-			p.OfferName = in.OfferID
+			p.OfferName = offerID
 			p.OfferUntrusted = true
 			for _, o := range c.Offers {
-				if o.OfferID == in.OfferID {
+				if o.OfferID == offerID {
 					p.OfferName = o.Name
 					p.OfferUntrusted = o.Untrusted
 				}

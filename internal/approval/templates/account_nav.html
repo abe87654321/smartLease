@@ -1,23 +1,48 @@
 {{define "account_header"}}
+<a class="skip-link" href="#main">Skip to content</a>
 <header class="account-header">
-  <a class="account-logo" href="/account/models">smartLease</a>
-  <nav aria-label="Account">
-    <a href="/account/models"{{if eq .Active "models"}} aria-current="page"{{end}}>Models</a>
-    <a href="/account/billing"{{if eq .Active "billing"}} aria-current="page"{{end}}>Billing</a>
-    <a href="/account/settings"{{if eq .Active "settings"}} aria-current="page"{{end}}>Settings</a>
-  </nav>
-  <form method="post" action="/account/sign-out" class="account-signout">
-    <input type="hidden" name="_csrf" value="{{.CSRF}}">
-    <button type="submit">Sign out</button>
-  </form>
+  <div class="account-header-inner">
+    <a class="account-brand" href="/account/models" aria-label="smartLease account home">
+      <svg class="brand-mark" width="36" height="36" viewBox="0 0 36 36" role="img" aria-hidden="true">
+        <rect class="brand-tile" x="1" y="1" width="34" height="34" rx="10"></rect>
+        <path class="brand-line" d="M10 22.5c2.4 2 4.7 3 7 3 3.2 0 5.2-1.6 5.2-4 0-2.1-1.4-3.3-4.7-4.1l-2.1-.5c-2.7-.7-4-2-4-4.2 0-2.9 2.6-4.7 6.4-4.7 2.2 0 4.3.6 6.4 1.9"></path>
+      </svg>
+      <span class="brand-copy">
+        <span class="brand-name">smartLease</span>
+        <span class="brand-sub">Account console</span>
+      </span>
+    </a>
+    <nav aria-label="Account">
+      <a href="/account/models"{{if eq .Active "models"}} aria-current="page"{{end}}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+        Models
+      </a>
+      <a href="/account/billing"{{if eq .Active "billing"}} aria-current="page"{{end}}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M5 4h14v16l-3-2-2 2-2-2-2 2-2-2-3 2V4Z" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/><path d="M8 8h8M8 12h8M8 16h4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        Billing
+      </a>
+      <a href="/account/settings"{{if eq .Active "settings"}} aria-current="page"{{end}}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="1.7"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1-2.8 2.8-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.6v.2h-4V21a1.7 1.7 0 0 0-1-1.6 1.7 1.7 0 0 0-1.9.3l-.1.1L4.2 17l.1-.1a1.7 1.7 0 0 0 .3-1.9A1.7 1.7 0 0 0 3 14H2.8v-4H3a1.7 1.7 0 0 0 1.6-1 1.7 1.7 0 0 0-.3-1.9L4.2 7 7 4.2l.1.1a1.7 1.7 0 0 0 1.9.3A1.7 1.7 0 0 0 10 3V2.8h4V3a1.7 1.7 0 0 0 1 1.6 1.7 1.7 0 0 0 1.9-.3l.1-.1L19.8 7l-.1.1a1.7 1.7 0 0 0-.3 1.9 1.7 1.7 0 0 0 1.6 1h.2v4H21a1.7 1.7 0 0 0-1.6 1Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+        Settings
+      </a>
+    </nav>
+    <form method="post" action="/account/sign-out" class="account-signout">
+      <input type="hidden" name="_csrf" value="{{.CSRF}}">
+      <button type="submit" class="btn btn-ghost btn-sm">Sign out</button>
+    </form>
+  </div>
 </header>
 {{end}}
 
 {{define "account_no_wallet"}}
 {{if not .Wallets}}
 <section class="account-empty" aria-label="No wallet">
+  <div class="empty-icon" aria-hidden="true">
+    <svg width="28" height="28" viewBox="0 0 24 24" fill="none"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h13A2.5 2.5 0 0 1 21 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5v-9Z" stroke="currentColor" stroke-width="1.6"/><path d="M3 9h18M15.5 13h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+  </div>
+  <h2>No wallet yet</h2>
   <p>You have no wallet yet.</p>
-  <p><a href="/link">Connect an agent</a> to create your wallet and passkey.</p>
+  <p><a class="text-link" href="/link">Connect an agent</a> to create your wallet and passkey.</p>
 </section>
 {{end}}
 {{end}}

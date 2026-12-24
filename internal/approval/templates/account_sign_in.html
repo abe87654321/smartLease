@@ -7,14 +7,59 @@
 <link rel="stylesheet" href="/account/static/account.css">
 <script src="/account/static/account.js" defer></script>
 </head>
-<body data-csrf="{{.CSRF}}">
-<main class="account-main account-sign-in">
-<h1>smartLease</h1>
-<h2>Sign in</h2>
-<button type="button" id="sign-in-btn">Sign in with a passkey</button>
-<p id="status" role="status"></p>
-<p>No account yet? Ask your agent to connect to smartLease. It gives you a code and a link, and you create your passkey there.</p>
-<p><a href="/link/recover">I lost my passkey</a></p>
+<body class="account-body account-body-auth" data-csrf="{{.CSRF}}">
+<main class="auth-shell" id="main">
+  <section class="auth-brand-panel" aria-label="smartLease">
+    <div class="auth-brand-top">
+      <span class="brand-mark-wrap">
+        <svg class="brand-mark" width="40" height="40" viewBox="0 0 36 36" role="img" aria-hidden="true">
+          <rect class="brand-tile" x="1" y="1" width="34" height="34" rx="10"></rect>
+          <path class="brand-line" d="M10 22.5c2.4 2 4.7 3 7 3 3.2 0 5.2-1.6 5.2-4 0-2.1-1.4-3.3-4.7-4.1l-2.1-.5c-2.7-.7-4-2-4-4.2 0-2.9 2.6-4.7 6.4-4.7 2.2 0 4.3.6 6.4 1.9"></path>
+        </svg>
+        <span class="brand-name">smartLease</span>
+      </span>
+      <span class="eyebrow eyebrow-light">Account console</span>
+    </div>
+    <div class="auth-brand-copy">
+      <h1>Your wallet, models and spending in one calm place.</h1>
+      <p>See what you are paying for, check provider performance, and keep your account details in order — without leaning on your agent for every question.</p>
+    </div>
+    <div class="auth-art" aria-hidden="true">
+      <svg viewBox="0 0 420 220" role="img">
+        <circle cx="330" cy="25" r="150" class="auth-art-ring"></circle>
+        <circle cx="330" cy="25" r="105" class="auth-art-ring auth-art-ring-2"></circle>
+        <rect x="14" y="58" width="192" height="112" rx="16" class="auth-art-card"></rect>
+        <rect x="34" y="80" width="80" height="10" rx="5" class="auth-art-line"></rect>
+        <rect x="34" y="106" width="120" height="24" rx="8" class="auth-art-accent"></rect>
+        <rect x="34" y="142" width="148" height="8" rx="4" class="auth-art-line-soft"></rect>
+        <rect x="228" y="106" width="154" height="86" rx="14" class="auth-art-card auth-art-card-back"></rect>
+        <rect x="248" y="128" width="58" height="8" rx="4" class="auth-art-line-soft"></rect>
+        <rect x="248" y="148" width="96" height="20" rx="7" class="auth-art-accent-2"></rect>
+      </svg>
+    </div>
+    <p class="auth-footnote">Read and settings console. Rentals stay with your agent.</p>
+  </section>
+  <section class="auth-card" aria-labelledby="sign-in-heading">
+    <span class="auth-mobile-brand">
+      <svg class="brand-mark" width="32" height="32" viewBox="0 0 36 36" role="img" aria-hidden="true">
+        <rect class="brand-tile" x="1" y="1" width="34" height="34" rx="10"></rect>
+        <path class="brand-line" d="M10 22.5c2.4 2 4.7 3 7 3 3.2 0 5.2-1.6 5.2-4 0-2.1-1.4-3.3-4.7-4.1l-2.1-.5c-2.7-.7-4-2-4-4.2 0-2.9 2.6-4.7 6.4-4.7 2.2 0 4.3.6 6.4 1.9"></path>
+      </svg>
+      smartLease
+    </span>
+    <p class="eyebrow">Welcome back</p>
+    <h2 id="sign-in-heading">Sign in</h2>
+    <p class="lede">Use the passkey saved on this device. No password needed.</p>
+    <button type="button" id="sign-in-btn" class="btn btn-primary btn-lg btn-block">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true"><rect x="4" y="10" width="16" height="11" rx="3" stroke="currentColor" stroke-width="1.7"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+      Sign in with a passkey
+    </button>
+    <p id="status" class="form-status" role="status" aria-live="polite"></p>
+    <div class="auth-help">
+      <p>No account yet? Ask your agent to connect to smartLease. It gives you a code and a link, and you create your passkey there.</p>
+      <p><a class="text-link" href="/link/recover">I lost my passkey</a></p>
+    </div>
+  </section>
 </main>
 </body>
 </html>
