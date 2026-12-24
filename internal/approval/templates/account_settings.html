@@ -12,7 +12,6 @@
 <main class="account-main" id="main">
 <header class="page-head">
   <div class="page-head-copy">
-    <p class="eyebrow">Account · Controls</p>
     <h1>Settings</h1>
     <p class="lede">Manage agents, spending limits, provider choices and the passkeys that protect this account.</p>
   </div>
@@ -32,7 +31,6 @@
 <section id="agents" class="panel settings-panel" aria-labelledby="agents-heading">
 <div class="panel-head">
   <div>
-    <p class="eyebrow">Team</p>
     <h2 id="agents-heading">Agents</h2>
     <p class="muted">The bar “Spent this month” uses the cap rule that blocks a new rental (charges by billing window, without credits), so it can differ a little from Billing.</p>
   </div>
@@ -42,7 +40,6 @@
 {{range .Agents}}
 <article class="agent-card" id="agent-{{.ID}}" aria-labelledby="agent-heading-{{.ID}}">
   <div class="agent-head">
-    <span class="agent-avatar" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none"><path d="M4 20c0-3.3 2.7-6 6-6h4c3.3 0 6 2.7 6 6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="8" r="3.5" stroke="currentColor" stroke-width="1.7"/></svg></span>
     <div>
       <h3 id="agent-heading-{{.ID}}"><span class="provider-name">{{.Name}}</span> <span class="label">Name chosen by the agent</span></h3>
       <p class="agent-meta">Key fingerprint <code>{{.KeyFingerprint}}</code><span class="dot">·</span>added {{.Created}}<span class="dot">·</span><span class="status-pill {{if eq .Status "active"}}status-good{{else if eq .Status "frozen"}}status-warn{{end}}">{{.StatusText}}</span></p>
@@ -50,7 +47,6 @@
   </div>
   {{if .HasPolicy}}
   <div class="monthly-bar">
-    <div class="bar-head"><span class="price-label">Spent this month</span><span class="small muted">{{.MonthlySpent}} {{.Limits.Currency}} of {{.MonthlyLimitText}}</span></div>
     <svg class="limit-bar" width="180" height="10" role="img" aria-label="{{.BarAria}}">
       <rect class="limit-track" x="0" y="0" width="180" height="10" rx="5"></rect>
       <rect class="limit-fill" x="0" y="0" width="{{.BarWidth}}" height="10" rx="5"></rect>
@@ -139,7 +135,6 @@
 <section id="passkeys" class="panel settings-panel" aria-labelledby="passkeys-heading">
 <div class="panel-head">
   <div>
-    <p class="eyebrow">Security</p>
     <h2 id="passkeys-heading">Passkeys</h2>
     <p class="muted">Devices that can sign you in. Keep at least one; you can add more at any time.</p>
   </div>
@@ -147,7 +142,6 @@
 {{if .Passkeys}}
 <ol class="passkeys">
 {{range .Passkeys}}<li>
-  <span class="passkey-icon" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><rect x="4" y="10" width="16" height="11" rx="3" stroke="currentColor" stroke-width="1.7"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
   <span class="passkey-copy"><span>Passkey {{.Index}} — added {{.Added}}</span>{{if not .CanRemove}}<span class="muted small">The last passkey cannot be removed.</span>{{end}}</span>
   {{if .CanRemove}}
   <form id="passkey-remove-{{.Index}}" class="inline-form">
@@ -167,7 +161,6 @@
 <section id="recovery-codes" class="panel settings-panel" aria-labelledby="recovery-codes-heading">
 <div class="panel-head">
   <div>
-    <p class="eyebrow">Backup access</p>
     <h2 id="recovery-codes-heading">Recovery codes</h2>
     <p class="muted">One-time codes for adding a new passkey if you lose your device.</p>
   </div>
@@ -180,7 +173,6 @@
 <section id="provider-choice" class="panel settings-panel" aria-labelledby="provider-choice-heading">
 <div class="panel-head">
   <div>
-    <p class="eyebrow">Routing</p>
     <h2 id="provider-choice-heading">Provider choice</h2>
     <p class="muted">Choose the best provider or one fixed provider for each signed contract. Changing a choice or locking it needs only this signed-in page.</p>
   </div>
@@ -256,7 +248,6 @@
 
 <section class="panel settings-panel connect-panel" aria-labelledby="connect-agent-heading">
   <div class="connect-copy">
-    <span class="connect-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.2 1.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.2-1.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg></span>
     <div>
       <h2 id="connect-agent-heading">Connect an agent</h2>
       <p class="muted">Have a new agent? Open the linking page and enter the code it gives you.</p>

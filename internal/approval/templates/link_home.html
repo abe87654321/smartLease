@@ -7,13 +7,14 @@
 <link rel="stylesheet" href="/link/static/link.css">
 </head>
 <body>
+{{template "link_brand"}}
 <main>
 <h1>Link an agent</h1>
 <p>Enter the code shown by your agent. Only continue if you started this binding yourself in the last 10 minutes.</p>
 <form method="post" action="/link/code">
 <input type="hidden" name="_csrf" value="{{.CSRF}}">
 <label for="user_code">Code</label>
-<input id="user_code" name="user_code" type="text" inputmode="text" autocomplete="one-time-code" autocapitalize="characters" maxlength="9" required placeholder="ABCD-2345">
+<input class="code-input" id="user_code" name="user_code" type="text" inputmode="text" autocomplete="one-time-code" autocapitalize="characters" maxlength="9" required placeholder="ABCD-2345">
 <button type="submit">Continue</button>
 </form>
 </main>

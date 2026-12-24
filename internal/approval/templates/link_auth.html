@@ -8,11 +8,12 @@
 <script src="/link/static/link.js" defer></script>
 </head>
 <body data-csrf="{{.CSRF}}">
+{{template "link_brand"}}
 <main>
 <h1>Verify your passkey</h1>
 <p>Sign in with your passkey, or create one if this is your first device.</p>
 <button type="button" id="login-btn">Sign in with a passkey</button>
-<button type="button" id="register-btn">Create a passkey</button>
+<button type="button" class="secondary" id="register-btn">Create a passkey</button>
 <p id="status" role="status"></p>
 <div id="recovery-panel" hidden>
 <p><strong>Save these recovery codes now.</strong> They are shown once and are the only way to recover your account if you lose your passkey.</p>

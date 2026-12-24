@@ -12,11 +12,9 @@
 <main class="account-main" id="main">
 <header class="page-head">
   <div class="page-head-copy">
-    <p class="eyebrow">Marketplace · Models</p>
-    <h1>Models</h1>
+    <h1>Models{{if .HasZones}} in {{.SelectedName}}{{end}}</h1>
     <p class="lede">Compare available models and providers in each zone by price, connection success and response speed.</p>
   </div>
-  {{if .HasZones}}<div class="page-head-meta" aria-label="Current zone"><span class="meta-pill">{{.SelectedName}}</span>{{if not .WalletInZone}}<span class="meta-pill meta-pill-quiet">prices only</span>{{end}}</div>{{end}}
 </header>
 {{if .Error}}<div class="alert alert-error" role="alert">{{.Error}}</div>{{end}}
 {{if not .HasWallets}}
@@ -31,20 +29,20 @@
 {{end}}
 {{if .HasZones}}
 <div class="toolbar">
-  <nav class="segmented" aria-label="Zones">
+  <nav class="segmented zones" aria-label="Zones">
   {{range .Zones}}<a href="/account/models?zone={{.ID}}"{{if eq .ID $.SelectedZone}} aria-current="page"{{end}}>{{.Name}}</a>{{end}}
   </nav>
+  {{if not .WalletInZone}}<span class="muted small">prices only</span>{{end}}
 </div>
 <div class="filter-row">
-  <p class="filters" aria-label="Sort models">
-    <span class="filter-label">Sort</span>
+  <p class="filters sort-links" aria-label="Sort models">
+    <span class="filter-label">Sort by</span>
     <a href="/account/models?zone={{.SelectedZone}}&amp;sort=success"{{if eq .Sort "success"}} aria-current="page"{{end}}>success</a>
     <a href="/account/models?zone={{.SelectedZone}}&amp;sort=price"{{if eq .Sort "price"}} aria-current="page"{{end}}>price</a>
     <a href="/account/models?zone={{.SelectedZone}}&amp;sort=time"{{if eq .Sort "time"}} aria-current="page"{{end}}>time</a>
   </p>
   {{if .WalletInZone}}
   <p class="filters" aria-label="Provider quality filter">
-    <span class="filter-label">Quality</span>
     {{if eq .Good 1}}<a href="/account/models?zone={{.SelectedZone}}&amp;sort={{.Sort}}">All providers</a>{{else}}<a href="/account/models?zone={{.SelectedZone}}&amp;sort={{.Sort}}&amp;good=1">Only providers at 99% or better</a>{{end}}
   </p>
   {{end}}
@@ -76,23 +74,23 @@
 <section class="model-block card" aria-labelledby="model-{{.RecipeID}}">
   <div class="model-head">
     <div class="model-title">
-      <span class="model-monogram" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none"><path d="M12 3 4 7.5v9L12 21l8-4.5v-9L12 3Z" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/><path d="M4 7.5 12 12l8-4.5M12 12v9" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg></span>
-      <div>
-        <h2 id="model-{{.RecipeID}}">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Model}}{{end}} <span class="chip">{{.Quant}}</span></h2>
-        <p class="model-meta">Model {{.Model}} <span class="dot">·</span> context {{.CtxIn}} in / {{.CtxOut}} out</p>
+      <h2 id="model-{{.RecipeID}}">{{if .DisplayName}}{{.DisplayName}}{{else}}{{.Model}}{{end}} <span class="chip">{{.Quant}}</span></h2>
+      {{if .Description}}<p class="model-desc">{{.Description}}</p>{{end}}
+      <p class="model-meta">Model {{.Model}} <span class="dot">·</span> context {{.CtxIn}} in / {{.CtxOut}} out</p>
+    </div>
+    {{if .Price.HasPrice}}
+    <div class="model-prices">
+      <p class="price-caption">Price per 1M tokens</p>
+      <div class="price-grid" aria-label="Token prices per 1M tokens">
+        <div class="price-card"><span class="price-label">Input</span><strong class="num">{{.Price.In}} {{.Price.Currency}}</strong></div>
+        <div class="price-card"><span class="price-label">Output</span><strong class="num">{{.Price.Out}} {{.Price.Currency}}</strong></div>
+        <div class="price-card"><span class="price-label">Cached input</span><strong class="num">{{.Price.Cache}} {{.Price.Currency}}</strong></div>
       </div>
     </div>
-    {{if .Description}}<p class="model-desc">{{.Description}}</p>{{end}}
+    {{else}}
+    <p class="no-price"><strong>No price</strong></p>
+    {{end}}
   </div>
-  {{if .Price.HasPrice}}
-  <div class="price-grid" aria-label="Token prices per 1M tokens">
-    <div class="price-card"><span class="price-label">Input / 1M</span><strong class="num">{{.Price.In}} {{.Price.Currency}}</strong></div>
-    <div class="price-card price-card-accent"><span class="price-label">Output / 1M</span><strong class="num">{{.Price.Out}} {{.Price.Currency}}</strong></div>
-    <div class="price-card"><span class="price-label">Cached input / 1M</span><strong class="num">{{.Price.Cache}} {{.Price.Currency}}</strong></div>
-  </div>
-  {{else}}
-  <p class="no-price"><strong>No price</strong></p>
-  {{end}}
   {{if .OtherZones}}
   <div class="other-zones">
     <span class="price-label">Output price in other shown zones</span>
@@ -114,14 +112,14 @@
     <thead><tr><th>Provider</th><th>Status</th><th>Last 24 hours</th><th>Success</th><th>First word</th><th>Full answer</th><th><span class="sr-only">Action</span></th></tr></thead>
     <tbody>
     {{range $p := .ProviderRows}}<tr>
-      <td class="provider-cell"><span class="provider-avatar" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none"><path d="M4 20c0-3.3 2.7-6 6-6h4c3.3 0 6 2.7 6 6" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="12" cy="8" r="3.5" stroke="currentColor" stroke-width="1.7"/></svg></span><span class="provider-id"><span class="provider-name">{{$p.Name}}</span>{{if $p.Untrusted}} <span class="label" title="Name chosen by the provider">name chosen by the provider</span>{{end}}</span></td>
+      <td class="provider-cell"><span class="provider-id"><span class="provider-name">{{$p.Name}}</span>{{if $p.Untrusted}} <span class="label" title="Name chosen by the provider">name chosen by the provider</span>{{end}}</span></td>
       <td><span class="status-pill {{if $p.Up}}status-good{{else}}status-bad{{end}}">{{$p.UpText}}</span></td>
       <td>
         <svg class="hours" width="170" height="24" role="img" aria-label="{{$p.AriaText}}">
           {{range $p.Hours}}<rect class="{{.Class}}" x="{{.X}}" y="{{if eq .Class "hour-fail"}}8{{else if eq .Class "hour-ok"}}0{{else}}18{{end}}" width="5" height="{{.Height}}" rx="1"></rect>{{end}}
         </svg>
       </td>
-      <td class="metric-cell"><strong class="num">{{$p.SuccessText}}</strong>{{if ne $p.SuccessText "Not enough checks yet"}}<br><span class="muted small">{{$p.SuccessCountText}}</span>{{end}}</td>
+      <td class="metric-cell">{{if ne $p.SuccessText "Not enough checks yet"}}<strong class="num">{{$p.SuccessText}}</strong><br><span class="muted small">{{$p.SuccessCountText}}</span>{{else}}<span class="muted">{{$p.SuccessText}}</span>{{end}}</td>
       <td class="num">{{$p.FirstWordText}}</td>
       <td class="num">{{$p.TypicalText}}</td>
       <td class="action-cell">
@@ -139,10 +137,10 @@
           <input type="hidden" name="zone" value="{{$p.Action.Zone}}">
           <input type="hidden" name="sort" value="{{$p.Action.Sort}}">
           <input type="hidden" name="good" value="{{if $p.Action.Good}}1{{end}}">
-          <button type="submit" class="btn btn-primary btn-sm">Use this</button>
+          <button type="submit" class="btn btn-outline btn-sm">Use this</button>
         </form>
         {{else if eq $p.Action.Kind "settings"}}
-        <a class="btn btn-secondary btn-sm" href="/account/settings#provider-choice">Use this</a>
+        <a class="btn btn-outline btn-sm" href="/account/settings#provider-choice">Use this</a>
         {{else if eq $p.Action.Kind "label"}}
         <span class="status-pill">{{$p.Action.Label}}</span>
         {{else}}
@@ -157,9 +155,9 @@
   </table>
   </div>
   {{else if .NoGoodProviders}}
-  <p class="muted">No providers at 99% or better.</p>
+  <p class="model-note">No providers at 99% or better.</p>
   {{else}}
-  <p class="muted">Not measured yet.</p>
+  <p class="model-note">Not measured yet.</p>
   {{end}}
 </section>
 {{else}}

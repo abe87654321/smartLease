@@ -12,7 +12,6 @@
 <main class="account-main" id="main">
 <header class="page-head">
   <div class="page-head-copy">
-    <p class="eyebrow">Wallet · Transactions</p>
     <h1>Billing</h1>
     <p class="lede">Every charge and top-up, explained — grouped by day and by what it was for.</p>
   </div>
@@ -36,19 +35,16 @@
 
 <section class="stat-grid boxes" aria-label="Wallet summary">
   <div class="stat-card box">
-    <span class="stat-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M3 7.5A2.5 2.5 0 0 1 5.5 5h13A2.5 2.5 0 0 1 21 7.5v9a2.5 2.5 0 0 1-2.5 2.5h-13A2.5 2.5 0 0 1 3 16.5v-9Z" stroke="currentColor" stroke-width="1.6"/><path d="M3 9h18M15.5 13h2" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
     <h2 class="stat-label">Available</h2>
     <p class="stat-value num">{{.Billing.Wallet.Available}} {{.Currency}}</p>
     <p class="stat-sub">Ready to spend now</p>
   </div>
   <div class="stat-card box">
-    <span class="stat-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"><rect x="5" y="10" width="14" height="10" rx="2.5" stroke="currentColor" stroke-width="1.6"/><path d="M8 10V7a4 4 0 0 1 8 0v3" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></span>
     <h2 class="stat-label">On hold</h2>
     <p class="stat-value num">{{.Billing.Wallet.Held}} {{.Currency}}</p>
     <p class="stat-sub">Reserved for active rentals</p>
   </div>
   <div class="stat-card stat-card-accent box">
-    <span class="stat-icon" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none"><path d="M5 19V9m7 10V5m7 14v-7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></span>
     <h2 class="stat-label">Spent this month</h2>
     <p class="stat-value num">{{.Billing.Spent}} {{.Currency}}</p>
     <p class="stat-sub">Charges minus credits and refunds</p>
@@ -58,7 +54,6 @@
 <section class="panel" aria-labelledby="daily-heading">
   <div class="panel-head">
     <div>
-      <p class="eyebrow">Daily activity</p>
       <h2 id="daily-heading">Charges by day</h2>
     </div>
     <p class="view-tabs"><a href="{{.ChartURL}}"{{if ne .View "table"}} aria-current="page"{{end}}>Chart</a> <a href="{{.TableURL}}"{{if eq .View "table"}} aria-current="page"{{end}}>Table</a></p>
@@ -106,7 +101,6 @@
 <section class="panel" aria-labelledby="paid-heading">
   <div class="panel-head">
     <div>
-      <p class="eyebrow">Breakdown</p>
       <h2 id="paid-heading">What you paid for</h2>
     </div>
   </div>
@@ -133,7 +127,6 @@
 <section class="panel" aria-labelledby="entries-heading">
   <div class="panel-head">
     <div>
-      <p class="eyebrow">Ledger</p>
       <h2 id="entries-heading">Entries</h2>
       <p class="muted">Newest first, 50 per page. <a class="text-link" href="{{.CSVURL}}">Download CSV</a></p>
     </div>
@@ -174,7 +167,6 @@
 <section class="panel" aria-labelledby="statements-heading">
   <div class="panel-head">
     <div>
-      <p class="eyebrow">Archive</p>
       <h2 id="statements-heading">Monthly statements</h2>
       <p class="muted">Full months are available from 01:00 local time on the first day of the next month.</p>
     </div>

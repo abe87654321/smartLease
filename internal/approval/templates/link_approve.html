@@ -8,13 +8,14 @@
 <script src="/link/static/link.js" defer></script>
 </head>
 <body data-csrf="{{.CSRF}}">
-<main>
+{{template "link_brand"}}
+<main class="wide">
 <h1>Approve agent binding</h1>
 <div class="warning" role="alert">
 Only continue if you asked an agent to connect in the last 10 minutes.
 </div>
 
-<section aria-labelledby="agent-heading">
+<section class="agent-section" aria-labelledby="agent-heading">
 <h2 id="agent-heading">Requesting agent</h2>
 <dl>
 <dt>Agent name</dt>
@@ -31,60 +32,114 @@ Only continue if you asked an agent to connect in the last 10 minutes.
 </section>
 
 <form id="approve-form">
+<div class="form-section">
+<div class="form-section-head">
 <h2>Wallet</h2>
+</div>
+<div class="fields">
 {{if .Wallets}}
+<div class="field field-wide">
 <label for="wallet_id">Wallet ({{.DefaultCurrency}})</label>
 <select id="wallet_id" name="wallet_id" required>
 {{range .Wallets}}
 <option value="{{.ID}}">{{.ID}} — {{.RegionID}} ({{.Currency}}) balance {{.Balance}}, held {{.Held}}</option>
 {{end}}
 </select>
+</div>
 {{else}}
-<p class="warning">No wallet is available for this account. Ask the operator to create a wallet before binding an agent.</p>
+<p class="warning field-wide">No wallet is available for this account. Ask the operator to create a wallet before binding an agent.</p>
 {{end}}
+</div>
+</div>
 
+<div class="form-section">
+<div class="form-section-head">
 <h2>Permissions</h2>
-<label><input type="checkbox" name="scopes" value="read" checked> Read catalog, reports and audit</label>
-<label><input type="checkbox" name="scopes" value="lease" checked> Create, deploy, renew and cancel leases within the caps below</label>
+</div>
+<div class="fields">
+<label class="check field-wide"><input type="checkbox" name="scopes" value="read" checked> <span>Read catalog, reports and audit</span></label>
+<label class="check field-wide"><input type="checkbox" name="scopes" value="lease" checked> <span>Create, deploy, renew and cancel leases within the caps below</span></label>
+</div>
+</div>
 
+<div class="form-section">
+<div class="form-section-head">
 <h2>Spending caps</h2>
 <p class="muted">Amounts are in the selected wallet's currency.</p>
+</div>
+<div class="fields">
+<div class="field">
 <label for="spend_per_lease_max">Per-lease cap</label>
 <input id="spend_per_lease_max" name="spend_per_lease_max" type="text" inputmode="decimal" value="{{.SpendPerLeaseMax}}" required>
+</div>
+<div class="field">
 <label for="spend_per_month_max">Monthly cap</label>
 <input id="spend_per_month_max" name="spend_per_month_max" type="text" inputmode="decimal" value="{{.SpendPerMonthMax}}" required>
+</div>
+<div class="field">
 <label for="usage_per_lease_per_day_max">Daily usage cap per lease</label>
 <input id="usage_per_lease_per_day_max" name="usage_per_lease_per_day_max" type="text" inputmode="decimal" value="{{.UsagePerDayMax}}" required>
+</div>
+<div class="field">
 <label for="max_concurrent_leases">Maximum concurrent leases</label>
 <input id="max_concurrent_leases" name="max_concurrent_leases" type="number" min="0" value="{{.MaxConcurrent}}" required>
+</div>
+</div>
+</div>
 
+<div class="form-section">
+<div class="form-section-head">
 <h2>Renewal</h2>
+</div>
+<div class="fields">
+<div class="field field-wide">
 <label for="renewal_mode">Renewal mode</label>
 <select id="renewal_mode" name="renewal_mode" required>
 <option value="off">Off — stop at period end</option>
 <option value="ask" selected>Ask me before renewing</option>
 <option value="auto">Auto — renew within caps</option>
 </select>
+</div>
+<div class="field">
 <label for="renew_period_days">Renewal period (days)</label>
 <input id="renew_period_days" name="renew_period_days" type="number" min="1" value="{{.RenewPeriodDays}}" required>
+</div>
+<div class="field">
 <label for="max_cost_per_renewal">Maximum cost per renewal</label>
 <input id="max_cost_per_renewal" name="max_cost_per_renewal" type="text" inputmode="decimal" value="{{.MaxCostPerRenew}}" required>
+</div>
+</div>
+</div>
 
+<div class="form-section">
+<div class="form-section-head">
 <h2>Autonomous top-up</h2>
 <p class="muted">Optional: allow the agent to top up within a maximum amount, in addition to create/renew within caps.</p>
-<label><input type="checkbox" name="topup_enabled" value="on"> Allow autonomous top-up within max_topup</label>
+</div>
+<div class="fields">
+<label class="check field-wide"><input type="checkbox" name="topup_enabled" value="on"> <span>Allow autonomous top-up within max_topup</span></label>
+<div class="field">
 <label for="topup_if_balance_below">Top-up suggestion threshold (if_balance_below)</label>
 <input id="topup_if_balance_below" name="topup_if_balance_below" type="text" inputmode="decimal" value="100">
+</div>
+<div class="field">
 <label for="topup_max_topup">Maximum autonomous top-up per request (max_topup)</label>
 <input id="topup_max_topup" name="topup_max_topup" type="text" inputmode="decimal" value="500">
+</div>
+</div>
+</div>
 
+<div class="form-action">
 <button type="submit" id="approve-btn">Approve with passkey</button>
 <p id="status" role="status"></p>
+</div>
 </form>
-<section aria-labelledby="recovery-heading">
+<section class="aside-section" aria-labelledby="recovery-heading">
+<div>
 <h2 id="recovery-heading">Recovery codes</h2>
 <p class="muted">Generate a fresh set of one-time recovery codes. This invalidates unused older codes.</p>
-<button type="button" id="regen-codes-btn">Show new recovery codes</button>
+</div>
+<button type="button" class="secondary" id="regen-codes-btn">Show new recovery codes</button>
 <pre id="regen-codes" hidden></pre>
 </section>
 </main>
