@@ -100,6 +100,7 @@ func (h *Handler) logRecoveryRejected(route, reason string, r *http.Request) {
 // Register mounts the approval web routes on mux.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /link", h.wrap(h.handleHome))
+	mux.HandleFunc("GET /link/{$}", h.wrap(h.handleLinkTrailingSlash))
 	mux.HandleFunc("POST /link/code", h.wrap(h.handleCode))
 	mux.HandleFunc("POST /link/passkey/register/begin", h.wrap(h.handleRegisterBegin))
 	mux.HandleFunc("POST /link/passkey/register/finish", h.wrap(h.handleRegisterFinish))
@@ -151,6 +152,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	// the human passkey session cookie is the only credential accepted here.
 	if h.account != nil {
 		mux.HandleFunc("GET /account", h.wrap(h.handleAccountHome))
+		mux.HandleFunc("GET /account/{$}", h.wrap(h.handleAccountTrailingSlash))
 		mux.HandleFunc("GET /account/sign-in", h.wrap(h.handleAccountSignInPage))
 		mux.HandleFunc("POST /account/sign-in/begin", h.wrap(h.handleAccountSignInBegin))
 		mux.HandleFunc("POST /account/sign-in/finish", h.wrap(h.handleAccountSignInFinish))
@@ -346,6 +348,26 @@ func (h *Handler) handleHome(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.render(w, http.StatusOK, "link_home.html", homeView{CSRF: s.CSRF})
+}
+
+// canonicalGET redirects a trailing-slash spelling to the canonical path,
+// preserving the query string.
+func canonicalGET(target string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		to := target
+		if r.URL.RawQuery != "" {
+			to += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, to, http.StatusSeeOther)
+	}
+}
+
+func (h *Handler) handleLinkTrailingSlash(w http.ResponseWriter, r *http.Request) {
+	canonicalGET("/link")(w, r)
+}
+
+func (h *Handler) handleAccountTrailingSlash(w http.ResponseWriter, r *http.Request) {
+	canonicalGET("/account")(w, r)
 }
 
 func (h *Handler) handleCode(w http.ResponseWriter, r *http.Request) {

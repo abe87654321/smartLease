@@ -407,6 +407,28 @@ func checkSecurityHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
 	}
 }
 
+func TestTrailingSlashCanonicalRedirects(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	_, _, linkBrowser := newTestHandlerAndBrowser(t, newFakeApprovalStore(), &now)
+	_, _, _, accountBrowser := newAccountTestHandler(t, &now, &fakeAccountData{})
+	for _, tc := range []struct {
+		b    *testBrowser
+		path string
+		want string
+	}{
+		{linkBrowser, "/link/", "/link"},
+		{linkBrowser, "/link/?utm_source=test", "/link?utm_source=test"},
+		{accountBrowser, "/account/", "/account"},
+		{accountBrowser, "/account/?next=ignored", "/account?next=ignored"},
+	} {
+		rec := tc.b.request(http.MethodGet, tc.path, nil, "", false)
+		if rec.Code != http.StatusSeeOther || rec.Header().Get("Location") != tc.want {
+			t.Errorf("GET %s = %d loc=%q, want 303 %q", tc.path, rec.Code, rec.Header().Get("Location"), tc.want)
+		}
+		checkSecurityHeaders(t, rec)
+	}
+}
+
 func TestFaviconIsServedWithoutSession(t *testing.T) {
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	_, _, b := newTestHandlerAndBrowser(t, newFakeApprovalStore(), &now)
