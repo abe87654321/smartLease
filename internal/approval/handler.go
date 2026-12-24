@@ -116,6 +116,8 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /link/done", h.wrap(h.handleDone))
 	mux.HandleFunc("GET /link/static/link.js", h.wrap(h.handleStatic("static/link.js", "application/javascript; charset=utf-8")))
 	mux.HandleFunc("GET /link/static/link.css", h.wrap(h.handleStatic("static/link.css", "text/css; charset=utf-8")))
+	// Browsers ask for this path by themselves on every page.
+	mux.HandleFunc("GET /favicon.ico", h.wrap(h.handleStatic("static/favicon.ico", "image/x-icon")))
 	mux.HandleFunc("GET /confirm/{id}", h.wrap(h.handleConfirmPage))
 	mux.HandleFunc("POST /confirm/{id}/login/begin", h.wrap(h.handleConfirmLoginBegin))
 	mux.HandleFunc("POST /confirm/{id}/login/finish", h.wrap(h.handleConfirmLoginFinish))

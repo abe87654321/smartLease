@@ -406,3 +406,22 @@ func checkSecurityHeaders(t *testing.T, rec *httptest.ResponseRecorder) {
 		t.Errorf("X-Content-Type-Options = %q", rec.Header().Get("X-Content-Type-Options"))
 	}
 }
+
+func TestFaviconIsServedWithoutSession(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
+	_, _, b := newTestHandlerAndBrowser(t, newFakeApprovalStore(), &now)
+	rec := b.request(http.MethodGet, "/favicon.ico", nil, "", false)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /favicon.ico = %d, want 200", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "image/x-icon" {
+		t.Errorf("Content-Type = %q, want image/x-icon", ct)
+	}
+	if !bytes.HasPrefix(rec.Body.Bytes(), []byte{0, 0, 1, 0}) {
+		t.Error("favicon body is not an ICO file")
+	}
+	if len(rec.Result().Cookies()) != 0 {
+		t.Error("favicon response set a cookie")
+	}
+	checkSecurityHeaders(t, rec)
+}

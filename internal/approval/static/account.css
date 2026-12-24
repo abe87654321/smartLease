@@ -220,19 +220,8 @@ p {
 .brand-mark {
   display: block;
   flex: none;
-  width: 32px;
-  height: 32px;
-}
-
-.brand-tile {
-  fill: var(--button);
-}
-
-.brand-line {
-  fill: none;
-  stroke: var(--ink);
-  stroke-width: 3;
-  stroke-linecap: round;
+  width: 38px;
+  height: 38px;
 }
 
 .brand-copy {
@@ -1590,18 +1579,9 @@ tbody tr:last-child td {
   gap: 0.85rem;
 }
 
-.statement-logo {
-  width: 38px;
-  height: 38px;
-  border-radius: 8px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--button);
-  color: var(--ink);
-  font-weight: 700;
-  font-size: 1.15rem;
-  flex: none;
+.statement-issuer .brand-mark {
+  width: 44px;
+  height: 44px;
 }
 
 .statement-issuer div {

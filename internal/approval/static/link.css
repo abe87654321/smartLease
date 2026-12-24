@@ -74,15 +74,11 @@ body > nav {
   min-height: 64px;
 }
 
-.brand-tile {
-  fill: var(--button);
-}
-
-.brand-line {
-  fill: none;
-  stroke: #0e2b30;
-  stroke-width: 3;
-  stroke-linecap: round;
+.brand-mark {
+  display: block;
+  flex: none;
+  width: 38px;
+  height: 38px;
 }
 
 .brand-name {
